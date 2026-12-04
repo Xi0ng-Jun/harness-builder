@@ -307,11 +307,15 @@ def usage_summary(state):
         params = e.get("params")
         key = (e.get("pool"), owner, e.get("status"), json.dumps(params, sort_keys=True) if params else None)
         g = groups.setdefault(key, {"requests": 0, "input_tokens": 0, "output_tokens": 0,
-                                    "cache_read_tokens": 0, "cache_write_tokens": 0})
-        for k in ("requests", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"):
+                                    "cache_read_tokens": 0, "cache_write_tokens": 0,
+                                    "upstream_errors": 0, "seconds": 0.0, "wait_seconds": 0.0,
+                                    "paths": {}})
+        for k in ("requests", "input_tokens", "output_tokens", "cache_read_tokens",
+                  "cache_write_tokens", "upstream_errors", "seconds", "wait_seconds"):
             g[k] += e.get(k, 0) or 0
-        total["requests"] = total.get("requests", 0) + (e.get("requests", 0) or 0)
-        total["upstream_errors"] = total.get("upstream_errors", 0) + (e.get("upstream_errors", 0) or 0)
+        g["paths"][e.get("path") or "?"] = g["paths"].get(e.get("path") or "?", 0) + 1
+        for k in ("requests", "upstream_errors"):
+            total[k] = total.get(k, 0) + (e.get(k, 0) or 0)
     rows = []
     for (pool, owner, status, params), g in sorted(groups.items(), key=lambda x: str(x[0])):
         rows.append({"pool": pool, "owner": owner, "status": status,

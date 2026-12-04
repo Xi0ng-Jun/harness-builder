@@ -35,6 +35,11 @@ def fixture(root: Path) -> Path:
         + json.dumps({'time': 't2', 'kind': 'delivery_designated', 'data': {'version': 'v22'}}) + '\n')
     (B / 'state/sessions/s0001/record.json').write_text(json.dumps({'session': 's0001'}))
     (B / 'state/sandbox/BRIEF.md').write_text('brief\n')
+    (B / 'state/model-requests.jsonl').write_text(
+        json.dumps({'owner': 'dev/s0001', 'pool': 'dev', 'requests': 2, 'input_tokens': 5,
+                    'path': '/v1/messages', 'params': {'thinking': 'on'}}) + '\n'
+        + json.dumps({'owner': 'developer/s0001', 'pool': 'dev', 'requests': 3,
+                      'path': '/v1/messages'}) + '\n')
     (B / 'state/dev/runs/r0001/record.json').write_text(
         json.dumps({'task': 't1', 'version': 'v22', 'invalid': {'verdict': 'valid'}}))
     (B / 'state/dev/runs/r0001/out/meta.json').write_text(json.dumps({'timed_out': False}))
@@ -79,6 +84,9 @@ def test_all_parts(tmp_path):
     delivery = json.loads(get(tar, 'delivery.json'))
     assert delivery['version'] == 'v22'
     assert json.loads(get(tar, 'runs.json'))['runs'][0]['gds_bytes'] == 10
+    usage = json.loads(get(tar, 'usage.json'))
+    assert usage['totals']['requests'] == 5
+    assert {(g['owner'], g['requests']) for g in usage['groups']} == {('dev', 2), ('developer', 3)}
     transcript = get(tar, 'transcript/.claude/projects/p/1.jsonl')
     assert 'I will edit the harness' in transcript and '/workspace/harness/x' in transcript
     assert 'TOOL-RESULT-BYTES' not in transcript
