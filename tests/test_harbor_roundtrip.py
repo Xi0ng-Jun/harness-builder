@@ -33,9 +33,10 @@ fixed['workdir'] = str(work)
 task = Path(job['tasks'][0]['path'])
 with (task / 'instruction.md').open('rb') as prompt:
     run(fixed, mounts['/opt/hb-harness'], trial/'agent/hb', mounts['/opt/hb-bridge'], prompt)
-art = trial / 'artifacts'; art.mkdir()
+art = trial / 'artifacts/work'; art.mkdir(parents=True)  # Harbor mirrors the container path
 shutil.copyfile(work/'answer', art/'answer')
-(art/'manifest.json').write_text('[{"status":"ok","source":"/work/answer"}]')
+(art.parent/'manifest.json').write_text(json.dumps([
+    {'source': '/work/answer', 'destination': 'artifacts/work/answer', 'type': 'file', 'status': 'ok'}]))
 '''
 
 PRODUCT = '''
@@ -70,8 +71,9 @@ def test_product_roundtrip(tmp_path, adapter):
     # Translate only container-absolute path literals in disposable staged copies.
     launcher = stage / 'launch.py'
     launcher.write_text((product / desc['launcher']).read_text()
-                        .replace('/opt/hb/fixed.json', str(out / 'hb/fixed.json'))
-                        .replace('/opt/hb/product/bin/', str(binary.parent) + '/'))
+                        .replace("'/opt/hb/fixed.json'", repr(str(out / 'hb/fixed.json')))
+                        .replace("'/opt/hb/product'", repr(str(runtime))))
+    assert repr(str(runtime)) in launcher.read_text()
     start = harness / 'start'
     start.write_text(start.read_text().replace('/opt/hb/launch.py', str(launcher)))
     fake = tmp_path / 'harbor'
@@ -105,5 +107,9 @@ def test_product_roundtrip(tmp_path, adapter):
             srv.shutdown()
     assert result.returncode == 0, result.stderr
     assert calls == [('/v1/messages', 'test-run-key', {'model': 'roundtrip', 'task': prompt})]
-    assert (out / 'artifacts/answer').read_bytes() == answer
+    assert (out / 'artifacts/work/answer').read_bytes() == answer
     assert json.loads((out / 'meta.json').read_bytes())['solver_exit_code'] == 0
+    # The run keeps what the solver left and the product's own records, apart from the scored outputs.
+    kept, = out.glob('harbor/*/trial/agent/hb')
+    assert (kept / 'workdir/answer').read_bytes() == answer
+    assert (kept / ('claude-config' if adapter is claude else 'dsh-home')).is_dir()

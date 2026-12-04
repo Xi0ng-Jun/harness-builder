@@ -338,8 +338,10 @@ def _where(root, entries):
             exists = False
         rows.append((d.get('task'), d.get('version'), '允许' if d.get('model_allowed', True) else '禁用',
                      text if exists else f'{text}：{MISSING}'))
-    return ('<h2>去哪里看</h2><p>若场景保存了 Harbor 支持的轨迹，可用 Harbor 查看器浏览：'
-            '<code>harbor view &lt;run directory&gt;</code>，把占位符换成实际运行目录。</p>'
+    return ('<h2>去哪里看</h2><p>用 Harbor 跑题的场景，每次运行的 Harbor 记录在运行目录的 '
+            '<code>out/harbor</code> 下，可用 Harbor 查看器浏览：'
+            '<code>harbor view &lt;运行目录&gt;/out/harbor</code>。查看器的“summarize”功能会往它打开的'
+            '目录里写文件，而运行目录在状态目录内；要用这个功能，先把该目录复制到别处再打开。</p>'
             + (_table(['题目', '版本', '模型', '运行目录'], rows) if rows else '<p>尚无运行。</p>'))
 
 

@@ -7,13 +7,13 @@ import sys
 from uuid import uuid4
 
 if __package__:
-    from .artifacts import artifact_names, collect_artifacts
+    from .artifacts import collect, declared
     from .bridge import bridge_for
-    from .job import HERE, configure_job, dump, invoke, task_config
+    from .job import HERE, configure_job, dump, invoke, outputs, task_config
 else:
-    from artifacts import artifact_names, collect_artifacts
+    from artifacts import collect, declared
     from bridge import bridge_for
-    from job import HERE, configure_job, dump, invoke, task_config
+    from job import HERE, configure_job, dump, invoke, outputs, task_config
 
 CHECKS = ('network_none', 'not_privileged', 'required_mounts_readonly', 'only_expected_mounts')
 
@@ -25,6 +25,19 @@ def positive(value):
     return n
 
 
+def agent_seconds(task_limit, run_limit, reserve):
+    """What the solver gets: the task's own limit, cut to what the run leaves after the reserve."""
+    limits = [] if task_limit is None else [positive(task_limit)]
+    if run_limit is not None:
+        left = positive(run_limit) - positive(reserve)
+        if left <= 0:
+            sys.exit(f'run: a run limit of {run_limit} s leaves no time after the {reserve} s reserve')
+        limits.append(left)
+    if not limits:
+        sys.exit('run: no time limit: the task sets no agent timeout and the run has none')
+    return min(limits)
+
+
 def read_record(path):
     if path.resolve() != path or not path.is_file() or path.stat().st_size > 65536:
         return {}
@@ -32,7 +45,7 @@ def read_record(path):
     return value if isinstance(value, dict) else {}
 
 
-def configure(site, task, out, harness, bridge, name, fixed, task_env):
+def configure(site, task, out, harness, bridge, name, fixed, task_env, extra):
     hb = out / 'hb'
     hb.mkdir()
     dump(hb / 'fixed.json', fixed)
@@ -42,17 +55,16 @@ def configure(site, task, out, harness, bridge, name, fixed, task_env):
     agent = {'import_path': 'hb_agents:SolverAgent', 'model_name': fixed['model'],
              'override_timeout_sec': fixed['agent_seconds'] + positive(site['stop_grace_seconds'])}
     return configure_job(site, task, out, name, agent, task_env,
-                         [(path, dest, 'ro') for path, dest in mounts], verify=False)
+                         [(path, dest, 'ro') for path, dest in mounts], verify=False, artifacts=extra)
 
 
 def main():
     site, task, spec = task_config()
-    paths = spec.get('artifacts', site.get('artifacts'))
-    artifact_names(paths)
+    entries, extra = outputs(site, spec)
+    declared(entries)  # refuse a task without scoreable outputs before spending a run on it
     task_env = spec.get('environment', {})
-    seconds = positive(spec['agent']['timeout_sec'])
-    if 'HB_SECONDS' in os.environ:
-        seconds = positive(min(seconds, positive(os.environ['HB_SECONDS']) - positive(site['reserve_seconds'])))
+    seconds = agent_seconds(spec.get('agent', {}).get('timeout_sec'), os.environ.get('HB_SECONDS'),
+                            site['reserve_seconds'])
     fixed = {'agent_seconds': seconds, 'model': os.environ['HB_MODEL'], 'workdir': task_env.get('workdir'),
              'settings': {k.removeprefix('HB_SETTING_'): v for k, v in os.environ.items() if k.startswith('HB_SETTING_')}}
     out = Path(os.environ['HB_OUT']).resolve(strict=True)
@@ -61,7 +73,7 @@ def main():
     meta = {'task': task.name, 'job': name, **fixed, 'agent_started': False, 'isolation_passed': False}
     dump(out / 'meta.json', meta)
     with bridge_for(os.environ['HB_MODEL_URL'], os.environ['HB_MODEL_KEY']) as bridge:
-        cfg = configure(site, task, out, harness, bridge, name, fixed, task_env)
+        cfg = configure(site, task, out, harness, bridge, name, fixed, task_env, extra)
         result = invoke(site, cfg)
     meta['harbor_exit_code'] = result.returncode
     checks = read_record(out / 'hb/isolation.json')
@@ -74,7 +86,7 @@ def main():
             record = read_record(trial / 'agent/hb/run.json')
             meta.update(agent_started=record.get('started') is True, timed_out=record.get('timed_out'),
                         solver_exit_code=record.get('returncode'), elapsed_seconds=record.get('seconds'),
-                        artifacts=collect_artifacts(trial, out, paths))
+                        artifacts=collect(trial, out, entries))
     dump(out / 'meta.json', meta)
     return 0 if meta['agent_started'] and result.returncode == 0 else 1
 

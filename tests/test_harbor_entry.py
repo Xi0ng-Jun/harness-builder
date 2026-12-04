@@ -14,11 +14,14 @@ def test_entry_keeps_partial_answer(tmp_path, action, code, timeout):
     (tmp_path / 'credential').write_text('unit-test-token')
     work = tmp_path / 'workspace'
     work.mkdir()
+    (tmp_path / 'private').write_text('outside the working directory')
+    (work / 'link').symlink_to(tmp_path / 'private')
     start = tmp_path / 'start'
     start.write_text('#!/bin/sh\nset -eu\n'
                      'test "$HB_MODEL" = test-model\n'
                      'test "$HB_SETTING_effort" = high\n'
                      'test "$HB_MODEL_KEY" = unit-test-token\n'
+                     'test -d "$HB_LOGS"\n'
                      'cat > answer\n' + action + '\n')
     start.chmod(0o755)
     driver = '''
@@ -38,3 +41,7 @@ sys.exit(run(json.loads(sys.argv[2]), root, root / 'logs', root, sys.stdin.buffe
     assert record['started'] and record['returncode'] == code
     assert record['timed_out'] is timeout
     assert (work / 'answer').read_bytes() == payload
+    # What the solver left is kept for the reader of the run; links are not followed.
+    assert record['workdir_copy'] == 'complete'
+    assert [p.name for p in (tmp_path / 'logs/workdir').iterdir()] == ['answer']
+    assert (tmp_path / 'logs/workdir/answer').read_bytes() == payload

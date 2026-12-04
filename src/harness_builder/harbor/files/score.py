@@ -7,11 +7,11 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 if __package__:
-    from .job import configure_job, dump, invoke, task_config
+    from .job import configure_job, dump, invoke, outputs, task_config
     from .outcome import publish
     from .submission import snapshot
 else:
-    from job import configure_job, dump, invoke, task_config
+    from job import configure_job, dump, invoke, outputs, task_config
     from outcome import publish
     from submission import snapshot
 
@@ -31,11 +31,11 @@ def main():
         ):
             raise ValueError('private and public output must be fresh and separate from the product')
         hb = root / 'hb'; hb.mkdir(mode=0o700)
-        entries = snapshot(product, hb / 'inputs', spec.get('artifacts', site.get('artifacts')))
-        dump(hb / 'submission.json', entries)
+        entries, extra = outputs(site, spec)
+        dump(hb / 'submission.json', snapshot(product, hb / 'inputs', entries))
         name = 'hb-score-' + uuid4().hex
         cfg = configure_job(site, task, root, name, {'import_path': 'score_agent:SubmissionAgent'},
-                            spec.get('environment', {}), [], verify=True)
+                            spec.get('environment', {}), [], verify=True, artifacts=extra)
         with (root / 'harbor.log').open('xb') as log:
             rc = invoke(site, cfg, stdout=log, stderr=log).returncode
         if rc:

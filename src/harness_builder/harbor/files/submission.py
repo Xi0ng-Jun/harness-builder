@@ -1,13 +1,13 @@
-"""Snapshot declared scoring inputs from a potentially live, untrusted directory."""
+"""Snapshot the declared outputs of a product folder that may be live and is not trusted."""
 from contextlib import contextmanager
 import os
 import shutil
 import stat
 
 if __package__:
-    from .artifacts import artifact_names
+    from .artifacts import declared
 else:
-    from artifacts import artifact_names
+    from artifacts import declared
 
 
 @contextmanager
@@ -33,18 +33,30 @@ def copy_entry(parent, name, dst):
             raise ValueError('unsafe file in submission')
 
 
-def snapshot(product, dest, paths):
-    """Return the container destination and staged basename for each present input."""
-    names = artifact_names(paths)
+def copy_path(parent, parts, dst):
+    """Copy ``parts[0]/parts[1]/...`` below the open folder ``parent``; False if it is absent."""
+    name, rest = parts[0], parts[1:]
+    if name not in os.listdir(parent):
+        return False
+    if rest:
+        with opened(name, os.O_RDONLY | os.O_DIRECTORY, parent) as fd:  # a link here is an error
+            return copy_path(fd, rest, dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    copy_entry(parent, name, dst)
+    return True
+
+
+def snapshot(product, dest, entries):
+    """Copy each declared output found in ``product/artifacts`` to ``dest``.
+
+    Returns container path -> path of the copy relative to ``dest``, or None when the
+    product does not have that output. Anything else in the product is left alone.
+    """
+    paths = declared(entries)
     dest.mkdir(mode=0o700)
-    entries = {}
+    result = dict.fromkeys(paths)
     with opened(product, os.O_RDONLY | os.O_DIRECTORY) as root:
-        if 'artifacts' not in os.listdir(root):
-            return entries  # empty submission: the native verifier still runs
-        with opened('artifacts', os.O_RDONLY | os.O_DIRECTORY, root) as source:
-            present = set(os.listdir(source))
-            for remote, name in names.items():
-                if name in present:
-                    copy_entry(source, name, dest / name)
-                    entries[remote] = name
-    return entries
+        for source, rel in paths.items():
+            if copy_path(root, ('artifacts', *rel.split('/')), dest / rel):
+                result[source] = rel
+    return result

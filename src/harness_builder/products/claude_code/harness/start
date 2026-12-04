@@ -1,2 +1,14 @@
 #!/bin/sh
-exec python3 -B /opt/hb/launch.py
+# Starting point: Claude Code as it is. The three places below are empty or absent.
+#   CLAUDE.md      text added to the system prompt, when not empty
+#   settings.json  Claude Code settings (hooks and so on), when not empty
+#   bin/           programs on the agent's PATH
+# stdin is the task instruction; $HB_AGENT_SECONDS is the time this script has.
+# /opt/hb/launch.py starts Claude Code with the arguments given here, except that the
+# model, the permission mode, the output format and the researcher's fixed settings
+# are set there and cannot be changed from here.
+D=$(cd "$(dirname "$0")" && pwd)
+PATH="$D/bin:$PATH"; export PATH
+[ -s "$D/CLAUDE.md" ] && set -- "$@" --append-system-prompt "$(cat "$D/CLAUDE.md")"
+[ -s "$D/settings.json" ] && set -- "$@" --settings "$D/settings.json"
+exec python3 -B /opt/hb/launch.py "$@"

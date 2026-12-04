@@ -4,7 +4,9 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -37,6 +39,17 @@ def kill_children(sig):
             pass
 
 
+def copy_tree(src, dst):
+    """Copy regular files and folders. Links and special files are left out, never followed."""
+    mode = src.lstat().st_mode
+    if stat.S_ISDIR(mode):
+        dst.mkdir()
+        for child in src.iterdir():
+            copy_tree(child, dst / child.name)
+    elif stat.S_ISREG(mode):
+        shutil.copyfile(src, dst)
+
+
 def run(fixed, harness, logs, bridge, stdin):
     seconds = float(fixed['agent_seconds'])
     if not math.isfinite(seconds) or seconds <= 0:
@@ -61,7 +74,7 @@ def run(fixed, harness, logs, bridge, stdin):
             env.update(HB_HARNESS=str(harness), HB_MODEL=fixed['model'],
                        HB_MODEL_URL=f'http://127.0.0.1:{proxy.server_address[1]}',
                        HB_MODEL_KEY=(bridge / 'credential').read_text(), TMPDIR=tmp,
-                       HB_AGENT_SECONDS=str(seconds), NO_PROXY='localhost,127.0.0.1',
+                       HB_AGENT_SECONDS=str(seconds), HB_LOGS=str(logs), NO_PROXY='localhost,127.0.0.1',
                        no_proxy='localhost,127.0.0.1')
             env.update({f'HB_SETTING_{k}': str(v) for k, v in fixed['settings'].items()})
             with (logs / 'product.stdout').open('xb') as stdout, (logs / 'product.stderr').open('xb') as stderr:
@@ -84,6 +97,15 @@ def run(fixed, harness, logs, bridge, stdin):
                     kill_children(signal.SIGKILL)
                     record.update(returncode=proc.wait(), seconds=round(time.monotonic()-start, 3))
                     save()
+            if fixed.get('workdir'):
+                # For whoever reads the run afterwards. It is not scoring input:
+                # only the task's declared outputs are, and Harbor collects those.
+                try:
+                    copy_tree(Path(fixed['workdir']), logs / 'workdir')
+                    record['workdir_copy'] = 'complete'
+                except OSError as exc:
+                    record['workdir_copy'] = f'incomplete: {type(exc).__name__}'
+                save()
         finally:
             proxy.shutdown()
             thread.join()
