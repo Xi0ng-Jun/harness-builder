@@ -59,7 +59,18 @@ def _result(side, scene, task, product, root):
     return record
 
 
-def compare(legacy, native, task, submission, audit):
+def _expected(value):
+    try:
+        number = json.loads(value, parse_int=Decimal, parse_float=Decimal)
+    except (ValueError, ArithmeticError, RecursionError):
+        number = None
+    if not isinstance(number, Decimal) or not number.is_finite():
+        raise ValueError('--expected-score must be a finite JSON number')
+    return number
+
+
+def compare(legacy, native, task, submission, audit, *, expected_score=None, check_empty=False):
+    expected = _expected(expected_score) if expected_score is not None else None
     legacy, native, submission, audit = [plain_path(Path.cwd(), p, 'input')
                                          for p in (legacy, native, submission, audit)]
     disjoint(legacy, native, 'scenario roots')
@@ -105,9 +116,26 @@ def compare(legacy, native, task, submission, audit):
         if _digest(placed)[0] != digest:
             raise ValueError('scorer input differs from snapshot')
         report['scorers'][side] = _result(side, scene, task, product, root)
-    a, b = [r['score'] for r in report['scorers'].values()]
-    if a is not None and b is not None:
-        report['verdict'] = 'match' if Decimal(a) == Decimal(b) else 'mismatch'
+    def score(name):
+        value = report['scorers'][name]['score']
+        return None if value is None else Decimal(value)
+
+    old, new = score('legacy'), score('native')
+    checks = {'parity': None if old is None or new is None else old == new}
+    if expected is not None:
+        report['expected_score'] = str(expected)
+        checks['history'] = None if old is None or new is None else old == new == expected
+    if check_empty:
+        root = audit / 'native_empty'
+        product = root / 'product'
+        product.mkdir(parents=True)  # No declared artifact: exercise the actual missing-output path.
+        report['scorers']['native_empty'] = _result('native', scenes['native'], task, product, root)
+        empty = score('native_empty')
+        checks['above_empty'] = None if new is None or empty is None else new > empty
+    if expected is not None or check_empty:
+        report['checks'] = checks
+    if None not in checks.values():
+        report['verdict'] = 'match' if all(checks.values()) else 'mismatch'
     (audit / 'comparison.json').write_text(json.dumps(report, indent=2) + '\n')
     return report
 
@@ -116,6 +144,9 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     for name in ('legacy', 'native', 'task', 'submission', 'audit'):
         p.add_argument('--' + name, required=True)
+    p.add_argument('--expected-score', help='require both scores to equal this archived numeric score')
+    p.add_argument('--check-empty', action='store_true',
+                   help='also require native scoring of no submission to yield a strictly lower score')
     try:
         report = compare(**vars(p.parse_args(argv)))
     except (OSError, ValueError, KeyError, TypeError, ConfigError, scenario.ScenarioError) as exc:

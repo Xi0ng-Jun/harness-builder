@@ -44,8 +44,8 @@ out.write_text('{{"score":' + s + '}}')
     return dict(legacy=old, native=new, task='p1', submission=src, audit=tmp_path / 'audit')
 
 
-def invoke(study):
-    return parity.main([arg for k, v in study.items() for arg in ('--' + k, str(v))])
+def invoke(study, *extra):
+    return parity.main([arg for k, v in study.items() for arg in ('--' + k, str(v))] + list(extra))
 
 
 def test_real_score_adapters_without_docker(study, tmp_path, monkeypatch):
@@ -74,7 +74,8 @@ p = Path(sys.argv[sys.argv.index('--config') + 1])
 cfg = json.loads(p.read_bytes())
 assert cfg['verifier'] == {'disable': False}
 manifest = json.loads((p.parent / 'submission.json').read_bytes())
-s = (p.parent / 'inputs' / manifest['/alb-workspace/submission'] / 'answer').read_text()
+entry = manifest['/alb-workspace/submission']
+s = (p.parent / 'inputs' / entry / 'answer').read_text() if entry is not None else '3'
 trial = Path(cfg['jobs_dir'], cfg['job_name'], 'trial')
 trial.mkdir(parents=True)
 (trial / 'result.json').write_text(json.dumps({'verifier_result': {'rewards': {'reward': int(s)}}}))
@@ -91,9 +92,37 @@ trial.mkdir(parents=True)
         site.update({'alw': alw, 'verify_cpus': 1, 'verify_memory': '1g', 'agent_image': 'stand-in'}
                     if side == 'legacy' else {'harbor': harbor})
         (stage / 'site.json').write_text(json.dumps(site))
-    assert invoke(study) == 0
+    assert invoke(study, '--expected-score', '14.00', '--check-empty') == 0
     report = json.loads((study['audit'] / 'comparison.json').read_bytes())
-    assert [r['score'] for r in report['scorers'].values()] == ['14', '14']
+    assert [r['score'] for r in report['scorers'].values()] == ['14', '14', '3']
+    assert report['checks'] == {'parity': True, 'history': True, 'above_empty': True}
+
+
+@pytest.mark.parametrize('expected', ['true', 'null', 'NaN', 'Infinity', '"14"', '1/2'])
+def test_reject_invalid_history_before_scoring(study, expected):
+    assert invoke(study, '--expected-score', expected) == 2
+    assert not study['audit'].exists()
+
+
+def test_identical_scores_can_disagree_with_history(study):
+    assert invoke(study, '--expected-score', '14.000000000000000001') == 1
+    report = json.loads((study['audit'] / 'comparison.json').read_bytes())
+    assert report['checks'] == {'parity': True, 'history': False}
+    assert not (study['audit'] / 'native_empty').exists()
+
+
+@pytest.mark.parametrize('baseline,code,check', [('0', 1, False), ('1', 1, False), ('-1', 0, True),
+                                                ('null', 2, None)])
+def test_empty_score_is_measured_not_assumed(study, baseline, code, check):
+    (study['submission'] / 'answer').write_text('0')
+    script = study['native'] / 'fake.py'
+    script.write_text(script.read_text().replace('s = src.read_text()',
+                      f's = src.read_text() if src.exists() else {baseline!r}').replace(
+                      "src.write_text('modified by scorer')", ''))
+    assert invoke(study, '--check-empty') == code
+    report = json.loads((study['audit'] / 'comparison.json').read_bytes())
+    assert report['checks'] == {'parity': True, 'above_empty': check}
+    assert report['verdict'] == {0: 'match', 1: 'mismatch', 2: 'incomplete'}[code]
 
 
 def test_match_isolated_and_no_overwrite(study):
