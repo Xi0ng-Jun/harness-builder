@@ -6,7 +6,8 @@
 The name ``hb`` is the developer agent's command inside the sandbox (client.py);
 the host side is called ``hb-host`` so the two cannot be confused.
 
-  new NAME            create example project.toml and site.toml
+  new NAME [--example tiny]
+                      create project.toml and site.toml, optionally with two tutorial tasks
   doctor              statically check a local site without starting services
   setup               assemble and validate the current project's scenario
   tasks check         validate the selected tasks offline (JSON to stdout; never qualifies tasks)
@@ -285,7 +286,7 @@ def _verify(ns) -> int:
 
 
 def _new(ns) -> int:
-    print(project.new(ns.name))
+    print(project.new(ns.name, example=ns.example))
     return 0
 
 
@@ -330,6 +331,7 @@ def _parser() -> argparse.ArgumentParser:
 
     c = command("new", _new, "create a local project with example configuration")
     c.add_argument("name")
+    c.add_argument("--example", choices=("tiny",), help="include two synthetic Harbor tutorial tasks")
     command("doctor", _doctor, "check local site configuration and dependencies")
     command("setup", _setup, "assemble the current project's scenario")
     c = sub.add_parser("tasks", help="inspect the current project's tasks")

@@ -199,7 +199,7 @@ def setup(project: Project, site: Site) -> dict:
                'commands': {cmd: ['python3', '-B', f'{cmd}.py']
                             for cmd in (*scenario.COMMANDS, *scenario.OPTIONAL_COMMANDS)},
                'score': {'file': 'score.json', 'key': 'score'}, 'initial_harness': 'harness',
-               'limits': project.limits, 'models': {**site.models, **project.models},
+               'limits': project.limits, 'models': {'url_host': 'host.docker.internal', **site.models, **project.models},
                'developer': dev, 'solver_settings': project.settings, 'exam': project.exam}
         _json(stage / 'site.json', site_data)
         _json(stage / scenario.CONFIG_NAME, cfg)

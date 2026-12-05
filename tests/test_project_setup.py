@@ -58,6 +58,23 @@ def configured(tmp_path, monkeypatch, capsys):
     return root, site
 
 
+def test_tiny_first_use_offline(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(['new', 'blank']) == 0
+    assert not (tmp_path / 'blank/tasks').exists()
+    assert cli.main(['new', 'tutorial', '--example', 'tiny']) == 0
+    assert cli.main(['new', 'tutorial', '--example', 'tiny']) == 1
+    monkeypatch.chdir(tmp_path / 'tutorial')
+    capsys.readouterr()
+    assert cli.main(['tasks', 'check']) == 0
+    assert json.loads(capsys.readouterr().out)['static_ok'] is True
+    assert 'hb-host baseline' in Path('README.md').read_text()
+    for task in Path('tasks').iterdir():
+        assert os.access(task / 'tests/test.sh', os.X_OK)
+        assert os.access(task / 'solution/solve.sh', os.X_OK)
+    assert not Path('state').exists() and not Path('scenario').exists()
+
+
 def call(site, *args):
     return cli.main(['--site', str(site), *args])
 
@@ -86,6 +103,9 @@ def test_cli_build_load_copy_and_view(configured, capsys, tmp_path, monkeypatch)
     assert not (scene / 'developer.py').exists()
     assert 'HB_DEVELOPER_RUNTIME' not in (scene / 'launch.py').read_text()
     s = scenario.load(scene)
+    # Solver relay accepts this advertised address and connects to host loopback.
+    assert s.models['url_host'] == 'host.docker.internal'
+    assert 'listen_host' not in s.models
     assert s.initial_harness == s.compare_folder('baseline')
     assert s.exam_settings['repeats'] == 1 and s.tasks['example-exam'].files is None
     assert s.limits['dev_budget'] == {'requests': 100}

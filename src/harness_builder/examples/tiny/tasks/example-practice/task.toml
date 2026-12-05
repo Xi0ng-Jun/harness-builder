@@ -1,0 +1,8 @@
+schema_version = "1.4"
+artifacts = ["/work/answer"]
+
+[agent]
+timeout_sec = 120
+
+[environment]
+workdir = "/work"

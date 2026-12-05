@@ -430,7 +430,9 @@ sha256 = "{digest}"
 '''
 
 
-def new(name: str) -> Path:
+def new(name: str, *, example: str | None = None) -> Path:
+    if example not in (None, 'tiny'):
+        raise ConfigError('unknown project example')
     if not IDENTIFIER.fullmatch(name):
         raise ConfigError('project name must be one component using letters, digits, ., _, -')
     root = Path.cwd() / name
@@ -441,5 +443,12 @@ def new(name: str) -> Path:
         (stage / PROJECT_NAME).write_text(PROJECT_EXAMPLE.format(name=name), encoding='utf-8')
         (stage / SITE_NAME).write_text(SITE_EXAMPLE.format(digest='0' * 64), encoding='utf-8')
         (stage / 'materials').mkdir()
+        if example == 'tiny':
+            source = Path(__file__).parent / 'examples' / 'tiny'
+            shutil.copytree(source / 'tasks', stage / 'tasks')
+            shutil.copyfile(source / 'README.md', stage / 'README.md')
+            for task in (stage / 'tasks').iterdir():
+                for script in ('solution/solve.sh', 'tests/test.sh'):
+                    (task / script).chmod(0o755)
         publish(stage, root, 'new project')
     return root
