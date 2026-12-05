@@ -6,6 +6,11 @@
 The name ``hb`` is the developer agent's command inside the sandbox (client.py);
 the host side is called ``hb-host`` so the two cannot be confused.
 
+  new NAME            create example project.toml and site.toml
+  doctor              statically check a local site without starting services
+  setup               assemble and validate the current project's scenario
+  product install NAME
+                      verify and install a local product runtime
   check [--task TASK] [--seconds N] [--sandbox container|none] [--enter-command ARG...]
                       try the scenario's commands and the developer sandbox once and
                       say which steps went through
@@ -46,7 +51,7 @@ import signal
 import sys
 from pathlib import Path
 
-from . import baseline, check, delivery, exam, report
+from . import baseline, check, delivery, exam, project, report, setup
 from . import scenario as sc
 from .develop import DevSession, SessionRefused, make_sandbox
 from .gateway import Gateway, GatewayError
@@ -67,6 +72,7 @@ class Refused(Exception):
 
 ERRORS = (Refused, sc.ScenarioError, SplitChanged, LedgerError, GatewayError, SessionRefused,
           Busy, delivery.DeliveryError, exam.ExamRefused, MaterialsError, HarnessError,
+          project.ConfigError,
           RunRefused, check.CheckRefused, baseline.BaselineRefused)
 
 
@@ -101,6 +107,11 @@ def _on_term(signum, frame):
 
 
 def _develop(ns) -> int:
+    if ns.project or setup.is_generated(ns.scenario):
+        extras = tuple(Path(path) for path in ns.materials)
+        materials = ns.project.materials if ns.project else ()
+        ns.materials = setup.check_materials((*materials, *extras), ns.project, ns.scenario,
+                                             ns.state, site_path=ns.site)
     state = _open(ns)
     _before_exam(state, "its development cannot continue")
     with _gateway(state) as gateway:
@@ -153,6 +164,9 @@ def _baseline(ns) -> int:
 
 
 def _add_material(ns) -> int:
+    if ns.project or setup.is_generated(ns.scenario):
+        ns.path, = setup.check_materials((Path(ns.path),), ns.project, ns.scenario, ns.state,
+                                         site_path=ns.site, allow_file=True)
     _print(_materials(_open(ns)).add(ns.path, note=ns.note))
     return 0
 
@@ -269,13 +283,35 @@ def _verify(ns) -> int:
     return 1 if any(problems.values()) else 0
 
 
+def _new(ns) -> int:
+    print(project.new(ns.name))
+    return 0
+
+
+def _doctor(ns) -> int:
+    issues = project.doctor(project.load_site(ns.site or project.SITE_NAME))
+    _print({"ok": not issues, "issues": issues, "scope": "static local checks"})
+    return 1 if issues else 0
+
+
+def _setup(ns) -> int:
+    config = project.load_project()
+    site = project.load_site(ns.site or config.root / project.SITE_NAME)
+    _print(setup.setup(config, site))
+    return 0
+
+
+def _install(ns) -> int:
+    print(project.install_product(project.load_site(ns.site or project.SITE_NAME), ns.name))
+    return 0
+
+
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog=PROG, description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--scenario", help="the scenario directory (required except for view)")
-    p.add_argument("--state", required=True,
-                   help="the state directory of this development (outside the scenario "
-                        "directory); created on first use")
+    p.add_argument("--site", help="site.toml path for setup, doctor and product install")
+    p.add_argument("--scenario", help="scenario directory (default in a project: ./scenario)")
+    p.add_argument("--state", help="state directory (default in a project: project.toml state)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def command(name, func, help):
@@ -283,6 +319,15 @@ def _parser() -> argparse.ArgumentParser:
         c.set_defaults(func=func)
         return c
 
+    c = command("new", _new, "create a local project with example configuration")
+    c.add_argument("name")
+    command("doctor", _doctor, "check local site configuration and dependencies")
+    command("setup", _setup, "assemble the current project's scenario")
+    c = sub.add_parser("product", help="manage local product runtimes")
+    product_sub = c.add_subparsers(dest="product_cmd", required=True)
+    install = product_sub.add_parser("install", help="verify and install a local runtime")
+    install.add_argument("name")
+    install.set_defaults(func=_install)
     c = command("develop", _develop, "start or continue development")
     c.add_argument("--sandbox", choices=("container", "local"), default="container",
                    help="'local' gives no isolation and is for tests only")
@@ -325,10 +370,23 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     parser = _parser()
     ns = parser.parse_args(argv)
-    if ns.cmd != "view" and ns.scenario is None:
-        parser.error("the following arguments are required: --scenario")
+    ns.project = None
     try:
+        if ns.cmd not in ("new", "doctor", "setup", "product"):
+            need_scenario = ns.cmd != "view" and ns.scenario is None
+            if need_scenario or ns.state is None:
+                if not (Path(project.PROJECT_NAME).exists() or Path(project.PROJECT_NAME).is_symlink()):
+                    missing = [opt for opt, needed in (("--scenario", need_scenario),
+                                                        ("--state", ns.state is None)) if needed]
+                    parser.error("the following arguments are required: " + ", ".join(missing))
+                ns.project = project.load_project()
+                if ns.state is None:
+                    ns.state = ns.project.state
+                if need_scenario:
+                    ns.scenario = ns.project.scenario
+            if ns.cmd != "view" and (ns.project or setup.is_generated(ns.scenario)):
+                setup.check_active_paths(ns.project, ns.scenario, ns.state)
         return ns.func(ns)
-    except ERRORS as e:
+    except ERRORS + (OSError,) as e:
         print(f"{PROG}: {e}", file=sys.stderr)
         return 1

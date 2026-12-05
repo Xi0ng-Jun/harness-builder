@@ -31,7 +31,7 @@ OPTIONAL_TOP_LEVEL_KEYS = {"solver_settings"}
 LIMIT_KEYS = ("run_seconds", "score_seconds", "enter_seconds", "run_budget", "dev_budget",
               "dev_seconds", "parallel_runs")
 DEVELOPER_OPTIONAL = {"image": str, "python": str, "memory": str, "cpus": (int, float),
-                      "pids_limit": int}
+                      "pids_limit": int, "product_runtime": str, "product_runtime_sha256": str}
 MODEL_KEYS = {"solver": str, "developer": str, "upstream_url": str, "upstream_key_env": str}
 MODEL_OPTIONAL = {"upstream_auth_header": str, "upstream_auth_prefix": str,
                   "listen_host": str, "listen_port": int, "url_host": str}

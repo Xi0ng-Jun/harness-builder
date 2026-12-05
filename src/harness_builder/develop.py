@@ -20,6 +20,8 @@ from pathlib import Path
 
 from .harness_repo import make_read_only, remove_tree
 from .materials import Materials
+from . import runtime
+from .project_paths import ConfigError
 from .ops import OpsServer
 from .runs import Runner, result_dict
 from .sandbox import ContainerSandbox, Layout, LocalSandbox, install_bin
@@ -134,14 +136,27 @@ def copy_practice_tasks(scenario, dst: Path) -> None:
 
 def make_sandbox(scenario, kind: str):
     dev = scenario.developer
+    product = dev.get("product_runtime")
+    if product is not None:
+        product = Path(product)
+        if not product.is_absolute() or product != product.resolve() or not product.is_dir():
+            raise SessionRefused("developer product runtime missing or linked; check its local installation")
+        digest = dev.get("product_runtime_sha256")
+        if digest is not None:
+            try:
+                runtime.validate(product, "claude-code", digest)
+            except (ConfigError, OSError) as e:
+                raise SessionRefused(f"developer runtime: {e}") from None
+        elif not (product / "bin/claude").is_file() or not os.access(product / "bin/claude", os.X_OK):
+            raise SessionRefused("developer runtime requires an executable bin/claude")
     if kind == "local":
-        return LocalSandbox(python=dev.get("python"))
+        return LocalSandbox(python=dev.get("python"), product_runtime=product)
     if kind == "container":
         if not dev.get("image"):
             raise SessionRefused("developer.image is needed for a container sandbox")
         return ContainerSandbox(dev["image"], python=dev.get("python"),
                                 memory=dev.get("memory"), cpus=dev.get("cpus"),
-                                pids_limit=dev.get("pids_limit"))
+                                pids_limit=dev.get("pids_limit"), product_runtime=product)
     raise ValueError(f"unknown sandbox kind {kind!r}")
 
 
@@ -158,7 +173,11 @@ class DevSession:
         self.state, self.gateway, self.sandbox = state, gateway, sandbox
         self.scenario = state.scenario
         self.materials = Materials(state.root / "materials", state.ledger)
+        self.product = self.scenario.developer.get("product_runtime")
         self.command = list(command or self.scenario.developer["command"])
+        if command is None and self.product is not None:
+            self.command = ["sh", "-c", 'exec "$HB_PYTHON" "$HB_BIN/hb_developer.py" "$@"',
+                            "hb-claude", *self.command[1:]]
 
     def layout(self) -> Layout:
         r = self.state.root
@@ -170,7 +189,7 @@ class DevSession:
 
     def prepare(self) -> Layout:
         lay = self.layout()
-        install_bin(lay.bin)
+        install_bin(lay.bin, developer_product=self.product is not None)
         copy_practice_tasks(self.scenario, lay.tasks)
         for d in (lay.requests, lay.responses, lay.records, lay.workspace):
             d.mkdir(parents=True, exist_ok=True)

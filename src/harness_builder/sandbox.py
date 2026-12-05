@@ -24,6 +24,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from .runtime import PRODUCT_MOUNT, descriptor_dir
 from .scenario import CommandResult, call
 
 PACKAGE = Path(__file__).parent
@@ -65,22 +66,27 @@ class Layout:
     socket_dir: Path | None = None
 
 
-def install_bin(bin_dir: Path) -> None:
+def install_bin(bin_dir: Path, *, developer_product=False) -> None:
     bin_dir.mkdir(parents=True, exist_ok=True)
     for name, text in (("hb", HB_WRAPPER), ("hb-start", HB_START)):
         (bin_dir / name).write_text(text)
         (bin_dir / name).chmod(0o755)
     shutil.copy(PACKAGE / "client.py", bin_dir / "hb_client.py")
     shutil.copy(PACKAGE / "forward.py", bin_dir / "hb_forward.py")
+    if developer_product:
+        adapter = descriptor_dir("claude-code")
+        shutil.copy(adapter / "launch.py", bin_dir / "hb_claude.py")
+        shutil.copy(adapter / "developer.py", bin_dir / "hb_developer.py")
 
 
 class LocalSandbox:
     kind = "local"
     needs_socket = False
 
-    def __init__(self, python: str | None = None):
+    def __init__(self, python: str | None = None, *, product_runtime: Path | None = None):
         import sys
         self.python = python or sys.executable
+        self.product_runtime = product_runtime
 
     def view(self, lay: Layout) -> dict:
         return {"brief": str(lay.brief), "workspace": str(lay.workspace),
@@ -96,6 +102,10 @@ class LocalSandbox:
         full.update(env)
         full.update({"HB_" + k.upper(): val for k, val in v.items()})
         full.update(HB_MODEL_URL=model_url, HB_PYTHON=self.python, HB_SANDBOX=self.kind)
+        if self.product_runtime is not None:
+            home = lay.workspace / ".home"
+            home.mkdir(exist_ok=True)
+            full.update(HOME=str(home), HB_DEVELOPER_RUNTIME=str(self.product_runtime))
         r = call(["sh", str(lay.bin / "hb-start"), *command], cwd=lay.workspace, env=full,
                  logs=logs, name="agent", timeout=timeout)
         return {"result": r, "detail": {"kind": self.kind}}
@@ -107,9 +117,10 @@ class ContainerSandbox:
 
     def __init__(self, image: str, *, python: str | None = None, memory: str | None = None,
                  cpus: float | None = None, pids_limit: int | None = None,
-                 docker: str = "docker"):
+                 docker: str = "docker", product_runtime: Path | None = None):
         self.image, self.python, self.docker = image, python, docker
         self.memory, self.cpus, self.pids_limit = memory, cpus, pids_limit
+        self.product_runtime = product_runtime
 
     @staticmethod
     def view(lay: Layout) -> dict:
@@ -135,6 +146,8 @@ class ContainerSandbox:
                   (lay.workspace, "/workspace", "rw")]
         if lay.socket_dir is not None:
             mounts.append((lay.socket_dir, "/hb-sock", "rw"))
+        if self.product_runtime is not None:
+            mounts.append((self.product_runtime, PRODUCT_MOUNT, "ro"))
         for host, inside, mode in mounts:
             argv += ["-v", f"{Path(host).resolve()}:{inside}:{mode}"]
         argv += ["-w", "/workspace"]

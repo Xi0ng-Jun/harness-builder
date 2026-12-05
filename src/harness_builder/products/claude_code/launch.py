@@ -41,6 +41,15 @@ def arguments(argv, model, effort):
     return kept + ours + (['--effort', effort] if effort else [])
 
 
+def model_environment(model, sessions):
+    env = dict(os.environ)
+    env.pop('ANTHROPIC_AUTH_TOKEN', None)
+    env.update(dict.fromkeys(MODEL_SLOTS, model), **FIXED_ENV,
+               ANTHROPIC_BASE_URL=os.environ['HB_MODEL_URL'],
+               ANTHROPIC_API_KEY=os.environ['HB_MODEL_KEY'], CLAUDE_CONFIG_DIR=str(sessions))
+    return env
+
+
 def launch(fixed, argv):
     settings = fixed['settings']
     if settings.keys() - {'reasoning_effort', 'max_output_tokens'}:
@@ -53,11 +62,7 @@ def launch(fixed, argv):
         raise ValueError('expected a positive max_output_tokens')
     sessions = Path(os.environ.get('HB_LOGS', '/logs/agent/hb')) / 'claude-config'
     sessions.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ)
-    env.pop('ANTHROPIC_AUTH_TOKEN', None)
-    env.update(dict.fromkeys(MODEL_SLOTS, fixed['model']), **FIXED_ENV,
-               ANTHROPIC_BASE_URL=os.environ['HB_MODEL_URL'],
-               ANTHROPIC_API_KEY=os.environ['HB_MODEL_KEY'], CLAUDE_CONFIG_DIR=str(sessions))
+    env = model_environment(fixed['model'], sessions)
     if effort is not None:
         env['CLAUDE_CODE_EFFORT_LEVEL'] = effort
     if cap is not None:
