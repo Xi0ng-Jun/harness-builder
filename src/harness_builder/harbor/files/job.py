@@ -1,9 +1,11 @@
 """Host-side primitives shared by the staged run, score and enter commands."""
+from contextlib import contextmanager, suppress
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tomllib
 
 
@@ -71,3 +73,64 @@ def invoke(site, cfg, *, stdout=None, stderr=None):
     env.update(HARBOR_TELEMETRY='0', PYTHONPATH=str(HERE), PYTHONDONTWRITEBYTECODE='1')
     return subprocess.run([site['harbor'], 'run', '--config', str(cfg)], env=env,
                           stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
+
+
+@contextmanager
+def cleanup_job(name, *folders):
+    """Let a detached process clean up even when the command cannot unwind."""
+    watcher = None
+    with suppress(OSError):
+        reader, writer = os.pipe()
+        try:
+            env = {k: os.environ[k] for k in HOST_ENV if k in os.environ}
+            watcher = subprocess.Popen([sys.executable, '-I', '-B', __file__, '--cleanup', name, *folders], env=env,
+                                       start_new_session=True, stdin=reader, close_fds=True,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        finally:
+            os.close(reader)
+            if watcher is None:
+                os.close(writer)
+    try:
+        yield
+    finally:
+        if watcher is not None:
+            # Only this command holds the non-inheritable write end.
+            os.close(writer)
+            with suppress(OSError, subprocess.TimeoutExpired):
+                watcher.wait(timeout=8)
+
+
+def clean(name, folders):
+    if not re.fullmatch(r'hb-(?:enter|run|score)-[0-9a-f]{32}', name):
+        return
+    try:
+        sys.stdin.buffer.read(1)  # EOF even after SIGKILL.
+        opts = dict(stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        result = subprocess.run(['docker', 'ps', '-aq', '--filter', f'label=hb.run={name}', '--no-trunc'],
+                                stdout=subprocess.PIPE, check=True, **opts)
+        ids = [word for word in result.stdout.split() if re.fullmatch(rb'[0-9a-f]{64}', word)]
+        if ids:
+            subprocess.run(['docker', 'rm', '-f', *ids], stdout=subprocess.DEVNULL, **opts)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    finally:
+        for folder in map(Path, folders):
+            # Never recursively remove an arbitrary path, even on a bad invocation.
+            if folder.parent != Path('/tmp') or not re.fullmatch(r'hb-bridge-[a-z0-9_]+', folder.name):
+                continue
+            try:
+                fd = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
+            except OSError:
+                continue
+            try:
+                for entry in ('credential', 'gateway.sock'):
+                    with suppress(OSError):
+                        os.unlink(entry, dir_fd=fd)
+            finally:
+                os.close(fd)
+            with suppress(OSError):
+                folder.rmdir()
+
+
+if __name__ == '__main__' and len(sys.argv) >= 3 and sys.argv[1] == '--cleanup':
+    clean(sys.argv[2], sys.argv[3:])

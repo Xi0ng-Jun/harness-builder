@@ -8,10 +8,10 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 if __package__:
-    from .job import configure_job, dump, invoke, task_config
+    from .job import cleanup_job, configure_job, dump, invoke, task_config
     from .outcome import regular
 else:
-    from job import configure_job, dump, invoke, task_config
+    from job import cleanup_job, configure_job, dump, invoke, task_config
     from outcome import regular
 
 
@@ -31,7 +31,7 @@ def main(argv):
         name = 'hb-enter-' + uuid4().hex
         cfg = configure_job(site, task, root, name, {'import_path': 'enter_agent:CommandAgent'},
                             spec.get('environment', {}), [(work, '/hb-work', 'rw')], verify=False)
-        with (root / 'harbor.log').open('xb') as log:
+        with (root / 'harbor.log').open('xb') as log, cleanup_job(name):
             if invoke(site, cfg, stdout=log, stderr=log).returncode:
                 raise RuntimeError('Harbor enter job failed')
         result = json.loads(regular(hb / 'command-result.json').read_bytes())

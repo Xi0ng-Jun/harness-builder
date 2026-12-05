@@ -1,5 +1,5 @@
 """Host half of the offline solver's model route. No upstream credentials here."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import os
 from pathlib import Path
 import re
@@ -22,8 +22,8 @@ def gateway_port(url):
 
 
 @contextmanager
-def bridge_for(url, run_key):
-    """Expose only HB's local gateway, and clean up the per-run key on every exit."""
+def bridge_for(url, run_key, *, watch=nullcontext):
+    """Expose only HB's local gateway, with optional cleanup after abrupt exit."""
     port = gateway_port(url)
 
     class Handler(socketserver.BaseRequestHandler):
@@ -38,7 +38,7 @@ def bridge_for(url, run_key):
     class Relay(socketserver.ThreadingUnixStreamServer):
         daemon_threads = True
 
-    with tempfile.TemporaryDirectory(dir='/tmp', prefix='hb-bridge-') as directory:
+    with tempfile.TemporaryDirectory(dir='/tmp', prefix='hb-bridge-') as directory, watch(Path(directory)):
         root = Path(directory)
         fd = os.open(root / 'credential', os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:

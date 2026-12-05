@@ -9,11 +9,11 @@ from uuid import uuid4
 if __package__:
     from .artifacts import collect, declared
     from .bridge import bridge_for
-    from .job import HERE, configure_job, dump, invoke, outputs, task_config
+    from .job import HERE, cleanup_job, configure_job, dump, invoke, outputs, task_config
 else:
     from artifacts import collect, declared
     from bridge import bridge_for
-    from job import HERE, configure_job, dump, invoke, outputs, task_config
+    from job import HERE, cleanup_job, configure_job, dump, invoke, outputs, task_config
 
 CHECKS = ('network_none', 'not_privileged', 'required_mounts_readonly', 'only_expected_mounts')
 
@@ -72,7 +72,8 @@ def main():
     name = 'hb-run-' + uuid4().hex
     meta = {'task': task.name, 'job': name, **fixed, 'agent_started': False, 'isolation_passed': False}
     dump(out / 'meta.json', meta)
-    with bridge_for(os.environ['HB_MODEL_URL'], os.environ['HB_MODEL_KEY']) as bridge:
+    with bridge_for(os.environ['HB_MODEL_URL'], os.environ['HB_MODEL_KEY'],
+                    watch=lambda root: cleanup_job(name, root)) as bridge:
         cfg = configure(site, task, out, harness, bridge, name, fixed, task_env, extra)
         result = invoke(site, cfg)
     meta['harbor_exit_code'] = result.returncode

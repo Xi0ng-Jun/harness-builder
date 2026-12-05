@@ -7,11 +7,11 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 if __package__:
-    from .job import configure_job, dump, invoke, outputs, task_config
+    from .job import cleanup_job, configure_job, dump, invoke, outputs, task_config
     from .outcome import publish
     from .submission import snapshot
 else:
-    from job import configure_job, dump, invoke, outputs, task_config
+    from job import cleanup_job, configure_job, dump, invoke, outputs, task_config
     from outcome import publish
     from submission import snapshot
 
@@ -36,7 +36,7 @@ def main():
         name = 'hb-score-' + uuid4().hex
         cfg = configure_job(site, task, root, name, {'import_path': 'score_agent:SubmissionAgent'},
                             spec.get('environment', {}), [], verify=True, artifacts=extra)
-        with (root / 'harbor.log').open('xb') as log:
+        with (root / 'harbor.log').open('xb') as log, cleanup_job(name):
             rc = invoke(site, cfg, stdout=log, stderr=log).returncode
         if rc:
             raise ValueError('Harbor scoring job failed')
