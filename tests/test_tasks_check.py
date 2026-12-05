@@ -256,7 +256,7 @@ def test_static_preflight_does_not_open_script_or_build_inputs(collection, capsy
 
 def test_unknown_tasks_mode_is_usage_error(collection, capsys):
     with pytest.raises(SystemExit) as exc:
-        cli.main(['tasks', 'check', '--dynamic'])
+        cli.main(['tasks', 'check', '--bogus-mode'])
     assert exc.value.code == 2
     assert not capsys.readouterr().out
 

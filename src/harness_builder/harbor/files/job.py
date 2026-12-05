@@ -68,11 +68,11 @@ def configure_job(site, task, out, name, agent, task_env, mounts, *, verify, art
     return cfg
 
 
-def invoke(site, cfg, *, stdout=None, stderr=None):
+def invoke(site, cfg, *, stdout=None, stderr=None, timeout=None):
     env = {k: os.environ[k] for k in HOST_ENV if k in os.environ}
     env.update(HARBOR_TELEMETRY='0', PYTHONPATH=str(HERE), PYTHONDONTWRITEBYTECODE='1')
     return subprocess.run([site['harbor'], 'run', '--config', str(cfg)], env=env,
-                          stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
+                          stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, timeout=timeout)
 
 
 @contextmanager
@@ -101,7 +101,7 @@ def cleanup_job(name, *folders):
 
 
 def clean(name, folders):
-    if not re.fullmatch(r'hb-(?:enter|run|score)-[0-9a-f]{32}', name):
+    if not re.fullmatch(r'hb-(?:enter|run|score|oracle|nop|version)-[0-9a-f]{32}', name):
         return
     try:
         sys.stdin.buffer.read(1)  # EOF even after SIGKILL.

@@ -10,7 +10,7 @@ the host side is called ``hb-host`` so the two cannot be confused.
                       create project.toml and site.toml, optionally with two tutorial tasks
   doctor              statically check a local site without starting services
   setup               assemble and validate the current project's scenario
-  tasks check         validate the selected tasks offline (JSON to stdout; never qualifies tasks)
+  tasks check         validate offline by default; --dynamic runs private Harbor qualification
   product install NAME
                       verify and install a local product runtime
   check [--task TASK] [--seconds N] [--sandbox container|none] [--enter-command ARG...]
@@ -297,7 +297,7 @@ def _doctor(ns) -> int:
 
 
 def _setup(ns) -> int:
-    config = project.load_project()
+    config = project.load_project(site_path=ns.site)
     site = project.load_site(ns.site or config.root / project.SITE_NAME)
     _print(setup.setup(config, site))
     return 0
@@ -306,9 +306,23 @@ def _setup(ns) -> int:
 def _tasks_check(ns) -> int:
     from . import tasks_check
 
-    result = tasks_check.run()
+    if ns.dynamic:
+        from . import qualification
+        result = qualification.run(ns)
+        _print(result)
+        return 0 if result['qualified'] else 1
+    if any((ns.task, ns.audit, ns.include_exam, ns.all_selected, ns.all_practice,
+            ns.reference_product, ns.expected_score is not None, ns.timeout is not None)):
+        raise Refused('execution options require tasks check --dynamic')
+    result = tasks_check.run(site_path=ns.site)
     _print(result)
     return 0 if result['static_ok'] else 1
+
+
+def _tasks_list(ns) -> int:
+    from . import bank
+    _print(bank.list_groups(project.load_site(ns.site or project.SITE_NAME)))
+    return 0
 
 
 def _install(ns) -> int:
@@ -336,13 +350,20 @@ def _parser() -> argparse.ArgumentParser:
     command("setup", _setup, "assemble the current project's scenario")
     c = sub.add_parser("tasks", help="inspect the current project's tasks")
     tasks_sub = c.add_subparsers(dest="tasks_cmd", required=True)
-    preflight = tasks_sub.add_parser(
-        "check", help="validate selected tasks offline and print JSON",
-        description="Read-only preflight of the current project.toml, without Harbor or Docker.",
-        epilog="Save the summary with shell redirection. Exit status: 0 static checks passed, "
-               "1 static preflight failed, 2 usage error. Dynamic qualification is never run.")
-    preflight.add_argument("--static", action="store_true",
-                           help="run only static checks (also the default)")
+    tasks_sub.add_parser("list", help="list local bank groups and usage counts").set_defaults(func=_tasks_list)
+    preflight = tasks_sub.add_parser("check", help="static preflight or explicit private Harbor qualification")
+    mode = preflight.add_mutually_exclusive_group()
+    mode.add_argument("--static", action="store_true", help="read-only offline preflight (default)")
+    mode.add_argument("--dynamic", action="store_true", help="execute reference, nop, replay and version checks")
+    select = preflight.add_mutually_exclusive_group()
+    select.add_argument("--task", action="append", metavar="ID", help="task to qualify (repeatable)")
+    select.add_argument("--all-practice", action="store_true")
+    select.add_argument("--all-selected", action="store_true", help="explicitly include held-out tasks")
+    preflight.add_argument("--include-exam", action="store_true", help="allow an explicitly named held-out task")
+    preflight.add_argument("--timeout", type=float, help="total seconds allowed per task (all phases)")
+    preflight.add_argument("--audit", help="fresh researcher-only directory outside project and inputs")
+    preflight.add_argument("--reference-product", help="saved HB product root (one archive task only)")
+    preflight.add_argument("--expected-score", help="known historical score for the saved product")
     preflight.set_defaults(func=_tasks_check)
     c = sub.add_parser("product", help="manage local product runtimes")
     product_sub = c.add_subparsers(dest="product_cmd", required=True)
@@ -400,7 +421,7 @@ def main(argv=None) -> int:
                     missing = [opt for opt, needed in (("--scenario", need_scenario),
                                                         ("--state", ns.state is None)) if needed]
                     parser.error("the following arguments are required: " + ", ".join(missing))
-                ns.project = project.load_project()
+                ns.project = project.load_project(site_path=ns.site)
                 if ns.state is None:
                     ns.state = ns.project.state
                 if need_scenario:

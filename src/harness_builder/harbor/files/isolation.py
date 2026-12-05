@@ -10,7 +10,8 @@ INPUTS = frozenset(('/opt/hb/bin', '/opt/hb/launch.py', '/opt/hb/product',
                     '/opt/hb-harness', '/opt/hb/fixed.json', '/opt/hb-bridge'))
 
 
-PROFILES = {'run': dict.fromkeys(INPUTS, 'ro'), 'score': {}, 'enter': {'/hb-work': 'rw'}}
+PROFILES = {'run': dict.fromkeys(INPUTS, 'ro'), 'score': {}, 'enter': {'/hb-work': 'rw'},
+            'version': {'/opt/hb/product': 'ro'}}
 
 
 def assess(info, expected, trial, mode='run'):
@@ -29,7 +30,9 @@ def assess(info, expected, trial, mode='run'):
             matches(dst, src) and live[dst]['RW'] is (PROFILES[mode][dst] == 'rw')
             for dst, src in expected.items()),
         'only_expected_mounts': len(live) == len(mounts) and all(
-            dst in expected or (dst in logs and matches(dst, logs[dst])) for dst in live),
+            dst in expected or (dst in logs and matches(dst, logs[dst])) or
+            (dst == '/logs/artifacts' and matches(dst, trial / 'artifacts/logs/artifacts'))
+            for dst in live),
     }
 
 

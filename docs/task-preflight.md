@@ -19,9 +19,18 @@ exam = "exam"
 - **ALW**：[清单](../src/harness_builder/tasksets/alw.toml)沿用既有划分：12 练习、14 考试、14 备用；来源文件的摘要列在清单开头。备用题不进入默认场景。动态验收需要一份有记录分数的已知交付物，不要求 ALW 自带 `solution/solve.sh`。
 - **Analog Design Bench**：[清单](../src/harness_builder/tasksets/analog-design-bench.toml)仅含公开目录索引中的 50 个题号及分组提案（36 练习、14 考试），不含题目、答案或成绩。使用 `taskset = "analog-design-bench"` 前，研究员必须在看成绩之前审查题族边界、确认用途，并保存批准记录。上游 `Arcadia-1/analog-design-bench` 的软件为 Apache-2.0，题库内容为 CC BY-NC 4.0；商业使用题库须另取书面许可，个别文件声明优先。认可当前提案后，才将所审清单原始字节的 SHA-256 写入 `[tasks].accepted_manifest_sha256`；不要自动填写此值。未批准或清单发生变动均不能沿用该划分。
 
-## 哪些工作没有做
+## 在可信评测机上做动态检查
 
-`static_ok: true` 不是“题目能判对”。`qualified`、`oracle`、`nop`、`native_score_replay`、`product_launch` 在静态模式都为 `not_run`。本版命令不含动态执行器。拿到完整题包后，先静态检查；再在独立评测环境中验证参考交付物的分数高于空交付、同一份产物重新判卷分数一致、产品能以指定用户启动。ALW 还需对比新旧判卷器对同一份产物的结果。这些验证不应通过运行正式考试来代替。
+`static_ok: true` 不等于判卷正确。默认静态模式的 `qualified`、`oracle`、`nop`、`native_score_replay`、`product_launch` 均为 `not_run`。完成产品安装和 `setup` 后，可显式运行：
+
+```sh
+hb-host tasks check --dynamic --task "$PRACTICE_ID" \
+  --timeout "$SECONDS_PER_TASK" --audit /private/audits/qualification-001
+```
+
+程序会执行题目代码，只对已审查的本地题包运行。逐题用 Harbor 运行参考解和 nop，要求两者都有有效分数且参考分更高；再将参考交付物恢复到新环境，用原生判卷器重判，要求分数一致。最后以题目用户运行 Python 和产品版本命令。全程不调用模型、不初始化实验状态。ALW 每次只验一道题，另传 `--reference-product`（含 `artifacts/` 的产品根目录）及 `--expected-score`（已有记录的分数）代替参考解，不跳过 nop、重判或版本检查。
+
+可重复 `--task`，也可选 `--all-practice`；逐题遇到第一个失败即停止。单独选择考题需要 `--include-exam`，`--all-selected` 明确包括考题。请对所有输出保密。`--timeout` 是**单题所有阶段**的总秒数。`--audit` 必须是新目录，位于项目、状态、题库和材料之外；查看其 `summary.json` 和每道题 `out/qualification.json` 的 `failed_at`，容器日志不要对外发送。返回 0 表示**本次所选**全部通过；缺失证据、超时和运行错误都不计作零分或通过。此检查不取代 ALW 旧新判卷对分，也不取代真实模型接入检查。混合私有题库的静态检查需要站点配置，详见[本地题库](task-bank.md)。
 
 ## ALW 单道练习题：同一交付物，新旧判卷对分
 
