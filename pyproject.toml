@@ -21,7 +21,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 # The staged scenario files and the product adapters are data: `setup` copies them
 # into a scenario directory. They are not packages, so they are listed here.
-harness_builder = ["harbor/files/*.py", "harbor/files/container/*.py",
+harness_builder = ["tasksets/*.toml", "harbor/files/*.py", "harbor/files/container/*.py",
                    "products/*/*.py", "products/*/product.json", "products/*/harness/*"]
 
 [tool.pytest.ini_options]

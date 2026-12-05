@@ -24,7 +24,7 @@ hb-host setup
 |---|---|
 | `name`, `state`, `[materials].paths` | 生成 `scenario/`；`state` 在场景之外。只有 `develop` 导入研究员主动提供的公开材料；`setup` 不初始化状态。 |
 | `[tasks].path`；`practice`、`exam` 两个题号数组；可选 `groups`（题号 → 相关题组） | 从 `path/<题号>/` 复制所选 Harbor 题；完整目录只给主机。考试题不设 `files`；练习题 `files` 仅指向单独的公开副本，默认只公开 `instruction.md`。不要默认公开任意环境目录，镜像构建上下文也可能含答案。 |
-| `[tasks]` 可选 `artifacts`、`build_args`、`reward_key`、`public_verifier_files` | 题集覆盖项进入 `site.json`，不覆盖题目自己声明的交卷位置。不要将私有判卷输出列为公开。命名题集和 ALW/ADB 数据留到第 5 步。 |
+| `[tasks]` 可选 `artifacts`、`build_args`、`reward_key`、`public_verifier_files` | 题集覆盖项进入 `site.json`，不覆盖题目自己声明的交卷位置。不要将私有判卷输出列为公开。命名题集、划分的确认方式和静态预检见[题集检查指南](task-preflight.md)。 |
 | `[solver]`：`product`, `model`, `settings`, `hours_per_task`；`[developer]`：`product`, `model`, `hours`, `requests` | 由产品描述核对设置，把小时换为秒；生成 `models`、`solver_settings`、`limits.run_seconds/dev_seconds/dev_budget`、四条通用命令、分数位置、初始外挂。开发角色首版仅支持 Claude Code。 |
 | `[limits]`：`score_seconds`, `enter_seconds`, `parallel_runs`, `run_budget`；`[exam]`：`repeats`, `aggregate`, `failure_score`, `invalid_reruns`, `uses`, `without_model` | 原样给核心检查。基线对照为随场景固化的初始外挂。不把开发阶段可能无限次尝试的动作算作固定工作量。 |
 | 站点 `harbor`, `runtime_store`, `reserve_seconds`, `stop_grace_seconds`, `gateway_wait_share_max`；`[models]` 网关参数；`[developer]` 镜像及启动参数；`[products.<名称>]` 含本地 `source` 和 `sha256` | `product install <名称>` 按已知树哈希校验、复制到站点的内容寻址目录，已有副本也须校验。不下载、不运行产品。运行包留在场景外，做题和开发侧各只读挂入所选产品；场景记录哈希。密钥只记录环境变量名，不读取值写入场景。 |

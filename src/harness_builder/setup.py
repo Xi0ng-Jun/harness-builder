@@ -1,6 +1,7 @@
 """Stage packaged Harbor commands, a product adapter, and an isolated local split."""
 from __future__ import annotations
 
+from hashlib import file_digest
 import json
 from pathlib import Path
 import shutil
@@ -82,6 +83,7 @@ def _ignore(_folder, names):
 
 def _copy_tasks(project: Project, stage: Path, site_data: dict) -> list[dict]:
     tasks = []
+    instruction_sides = {}
     private, public = stage / 'tasks', stage / 'practice'
     private.mkdir(mode=0o700)
     public.mkdir()
@@ -109,6 +111,12 @@ def _copy_tasks(project: Project, stage: Path, site_data: dict) -> list[dict]:
                 if type(e) is ValueError:  # adapter's artifact diagnostic, not the TOML input
                     raise ConfigError(f'{label}: {e}') from None
                 raise ConfigError(f'{label}: requires instruction.md and valid task.toml') from None
+            # Compare the staged bytes, not paths or IDs: identical prompts can
+            # otherwise leak an exam question under another name.
+            with instruction.open('rb') as stream:
+                digest = file_digest(stream, 'sha256').digest()
+            if instruction_sides.setdefault(digest, side) != side:
+                raise ConfigError(f'{label}: identical instruction.md across practice and exam')
             row = {'id': tid, 'group': project.groups[tid]}
             if side == 'practice':
                 folder = public / tid
@@ -182,6 +190,8 @@ def setup(project: Project, site: Site) -> dict:
                      CONFIGURED_STATE: str(project.state),
                      PROTECTED: [str(path) for path in protected_paths(project, site)
                                  if path not in (project.scenario, project.state)]}
+        if project.manifest_sha256:
+            site_data['task_manifest_sha256'] = project.manifest_sha256
         tasks = _copy_tasks(project, stage, site_data)
         dev = {**site.developer, 'product_runtime': str(installed[developer]),
                'product_runtime_sha256': site.products[developer].sha256}

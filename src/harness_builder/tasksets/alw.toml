@@ -1,0 +1,97 @@
+# Source: configs/alw/split.json, ssap-alw-v2-19
+# Source SHA-256: 2fbc25b9485bc800a60d6ad91817adce3e3f77c6aaa8f620f49dd6c28cc60478
+reference = "saved_artifact"
+status = "established"
+[options]
+artifacts = ["/alb-workspace/submission"]
+public_verifier_files = ["summary.json", "verifier/evaluation/metrics.json", "verifier/evaluation/drc/result.json", "verifier/evaluation/lvs/result.json", "verifier/evaluation/area/result.json"]
+
+[sets]
+practice = [
+  "sky130-adb-buf-ppsf-bs-gain1-sfdr90-layout",
+  "sky130-adb-complementary-folded-cascode-ab-opamp-pvt-layout",
+  "sky130-adb-fd-sampling-feedback-ota-gain1-settling40ns-noise300uv-pvt-mc-layout",
+  "sky130-adb-fd-sampling-feedback-ota-gain8-settling10ns-noise1mv-pvt-mc-layout",
+  "sky130-adb-fd-two-stage-miller-opamp-gain60-pm60-noise50uv-pvt-layout",
+  "sky130-adb-gmr-degen-amp-constant-gm-pvt-layout",
+  "sky130-adb-gmr-degenerated-diff-amp-gain2-bw70m-power1p2mw-sdr60-layout",
+  "sky130-adb-low-power-line-driver-pvt-layout",
+  "sky130-adb-low-power-oscillator-2mhz-pvt-layout",
+  "sky130-adb-ota-5t-gain40-pm60-noise50uv-pvt-layout",
+  "sky130-adb-tia-zt8k-bw750m-noise5p-sfdr70-power5m-pt-layout",
+  "sky130-local-comparator-layout",
+]
+exam = [
+  "sky130-adb-beta-multiplier-reference-pvt-mc-layout",
+  "sky130-adb-current-starved-ring-vco-pvt-layout",
+  "sky130-adb-fct-residue-amplifier-900msps-layout",
+  "sky130-adb-folded-cascode-ota-gain130-pm60-noise50uv-pvt-layout",
+  "sky130-adb-programmable-icc-iptat-current-mirror-pvt-layout",
+  "sky130-adb-regulated-charge-pump-10mhz-pvt-layout",
+  "sky130-adb-transistor-divide-by-2-layout",
+  "sky130-adb-two-stage-miller-opamp-gain60-ugb200-pm60-noise50uv-pvt-layout",
+  "sky130-adb-two-stage-miller-opamp-gain70-ugb20-pm60-noise50uv-pvt-layout",
+  "sky130-adb-unregulated-charge-pump-10mhz-pvt-layout",
+  "sky130-internet-ajc-rc-osc-layout",
+  "sky130-internet-ajc-schmitt-layout",
+  "sky130-local-fc-ota-layout",
+  "sky130-local-two-stage-ota-layout",
+]
+reserve = [
+  "sky130-adb-ahuja-compensated-two-stage-load-range-pvt-layout",
+  "sky130-adb-bandgap-reference-pvt-layout",
+  "sky130-adb-capless-ldo-1v0-20ma-pvt-layout",
+  "sky130-adb-cml-divider-div2-range1gto10g-layout",
+  "sky130-adb-constant-gm-stable-gain-amplifier-pvt-layout",
+  "sky130-adb-ldo-ota5-robust-pvt-mc-layout",
+  "sky130-adb-nmos-pass-ldo-0p4v-pvt-mc-layout",
+  "sky130-adb-pll-charge-pump-pvt-layout",
+  "sky130-adb-telescopic-cascode-ota-pvt-fix-layout",
+  "sky130-adb-three-stage-nested-miller-ota-pvt-layout",
+  "sky130-loadbench-simple-53-bulk-tied-layout",
+  "sky130-loadbench-sym3-layout",
+  "sky130-loadbench-two-stage-47-9-bulk-tied-layout",
+  "sky130-local-bandgap-layout",
+]
+
+[groups]
+sky130-adb-ahuja-compensated-two-stage-load-range-pvt-layout = "cl_task_01"
+sky130-adb-bandgap-reference-pvt-layout = "cl_task_03"
+sky130-adb-beta-multiplier-reference-pvt-mc-layout = "cl_task_04"
+sky130-adb-buf-ppsf-bs-gain1-sfdr90-layout = "cl_task_02"
+sky130-adb-capless-ldo-1v0-20ma-pvt-layout = "cl_task_05"
+sky130-adb-cml-divider-div2-range1gto10g-layout = "cl_task_06"
+sky130-adb-complementary-folded-cascode-ab-opamp-pvt-layout = "cl_task_07"
+sky130-adb-constant-gm-stable-gain-amplifier-pvt-layout = "cl_task_08"
+sky130-adb-current-starved-ring-vco-pvt-layout = "cl_task_09"
+sky130-adb-fct-residue-amplifier-900msps-layout = "cl_task_10"
+sky130-adb-fd-sampling-feedback-ota-gain1-settling40ns-noise300uv-pvt-mc-layout = "cl_adb_sampling_fb_ota"
+sky130-adb-fd-sampling-feedback-ota-gain8-settling10ns-noise1mv-pvt-mc-layout = "cl_adb_sampling_fb_ota"
+sky130-adb-fd-two-stage-miller-opamp-gain60-pm60-noise50uv-pvt-layout = "cl_task_13"
+sky130-adb-folded-cascode-ota-gain130-pm60-noise50uv-pvt-layout = "cl_fc_ota_name"
+sky130-adb-gmr-degen-amp-constant-gm-pvt-layout = "cl_adb_gmr_degen"
+sky130-adb-gmr-degenerated-diff-amp-gain2-bw70m-power1p2mw-sdr60-layout = "cl_adb_gmr_degen"
+sky130-adb-ldo-ota5-robust-pvt-mc-layout = "cl_task_17"
+sky130-adb-low-power-line-driver-pvt-layout = "cl_task_18"
+sky130-adb-low-power-oscillator-2mhz-pvt-layout = "cl_task_19"
+sky130-adb-nmos-pass-ldo-0p4v-pvt-mc-layout = "cl_task_20"
+sky130-adb-ota-5t-gain40-pm60-noise50uv-pvt-layout = "cl_task_21"
+sky130-adb-pll-charge-pump-pvt-layout = "cl_task_22"
+sky130-adb-programmable-icc-iptat-current-mirror-pvt-layout = "cl_task_23"
+sky130-adb-regulated-charge-pump-10mhz-pvt-layout = "cl_adb_cp_10mhz"
+sky130-adb-telescopic-cascode-ota-pvt-fix-layout = "cl_task_25"
+sky130-adb-three-stage-nested-miller-ota-pvt-layout = "cl_task_26"
+sky130-adb-tia-zt8k-bw750m-noise5p-sfdr70-power5m-pt-layout = "cl_task_27"
+sky130-adb-transistor-divide-by-2-layout = "cl_task_28"
+sky130-adb-two-stage-miller-opamp-gain60-ugb200-pm60-noise50uv-pvt-layout = "cl_adb_miller_opamp"
+sky130-adb-two-stage-miller-opamp-gain70-ugb20-pm60-noise50uv-pvt-layout = "cl_adb_miller_opamp"
+sky130-adb-unregulated-charge-pump-10mhz-pvt-layout = "cl_adb_cp_10mhz"
+sky130-internet-ajc-rc-osc-layout = "cl_ajc_por"
+sky130-internet-ajc-schmitt-layout = "cl_ajc_por"
+sky130-loadbench-simple-53-bulk-tied-layout = "cl_loadbench_batch"
+sky130-loadbench-sym3-layout = "cl_loadbench_batch"
+sky130-loadbench-two-stage-47-9-bulk-tied-layout = "cl_loadbench_batch"
+sky130-local-bandgap-layout = "cl_task_37"
+sky130-local-comparator-layout = "cl_task_38"
+sky130-local-fc-ota-layout = "cl_fc_ota_name"
+sky130-local-two-stage-ota-layout = "cl_task_40"

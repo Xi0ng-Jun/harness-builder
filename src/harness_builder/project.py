@@ -91,6 +91,8 @@ class Project:
     settings: dict[str, str]
     limits: dict
     exam: dict
+    check_reference: str = 'oracle'
+    manifest_sha256: str | None = None
 
     @property
     def root(self) -> Path:
@@ -182,8 +184,12 @@ def load_project(path=PROJECT_NAME) -> Project:
     if not IDENTIFIER.fullmatch(data['name']):
         raise ConfigError(f'{label}.name: expected a name using letters, digits, ., _, -')
     tasks = data['tasks']
-    if 'taskset' in tasks or any(isinstance(tasks.get(k), str) for k in ('practice', 'exam')):
-        raise ConfigError(f'{label}.tasks: named task sets are not supported; use path and task id arrays')
+    reference, manifest_sha256 = 'oracle', None
+    if 'taskset' in tasks:
+        from .task_catalog import expand
+        tasks, reference, manifest_sha256 = expand(tasks)
+    elif any(isinstance(tasks.get(k), str) for k in ('practice', 'exam')):
+        raise ConfigError(f'{label}.tasks: named task sets require taskset; otherwise use task id arrays')
     _table(tasks, f'{label}.tasks', {'path': str, 'practice': list, 'exam': list}, TASK_OPTIONS)
     split, groups = _split(tasks)
     materials = _table(data['materials'], f'{label}.materials', {'paths': list})['paths']
@@ -211,7 +217,8 @@ def load_project(path=PROJECT_NAME) -> Project:
     return Project(path, data['name'], state, task_root, materials, split, groups,
                    _task_options(tasks), solver['product'], dev['product'],
                    {'solver': solver['model'], 'developer': dev['model']},
-                   _solver_settings(solver), limits, dict(exam, compare={'baseline': 'harness'}))
+                   _solver_settings(solver), limits, dict(exam, compare={'baseline': 'harness'}),
+                   reference, manifest_sha256)
 
 
 def _url(value, env):

@@ -9,6 +9,7 @@ the host side is called ``hb-host`` so the two cannot be confused.
   new NAME            create example project.toml and site.toml
   doctor              statically check a local site without starting services
   setup               assemble and validate the current project's scenario
+  tasks check         validate the selected tasks offline (JSON to stdout; never qualifies tasks)
   product install NAME
                       verify and install a local product runtime
   check [--task TASK] [--seconds N] [--sandbox container|none] [--enter-command ARG...]
@@ -301,6 +302,14 @@ def _setup(ns) -> int:
     return 0
 
 
+def _tasks_check(ns) -> int:
+    from . import tasks_check
+
+    result = tasks_check.run()
+    _print(result)
+    return 0 if result['static_ok'] else 1
+
+
 def _install(ns) -> int:
     print(project.install_product(project.load_site(ns.site or project.SITE_NAME), ns.name))
     return 0
@@ -323,6 +332,16 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("name")
     command("doctor", _doctor, "check local site configuration and dependencies")
     command("setup", _setup, "assemble the current project's scenario")
+    c = sub.add_parser("tasks", help="inspect the current project's tasks")
+    tasks_sub = c.add_subparsers(dest="tasks_cmd", required=True)
+    preflight = tasks_sub.add_parser(
+        "check", help="validate selected tasks offline and print JSON",
+        description="Read-only preflight of the current project.toml, without Harbor or Docker.",
+        epilog="Save the summary with shell redirection. Exit status: 0 static checks passed, "
+               "1 static preflight failed, 2 usage error. Dynamic qualification is never run.")
+    preflight.add_argument("--static", action="store_true",
+                           help="run only static checks (also the default)")
+    preflight.set_defaults(func=_tasks_check)
     c = sub.add_parser("product", help="manage local product runtimes")
     product_sub = c.add_subparsers(dest="product_cmd", required=True)
     install = product_sub.add_parser("install", help="verify and install a local runtime")
@@ -372,7 +391,7 @@ def main(argv=None) -> int:
     ns = parser.parse_args(argv)
     ns.project = None
     try:
-        if ns.cmd not in ("new", "doctor", "setup", "product"):
+        if ns.cmd not in ("new", "doctor", "setup", "product", "tasks"):
             need_scenario = ns.cmd != "view" and ns.scenario is None
             if need_scenario or ns.state is None:
                 if not (Path(project.PROJECT_NAME).exists() or Path(project.PROJECT_NAME).is_symlink()):

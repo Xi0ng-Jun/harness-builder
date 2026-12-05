@@ -311,3 +311,13 @@ def test_site_validation_and_explicit_shared_directory(configured, capsys, monke
     assert call(site, 'doctor') in (0, 1)  # Availability of Docker varies by host.
     diagnostic = capsys.readouterr().out
     assert 'claude-code' not in diagnostic and 'host-secret-canary' not in diagnostic
+
+
+def test_setup_refuses_duplicate_instruction_before_publication(configured, capsys):
+    root, site = configured
+    install(site)
+    (root / 'tasks/example-exam/instruction.md').write_bytes(
+        (root / 'tasks/example-practice/instruction.md').read_bytes())
+    assert call(site, 'setup') == 1
+    assert 'identical instruction.md' in capsys.readouterr().err
+    assert not (root / 'scenario').exists()
