@@ -57,6 +57,10 @@ def guard_compose(task, spec):
     # In particular: no interpolation, includes, sidecars, host inputs, extra
     # privileges or build context outside the staged task. Do not try to parse
     # arbitrary YAML; a different valid compose file can still be unsupported.
+    verifier = spec.get('verifier', {})
+    for section in (spec.get('environment', {}), spec.get('agent', {}), verifier, verifier.get('environment', {})):
+        require(section.get('network_mode') in (None, 'no-network') and not section.get('allowed_hosts')
+                and not section.get('allow_internet') and not section.get('mcp_servers'), 'external services not supported')
     for sub in ('environment', 'tests'):
         folder = task / sub
         require(not os.path.lexists(folder / '.env'), 'compose env files not supported')
@@ -64,7 +68,9 @@ def guard_compose(task, spec):
         if not os.path.lexists(path):
             continue
         require(regular(path).stat().st_size <= 65536, 'oversized compose file')
-        lines = [line.rstrip(' ') for line in path.read_bytes().decode('ascii').split('\n')]
+        text = path.read_bytes().decode('ascii').replace('\r\n', '\n')
+        require(re.fullmatch(r'[\x20-\x7e\n]*', text), 'unsupported compose characters')
+        lines = [line.rstrip(' ') for line in text.split('\n')]
         lines = [line for line in lines if line and not line.lstrip(' ').startswith('#')]
         allowed = (r'    build:|      context: \.\.?|      dockerfile: (?:[a-zA-Z0-9_-]+/)*Dockerfile'
                    r'|    network_mode: none|    cap_drop:|      - [A-Z_]+|    security_opt:'
