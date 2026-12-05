@@ -9,6 +9,8 @@ cd my-project
 
 编辑生成的 `project.toml` 和 `site.toml`。模板里的模型、题号、预算和哈希都要换成实验实际值。将练习题和考试题分别放入 `tasks/<题号>/`，把准备给开发 agent 阅读的材料放入 `materials/`。为每个使用的产品准备本地运行包，在站点配置里填写运行包目录及可信来源提供的树哈希（`harness_builder.harness_repo.tree_hash`，不是压缩包的 SHA-256）。项目文件里的相对路径从项目文件所在目录解析，站点文件同理。
 
+若由你准备运行包，可在可信原件所在的机器上用 `hb-host product hash /path/to/runtime` 得到 `[products.<名称>].sha256`，不需要已有项目、站点或网络；将该值与包一起交给站点管理员。接收方应使用可信来源提供的值，不应在安装报错后直接用新算的值替换。
+
 以 DSH 做题、Claude Code 开发为例，在项目目录执行：
 
 ```sh

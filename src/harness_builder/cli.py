@@ -11,6 +11,8 @@ the host side is called ``hb-host`` so the two cannot be confused.
   doctor              statically check a local site without starting services
   setup               assemble and validate the current project's scenario
   tasks check         validate offline by default; --dynamic runs private Harbor qualification
+  product hash DIRECTORY
+                      print the tree hash of a local runtime for site.toml
   product install NAME
                       verify and install a local product runtime
   check [--task TASK] [--seconds N] [--sandbox container|none] [--enter-command ARG...]
@@ -325,6 +327,14 @@ def _tasks_list(ns) -> int:
     return 0
 
 
+def _product_hash(ns) -> int:
+    try:
+        print(tree_hash(ns.directory))
+    except OSError as e:
+        raise Refused(f'cannot hash runtime directory: {e}') from None
+    return 0
+
+
 def _install(ns) -> int:
     print(project.install_product(project.load_site(ns.site or project.SITE_NAME), ns.name))
     return 0
@@ -367,6 +377,9 @@ def _parser() -> argparse.ArgumentParser:
     preflight.set_defaults(func=_tasks_check)
     c = sub.add_parser("product", help="manage local product runtimes")
     product_sub = c.add_subparsers(dest="product_cmd", required=True)
+    digest = product_sub.add_parser("hash", help="print the tree hash of a local runtime (no site required)")
+    digest.add_argument("directory")
+    digest.set_defaults(func=_product_hash)
     install = product_sub.add_parser("install", help="verify and install a local runtime")
     install.add_argument("name")
     install.set_defaults(func=_install)

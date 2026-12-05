@@ -58,6 +58,21 @@ def configured(tmp_path, monkeypatch, capsys):
     return root, site
 
 
+def test_product_hash_without_site(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    package = Path('runtime'); package.mkdir()
+    binary = package / 'solver'; binary.write_bytes(b'local fixture')
+    assert cli.main(['product', 'hash', 'runtime']) == 0
+    before = capsys.readouterr().out.strip()
+    assert before == tree_hash(package)
+    binary.chmod(0o755)
+    assert cli.main(['product', 'hash', 'runtime']) == 0
+    after = capsys.readouterr().out.strip()
+    assert after == tree_hash(package) and after != before
+    assert cli.main(['product', 'hash', 'nowhere']) == 1
+    assert 'cannot hash runtime directory' in capsys.readouterr().err
+
+
 def test_tiny_first_use_offline(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     assert cli.main(['new', 'blank']) == 0
