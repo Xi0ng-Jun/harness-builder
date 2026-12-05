@@ -1,0 +1,129 @@
+"""Compare the old and native score commands on one archived ALW practice submission."""
+import argparse
+from decimal import Decimal
+from hashlib import file_digest, sha256
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import sys
+import tomllib
+
+from . import scenario
+from .harbor.files.artifacts import declared
+from .harbor.files.job import HOST_ENV, outputs
+from .project_paths import ConfigError, disjoint, plain_path, require_dir, tree_entries
+
+
+LAYOUT = 'alb-workspace/submission'
+SCORES = {'legacy': 'verify/verifier/evaluation/metrics.json', 'native': 'score.json'}
+
+
+def _digest(root):
+    """Hash relative names, entry kinds and every file's bytes (including dotfiles)."""
+    digest = sha256()
+    files = 0
+    for path, mode in sorted(tree_entries(root, 'audit input', reject_credentials=True)):
+        name = os.fsencode(path.relative_to(root))
+        digest.update(len(name).to_bytes(8, 'big') + name)
+        if stat.S_ISDIR(mode):
+            digest.update(b'D')
+        else:
+            with path.open('rb') as f:
+                digest.update(b'F' + bytes([bool(mode & 0o111)]) + file_digest(f, 'sha256').digest())
+            files += 1
+    return digest.hexdigest(), files
+
+
+def _result(side, scene, task, product, root):
+    out, logs, private = (root / k for k in ('out', 'logs', 'private'))
+    for p in (out, private):
+        p.mkdir(mode=0o700)
+    env = {k: os.environ[k] for k in HOST_ENV if k in os.environ and k != scene.models['upstream_key_env']}
+    env.update(HB_SCENARIO=str(scene.root), HB_TASK=task, HB_PRODUCT=str(product), HB_OUT=str(out),
+               HB_PRIVATE_SCORE=str(private), PYTHONDONTWRITEBYTECODE='1')
+    result = scenario.call(scene.commands['score'], cwd=scene.root, env=env, logs=logs,
+                           name='score', timeout=scene.limits['score_seconds'])
+    record = {'exit_code': result.exit_code, 'timed_out': result.timed_out, 'score': None}
+    if result.exit_code == 0 and not result.timed_out:
+        try:
+            p = plain_path(out, SCORES[side], 'score')
+            st = p.lstat()
+            if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size <= 8 * 1024**2:
+                value = json.loads(p.read_bytes(), parse_int=Decimal, parse_float=Decimal)['score']
+                if isinstance(value, Decimal) and value.is_finite():
+                    record['score'] = str(value)
+        except (OSError, ValueError, TypeError, KeyError, ArithmeticError, ConfigError, RecursionError):
+            pass  # Failure to obtain a score is never zero or a match.
+    return record
+
+
+def compare(legacy, native, task, submission, audit):
+    legacy, native, submission, audit = [plain_path(Path.cwd(), p, 'input')
+                                         for p in (legacy, native, submission, audit)]
+    disjoint(legacy, native, 'scenario roots')
+    scenes = {k: scenario.load(p) for k, p in [('legacy', legacy), ('native', native)]}
+    for side, scene in scenes.items():
+        if task not in scene.practice:
+            raise ValueError('select a task in both practice splits')
+        if scene.config['score'] != {'file': SCORES[side], 'key': 'score'}:
+            raise ValueError('unexpected ALW score contract for ' + side)
+    sites = {k: json.loads((s.root / 'site.json').read_bytes()) for k, s in scenes.items()}
+    old_repo = plain_path(legacy, sites['legacy']['alw_repo'], 'legacy checkout')
+    new_tasks = plain_path(native, sites['native']['tasks_dir'], 'native tasks')
+    for p in (legacy, native, submission, new_tasks, old_repo):
+        disjoint(audit, p, 'audit directory and inputs')
+    old_task = plain_path(old_repo, Path('tasks') / task, 'legacy task')
+    new_task = plain_path(new_tasks, task, 'native task')
+    task_hash, _ = _digest(old_task)
+    if _digest(new_task)[0] != task_hash:
+        raise ValueError('task files differ between the two scenarios')
+    with (new_task / 'task.toml').open('rb') as f:
+        artifacts = declared(outputs(sites['native'], tomllib.load(f))[0])
+    if set(artifacts) != {'/' + LAYOUT}:
+        raise ValueError('native task does not score just the ALW submission directory')
+    require_dir(submission, 'archived submission')
+    audit.mkdir(mode=0o700)  # Never merge into any previous run, even an empty one.
+    snapshot = audit / 'snapshot'
+    digest, count = _digest(submission)
+    if not count:
+        raise ValueError('archived submission has no files')
+    # The caller supplies an archived (quiescent) tree. Do not dereference links
+    # if it changes between validation and copying; verify the staged content.
+    shutil.copytree(submission, snapshot, symlinks=True)
+    if _digest(snapshot) != (digest, count):
+        raise ValueError('archived submission changed during snapshot')
+    report = {'task': task, 'submission_sha256': digest, 'submission_files': count,
+              'task_sha256': task_hash, 'verdict': 'incomplete', 'scorers': {}}
+    for side, scene in scenes.items():
+        root = audit / side
+        product = root / 'product'
+        placed = product / ('submission' if side == 'legacy' else 'artifacts/' + LAYOUT)
+        placed.parent.mkdir(parents=True)
+        shutil.copytree(snapshot, placed)
+        if _digest(placed)[0] != digest:
+            raise ValueError('scorer input differs from snapshot')
+        report['scorers'][side] = _result(side, scene, task, product, root)
+    a, b = [r['score'] for r in report['scorers'].values()]
+    if a is not None and b is not None:
+        report['verdict'] = 'match' if Decimal(a) == Decimal(b) else 'mismatch'
+    (audit / 'comparison.json').write_text(json.dumps(report, indent=2) + '\n')
+    return report
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    for name in ('legacy', 'native', 'task', 'submission', 'audit'):
+        p.add_argument('--' + name, required=True)
+    try:
+        report = compare(**vars(p.parse_args(argv)))
+    except (OSError, ValueError, KeyError, TypeError, ConfigError, scenario.ScenarioError) as exc:
+        print(f'cannot compare: {exc}', file=sys.stderr)
+        return 2
+    print(json.dumps(report))
+    return {'match': 0, 'mismatch': 1, 'incomplete': 2}[report['verdict']]
+
+
+if __name__ == '__main__':
+    sys.exit(main())
