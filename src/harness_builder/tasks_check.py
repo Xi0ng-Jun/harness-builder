@@ -265,7 +265,8 @@ def _validate(fd, config, row):
     _env_vars(solution, 'solution', issues)
     _env_vars(verifier, 'verifier', issues)
     prebuilt = _environment(env, 'environment', issues)
-    _outputs(spec, config.task_options, issues)
+    opts = {} if config.exam_group and row['split'] == 'practice' else config.task_options
+    _outputs(spec, opts, issues)
 
     if prebuilt:
         choices.append('prebuilt_image')
@@ -294,7 +295,7 @@ def _validate(fd, config, row):
 
 
 def _row(config, side, task_id):
-    kind = config.check_reference
+    kind = config.reference_kind(side)
     reference = {'kind': kind, 'status': 'not_run'}
     if kind == 'saved_artifact':
         reference['message'] = 'Runtime validation needs a known archived submission and its recorded score.'
@@ -344,22 +345,22 @@ def _project_issue(exc):
     return 'project.toml', 'invalid or unsafe project configuration; check required fields and local paths'
 
 
-def run() -> dict:
+def run(*, site_path=None) -> dict:
     """Load the current project and report on every selected task without executing it."""
     report = {'mode': 'static', 'static_ok': False, 'issues': [], 'tasks': [], **_NOT_RUN}
     try:
-        config = project.load_project()
+        config = project.load_project(site_path=site_path)
     except (project.ConfigError, scenario.ScenarioError, OSError, ValueError, OverflowError, RecursionError) as exc:
         _issue(report['issues'], *_project_issue(exc))
         return report
     if config.manifest_sha256 is not None:
         report['manifest_sha256'] = config.manifest_sha256
-    try:
-        with _absolute_dir(config.task_root) as root:
-            for side in ('practice', 'exam'):
+    for side in ('practice', 'exam'):
+        try:
+            root_path = config.task_source(side, config.split[side][0]).parent
+            with _absolute_dir(root_path) as root:
                 report['tasks'].extend(_task(config, root, side, tid) for tid in config.split[side])
-    except OSError:
-        for side in ('practice', 'exam'):
+        except OSError:
             for task_id in config.split[side]:
                 row = _row(config, side, task_id)
                 _issue(row['issues'], 'tasks.path', 'cannot open a safe task root directory')

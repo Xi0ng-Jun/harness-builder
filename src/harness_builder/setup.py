@@ -8,7 +8,7 @@ import shutil
 from tempfile import TemporaryDirectory
 import tomllib
 
-from . import runtime, scenario
+from . import bank, runtime, scenario
 from .harbor.files.artifacts import declared
 from .harbor.files.job import outputs
 from .project import Project, Site, check_material, check_project_paths, load_site, protected_paths
@@ -48,6 +48,8 @@ def check_active_paths(project: Project | None, scene, state) -> None:
     if project:
         roots.extend((project.path, project.path.with_name('site.toml'), project.task_root,
                       *project.materials))
+        if project.task_bank is not None:
+            roots.append(project.task_bank)
     for other in roots:
         disjoint(scene, other, 'scenario and project inputs')
         disjoint(state, other, 'state and project inputs')
@@ -90,7 +92,7 @@ def _copy_tasks(project: Project, stage: Path, site_data: dict) -> list[dict]:
     for side, ids in project.split.items():
         for tid in ids:
             label = f'task {tid}'
-            src = plain_path(project.task_root, tid, label)
+            src = plain_path(project.root, project.task_source(side, tid), label)
             require_dir(src, label)
             # No ancestor or nested links (including hard links) into private or unrelated data.
             for _ in tree_entries(src, label, reject_credentials=True):
@@ -106,7 +108,8 @@ def _copy_tasks(project: Project, stage: Path, site_data: dict) -> list[dict]:
                 if not instruction.is_file():
                     raise OSError('missing instruction.md')
                 spec = tomllib.loads((dst / 'task.toml').read_text(encoding='utf-8'))
-                declared(outputs(site_data, spec)[0])
+                opts = {} if project.exam_group and side == 'practice' else site_data
+                declared(outputs(opts, spec)[0])
             except (OSError, ValueError) as e:
                 if type(e) is ValueError:  # adapter's artifact diagnostic, not the TOML input
                     raise ConfigError(f'{label}: {e}') from None
@@ -187,6 +190,7 @@ def setup(project: Project, site: Site) -> dict:
                      'harbor': _harbor_command(site.harbor),
                      'product_runtime': str(installed[solver]),
                      'product_runtime_sha256': site.products[solver].sha256,
+                     'project_sha256': project.sha256, 'site_sha256': site.sha256,
                      CONFIGURED_STATE: str(project.state),
                      PROTECTED: [str(path) for path in protected_paths(project, site)
                                  if path not in (project.scenario, project.state)]}
@@ -206,5 +210,10 @@ def setup(project: Project, site: Site) -> dict:
         loaded = scenario.load(stage)
         loaded.compare_folder('baseline')
         summary = estimate(loaded)
-        publish(stage, dest, 'setup')
+        if project.exam_group:
+            warning = bank.publish_use(project, stage)
+            if warning:
+                summary['bank_warning'] = warning
+        else:
+            publish(stage, dest, 'setup')
     return {'project': project.name, 'scenario': str(dest), 'state': str(project.state), **summary}

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 import math
 import os
 from pathlib import Path
@@ -67,7 +68,8 @@ def _read(path):
         info = path.stat()
         if not path.is_file() or info.st_nlink != 1:
             raise ConfigError(f'{path}: expected a singly linked regular configuration file')
-        return path, tomllib.loads(path.read_text(encoding='utf-8'))
+        raw = path.read_bytes()
+        return path, tomllib.loads(raw.decode('utf-8')), sha256(raw).hexdigest()
     except OSError:
         raise ConfigError(f'{path}: cannot open configuration file') from None
     except (tomllib.TOMLDecodeError, UnicodeError):
@@ -93,6 +95,18 @@ class Project:
     exam: dict
     check_reference: str = 'oracle'
     manifest_sha256: str | None = None
+    exam_group: str | None = None
+    task_bank: Path | None = None
+    exam_root: Path | None = None
+    sha256: str = ''
+
+    def task_source(self, side: str, tid: str) -> Path:
+        if tid not in self.split[side]:
+            raise ConfigError('task source: not selected on this side')
+        return (self.exam_root if side == 'exam' and self.exam_root else self.task_root) / tid
+
+    def reference_kind(self, side: str) -> str:
+        return 'oracle' if side == 'practice' and self.exam_group else self.check_reference
 
     @property
     def root(self) -> Path:
@@ -112,6 +126,8 @@ class Site:
     models: dict
     developer: dict
     adapter: dict
+    task_bank: Path | None = None
+    sha256: str = ''
 
 
 def _split(tasks):
@@ -176,8 +192,8 @@ def _solver_settings(solver):
     return result
 
 
-def load_project(path=PROJECT_NAME) -> Project:
-    path, data = _read(path)
+def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
+    path, data, digest = _read(path)
     label = 'project.toml'
     _table(data, label, {'name': str, 'state': str, 'tasks': dict, 'materials': dict, 'solver': dict,
                         'developer': dict, 'limits': dict, 'exam': dict})
@@ -185,7 +201,33 @@ def load_project(path=PROJECT_NAME) -> Project:
         raise ConfigError(f'{label}.name: expected a name using letters, digits, ., _, -')
     tasks = data['tasks']
     reference, manifest_sha256 = 'oracle', None
-    if 'taskset' in tasks:
+    exam_group = tasks.get('exam_group')
+    site = bank = exam_root = None
+    if 'exam_group' in tasks:
+        from .task_catalog import bank_group
+        _table(tasks, f'{label}.tasks', {'path': str, 'practice': list, 'exam_group': str},
+               {'groups': dict})
+        name, members, manifest, manifest_sha256 = bank_group(exam_group)
+        practice = _strings(tasks['practice'], 'project.toml tasks.practice', nonempty=True)
+        own = tasks.get('groups', {})
+        if own.keys() - set(practice):
+            raise ConfigError('tasks.groups: only custom practice groups may be assigned')
+        groups = {tid: manifest['groups'][tid] for tid in members}
+        # A known ID keeps its established family, even when supplied locally.
+        for tid in practice:
+            known = manifest['groups'].get(tid)
+            if known and tid in own and own[tid] != known:
+                raise ConfigError('tasks.groups: cannot override an established task family')
+            groups[tid] = known or own.get(tid, tid)
+        tasks = {'path': tasks['path'], 'practice': practice, 'exam': members, 'groups': groups,
+                 'artifacts': manifest['options']['artifacts']}
+        reference = manifest['reference']
+        site = load_site(site_path or path.parent / SITE_NAME)
+        bank = site.task_bank
+        if bank is None:
+            raise ConfigError('site.toml task_bank: required for tasks.exam_group')
+        exam_root = plain_path(bank, name, 'tasks.exam_group')
+    elif 'taskset' in tasks:
         from .task_catalog import expand
         tasks, reference, manifest_sha256 = expand(tasks)
     elif any(isinstance(tasks.get(k), str) for k in ('practice', 'exam')):
@@ -214,11 +256,17 @@ def load_project(path=PROJECT_NAME) -> Project:
     task_root = plain_path(path.parent, tasks['path'], f'{label}.tasks.path')
     materials = tuple(plain_path(path.parent, m, f'{label}.materials.paths')
                       for m in _strings(materials, f'{label}.materials.paths'))
-    return Project(path, data['name'], state, task_root, materials, split, groups,
+    result = Project(path, data['name'], state, task_root, materials, split, groups,
                    _task_options(tasks), solver['product'], dev['product'],
                    {'solver': solver['model'], 'developer': dev['model']},
                    _solver_settings(solver), limits, dict(exam, compare={'baseline': 'harness'}),
-                   reference, manifest_sha256)
+                   reference, manifest_sha256, exam_group, bank, exam_root, digest)
+    if bank is not None:
+        # Reject aliases before static preflight opens either side of this split.
+        _check_private_paths(result, site)
+        for material in materials:
+            disjoint(material, bank, 'public materials and task bank')
+    return result
 
 
 def _url(value, env):
@@ -238,11 +286,11 @@ def _url(value, env):
 
 
 def load_site(path=SITE_NAME) -> Site:
-    path, data = _read(path)
+    path, data, digest = _read(path)
     label = 'site.toml'
     _table(data, label, {'harbor': str, 'runtime_store': str, 'reserve_seconds': NUMBER,
                         'stop_grace_seconds': NUMBER, 'gateway_wait_share_max': NUMBER,
-                        'models': dict, 'developer': dict, 'products': dict})
+                        'models': dict, 'developer': dict, 'products': dict}, {'task_bank': str})
     models = dict(data['models'])
     prefix = models.pop('upstream_auth_prefix', None)
     _table(models, f'{label}.models', {'upstream_url': str, 'upstream_key_env': str},
@@ -291,7 +339,11 @@ def load_site(path=SITE_NAME) -> Site:
     harbor = data['harbor']
     if '/' in harbor:
         harbor = os.path.normpath(path.parent / harbor)
-    return Site(path, harbor, store, products, models, dev, adapter)
+    bank = plain_path(path.parent, data['task_bank'], 'site.toml task_bank') if 'task_bank' in data else None
+    if bank is not None:
+        for other in [path, store, *(r.source for r in products.values())]:
+            disjoint(bank, other, 'task bank and site paths')
+    return Site(path, harbor, store, products, models, dev, adapter, bank, digest)
 
 
 def _site_paths(site):
@@ -300,7 +352,11 @@ def _site_paths(site):
 
 def protected_paths(project, site):
     paths = _site_paths(site)
+    if site and site.task_bank is not None:
+        paths.append(site.task_bank)
     if project is not None:
+        if project.task_bank is not None and project.task_bank not in paths:
+            paths.append(project.task_bank)
         paths.extend([project.path, project.scenario, project.state, project.task_root])
         default_site = project.root / SITE_NAME
         if site is None or default_site != site.path:
@@ -308,14 +364,22 @@ def protected_paths(project, site):
     return paths
 
 
-def check_project_paths(project: Project, site: Site | None) -> None:
-    """Reject aliases and source/output overlaps before copying or creating anything."""
+def _check_private_paths(project: Project, site: Site | None) -> None:
+    if project.task_bank is not None:
+        plain_path(project.root, project.task_bank, 'task bank')
+        if site and project.task_bank != site.task_bank:
+            raise ConfigError('selected task bank differs from the setup site')
     for label, path in [('scenario', project.scenario), ('state', project.state), ('tasks.path', project.task_root)]:
         plain_path(project.root, path, label)
     private = protected_paths(project, site)
     for i, a in enumerate(private):
         for b in private[:i]:
             disjoint(a, b, 'project/site paths')
+
+
+def check_project_paths(project: Project, site: Site | None) -> None:
+    """Reject aliases and source/output overlaps before copying or creating anything."""
+    _check_private_paths(project, site)
     for i, material in enumerate(project.materials):
         check_material(material, project, site, *project.materials[:i])
 

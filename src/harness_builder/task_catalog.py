@@ -7,8 +7,12 @@ import tomllib
 from .project_paths import ConfigError
 
 
-def expand(tasks):
-    name = tasks['taskset']
+# Only explicitly released exam groups are available in the bank. In particular,
+# the proposed ADB split is not implicitly released by installing its metadata.
+BANK_GROUPS = {'alw/reserve': ('alw', 'reserve')}
+
+
+def _manifest(name):
     if not isinstance(name, str) or not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', name):
         raise ConfigError('tasks.taskset: expected a packaged task set name')
     manifest = Path(__file__).with_name('tasksets') / (name + '.toml')
@@ -16,7 +20,20 @@ def expand(tasks):
         raise ConfigError('tasks.taskset: unknown packaged task set')
     raw = manifest.read_bytes()
     data = tomllib.loads(raw.decode())
-    digest = sha256(raw).hexdigest()
+    return data, sha256(raw).hexdigest()
+
+
+def bank_group(selection):
+    if not isinstance(selection, str) or selection not in BANK_GROUPS:
+        raise ConfigError('tasks.exam_group: unknown built-in exam group; see hb-host tasks list')
+    name, key = BANK_GROUPS[selection]
+    data, digest = _manifest(name)
+    return name, data['sets'][key], data, digest
+
+
+def expand(tasks):
+    name = tasks['taskset']
+    data, digest = _manifest(name)
     if data['status'] == 'proposed' and tasks.get('accepted_manifest_sha256') != digest:
         raise ConfigError(f'{name}: proposed split not approved; review its families and license '
                           f'before setting tasks.accepted_manifest_sha256 to {digest}')
