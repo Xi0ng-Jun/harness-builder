@@ -241,8 +241,9 @@ def demo(wheel, output):
     project = root/'my-project'
 
     def host(*args, text=False):
-        name = '-'.join(args).strip('-'); print('+ hb-host', *args, flush=True)
-        p = sp.run([envbin/'hb-host', *args], cwd=project if project.exists() else root,
+        cmd = args if text else ('--json', *args)
+        name = '-'.join(args).strip('-'); print('+ hb-host', *cmd, flush=True)
+        p = sp.run([envbin/'hb-host', *cmd], cwd=project if project.exists() else root,
                    env=env, capture_output=True, timeout=90)
         (root/(name+'.out')).write_bytes(p.stdout); (root/(name+'.err')).write_bytes(p.stderr)
         if p.returncode:

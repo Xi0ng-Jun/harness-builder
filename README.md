@@ -1,34 +1,79 @@
 # harness-builder
 
-用同一个项目记录原始版本、开发中的修改和最终交付，再用保留题比较成绩。第一次使用不必先准备 ALW 或 ADB。
+## 它做什么
 
-## 没有服务器？先离线看一次完整结果
+输入分成练习和考试两侧的 Harbor 题目、一个做题产品（`dsh`、`claude-code` 或站点接入的产品）、做题与开发模型、参考资料，以及时间和模型请求预算。开发 agent 在断网沙盒里只修改外挂（`harness`），**能看到**练习题（不含 `tests/` 和 `solution/`）、参考资料和练习/基线运行记录。开发 agent **看不到**考试题、参考解和考试记录，也改不了做题模型、研究员固定的设置和判卷程序。开发结束后冻结交付版并在新环境试跑一道练习题，再在保留的考试题上对比交付版、初始原版以及（可选的）不许调用模型的对照。最后输出只读网页快照（`view`）和每项数字都带账本序号的报告（`report`）。
 
-解开离线发行包，在包目录运行（Linux / WSL，Python 3.12+，需有 `venv` 和 `ensurepip`）：
-
-```sh
-python3 tools/offline_demo.py ./harness_builder-*.whl
-```
-
-脚本会创建独立环境，安装本包并逐步打印 `hb-host` 命令。在同一个新建的 `tiny` 项目中，它运行练习基线、保存并提名修改后的外挂、冻结交付版，再对教学保留题模拟考试。结束后打开终端输出的 HTML 路径，看 `v0`、`v1` 和无模型对照；项目和报告会留下，不需启动网页服务。
-
-**哪些是真的？** CLI、版本、账本、交付和报告来自已安装的产品；Docker、Harbor、开发者和上游模型由本地教学脚本替代。不会使用公司的密钥或评测额度。这份报告演示的是如何读结果，不是模型能力证明。切到真实实验时请另建项目，不复制演示的站点、运行包或状态。
-
-## 从安装包开始（Linux / WSL，Python 3.12+）
+## 安装与环境
 
 ```sh
+git clone -b feat/hb-product git@github.com:Xi0ng-Jun/harness-builder.git
+cd harness-builder
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install --no-index --no-deps /path/to/harness_builder-0.1.0-py3-none-any.whl
-hb-host new my-project --example tiny
-cd my-project
-hb-host tasks check
+python3 -m pip install -e .
 ```
 
-把示例 wheel 路径换成收到的本地发行包；若是源代码开发环境，可用 `python -m pip install .` 安装。`tasks check` 应对两道题各打印一行 `ok`，不需要容器、服务器或模型密钥。
+不安装也能直接运行：把下面的 `hb-host` 换成 `PYTHONPATH=<克隆目录>/src python3 -m harness_builder`。
 
-项目内的[快速上手指南](src/harness_builder/examples/tiny/README.md)也会随 `new --example tiny` 复制到新项目。按它接入已有站点、运行 `check` 和 `baseline`，再用 `view` 打开第一份练习题报告。真实基线需要本地可用的镜像、产品运行包及模型服务；静态检查不能代替它。
+本机需要 **Python 3.12+**（Linux / WSL）。只读题目检查不依赖容器；真实跑题还需要 **Docker**、**Harbor 0.24.0**、可访问的**模型服务**（密钥只通过环境变量提供，不写进任何文件），以及在 `site.toml` 里配好的开发沙盒镜像与产品运行包文件夹（配置写法见[站点与项目配置](docs/project-setup.md)）。
 
-正式项目用 `hb-host new NAME` 创建空模板。换题集前先做[题目检查](docs/task-preflight.md)。可按[站点与项目配置](docs/project-setup.md)接入服务器，用[本地题库](docs/task-bank.md)组合自带练习题和私有考题，或参照[制题指南](docs/author-a-task.md)打包自己的案例；要用内置之外的做题产品，见[加一个做题产品](docs/add-a-product.md)。
+## 完整流程
 
-收到首版候选包后，从[服务器验收手册](docs/server-acceptance.md)开始。教学示例的本地测试不等同于真实 ALW 对分或 ADB 基线验收。
+全局选项 `--site`、`--scenario`、`--state`、`--json` 都放在**子命令前**（例如 `hb-host --site /srv/hb/site.toml setup`）。第一次上手可先用 `hb-host new my-project --example tiny`，跟着项目里的 `README.md` 跑通练习基线。选用命名题集（如 ALW / ADB）见[题目检查](docs/task-preflight.md)，接入自建做题产品见[加一个做题产品](docs/add-a-product.md)。
+
+```sh
+hb-host new my-project      # 建项目并生成 project.toml（无站点文件时也生成 site.toml）；不花额度
+cd my-project               # 填好配置，把题目放进 tasks/<题号>/、参考资料放进 materials/
+hb-host doctor              # 检查 docker、harbor、密钥环境变量和产品运行包；不花额度
+hb-host setup               # 生成场景目录 scenario/，改了配置可重跑；不花额度
+hb-host tasks check         # 只读检查两侧题目能否接入，几秒钟；不花额度
+hb-host tasks check --run   # 在 Harbor 里试跑参考解、空答案、重判和产品启动；不花模型额度
+hb-host check               # 试跑 1 道练习题和沙盒探针；花少量做题模型额度
+hb-host baseline            # 用初始原版跑练习题基线（须在 develop 前）；花单独额度，题多时可跑较久
+hb-host develop             # 启动或继续开发会话；花开发预算，可跑数小时
+# 开发进行中，在另一个终端查看或控制：
+hb-host status              # 一屏查看当前持有者、预算、运行、交付和考试结果
+hb-host view                # 生成只读网页快照 hb-view.html
+hb-host stop                # 叫停正在进行的开发会话（在跑的任务先收尾）
+hb-host deliver             # 冻结最后交付版并在新环境试跑 1 道练习题；花 1 次做题额度
+hb-host exam                # 在保留的考试题上对比各对象；花考试额度，可跑数小时
+hb-host report              # 生成并打印 report.md 和 report.json（带账本序号）
+```
+
+## 出问题看哪里
+
+状态目录 `<state>` 默认是项目里的 `state/`：
+
+- `tasks check --run`：项目内的 `task-check/<UTC时间>/`（`summary.json`、每题子目录里的 `harbor.log`，失败时看 `traceback.txt`）。
+- `check`：`<state>/check/cNNNN/`（先看输出提示的失败步骤；运行在 `runs/rNNNN/` 下的 `run.stderr`、`score.stderr`、`usage.json`，沙盒探针在 `sandbox/logs/`，判卷私有输出在 `<state>/private-scoring/check/cNNNN/`）。
+- `baseline` 与 `develop`：会话日志在 `<state>/sessions/sNNNN/`；运行记录在 `<state>/dev/runs/rNNNN/`（`out/`、`score/`、`run.stderr`、`score.stderr`、`usage.json`）。
+- `deliver`：试跑记录在 `<state>/dev/trial/runs/rNNNN/`（未通过时看 `deliver` 或 `hb-host status` 给出的原因）。
+- `exam`：`<state>/exam/xNNNN/runs/rNNNN/`（中断后重跑 `hb-host exam` 续考，或 `hb-host exam --close` 按现状结束）。
+- 模型请求与总账本：`<state>/model-requests.jsonl` 和 `<state>/ledger/ledger.jsonl`（可用 `hb-host verify` 核对账本、材料与版本哈希）。
+
+## 其他文档与工具
+
+| 文件 | 回答什么问题 |
+|---|---|
+| [tiny 快速上手](src/harness_builder/examples/tiny/README.md) | 用自带两道教学题怎么从零跑到第一次 `baseline` 和 `view` |
+| [站点与项目配置](docs/project-setup.md) | 怎么写 `project.toml` 和 `site.toml`，以及 `setup` 做什么 |
+| [题目检查](docs/task-preflight.md) | 怎么静态查题、`--run` 跑什么、怎么用命名题集和 ALW 新旧对分 |
+| [本地题库](docs/task-bank.md) | 怎么把共用考试题组（`exam_group`）和自己的练习题拼成一个项目 |
+| [制题指南](docs/author-a-task.md) | 怎么把自己的案例做成 Harbor 练习题并在本机重放对错交付 |
+| [加一个做题产品](docs/add-a-product.md) | 怎么不改工具代码，用 `adapter` 接入新的做题产品 |
+| [服务器验收手册](docs/server-acceptance.md) | 怎么在真实的 Docker + Harbor 服务器上逐步验收 |
+| [本地离线演示](tools/offline_demo.py) | 没有服务器时，用从本克隆打出的 wheel 在本地离线走通一次完整流程（本地脚本代替 Docker、Harbor 和模型服务）；运行 `python3 tools/offline_demo.py WHEEL [--output-dir NEW_DIRECTORY]` |
+
+下面几份是给**改工具或查内部设计的人**看的背景资料，普通使用者不必先读：
+
+| 文件 | 内容 |
+|---|---|
+| [method-design.md](docs/method-design.md) | 方法设计：四个角色、六条规则、边界与取舍 |
+| [scenario-interface.md](docs/scenario-interface.md) | 核心程序与场景目录 `scenario/` 之间的接口约定 |
+| [harbor-adapter.md](docs/harbor-adapter.md) | `setup` 生成的 Harbor 场景内部结构与适配实现 |
+| [dev-plan.md](docs/dev-plan.md) | 初始核心实现计划 |
+| [dev-plan-boundary-onboarding.md](docs/dev-plan-boundary-onboarding.md) | 材料锁定、去问答、无模型对照和接入检查的设计记录 |
+| [handoff.md](docs/handoff.md) | 核心初版工程交接笔记 |
+
+另：`docs/product-design.md` 和 `docs/development-progress-2026-12-05.md` 为早期设计与阶段记录，留作存档。

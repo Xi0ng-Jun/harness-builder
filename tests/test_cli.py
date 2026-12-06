@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import harness_builder
-from harness_builder import cli
+from harness_builder import cli, display
 from harness_builder.ledger import Ledger
 from harness_builder.state import holder
 
@@ -48,7 +48,7 @@ def test_whole_course_from_the_command_line(host, tmp_path):
     assert code == 0 and all(s["ok"] for s in log), err + json.dumps(
         [s for s in log if not s["ok"]], indent=1)[:3000]
 
-    code, out, _ = host("status")
+    code, out, _ = host("--json", "status")
     status = json.loads(out)
     assert code == 0 and status["in_use"] is None
     assert status["development"]["runs"]["count"] == 3
@@ -57,9 +57,9 @@ def test_whole_course_from_the_command_line(host, tmp_path):
     assert code == 1 and "no longer accepted" in err
     assert status["delivery"]["delivered"] is None and status["exams"] == []
 
-    code, out, _ = host("deliver")
+    code, out, _ = host("--json", "deliver")
     assert code == 0 and json.loads(out)["outcome"] == "passed"
-    code, out, _ = host("exam")
+    code, out, _ = host("--json", "exam")
     results = json.loads(out)["results"]
     assert code == 0 and results["delivered"]["aggregate"] == 1.0
     assert results["general"]["aggregate"] == 0.0
@@ -69,7 +69,7 @@ def test_whole_course_from_the_command_line(host, tmp_path):
     code, out, err = host("report")
     assert code == 0 and "- delivered: 1.0 over 6 runs" in out and "report.md" in err
     assert (host.state / "report" / "report.json").is_file()
-    code, out, _ = host("verify")
+    code, out, _ = host("--json", "verify")
     assert code == 0 and json.loads(out) == {"ledger": [], "materials": [],
                                              "harness_versions": []}
 
@@ -105,9 +105,9 @@ def test_materials_are_given_before_development_only(host, tmp_path, edit_config
 
 
 def test_limits_are_shown_changed_and_recorded(host):
-    code, out, _ = host("limits")
+    code, out, _ = host("--json", "limits")
     assert code == 0 and json.loads(out)["run_seconds"] == 60
-    code, out, _ = host("limits", "run_seconds=30", 'dev_budget={"total_tokens": 1000}',
+    code, out, _ = host("--json", "limits", "run_seconds=30", 'dev_budget={"total_tokens": 1000}',
                         "dev_seconds=null")
     changed = json.loads(out)
     assert code == 0 and changed["changed"] == {
@@ -137,7 +137,7 @@ def test_verify_reports_what_was_changed(host, tmp_path):
     os.chmod(stored.parent, 0o755)
     os.chmod(stored, 0o644)
     stored.write_text("another paper")
-    code, out, _ = host("verify")
+    code, out, _ = host("--json", "verify")
     assert code == 1 and "0001-paper.txt: changed" in json.loads(out)["materials"][0]
     lines = (host.state / "ledger" / "ledger.jsonl").read_text().splitlines()
     (host.state / "ledger" / "ledger.jsonl").write_text("\n".join(lines[:-1]) + "\n")
@@ -209,3 +209,159 @@ def test_scenario_and_state_given_through_links(host, tmp_path, edit_config):
     assert ledger.last("scenario")["data"]["path"] == str(host.scenario.resolve())
     run = ledger.last("run_finished")["data"]
     assert run["score_result"]["exit_code"] == 0
+
+
+def test_duration_formatting_and_limits_plain_text(host):
+    assert display.duration_text(0) == "0s"
+    assert display.duration_text(12.5) == "12.5s"
+    assert display.duration_text(60) == "60s"
+    assert display.duration_text(61) == "1m"
+    assert display.duration_text(3600) == "1h 0m"
+    assert display.duration_text(5400) == "1h 30m"
+    assert display.duration_text(None) == "-"
+    assert display.duration_text(None, none_text="unlimited") == "unlimited"
+
+    code, out, _ = host("limits")
+    assert code == 0
+    assert "run_seconds:    60s" in out
+    assert "dev_seconds:    10m" in out
+    assert "dev_budget:     unlimited" in out
+    assert all(len(line) <= 100 for line in out.splitlines())
+
+    code, out, _ = host("limits", "dev_seconds=5400", "parallel_runs=3")
+    assert code == 0
+    assert "dev_seconds: 10m -> 1h 30m" in out
+    assert "parallel_runs: 2 -> 3" in out
+    assert "recorded: #" in out
+    assert all(len(line) <= 100 for line in out.splitlines())
+
+    code, out, _ = host("limits", "parallel_runs=3")
+    assert code == 0 and out.splitlines()[0] == "no changes"
+    assert all(len(line) <= 100 for line in out.splitlines())
+
+
+def test_status_plain_text_fresh_baseline_and_problems(host, tmp_path):
+    code, out, _ = host("status")
+    lines = out.splitlines()
+    assert code == 0 and len(lines) <= 25
+    assert all(len(line) <= 100 for line in lines)
+    assert "in use:      no" in out
+    assert "0 session(s), time 0s / 10m, requests 0 / unlimited" in out
+    assert "0 run(s) (0 baseline), 1 version(s) saved, last designated: none" in out
+    assert "delivery:    none" in out
+    assert "exams:       none" in out
+
+    assert host("baseline", "--task", "p1")[0] == 0
+    code, out, _ = host("status")
+    lines = out.splitlines()
+    assert code == 0 and len(lines) <= 25
+    assert all(len(line) <= 100 for line in lines)
+    assert "0 run(s) (1 baseline)" in out
+
+    f = tmp_path / "note.txt"
+    f.write_text("hello")
+    code, mat_out, _ = host("add-material", str(f), "--note", "first note")
+    assert code == 0 and "material 0001-note.txt:" in mat_out and "note:     first note" in mat_out
+    assert all(len(line) <= 100 for line in mat_out.splitlines())
+
+    stored = host.state / "materials" / "0001-note.txt" / "note.txt"
+    os.chmod(stored.parent, 0o755)
+    os.chmod(stored, 0o644)
+    stored.write_text("tampered")
+    code, prob_out, _ = host("status")
+    prob_lines = prob_out.splitlines()
+    assert code == 0 and prob_lines[0].startswith("PROBLEM materials:")
+    assert len(prob_lines) <= 25 and all(len(line) <= 100 for line in prob_lines)
+
+    code, ver_out, _ = host("verify")
+    assert code == 1 and ver_out.startswith("PROBLEM materials:")
+    assert all(len(line) <= 100 for line in ver_out.splitlines())
+
+
+def test_plain_text_course_and_json_parity(host, tmp_path):
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    (notes / "README.md").write_text("Answers are JSON objects.\n")
+    (host.state / "workspace").mkdir(parents=True)
+    shutil.copy(HERE / "stub_developer.py", host.state / "workspace" / "stub_developer.py")
+
+    code, dev_out, _ = host("develop", "--sandbox", "local", "--materials", str(notes))
+    assert code == 0 and "session s0001 (local):" in dev_out and "exit=0" in dev_out
+    assert str(host.state / "sessions" / "s0001") in dev_out
+    assert all(len(line) <= 100 for line in dev_out.splitlines())
+
+    code, deliv_out, _ = host("deliver")
+    assert code == 0 and "deliver v1: passed" in deliv_out and "hash:" in deliv_out
+    assert all(len(line) <= 100 for line in deliv_out.splitlines())
+
+    code, exam_out, _ = host("exam")
+    assert code == 0 and "exam x0001 (finished):" in exam_out
+    assert "delivered: agg" in exam_out and "counted=6, no_score=0, empty=0" in exam_out
+    assert "report: hb-host report" in exam_out
+    assert all(len(line) <= 100 for line in exam_out.splitlines())
+
+    code, st_out, _ = host("status")
+    st_lines = st_out.splitlines()
+    assert code == 0 and len(st_lines) <= 25
+    assert all(len(line) <= 100 for line in st_lines)
+    assert "last designated: v1" in st_out
+    assert "accepted: v1" in st_out
+    assert "exam x0001 (finished):" in st_out
+
+    code, ver_out, _ = host("verify")
+    assert code == 0 and ver_out.strip() == "ok: ledger, materials, and harness versions verified"
+
+    code, st_json, _ = host("--json", "status")
+    assert code == 0 and json.loads(st_json)["delivery"]["delivered"]["version"] == "v1"
+    code, ver_json, _ = host("--json", "verify")
+    assert code == 0 and json.loads(ver_json) == {"ledger": [], "materials": [],
+                                                  "harness_versions": []}
+
+
+def test_deliver_failure_and_exam_close_plain_text(host, edit_config):
+    edit_config(lambda c: c["developer"].update(command=["true"]))
+    assert host("develop", "--sandbox", "local")[0] == 0
+    bad = host.state / "bad_harness"
+    bad.mkdir()
+    (bad / "start").write_text("#!/bin/sh\nexit 0\n")
+    (bad / "start").chmod(0o755)
+    from harness_builder.state import open_state
+    from harness_builder import scenario as sc
+    st = open_state(host.state, sc.load(host.scenario))
+    meta = st.repo.save(bad, note="missing manifest")
+    st.ledger.append("delivery_designated", version=meta["version"], hash=meta["hash"])
+
+    code, out, _ = host("deliver")
+    assert code == 1
+    assert f"deliver {meta['version']}: failed" in out
+    assert "reason:" in out and "MANIFEST.md" in out
+    assert "records: none (failed before trial)" in out
+    assert all(len(line) <= 100 for line in out.splitlines())
+
+    (bad / "MANIFEST.md").write_text("notes\n")
+    (bad / "start").write_text("#!/bin/sh\nexit 2\n")
+    meta2 = st.repo.save(bad, note="broken start")
+    st.ledger.append("delivery_designated", version=meta2["version"], hash=meta2["hash"])
+    code, out, _ = host("deliver")
+    assert code == 1
+    assert f"deliver {meta2['version']}: failed" in out
+    assert str(host.state / "dev" / "trial" / "runs") in out
+    assert all(len(line) <= 100 for line in out.splitlines())
+
+    # Test exam --close formatting directly via display.exam_text
+    closed = display.exam_text(
+        {
+            "exam": "x0001",
+            "results": {
+                "delivered": {"aggregate": 0.5, "counted": 2, "no_score": 1,
+                              "without_valid_run": [{"task": "e1", "repeat": 2}]}
+            },
+            "changed_since_start": ["delivered"],
+        },
+        closed=True,
+    )
+    assert "exam x0001 (closed):" in closed
+    assert "delivered: aggregate=0.5, counted=2, no_score=1, empty=1" in closed
+    assert "warning: changed since start: delivered" in closed
+    assert "report: hb-host report" in closed
+    assert all(len(line) <= 100 for line in closed.splitlines())

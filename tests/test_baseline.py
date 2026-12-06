@@ -127,7 +127,7 @@ def test_baseline_from_the_command_line(stub_dir, tmp_path, stub_model, monkeypa
     set_v0(stub_dir, answer="wrong", model_calls=1)
     edit_config(lambda c: c["developer"].update(command=["true"]))
     base = ["--scenario", str(stub_dir), "--state", str(tmp_path / "state")]
-    assert cli.main(base + ["baseline", "--task", "p1", "--task", "p3"]) == 0
+    assert cli.main(base + ["--json", "baseline", "--task", "p1", "--task", "p3"]) == 0
     shown = json.loads(capsys.readouterr().out)
     assert sorted(r["task"] for r in shown["runs"]) == ["p1", "p3"]
     assert cli.main(base + ["baseline", "--task", "e1"]) == 1
@@ -140,3 +140,28 @@ def test_baseline_from_the_command_line(stub_dir, tmp_path, stub_model, monkeypa
     costs = json.loads((tmp_path / "state" / "report" / "report.json").read_text())["costs"] \
         if cli.main(base + ["report"]) == 0 else None
     assert costs["baseline"]["requests"] == 2 and costs["development"]["runs"]["requests"] == 0
+
+
+def test_baseline_plain_text_output(stub_dir, tmp_path, stub_model, monkeypatch, capsys):
+    monkeypatch.setenv("STUB_UPSTREAM_KEY", stub_model.key)
+    monkeypatch.setenv("STUB_UPSTREAM_URL", stub_model.url)
+    set_v0(stub_dir, answer="wrong", model_calls=1)
+    state = tmp_path / "st"
+    base = ["--scenario", str(stub_dir), "--state", str(state)]
+    assert cli.main(base + ["baseline", "--task", "p1", "--task", "p3"]) == 0
+    out = capsys.readouterr().out
+    assert "baseline: 2 run(s), 0 task(s) without a valid run" in out
+    assert "p1: r000" in out and "(valid)" in out
+    assert "p3: r000" in out
+    assert str(state / "dev" / "runs") in out
+    assert all(len(line) <= 100 for line in out.splitlines())
+
+    state2 = tmp_path / "st2"
+    set_v0(stub_dir, answer="unreachable")
+    assert cli.main(["--scenario", str(stub_dir), "--state", str(state2),
+                     "baseline", "--task", "p1"]) == 1
+    fail_out = capsys.readouterr().out
+    assert "1 task(s) without a valid run" in fail_out
+    assert "(invalid)" in fail_out
+    assert "without valid run: p1#1" in fail_out
+    assert all(len(line) <= 100 for line in fail_out.splitlines())

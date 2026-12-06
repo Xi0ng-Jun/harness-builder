@@ -60,7 +60,7 @@ import signal
 import sys
 from pathlib import Path
 
-from . import baseline, check, delivery, exam, project, report, setup
+from . import baseline, check, delivery, display, exam, project, report, setup
 from . import scenario as sc
 from .develop import DevSession, SessionRefused, make_sandbox
 from .gateway import Gateway, GatewayError
@@ -107,8 +107,8 @@ def _before_exam(state: State, what: str) -> None:
         raise Refused(f"an exam has been started in this state directory; {what}")
 
 
-def _print(obj) -> None:
-    print(json.dumps(obj, indent=1))
+def _emit(ns, obj, render) -> None:
+    print(json.dumps(obj, indent=1) if ns.json else render())
 
 
 def _on_term(signum, frame):
@@ -150,7 +150,7 @@ def _develop(ns) -> int:
         finally:
             if previous is not None:
                 signal.signal(signal.SIGTERM, previous)
-    _print(record)
+    _emit(ns, record, lambda: display.develop_text(record, state.root))
     return 0
 
 
@@ -160,7 +160,7 @@ def _check(ns) -> int:
     with _gateway(state) as gateway:
         result = check.run(state, gateway, task=ns.task, seconds=ns.seconds,
                            enter_command=ns.enter_command, sandbox=sandbox, fail_fast=ns.fail_fast)
-    _print(result)
+    _emit(ns, result, lambda: display.check_text(result, state.root))
     return 0 if result["ok"] else 1
 
 
@@ -173,13 +173,15 @@ def _baseline(ns) -> int:
             print(f"{PROG}: the baseline was interrupted; run 'baseline' again to continue it",
                   file=sys.stderr)
             return 1
-    _print(result)
+    _emit(ns, result, lambda: display.baseline_text(result, state.root))
     return 1 if result["without_valid_run"] else 0
 
 
 def _add_material(ns) -> int:
     _check_materials(ns, [ns.path], "add-material")
-    _print(_materials(_open(ns)).add(ns.path, note=ns.note))
+    state = _open(ns)
+    entry = _materials(state).add(ns.path, note=ns.note)
+    _emit(ns, entry, lambda: display.material_text(entry, state.root))
     return 0
 
 
@@ -189,7 +191,7 @@ def _limits(ns) -> int:
     config = json.loads(path.read_text())
     before = config["limits"]
     if not ns.changes:
-        _print(before)
+        _emit(ns, before, lambda: display.limits_text(before))
         return 0
     after = dict(before)
     for item in ns.changes:
@@ -203,16 +205,18 @@ def _limits(ns) -> int:
                           "of caps") from None
     sc.check_limits(after)
     if after == before:
-        _print({"changed": {}, "limits": before})
+        payload = {"changed": {}, "limits": before}
+        _emit(ns, payload, lambda: display.limits_text(payload))
         return 0
     config["limits"] = after
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(config, indent=2) + "\n")
     os.replace(tmp, path)
     state = _open(ns)  # writes the changed configuration onto the ledger
-    _print({"changed": {k: {"before": before[k], "after": after[k]} for k in after
-                        if after[k] != before[k]},
-            "limits": after, "record": state.ledger.last("scenario")["seq"]})
+    payload = {"changed": {k: {"before": before[k], "after": after[k]} for k in after
+                           if after[k] != before[k]},
+               "limits": after, "record": state.ledger.last("scenario")["seq"]}
+    _emit(ns, payload, lambda: display.limits_text(payload))
     return 0
 
 
@@ -232,14 +236,17 @@ def _status(ns) -> int:
     state = _open(ns)
     r = report.build(state)
     delivered = r["delivery"]["delivered"]
-    _print({"in_use": holder(state.root), "ledger": r["ledger"],
-            "materials_problems": r["materials_problems"],
-            "development": r["development"], "costs": r["costs"],
-            "delivery": {**r["delivery"], "delivered": delivered and {
-                k: v for k, v in delivered.items() if k != "manifest"}},
-            "exams": [{k: x[k] for k in ("exam", "status", "objects", "results")}
-                      for x in r["exams"]],
-            "exams_refused": r["exams_refused"]})
+    payload = {"in_use": holder(state.root), "ledger": r["ledger"],
+               "materials_problems": r["materials_problems"],
+               "development": r["development"], "costs": r["costs"],
+               "delivery": {**r["delivery"], "delivered": delivered and {
+                   k: v for k, v in delivered.items() if k != "manifest"}},
+               "exams": [{k: x[k] for k in ("exam", "status", "objects", "results")}
+                         for x in r["exams"]],
+               "exams_refused": r["exams_refused"]}
+    _emit(ns, payload, lambda: display.status_text(
+        r, in_use=payload["in_use"], versions=len(state.repo.versions()),
+        state_root=state.root))
     return 0
 
 
@@ -247,14 +254,15 @@ def _deliver(ns) -> int:
     state = _open(ns)
     with _gateway(state) as gateway:
         record = delivery.check(state, gateway, task=ns.task)
-    _print(record)
+    _emit(ns, record, lambda: display.deliver_text(record, state.root))
     return 0 if record["outcome"] == "passed" else 1
 
 
 def _exam(ns) -> int:
     state = _open(ns)
     if ns.close:
-        _print(exam.close(state))
+        record = exam.close(state)
+        _emit(ns, record, lambda: display.exam_text(record, closed=True))
         return 0
     with _gateway(state) as gateway:
         try:
@@ -263,7 +271,7 @@ def _exam(ns) -> int:
             print(f"{PROG}: the exam was interrupted; run 'exam' again to continue it",
                   file=sys.stderr)
             return 1
-    _print(record)
+    _emit(ns, record, lambda: display.exam_text(record, closed=False))
     return 0
 
 
@@ -291,7 +299,7 @@ def _verify(ns) -> int:
                 "harness_versions": [f"{v['version']}: does not match its recorded hash"
                                      for v in state.repo.versions()
                                      if not state.repo.verify(v["version"])]}
-    _print(problems)
+    _emit(ns, problems, lambda: display.verify_text(problems))
     return 1 if any(problems.values()) else 0
 
 
@@ -347,6 +355,7 @@ def _parser() -> argparse.ArgumentParser:
                    "~/.config/harness-builder/site.toml)")
     p.add_argument("--scenario", help="scenario directory (default in a project: ./scenario)")
     p.add_argument("--state", help="state directory (default in a project: project.toml state)")
+    p.add_argument("--json", action="store_true", help="print raw JSON output for scripts")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def command(name, func, help):

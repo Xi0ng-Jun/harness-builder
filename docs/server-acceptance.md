@@ -98,13 +98,13 @@ cd /localdata/$(id -un)/hb-tiny && hb tasks check --run 2>&1 | tail -8
 这一步不调用模型。它确认：参考解和空答案在 Harbor 里能跑并有分数；我们的判卷命令对同一份交卷给出相同分数；运行包挂进题目镜像后能由题目的用户启动。
 
 ```sh
-cd /localdata/$(id -un)/hb-tiny && hb check --task example-practice --fail-fast > check.json; echo rc=$?; python3 -c 'import json;d=json.load(open("check.json"));print(d["ok"]);[print(s["step"],s["ok"]) for s in d["steps"]]'
+cd /localdata/$(id -un)/hb-tiny && hb --json check --task example-practice --fail-fast > check.json; echo rc=$?; python3 -c 'import json;d=json.load(open("check.json"));print(d["ok"]);[print(s["step"],s["ok"]) for s in d["steps"]]'
 ```
 
 这一步有一次真实的做题运行。它确认：断网容器经 Unix socket 到模型出口的路是通的；隔离核对通过；固定设置出现在请求参数里；开发沙盒的各项探针。
 
 ```sh
-cd /localdata/$(id -un)/hb-tiny && hb baseline --task example-practice > baseline.json; echo rc=$?; hb view --out tiny.html && ls -l tiny.html
+cd /localdata/$(id -un)/hb-tiny && hb --json baseline --task example-practice > baseline.json; echo rc=$?; hb view --out tiny.html && ls -l tiny.html
 ```
 
 ## 6. 贴回什么

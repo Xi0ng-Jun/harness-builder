@@ -140,7 +140,7 @@ def test_check_from_the_command_line(general_calls_model, stub_dir, tmp_path, st
                                      monkeypatch, capsys):
     monkeypatch.setenv("STUB_UPSTREAM_KEY", stub_model.key)
     monkeypatch.setenv("STUB_UPSTREAM_URL", stub_model.url)
-    base = ["--scenario", str(stub_dir), "--state", str(tmp_path / "state"), "check",
+    base = ["--scenario", str(stub_dir), "--state", str(tmp_path / "state"), "--json", "check",
             "--sandbox", "none"]
     assert cli.main(base + ["--seconds", "30", "--enter-command", "cat", "task.json"]) == 0
     shown = json.loads(capsys.readouterr().out)
@@ -154,3 +154,78 @@ def test_check_from_the_command_line(general_calls_model, stub_dir, tmp_path, st
     assert len(stub_model.received) == before
     assert cli.main(base + ["--task", "e1"]) == 1
     assert "not a practice task" in capsys.readouterr().err
+
+
+def test_check_text(general_calls_model, stub_dir, tmp_path, stub_model, monkeypatch, capsys):
+    monkeypatch.setenv("STUB_UPSTREAM_KEY", stub_model.key)
+    monkeypatch.setenv("STUB_UPSTREAM_URL", stub_model.url)
+    state = tmp_path / "st"
+    base = ["--scenario", str(stub_dir), "--state", str(state), "check", "--sandbox", "none"]
+
+    assert cli.main(base + ["--enter-command", "cat", "task.json"]) == 0
+    ok_out = capsys.readouterr().out
+    assert "check c0001 (p1): ok" in ok_out
+    for step in ("enter", "score_empty", "run_initial", "score_again"):
+        assert step in ok_out
+    assert "scores equal" in ok_out
+    assert "requests=1, refused=0" in ok_out
+    assert "models=stub-solver" in ok_out
+    assert "params=1x " in ok_out
+    assert str(state / "check" / "c0001") in ok_out
+    assert "first look:" not in ok_out
+    assert all(len(line) <= 100 for line in ok_out.splitlines())
+
+    assert cli.main(base + ["--enter-command", "false"]) == 1
+    fail_out = capsys.readouterr().out
+    assert "check c0002 (p1): FAILED" in fail_out
+    assert "FAILED  enter" in fail_out
+    assert "first look:" in fail_out
+    assert str(state / "check" / "c0002" / "enters" / "e0001" / "enter.stderr") in fail_out
+    assert all(len(line) <= 100 for line in fail_out.splitlines())
+
+    state2 = tmp_path / "st2"
+    (stub_dir / "harness" / "settings.json").write_text(
+        json.dumps({"answer": "crash", "model_calls": 1}))
+    assert cli.main(["--scenario", str(stub_dir), "--state", str(state2),
+                     "check", "--sandbox", "none"]) == 1
+    crash_out = capsys.readouterr().out
+    assert "FAILED  run_initial" in crash_out
+    assert str(state2 / "check" / "c0001" / "runs" / "r0001" / "run.stderr") in crash_out
+    assert all(len(line) <= 100 for line in crash_out.splitlines())
+
+    from harness_builder import display
+    long_out = display.check_text(
+        {
+            "check": "c0004",
+            "task": "p1",
+            "ok": False,
+            "steps": [
+                {
+                    "step": "run_initial",
+                    "ok": False,
+                    "run": "r0001",
+                    "score": None,
+                    "invalid": {"verdict": "valid"},
+                    "run_command": {"exit_code": 0, "timed_out": False, "seconds": 65},
+                    "score_command": {"exit_code": 0, "timed_out": False, "seconds": 1},
+                    "model": {
+                        "requests": 0,
+                        "refused": {"budget": 2},
+                        "response_models": ["model-alpha-1", "model-beta-2", "model-gamma-3", "model-delta-4"],
+                        "request_params": [{
+                            "requests": 2,
+                            "params": {
+                                "max_tokens": 16384,
+                                "model": "claude-opus-4-5-20251101",
+                                "thinking": {"type": "enabled", "budget_tokens": 10000},
+                            },
+                        }],
+                    },
+                },
+            ],
+        },
+        state_root=state,
+    )
+    assert "refused=2 (budget=2)" in long_out
+    assert "usage.json" in long_out
+    assert all(len(line) <= 100 for line in long_out.splitlines())
