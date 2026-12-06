@@ -43,7 +43,7 @@
 | `reward_key` | 可选，默认 `reward` | 判卷器给出多个数时，哪一个是分数 |
 | `public_verifier_files` | 可选 | 判卷器输出里可以给开发 agent 看的文件，相对判卷器的输出目录 |
 | `invalid_script` | 可选 | 题集自己的无效判定脚本，相对场景目录 |
-| `project_sha256`、`site_sha256` | 记录 | 生成时两份配置文件的 SHA-256；`tasks check --dynamic` 用它们发现配置在 `setup` 之后又改过 |
+| `project_sha256`、`site_sha256` | 记录 | 生成时两份配置文件的 SHA-256；`tasks check --run` 用它们发现配置在 `setup` 之后又改过 |
 | `task_manifest_sha256` | 记录 | 使用命名题集或共享题组时，题集清单的 SHA-256 |
 | `generated_by` | 记录 | 值为 `hb-host setup`，表示这个目录由 `setup` 生成，可以被下一次 `setup` 替换 |
 

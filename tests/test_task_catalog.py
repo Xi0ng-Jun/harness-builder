@@ -44,12 +44,9 @@ def test_project_can_load_named_alw_without_site_or_server(tmp_path):
         project.load_project(path)
 
 
-def test_proposal_needs_exact_pin():
-    name = 'analog-design-bench'
-    base = dict(taskset=name, practice='practice', exam='exam')
-    for pin in (None, '0' * 64):
-        with pytest.raises(project.ConfigError, match='proposed split'):
-            task_catalog.expand(dict(base, accepted_manifest_sha256=pin))
-    pin = sha256((CATALOG / f'{name}.toml').read_bytes()).hexdigest()
-    data, ref, digest = task_catalog.expand(dict(base, accepted_manifest_sha256=pin))
-    assert (len(data['practice']), len(data['exam']), ref, digest) == (36, 14, 'oracle', pin)
+def test_proposal_is_usable_without_a_pin():
+    data, ref, digest, status = task_catalog.expand(
+        dict(taskset='analog-design-bench', practice='practice', exam='exam'))
+    pin = sha256((CATALOG / 'analog-design-bench.toml').read_bytes()).hexdigest()
+    assert (len(data['practice']), len(data['exam']), ref, digest, status) == (36, 14, 'oracle', pin, 'proposed')
+    assert 'accepted_manifest_sha256' not in data

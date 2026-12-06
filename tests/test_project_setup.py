@@ -99,7 +99,7 @@ def test_tiny_first_use_offline(tmp_path, monkeypatch, capsys):
     assert 'already exists' in capsys.readouterr().err
     monkeypatch.chdir(tmp_path / 'tutorial')
     assert cli.main(['tasks', 'check']) == 0
-    assert json.loads(capsys.readouterr().out)['static_ok'] is True
+    assert capsys.readouterr().out.splitlines()[-1] == '2 tasks, 0 with problems'
     assert 'hb-host baseline' in Path('README.md').read_text()
     for task in Path('tasks').iterdir():
         assert os.access(task / 'tests/test.sh', os.X_OK)

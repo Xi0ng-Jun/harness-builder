@@ -1,4 +1,4 @@
-"""Harbor agent for qualification only: execute two offline probes in the task image."""
+"""Harbor agent for tasks check --run only: start python3 and the product in the task image."""
 import json
 from pathlib import Path, PurePosixPath
 import shlex
@@ -43,10 +43,16 @@ class VersionAgent(BaseAgent):
         python = ['python3', '-I', '-B', '-c', script, '' if user is None else str(user)]
         result = await environment.exec('exec ' + shlex.join(python), timeout_sec=30)
         if result.return_code != 0 or (result.stdout or '').strip() != 'hb-python-ok':
-            raise RuntimeError('python probe failed')
+            raise RuntimeError(f'python3 in the task image did not start, or not as user {user!r} '
+                               f'(status {result.return_code}): {_said(result) or "no output"}')
         result = await environment.exec('exec ' + shlex.join(argv), timeout_sec=30)
-        if result.return_code != 0 or not ((result.stdout or '') + (result.stderr or '')).strip():
-            raise RuntimeError('version probe failed')
-        # Host agent metadata, not a receipt in the container-writable logs. Do
-        # not publish arbitrary output of the version command or task image.
-        context.metadata = {'python3': True, 'version_command': True, 'user': user}
+        if result.return_code != 0 or not _said(result):
+            raise RuntimeError(f'{shlex.join(argv)} exited with status {result.return_code}: '
+                               f'{_said(result) or "no output"}')
+        # Host agent metadata, not a receipt in the container-writable logs.
+        context.metadata = {'python3': True, 'version_command': True, 'user': user,
+                            'version': _said(result)}
+
+
+def _said(result):
+    return ((result.stdout or '') + (result.stderr or '')).strip()[-500:]

@@ -69,4 +69,4 @@ printf '交付样例保存在 %s\n' "$scratch"
 
 ### 3. 检查项目接线
 
-仍在 `stock-demo/` 下运行 `hb-host tasks check`。报告应为 `static_ok: true`；这检查的是所选任务的配置、目录和划分，不执行上面的两份样例，也不证明镜像能构建。两个本地分数验证的是**判卷逻辑**，不证明 Harbor 的交付回收、隔离或产品能启动。正式使用前在配好站点的机器上对练习题做[接入检查](project-setup.md)；静态报告的判读见[题集检查指南](task-preflight.md)。切勿把同一真实 case 的改写拆到练习、考试两侧。
+仍在 `stock-demo/` 下运行 `hb-host tasks check`。每道题应为一行 `ok`；这只读所选题目的文件和划分，不执行上面的两份样例，也不证明镜像能构建。两个本地分数验证的是**判卷逻辑**，不证明 Harbor 的交卷回收、隔离或产品能启动；这些在配好站点、运行过 `setup` 的机器上用 `hb-host tasks check --run` 检查，见[题目检查](task-preflight.md)。切勿把同一真实 case 的改写拆到练习、考试两侧。

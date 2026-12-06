@@ -56,9 +56,9 @@ def uses(site):
 def test_setup_custom_practice_and_bank_exam(study, tmp_path):
     config, site = study
     assert len(set(config.split['exam'])) == 14
-    preflight = tasks_check.run(site_path=site.path)
-    assert preflight['static_ok'] and len(preflight['tasks']) == 15
-    assert [row['reference']['kind'] for row in preflight['tasks']] == ['oracle'] + ['saved_artifact'] * 14
+    rows = tasks_check.read(config)
+    assert len(rows) == 15 and not any(row['problems'] for row in rows)
+    assert [config.reference_kind(row['side']) for row in rows] == ['oracle'] + ['saved_artifact'] * 14
     assert uses(site) == 0 and not (site.task_bank / bank.RECORD).exists()
     built, replaced = setup.setup(config, site)
     assert (len(built.practice), len(built.exam), replaced) == (1, 14, False)
@@ -88,7 +88,7 @@ def test_tasks_list_counts_through_the_cli(study, capsys):
     assert cli.main(['--site', str(site.path), 'setup']) == 0
     capsys.readouterr()
     assert cli.main(['--site', str(site.path), 'tasks', 'list']) == 0
-    assert json.loads(capsys.readouterr().out) == {'groups': [{'id': GROUP, 'tasks': 14, 'uses': 1}]}
+    assert capsys.readouterr().out == f'{GROUP}  14 tasks, used by 1 project(s)\n'
 
 
 @pytest.mark.parametrize('bad', ['group', 'same-id', 'content', 'practice-artifacts', 'materials-overlap'])
@@ -109,8 +109,12 @@ def test_mixed_split_fails_before_publication(study, bad):
     elif bad == 'materials-overlap':
         text = text.replace('paths = ["materials"]', f'paths = ["{site.task_bank}/alw"]')
     config.path.write_text(text)
-    report = tasks_check.run(site_path=site.path)
-    assert not report['static_ok'] and 'synthetic held-out question' not in json.dumps(report)
+    try:
+        rows = tasks_check.read(project.load_project(site_path=site.path))
+    except ConfigError:
+        pass
+    else:
+        assert any(row['problems'] for row in rows)
     with pytest.raises(ConfigError):
         setup.setup(project.load_project(site_path=site.path), site)
     assert not config.scenario.exists() and uses(site) == 0

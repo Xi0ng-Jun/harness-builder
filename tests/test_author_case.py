@@ -25,9 +25,8 @@ class AuthorCaseTest(unittest.TestCase):
                 self.assertEqual(output.returncode, 0, output.stderr)
             self.assertEqual(output.stdout.splitlines()[:2], ['good: 1', 'bad: 0'])
             with chdir(demo):
-                report = tasks_check.run()
-                self.assertTrue(report['static_ok'], report)
-                self.assertEqual(report['oracle'], 'not_run')
+                rows = tasks_check.read(project.load_project())
+                self.assertEqual([row['problems'] for row in rows], [[], []])
 
 
 if __name__ == '__main__':

@@ -257,8 +257,8 @@ def demo(wheel, output):
     project_bytes = path.read_bytes(); config = tomllib.loads(path.read_text()); tasks = project/config['tasks']['path']
     original = tree(tasks)
     assert config['tasks']['practice'] == [PRACTICE] and config['tasks']['exam'] == [EXAM]
-    pre = host('tasks', 'check')
-    assert pre['static_ok'] and [(t['id'], t['split']) for t in pre['tasks']] == [(PRACTICE, 'practice'), (EXAM, 'exam')]
+    pre = host('tasks', 'check', text=True).splitlines()
+    assert pre == [f'ok       practice  {PRACTICE}', f'ok       exam      {EXAM}', '2 tasks, 0 with problems'], pre
     path = project/'site.toml'; site = path.read_text(); data = tomllib.loads(site)
     with ThreadingHTTPServer(('127.0.0.1', 0), Model) as srv:
         srv.answers = {(tasks/t/'instruction.md').read_text(): answer for t, answer in

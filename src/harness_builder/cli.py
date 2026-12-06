@@ -11,7 +11,11 @@ the host side is called ``hb-host`` so the two cannot be confused.
                       when no site file is found), optionally with two tutorial tasks
   doctor              check the site file and this machine without starting anything
   setup               build (or rebuild) the current project's scenario directory
-  tasks check         validate offline by default; --dynamic runs private Harbor qualification
+  tasks list          the shared exam groups of the site's task bank and how often each was used
+  tasks check [TASK]... [--run [--out DIR] [--reference DIR --score N]]
+                      read each task (default: all of both sides) and say whether it can
+                      be used; --run also runs it in Harbor without a model: reference,
+                      nop, the reference scored again, the product started in the image
   check [--task TASK] [--seconds N] [--sandbox container|none] [--enter-command ARG...]
                       try the scenario's commands and the developer sandbox once and
                       say which steps went through
@@ -326,23 +330,13 @@ def _setup(ns) -> int:
 
 def _tasks_check(ns) -> int:
     from . import tasks_check
-
-    if ns.dynamic:
-        from . import qualification
-        result = qualification.run(ns)
-        _print(result)
-        return 0 if result['qualified'] else 1
-    if any((ns.task, ns.audit, ns.include_exam, ns.all_selected, ns.all_practice,
-            ns.reference_product, ns.expected_score is not None, ns.timeout is not None)):
-        raise Refused('execution options require tasks check --dynamic')
-    result = tasks_check.run(site_path=ns.site)
-    _print(result)
-    return 0 if result['static_ok'] else 1
+    return tasks_check.check(ns)
 
 
 def _tasks_list(ns) -> int:
     from . import bank
-    _print(bank.list_groups(project.load_site(project.find_site(ns.site, Path.cwd()))))
+    for group in bank.list_groups(project.load_site(project.find_site(ns.site, Path.cwd())))["groups"]:
+        print(f"{group['id']}  {group['tasks']} tasks, used by {group['uses']} project(s)")
     return 0
 
 
@@ -367,21 +361,19 @@ def _parser() -> argparse.ArgumentParser:
     command("setup", _setup, "build or rebuild the current project's scenario")
     c = sub.add_parser("tasks", help="inspect the current project's tasks")
     tasks_sub = c.add_subparsers(dest="tasks_cmd", required=True)
-    tasks_sub.add_parser("list", help="list local bank groups and usage counts").set_defaults(func=_tasks_list)
-    preflight = tasks_sub.add_parser("check", help="static preflight or explicit private Harbor qualification")
-    mode = preflight.add_mutually_exclusive_group()
-    mode.add_argument("--static", action="store_true", help="read-only offline preflight (default)")
-    mode.add_argument("--dynamic", action="store_true", help="execute reference, nop, replay and version checks")
-    select = preflight.add_mutually_exclusive_group()
-    select.add_argument("--task", action="append", metavar="ID", help="task to qualify (repeatable)")
-    select.add_argument("--all-practice", action="store_true")
-    select.add_argument("--all-selected", action="store_true", help="explicitly include held-out tasks")
-    preflight.add_argument("--include-exam", action="store_true", help="allow an explicitly named held-out task")
-    preflight.add_argument("--timeout", type=float, help="total seconds allowed per task (all phases)")
-    preflight.add_argument("--audit", help="fresh researcher-only directory outside project and inputs")
-    preflight.add_argument("--reference-product", help="saved HB product root (one archive task only)")
-    preflight.add_argument("--expected-score", help="known historical score for the saved product")
-    preflight.set_defaults(func=_tasks_check)
+    tasks_sub.add_parser("list", help="the shared exam groups and how often each was used"
+                         ).set_defaults(func=_tasks_list)
+    c = tasks_sub.add_parser("check", help="say for each task whether it can be used")
+    c.add_argument("task", nargs="*", metavar="TASK", help="a task id (default: all tasks of both sides)")
+    c.add_argument("--run", action="store_true",
+                   help="also run each task in Harbor, without a model (needs hb-host setup)")
+    c.add_argument("--out", metavar="DIR",
+                   help="where the results go (default: task-check/<UTC time> in the project)")
+    c.add_argument("--reference", metavar="DIR",
+                   help="a saved product folder (outputs under artifacts/) to use as the reference, "
+                        "for a task set without reference solutions; one TASK")
+    c.add_argument("--score", type=float, metavar="N", help="the known score of --reference")
+    c.set_defaults(func=_tasks_check)
     c = command("develop", _develop, "start or continue development")
     c.add_argument("--sandbox", choices=("container", "local"), default="container",
                    help="'local' gives no isolation and is for tests only")

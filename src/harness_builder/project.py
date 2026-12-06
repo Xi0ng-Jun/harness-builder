@@ -128,6 +128,7 @@ class Project:
     task_bank: Path | None = None
     exam_root: Path | None = None
     sha256: str = ''
+    proposed: str | None = None  # the named task set, if its split is only a proposal
 
     def task_source(self, side: str, tid: str) -> Path:
         if tid not in self.split[side]:
@@ -145,9 +146,14 @@ class Project:
     def scenario(self) -> Path:
         return self.root / 'scenario'
 
+    @property
+    def task_check(self) -> Path:
+        """Default folder of tasks check --run results; holds exam tasks' reference outputs."""
+        return self.root / 'task-check'
+
     def keep_apart(self) -> list[tuple[str, Path]]:
         """What materials must not overlap, besides the scenario and state in use."""
-        rows = [('the task folder', self.task_root)]
+        rows = [('the task folder', self.task_root), ('the task check results', self.task_check)]
         if self.task_bank is not None:
             rows.append(('the shared task bank', self.task_bank))
         return rows
@@ -223,7 +229,7 @@ def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
     if not IDENTIFIER.fullmatch(data['name']):
         raise ConfigError(f'{label} name = {show(data["name"])}: use letters, digits, ., _, -')
     tasks, tlabel = data['tasks'], f'{label} [tasks]'
-    reference, manifest_sha256 = 'oracle', None
+    reference, manifest_sha256, proposed = 'oracle', None, None
     exam_group = tasks.get('exam_group')
     bank = exam_root = None
     if 'exam_group' in tasks:
@@ -254,7 +260,9 @@ def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
         exam_root = bank / name
     elif 'taskset' in tasks:
         from .task_catalog import expand
-        tasks, reference, manifest_sha256 = expand(tasks)
+        name = tasks['taskset']
+        tasks, reference, manifest_sha256, status = expand(tasks)
+        proposed = name if status == 'proposed' else None
     elif any(isinstance(tasks.get(k), str) for k in ('practice', 'exam')):
         raise ConfigError(f'{tlabel}: named task sets require taskset; otherwise list task ids '
                           'as ["id", ...]')
@@ -294,7 +302,7 @@ def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
                      {'solver': solver['model'], 'developer': dev['model']},
                      _solver_settings(solver, f'{label} [solver]'), limits,
                      dict(exam, compare={'baseline': 'harness'}),
-                     reference, manifest_sha256, exam_group, bank, exam_root, digest)
+                     reference, manifest_sha256, exam_group, bank, exam_root, digest, proposed)
     paths = [resolve(path.parent, m) for m in _strings(materials, f'{label} [materials] paths')]
     keep_apart = [*result.keep_apart(), ('the scenario directory', result.scenario),
                   ('the state directory', result.state)]

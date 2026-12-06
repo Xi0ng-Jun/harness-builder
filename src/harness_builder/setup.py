@@ -16,6 +16,7 @@ from .harness_repo import tree_hash
 from .project import Project, Site
 from .project_paths import ConfigError
 from .state import holder
+from .task_catalog import proposal
 
 PACKAGE = Path(__file__).parent
 MARK = 'generated_by'  # site.json key: this scenario directory was made by setup
@@ -202,6 +203,7 @@ def describe(built: scenario.Scenario, project: Project, replaced: bool) -> str:
     run, score = limits['run_seconds'], limits['score_seconds']
     hours = most * (run + 2 * score) / 3600
     return '\n'.join([
+        *([proposal(project.proposed)] if project.proposed else []),
         f'scenario: {project.scenario} ({"rebuilt" if replaced else "new"})',
         f'state:    {project.state}',
         f'tasks:    {len(built.practice)} practice, {len(built.exam)} exam',

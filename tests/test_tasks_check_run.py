@@ -1,0 +1,229 @@
+"""hb-host tasks check --run through the CLI, with a fake Harbor; never calls Docker."""
+import json
+from pathlib import Path
+import shutil
+import sys
+
+import pytest
+
+from test_project_setup import call, configured  # noqa: F401  (fixture)
+from test_tasks_check import stub_taskset, write_task
+
+# Stands in for the Harbor CLI; qualify.py, score.py and version_agent.py are the real
+# ones. The task id says what goes wrong.
+HARBOR = r'''
+import asyncio, json, os, shlex, sys
+from pathlib import Path
+from types import SimpleNamespace
+cfg = Path(sys.argv[3]); job = json.loads(cfg.read_bytes())
+assert sys.argv[1:3] == ['run', '--config']
+assert not any(k.startswith('HB_') for k in os.environ)
+assert job['n_attempts'] == 1 and job['retry']['max_retries'] == 0
+task = Path(job['tasks'][0]['path']); case = task.name
+jobdir = Path(job['jobs_dir']) / job['job_name']; trial = jobdir / 'trial'
+logs = trial / 'agent'; logs.mkdir(parents=True)
+phase = job['job_name'].split('-')[1]
+service = json.loads((cfg.parent / 'compose.yaml').read_bytes())['services']['main']
+assert service['network_mode'] == 'none'
+assert job['verifier']['disable'] == (phase == 'version')
+agent, = job['agents']; meta = {}; score = 0.75; failed = None
+if phase == 'oracle' and case == 'no-image':
+    print('failed to build the image', file=sys.stderr); sys.exit(3)
+if phase in ('oracle', 'nop'):
+    assert agent == {'name': phase} and not service['volumes']; name = phase
+    if phase == 'oracle':
+        (trial / 'artifacts').mkdir(); (trial / 'artifacts/answer').write_text('correct')
+        row = dict(source='/work/answer', destination='artifacts/answer', status='ok')
+        (trial / 'artifacts/manifest.json').write_text(json.dumps([row]))
+    elif case != 'tie':
+        score = 0
+elif phase == 'score':
+    assert agent['import_path'] == 'score_agent:SubmissionAgent'; name = 'hb-submission'
+    assert (cfg.parent / 'inputs/work/answer').read_text() == 'correct'
+    meta = {'restored': 1}
+    score = 0.5 if case == 'drift' else 0.75
+    checks = ('network_none', 'not_privileged', 'required_mounts_readonly', 'only_expected_mounts')
+    (cfg.parent / 'isolation.json').write_text(json.dumps(dict.fromkeys(checks, True)))
+else:
+    assert phase == 'version' and agent['import_path'] == 'version_agent:VersionAgent'
+    name = 'hb-version'; vol, = service['volumes']; src, dst, mode = vol.rsplit(':', 2)
+    assert dst == '/opt/hb/product' and mode == 'ro'
+    sys.modules['harbor.agents.base'] = SimpleNamespace(BaseAgent=object)
+    import isolation, version_agent
+    def docker(args, **kwargs):
+        if args[:2] == ['docker', 'ps']: return 'stub'
+        mounts = [dict(Source=src, Destination=dst, Type='bind', RW=False),
+                  dict(Source=str(trial / 'artifacts/logs/artifacts'), Destination='/logs/artifacts',
+                       Type='bind', RW=True)]
+        return json.dumps([dict(Mounts=mounts, HostConfig=dict(NetworkMode='none', Privileged=False))])
+    isolation.subprocess.check_output = docker
+    class Env:
+        default_user = 'worker'
+        async def exec(self, command, timeout_sec):
+            args = shlex.split(command)
+            if args[1] == 'python3':
+                assert args[-1] == 'worker'
+                return SimpleNamespace(return_code=0, stdout='hb-python-ok', stderr='')
+            assert args[1:] == ['/opt/hb/product/bin/dsh', '--version']
+            if case == 'broken':
+                return SimpleNamespace(return_code=127, stdout='', stderr='dsh: libfoo.so not found')
+            return SimpleNamespace(return_code=0, stdout='dsh 1.0', stderr='')
+    ctx = SimpleNamespace(); a = version_agent.VersionAgent(); a.logs_dir = logs; env = Env()
+    try:
+        asyncio.run(a.setup(env)); asyncio.run(a.run('', env, ctx)); meta = ctx.metadata
+    except Exception as e:
+        failed = {'exception_type': type(e).__name__, 'exception_message': str(e)}
+stats = dict(n_completed_trials=1, n_errored_trials=int(failed is not None), n_cancelled_trials=0,
+             n_retries=0, n_running_trials=0, n_pending_trials=0)
+(jobdir / 'result.json').write_text(json.dumps(dict(finished_at='now', n_total_trials=1, stats=stats)))
+(trial / 'result.json').write_text(json.dumps(dict(
+    task_id={'path': str(task)}, agent_info={'name': name}, finished_at='now', trial_name='trial',
+    exception_info=failed, agent_execution={'finished_at': 'now'}, verifier={'finished_at': 'now'},
+    verifier_result={'rewards': {'reward': score}}, agent_result={'metadata': meta})))
+'''
+
+PRACTICE, EXAM = ['good', 'tie', 'drift'], ['broken', 'no-image']
+
+
+@pytest.fixture
+def built(configured, tmp_path, capsys):  # noqa: F811
+    root, site = configured
+    shutil.rmtree(root / 'tasks')
+    for tid in PRACTICE + EXAM:
+        write_task(root / 'tasks', tid)
+    cfg = root / 'project.toml'
+    cfg.write_text(cfg.read_text().replace('["example-practice"]', json.dumps(PRACTICE))
+                   .replace('["example-exam"]', json.dumps(EXAM)))
+    harbor = tmp_path / 'harbor'
+    harbor.write_text(f'#!{sys.executable}\n{HARBOR}')
+    harbor.chmod(0o755)
+    site.write_text(site.read_text().replace('"/usr/bin/true"', f'"{harbor}"'))
+    assert call(site, 'setup') == 0
+    capsys.readouterr()
+    return root, site
+
+
+def run(site, capsys, *args, code):
+    assert call(site, 'tasks', 'check', '--run', *args) == code
+    captured = capsys.readouterr()
+    return captured.out.splitlines(), captured.err
+
+
+def test_every_task_runs_and_each_failure_says_where(built, capsys):
+    root, site = built
+    lines, err = run(site, capsys, code=1)
+    assert not err
+    out = Path(lines[0].removeprefix('results: '))
+    assert out.parent == root / 'task-check' and out.name.endswith('Z')
+    rows = {x.split()[2]: x for x in lines[1:-1]}
+    assert list(rows) == PRACTICE + EXAM
+    assert rows['good'] == 'ok       practice  good      reference 0.75  nop 0  replay 0.75  product ok'
+    expected = {
+        'tie': ('nop', 'the reference score 0.75 is not above the nop score 0.75', 'tie/nop/harbor.log'),
+        'drift': ('replay', 'score.py gave 0.5 for the reference outputs, not 0.75', 'drift/replay/score.log'),
+        'broken': ('product', '/opt/hb/product/bin/dsh --version exited with status 127: dsh: libfoo.so not found',
+                   'broken/version/harbor.log'),
+        'no-image': ('reference', 'Harbor exited with status 3', 'no-image/oracle/harbor.log'),
+    }
+    for tid, (step, reason, log) in expected.items():
+        assert rows[tid].startswith('PROBLEM') and f'failed at {step}: ' in rows[tid]
+        assert reason in rows[tid] and f'(see {log})' in rows[tid]
+    assert lines[-1] == f'5 tasks, 4 with problems; details in {out}'
+    summary = json.loads((out / 'summary.json').read_text())
+    assert summary['project'] == str(root / 'project.toml')
+    tasks = {t['id']: t for t in summary['tasks']}
+    assert tasks['good']['ok'] and tasks['good']['passed'] and tasks['good']['product'] == 'ok'
+    assert (tasks['good']['reference'], tasks['good']['nop'], tasks['good']['replay']) == (0.75, 0, 0.75)
+    for tid, (step, reason, log) in expected.items():
+        t = tasks[tid]
+        assert not t['ok'] and not t['passed'] and t['step'] == step and reason in t['error']
+        assert t['log'] == str(out / log) and Path(t['log']).is_file()
+        assert t['traceback'] == str(out / tid / 'traceback.txt')
+        assert 'Traceback' in Path(t['traceback']).read_text()
+    assert 'failed to build the image' in (out / 'no-image/oracle/harbor.log').read_text()
+    assert not (root / 'state').exists()
+
+
+def test_named_task_out_and_materials(built, capsys, tmp_path):
+    root, site = built
+    lines, _ = run(site, capsys, 'good', '--out', str(tmp_path / 'mine'), code=0)
+    assert lines == [f'results: {tmp_path / "mine"}',
+                     'ok       practice  good  reference 0.75  nop 0  replay 0.75  product ok',
+                     f'1 tasks, 0 with problems; details in {tmp_path / "mine"}']
+    assert [t['id'] for t in json.loads((tmp_path / 'mine/summary.json').read_text())['tasks']] == ['good']
+    _, err = run(site, capsys, 'good', '--out', str(tmp_path / 'mine'), code=1)
+    assert 'is not empty' in err
+    # The results hold exam tasks' reference outputs: not inside the materials ...
+    _, err = run(site, capsys, 'good', '--out', str(root / 'materials/check'), code=1)
+    assert 'materials' in err and 'the task check results' in err
+    assert not (root / 'materials/check').exists()
+    # ... and the materials not inside the default results folder.
+    cfg = root / 'project.toml'
+    cfg.write_text(cfg.read_text().replace('paths = ["materials"]', 'paths = ["task-check/old"]'))
+    assert call(site, 'tasks', 'check') == 1
+    assert 'the task check results' in capsys.readouterr().err
+
+
+def test_changed_project_asks_for_setup(built, capsys):
+    root, site = built
+    with (root / 'project.toml').open('a') as f:
+        f.write('\n# edited\n')
+    _, err = run(site, capsys, 'good', code=1)
+    assert 'changed since the last setup; run hb-host setup again' in err
+    assert call(site, 'setup') == 0
+    capsys.readouterr()
+    (root / 'tasks/good/instruction.md').write_text('revised')
+    _, err = run(site, capsys, 'good', code=1)
+    assert 'task good' in err and 'run hb-host setup again' in err
+    assert not (root / 'task-check').exists()
+
+
+def test_without_setup(configured, capsys):  # noqa: F811
+    root, site = configured
+    _, err = run(site, capsys, code=1)
+    assert 'run hb-host setup first' in err
+
+
+@pytest.fixture
+def saved(built, monkeypatch, capsys, tmp_path):
+    root, site = built
+    cfg = root / 'project.toml'
+    cfg.write_text(cfg.read_text().replace(json.dumps(PRACTICE), json.dumps(PRACTICE[:2]))
+                   .replace(json.dumps(EXAM), json.dumps(PRACTICE[2:])))
+    stub_taskset(monkeypatch, reference='saved_artifact', status='proposed',
+                 practice=PRACTICE[:2], exam=PRACTICE[2:])
+    assert call(site, 'setup') == 0
+    assert '\nnote: the split of task set stub is a proposal' in capsys.readouterr().out
+    product = tmp_path / 'saved-product'
+    (product / 'artifacts/work').mkdir(parents=True)
+    (product / 'artifacts/work/answer').write_text('correct')
+    return root, site, product
+
+
+def test_saved_reference(saved, capsys):
+    root, site, product = saved
+    lines, _ = run(site, capsys, 'good', '--reference', str(product), '--score', '0.75', code=0)
+    assert lines[0].startswith('note: the split of task set stub is a proposal')
+    assert lines[2] == 'ok       practice  good  reference 0.75  nop 0  replay 0.75  product ok'
+    out = Path(lines[1].removeprefix('results: '))
+    assert not (out / 'good/oracle').exists()
+    task, = json.loads((out / 'summary.json').read_text())['tasks']
+    assert task['saved_reference'] == str(product) and task['passed']
+    lines, _ = run(site, capsys, code=1)  # without --reference nothing can run
+    assert all('not run: this task set has no reference solutions' in x for x in lines[2:-1])
+
+
+def test_saved_reference_misuse(saved, capsys):
+    root, site, product = saved
+    _, err = run(site, capsys, 'good', 'tie', '--reference', str(product), '--score', '0.75', code=1)
+    assert 'name exactly one TASK' in err
+    _, err = run(site, capsys, 'good', '--reference', str(product), code=1)
+    assert 'give --reference DIR and --score N together' in err
+    _, err = run(site, capsys, 'good', '--reference', str(root), '--score', '1', code=1)
+    assert 'no artifacts/ folder' in err
+
+
+def test_reference_for_a_set_with_solutions(built, capsys, tmp_path):
+    root, site = built
+    _, err = run(site, capsys, 'good', '--reference', str(tmp_path), '--score', '1', code=1)
+    assert 'task good has its own reference solution' in err

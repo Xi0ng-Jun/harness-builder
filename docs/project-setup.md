@@ -9,12 +9,14 @@ hb-host new my-project
 cd my-project
 # 填好 project.toml（以及 site.toml，如果 new 写了模板）
 # 把每道题放到 tasks/<题号>/，参考资料放到 materials/
+hb-host tasks check
 hb-host doctor
 hb-host setup
+hb-host tasks check --run
 hb-host check
 ```
 
-模板里每组键上面都有说明和例子。所有值都要写明，没有隐含的默认值；`<...>` 是待填的占位，两个题号列表起初是空的。`hb-host new 名字 --example tiny` 另带两道教学题，见项目里的 `README.md`。
+`tasks check` 只读题目，几秒钟，说出每道题能否接入；`tasks check --run` 在 `setup` 之后把每道题在 Harbor 里跑一遍，不调用模型，见 `task-preflight.md`。模板里每组键上面都有说明和例子。所有值都要写明，没有隐含的默认值；`<...>` 是待填的占位，两个题号列表起初是空的。`hb-host new 名字 --example tiny` 另带两道教学题，见项目里的 `README.md`。
 
 ## site.toml：每台机器一份
 
@@ -44,7 +46,7 @@ path = "/data/runtimes/dsh"
 
 两份文件里的相对路径从该文件所在的文件夹算起，`~` 表示家目录。符号链接可以出现在任何地方（家目录、数据目录、运行包里）。
 
-唯一的限制是参考资料：`[materials] paths`、`develop --materials` 和 `add-material` 给的路径，不能是、不能包含、也不能位于题目文件夹、共享题库、场景目录或状态目录之中。这些资料会交给开发 agent，考试题和答案不能经它们进入沙盒。另外，因为 Docker Compose 的挂载写法，运行包、场景和状态的路径里不能有 `:` 或 `$`。
+唯一的限制是参考资料：`[materials] paths`、`develop --materials` 和 `add-material` 给的路径，不能是、不能包含、也不能位于题目文件夹、共享题库、场景目录、状态目录或 `tasks check --run` 的结果文件夹（默认是项目里的 `task-check/`）之中。这些资料会交给开发 agent，考试题和答案不能经它们进入沙盒。另外，因为 Docker Compose 的挂载写法，运行包、场景和状态的路径里不能有 `:` 或 `$`。
 
 ## setup 做什么
 
