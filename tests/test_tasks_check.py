@@ -28,7 +28,8 @@ RUNTIME = {'qualified', 'oracle', 'nop', 'native_score_replay', 'product_launch'
 @pytest.fixture
 def collection(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    Path('project.toml').write_text(project.PROJECT_EXAMPLE.format(name='preflight'))
+    Path('project.toml').write_text(project.PROJECT_EXAMPLE.format(
+        name='preflight', practice='["example-practice"]', exam='["example-exam"]'))
     for side in ('practice', 'exam'):
         root = Path('tasks') / f'example-{side}'
         for name, content in {

@@ -21,7 +21,7 @@ exam = "exam"
 
 ## 在可信评测机上做动态检查
 
-`static_ok: true` 不等于判卷正确。默认静态模式的 `qualified`、`oracle`、`nop`、`native_score_replay`、`product_launch` 均为 `not_run`。完成产品安装和 `setup` 后，可显式运行：
+`static_ok: true` 不等于判卷正确。默认静态模式的 `qualified`、`oracle`、`nop`、`native_score_replay`、`product_launch` 均为 `not_run`。填好站点的运行包文件夹并运行 `setup` 后，可显式运行：
 
 ```sh
 hb-host tasks check --dynamic --task "$PRACTICE_ID" \

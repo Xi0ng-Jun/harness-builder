@@ -152,10 +152,6 @@ def qualify(out, report):
     distinct(HERE, runtime)
     distinct(out, runtime)
     distinct(out, HERE)
-    # Setup validated a pinned runtime. Never bind a parent/linked directory in
-    # its place. In particular the caller's reference product is never mounted.
-    digest = site['product_runtime_sha256']
-    require(re.fullmatch('[a-f0-9]{64}', digest) and runtime.name == digest, 'runtime is not the pinned install')
     limits = record(HERE / 'scenario.json')['limits']
     run, score = float(limits['run_seconds']), float(limits['score_seconds'])
     require(all(math.isfinite(t) and t > 0 for t in (run, score, run + score)), 'invalid operation limits')

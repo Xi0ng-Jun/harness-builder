@@ -87,3 +87,19 @@ def test_score_command(tmp_path, case):
         assert proc.returncode == 0, proc.stderr
         assert list(public.iterdir()) == [public / 'score.json']
         assert json.loads((public / 'score.json').read_bytes()) == {'score': int(case != 'empty')}
+
+
+def test_failure_leaves_the_traceback_only_in_the_private_folder(tmp_path):
+    stage = tmp_path / 'stage'
+    shutil.copytree(job.HERE, stage, ignore=shutil.ignore_patterns('__pycache__'))
+    (stage / 'site.json').write_text(json.dumps({'harbor': 'unused'}))  # no tasks_dir: fails
+    product, public, private = [tmp_path / name for name in ('product', 'public', 'private')]
+    for folder in (product, public, private):
+        folder.mkdir()
+    proc = subprocess.run([sys.executable, '-B', str(stage / 'score.py')], env=dict(PATH=os.environ['PATH'],
+        HB_PRODUCT=str(product), HB_TASK='t1', HB_OUT=str(public), HB_PRIVATE_SCORE=str(private)),
+        cwd=stage, capture_output=True, timeout=5)
+    assert proc.returncode == 1 and not list(public.iterdir())
+    assert proc.stderr == b'scoring did not complete; inspect the private scoring directory\n'
+    error = (private / 'error.txt').read_text()
+    assert error.startswith('Traceback') and "KeyError: 'tasks_dir'" in error

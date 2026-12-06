@@ -6,7 +6,7 @@
 
 ## 1. 生成的场景目录
 
-`setup` 把下列文件放进同一个目录。它们互相按文件名导入，所以必须平铺在一起。
+`setup` 把下列文件放进同一个目录。它们互相按文件名导入，所以必须平铺在一起。再次运行 `setup` 会重建整个目录（只替换 `site.json` 里有 `generated_by` 标记的目录）。
 
 ```
 <场景目录>/
@@ -20,9 +20,12 @@
   container/entry.py container/forward.py     挂进题目容器的两个文件
   harness/                       初始外挂，从 products/<产品>/harness 复制
   <site.json 的 tasks_dir>/<题号>/   完整的 Harbor 题目目录（含 tests/ 和 solution/）
+  practice/<题号>/               练习题去掉 tests/ 和 solution/ 的副本
 ```
 
-完整的题目目录只给 Harbor 用，不进开发沙盒。给开发 agent 看的练习题文件是另一份只含题面和环境的副本，由 `scenario.json` 里各题的 `files` 指定。
+完整的题目目录只给 Harbor 用，不进开发沙盒。给开发 agent 看的是 `practice/` 里的副本：练习题的整个目录（题面、`task.toml`、`environment/` 等），只去掉 `tests/` 和 `solution/`，由 `scenario.json` 里各题的 `files` 指定。考试题没有 `files`。
+
+`scenario.json` 的 `developer.command` 由 `setup` 写成开发 agent 产品的程序（产品描述里 `version_command` 的第一项）加上站点 `[developer] args`；`developer.product_runtime` 和 `product_runtime_sha256` 是开发产品运行包的路径和树哈希。
 
 ## 2. site.json
 
@@ -30,7 +33,8 @@
 |---|---|---|
 | `harbor` | 必需 | Harbor 可执行文件的路径 |
 | `tasks_dir` | 必需 | 题目目录，相对场景目录 |
-| `product_runtime` | 做题必需 | 主机上产品运行包的绝对路径，只读挂到容器的 `/opt/hb/product` |
+| `product_runtime` | 做题必需 | 主机上产品运行包的绝对路径（站点 `[products.<名称>] path` 解析后的真实路径），只读挂到容器的 `/opt/hb/product` |
+| `product_runtime_sha256` | 记录 | `setup` 时算出的运行包树哈希，报告据此说明用的是哪个运行包；之后不再校验 |
 | `reserve_seconds` | 做题必需 | 从一次运行的时限里留给起环境和收卷的秒数 |
 | `stop_grace_seconds` | 做题必需 | 做题时间用完之后，Harbor 再等多少秒才算超时 |
 | `gateway_wait_share_max` | 无效判定必需 | 等模型服务的时间占做题时间的比例超过它，这次运行算无效 |
@@ -39,6 +43,9 @@
 | `reward_key` | 可选，默认 `reward` | 判卷器给出多个数时，哪一个是分数 |
 | `public_verifier_files` | 可选 | 判卷器输出里可以给开发 agent 看的文件，相对判卷器的输出目录 |
 | `invalid_script` | 可选 | 题集自己的无效判定脚本，相对场景目录 |
+| `project_sha256`、`site_sha256` | 记录 | 生成时两份配置文件的 SHA-256；`tasks check --dynamic` 用它们发现配置在 `setup` 之后又改过 |
+| `task_manifest_sha256` | 记录 | 使用命名题集或共享题组时，题集清单的 SHA-256 |
+| `generated_by` | 记录 | 值为 `hb-host setup`，表示这个目录由 `setup` 生成，可以被下一次 `setup` 替换 |
 
 ## 3. 交卷位置和产物目录
 

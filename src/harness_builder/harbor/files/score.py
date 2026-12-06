@@ -54,5 +54,13 @@ if __name__ == '__main__':
         sys.exit(main())
     except Exception:
         # Public score.stderr is visible to the developer. Do not copy private
-        # filenames, result contents, or Harbor exception details into it.
+        # filenames, result contents, or Harbor exception details into it; the
+        # researcher finds them in the private folder.
+        private = os.environ.get('HB_PRIVATE_SCORE')
+        if private:
+            import traceback
+            try:
+                (Path(private) / 'error.txt').write_text(traceback.format_exc())
+            except OSError:
+                pass
         sys.exit('scoring did not complete; inspect the private scoring directory')

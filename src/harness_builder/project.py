@@ -1,80 +1,109 @@
-"""Load independent project and site inputs; no experiment defaults are implicit."""
+"""Read project.toml and site.toml; create a new project; check a site.
+
+Every value is written out in the files; nothing about the experiment is a hidden default.
+"""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
+import json
 import math
 import os
 from pathlib import Path
 import re
 import shutil
-from tempfile import TemporaryDirectory
 import tomllib
 from urllib.parse import urlsplit
 
 from . import runtime, scenario
 from .gateway import CAP_KEYS, GatewayError, expand_env
-from .project_paths import (ConfigError, credential_file, disjoint, plain_path, publish,
-                            tree_entries, vacant)
+from .project_paths import ConfigError, check_materials, resolve
 
 PROJECT_NAME = 'project.toml'
 SITE_NAME = 'site.toml'
+SITE_ENV = 'HB_SITE'
+HOME_SITE = Path('~/.config/harness-builder') / SITE_NAME
 NUMBER = (int, float)
 IDENTIFIER = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
 ENV_VAR = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 TASK_OPTIONS = {'groups': dict, 'artifacts': list, 'build_args': dict, 'reward_key': str,
                 'public_verifier_files': list}
+KINDS = {str: 'text', int: 'a whole number', NUMBER: 'a number', bool: 'true or false',
+         list: 'a list [...]', dict: 'a table'}
+
+
+def show(value) -> str:
+    return json.dumps(value, ensure_ascii=False, default=str)
 
 
 def _is(value, kind):
     if kind is str:
-        return isinstance(value, str) and bool(value.strip()) and '\0' not in value
+        return isinstance(value, str) and bool(value.strip())
     if kind == NUMBER:
         return type(value) is int or (type(value) is float and math.isfinite(value))
     return type(value) is kind
 
 
 def _table(value, label, required, optional=None):
-    optional = optional or {}
+    allowed = {**required, **(optional or {})}
     if not isinstance(value, dict):
-        raise ConfigError(f'{label}: expected a table')
-    allowed = {**required, **optional}
-    missing, unknown = required.keys() - value.keys(), value.keys() - allowed.keys()
-    if unknown or missing:
-        raise ConfigError(f'{label}: missing keys {sorted(missing)}; unknown keys {sorted(unknown)}')
+        raise ConfigError(f'{label}: expected a table, found {show(value)}')
+    missing = [key for key in required if key not in value]
+    if missing:
+        raise ConfigError(f'{label}: missing {", ".join(missing)}')
+    unknown = [key for key in value if key not in allowed]
+    if unknown:
+        raise ConfigError(f'{label}: unknown key {", ".join(unknown)}; '
+                          f'the keys here are {", ".join(allowed)}')
     for key, entry in value.items():
-        kind = allowed[key]
-        if not _is(entry, kind):
-            expected = 'finite number' if kind == NUMBER else kind.__name__
-            raise ConfigError(f'{label}.{key}: expected {expected}')
+        if not _is(entry, allowed[key]):
+            raise ConfigError(f'{label} {key} = {show(entry)}: expected {KINDS[allowed[key]]}')
     return value
 
 
-def _strings(value, label, *, nonempty=False):
-    if (nonempty and not value) or not all(_is(x, str) for x in value):
-        raise ConfigError(f'{label}: expected an array of non-empty strings')
+def _strings(value, label):
+    if not all(_is(x, str) for x in value):
+        raise ConfigError(f'{label} = {show(value)}: expected a list of texts')
     return value
 
 
 def _positive(value, label):
-    if value <= 0 or (isinstance(value, float) and not math.isfinite(value)):
-        raise ConfigError(f'{label}: must be positive and finite')
+    if value <= 0:
+        raise ConfigError(f'{label} = {show(value)}: must be more than 0')
     return value
 
 
 def _read(path):
-    path = plain_path(Path.cwd(), path, 'configuration file')
+    path = Path(path).expanduser().resolve()
     try:
-        info = path.stat()
-        if not path.is_file() or info.st_nlink != 1:
-            raise ConfigError(f'{path}: expected a singly linked regular configuration file')
         raw = path.read_bytes()
+    except OSError as e:
+        raise ConfigError(f'{path}: cannot read it ({e.strerror})') from None
+    try:
         return path, tomllib.loads(raw.decode('utf-8')), sha256(raw).hexdigest()
-    except OSError:
-        raise ConfigError(f'{path}: cannot open configuration file') from None
-    except (tomllib.TOMLDecodeError, UnicodeError):
-        # The parser's diagnostic can contain the offending input (including a secret).
-        raise ConfigError(f'{path}: invalid UTF-8 or TOML; check the configuration syntax') from None
+    except UnicodeError:
+        raise ConfigError(f'{path}: not UTF-8 text') from None
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f'{path}: TOML syntax error: {e}') from None
+
+
+def find_site(given=None, project_dir=None, *, required=True) -> Path | None:
+    """The site file: --site, then $HB_SITE, then the project folder, then the home config."""
+    for source, value in (('--site', given), (SITE_ENV, os.environ.get(SITE_ENV))):
+        if value:
+            path = Path(value).expanduser().resolve()
+            if not path.is_file():
+                raise ConfigError(f'{source} names {path}, which is not a file')
+            return path
+    places = ([Path(project_dir) / SITE_NAME] if project_dir is not None else []) + [
+        HOME_SITE.expanduser()]
+    for path in places:
+        if path.is_file():
+            return path.resolve()
+    if required:
+        raise ConfigError(f'no site file found; looked at --site, ${SITE_ENV}, '
+                          f'{", ".join(map(str, places))}')
+    return None
 
 
 @dataclass(frozen=True)
@@ -102,7 +131,7 @@ class Project:
 
     def task_source(self, side: str, tid: str) -> Path:
         if tid not in self.split[side]:
-            raise ConfigError('task source: not selected on this side')
+            raise ConfigError(f'task {tid} is not a {side} task of this project')
         return (self.exam_root if side == 'exam' and self.exam_root else self.task_root) / tid
 
     def reference_kind(self, side: str) -> str:
@@ -116,13 +145,19 @@ class Project:
     def scenario(self) -> Path:
         return self.root / 'scenario'
 
+    def keep_apart(self) -> list[tuple[str, Path]]:
+        """What materials must not overlap, besides the scenario and state in use."""
+        rows = [('the task folder', self.task_root)]
+        if self.task_bank is not None:
+            rows.append(('the shared task bank', self.task_bank))
+        return rows
+
 
 @dataclass(frozen=True)
 class Site:
     path: Path
     harbor: str
-    runtime_store: Path
-    products: dict[str, runtime.Runtime]
+    products: dict[str, Path]
     models: dict
     developer: dict
     adapter: dict
@@ -130,389 +165,338 @@ class Site:
     sha256: str = ''
 
 
-def _split(tasks):
-    split = {key: _strings(tasks[key], f'project.toml tasks.{key}', nonempty=True)
-             for key in ('practice', 'exam')}
-    if any(not IDENTIFIER.fullmatch(name) for names in split.values() for name in names):
-        raise ConfigError('project.toml tasks: invalid task id; use letters, digits, ., _, -')
+def _split(tasks, label):
+    split = {}
+    for side in ('practice', 'exam'):
+        ids = _strings(tasks[side], f'{label} {side}')
+        if not ids:
+            raise ConfigError(f'{label} {side} is empty; list the {side} task ids '
+                              f'(folder names under {tasks["path"]})')
+        bad = [x for x in ids if not IDENTIFIER.fullmatch(x)]
+        if bad:
+            raise ConfigError(f'{label} {side}: invalid task id {show(bad[0])}; '
+                              'use letters, digits, ., _, -')
+        split[side] = ids
     all_ids = split['practice'] + split['exam']
-    if len(all_ids) != len(set(all_ids)):
-        raise ConfigError('project.toml tasks: duplicate task id')
+    twice = sorted({x for x in all_ids if all_ids.count(x) > 1})
+    if twice:
+        raise ConfigError(f'{label}: duplicate task id {", ".join(twice)}; list each task once')
     groups = tasks.get('groups', {})
-    if groups.keys() - set(all_ids) or any(not _is(g, str) for g in groups.values()):
-        raise ConfigError('project.toml tasks.groups: map selected task ids to non-empty strings')
+    stray = sorted(groups.keys() - set(all_ids))
+    if stray:
+        raise ConfigError(f'{label} groups: {", ".join(stray)} is not a selected task')
+    _strings(list(groups.values()), f'{label} groups')
     group = {name: groups.get(name, name) for name in all_ids}
-    if {group[x] for x in split['practice']} & {group[x] for x in split['exam']}:
-        raise ConfigError('project.toml tasks.groups: related tasks cannot be on both sides')
+    exam = {group[x]: x for x in split['exam']}
+    for tid in split['practice']:
+        if group[tid] in exam:
+            raise ConfigError(f'{label} groups: group {show(group[tid])} has tasks on both sides '
+                              f'({tid} practice, {exam[group[tid]]} exam); related tasks must '
+                              'be on one side')
     return split, group
 
 
-def _task_options(tasks):
-    options = {k: tasks[k] for k in TASK_OPTIONS.keys() - {'groups'} if k in tasks}
-    label = 'project.toml tasks'
-    if 'build_args' in options and not all(_is(x, str) and type(y) is str and '\0' not in y
-                                           for x, y in options['build_args'].items()):
-        raise ConfigError(f'{label}.build_args: expected a string-to-string table')
-    if 'public_verifier_files' in options:
-        paths = _strings(options['public_verifier_files'], f'{label}.public_verifier_files')
-        if (len(paths) != len(set(paths)) or any(
-                Path(x).is_absolute() or '..' in Path(x).parts or str(Path(x)) != x or x == '.'
-                for x in paths)):
-            raise ConfigError(f'{label}.public_verifier_files: expected unique relative file paths')
-    if 'artifacts' in options:
-        from .harbor.files.artifacts import declared
-        for item in options['artifacts']:
-            if isinstance(item, dict):
-                _table(item, f'{label}.artifacts', {'source': str},
-                       {'destination': str, 'exclude': list, 'service': str})
-                if 'exclude' in item:
-                    _strings(item['exclude'], f'{label}.artifacts.exclude')
-            elif not _is(item, str):
-                raise ConfigError(f'{label}.artifacts: expected strings or artifact tables')
-        try:
-            declared(options['artifacts'])
-        except ValueError as e:
-            raise ConfigError(f'{label}.artifacts: {e}') from None
-    return options
-
-
-def _solver_settings(solver):
-    accepted = runtime.descriptor(solver['product'])['settings']
+def _solver_settings(solver, label):
+    product = solver['product']
+    accepted = runtime.descriptor(product)['settings']
     result = {}
     for key, value in solver['settings'].items():
         spec = accepted.get(key)
         if spec is None:
-            raise ConfigError('project.toml solver.settings: setting is not supported by this product')
+            raise ConfigError(f'{label} settings: {key} is not a setting of {product}; '
+                              f'{product} accepts {", ".join(accepted) or "no settings"}')
         if 'values' in spec and type(value) is str and value in spec['values']:
             result[key] = value
         elif spec.get('type') == 'positive_integer' and type(value) is int and value > 0:
             result[key] = str(value)
         else:
-            raise ConfigError(f'project.toml solver.settings.{key}: invalid value for this product')
+            allowed = ' or '.join(map(show, spec['values'])) if 'values' in spec else 'a whole number above 0'
+            raise ConfigError(f'{label} settings {key} = {show(value)}: {product} accepts {allowed}')
     return result
 
 
 def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
     path, data, digest = _read(path)
-    label = 'project.toml'
-    _table(data, label, {'name': str, 'state': str, 'tasks': dict, 'materials': dict, 'solver': dict,
-                        'developer': dict, 'limits': dict, 'exam': dict})
+    label = PROJECT_NAME
+    _table(data, label, {'name': str, 'state': str, 'tasks': dict, 'materials': dict,
+                         'solver': dict, 'developer': dict, 'limits': dict, 'exam': dict})
     if not IDENTIFIER.fullmatch(data['name']):
-        raise ConfigError(f'{label}.name: expected a name using letters, digits, ., _, -')
-    tasks = data['tasks']
+        raise ConfigError(f'{label} name = {show(data["name"])}: use letters, digits, ., _, -')
+    tasks, tlabel = data['tasks'], f'{label} [tasks]'
     reference, manifest_sha256 = 'oracle', None
     exam_group = tasks.get('exam_group')
-    site = bank = exam_root = None
+    bank = exam_root = None
     if 'exam_group' in tasks:
         from .task_catalog import bank_group
-        _table(tasks, f'{label}.tasks', {'path': str, 'practice': list, 'exam_group': str},
-               {'groups': dict})
+        _table(tasks, tlabel, {'path': str, 'practice': list, 'exam_group': str}, {'groups': dict})
         name, members, manifest, manifest_sha256 = bank_group(exam_group)
-        practice = _strings(tasks['practice'], 'project.toml tasks.practice', nonempty=True)
+        practice = _strings(tasks['practice'], f'{tlabel} practice')
         own = tasks.get('groups', {})
         if own.keys() - set(practice):
-            raise ConfigError('tasks.groups: only custom practice groups may be assigned')
+            raise ConfigError(f'{tlabel} groups: only practice tasks may be given a group '
+                              'when the exam is a shared group')
         groups = {tid: manifest['groups'][tid] for tid in members}
         # A known ID keeps its established family, even when supplied locally.
         for tid in practice:
             known = manifest['groups'].get(tid)
             if known and tid in own and own[tid] != known:
-                raise ConfigError('tasks.groups: cannot override an established task family')
+                raise ConfigError(f'{tlabel} groups: {tid} belongs to group {show(known)} '
+                                  'in the shared bank; it cannot be changed')
             groups[tid] = known or own.get(tid, tid)
         tasks = {'path': tasks['path'], 'practice': practice, 'exam': members, 'groups': groups,
                  'artifacts': manifest['options']['artifacts']}
         reference = manifest['reference']
-        site = load_site(site_path or path.parent / SITE_NAME)
+        site = load_site(find_site(site_path, path.parent))
         bank = site.task_bank
         if bank is None:
-            raise ConfigError('site.toml task_bank: required for tasks.exam_group')
-        exam_root = plain_path(bank, name, 'tasks.exam_group')
+            raise ConfigError(f'{site.path}: task_bank is not set; it is needed for '
+                              f'{tlabel} exam_group')
+        exam_root = bank / name
     elif 'taskset' in tasks:
         from .task_catalog import expand
         tasks, reference, manifest_sha256 = expand(tasks)
     elif any(isinstance(tasks.get(k), str) for k in ('practice', 'exam')):
-        raise ConfigError(f'{label}.tasks: named task sets require taskset; otherwise use task id arrays')
-    _table(tasks, f'{label}.tasks', {'path': str, 'practice': list, 'exam': list}, TASK_OPTIONS)
-    split, groups = _split(tasks)
-    materials = _table(data['materials'], f'{label}.materials', {'paths': list})['paths']
-    solver = _table(data['solver'], f'{label}.solver',
+        raise ConfigError(f'{tlabel}: named task sets require taskset; otherwise list task ids '
+                          'as ["id", ...]')
+    _table(tasks, tlabel, {'path': str, 'practice': list, 'exam': list}, TASK_OPTIONS)
+    split, groups = _split(tasks, tlabel)
+    materials = _table(data['materials'], f'{label} [materials]', {'paths': list})['paths']
+    solver = _table(data['solver'], f'{label} [solver]',
                     {'product': str, 'model': str, 'hours_per_task': NUMBER, 'settings': dict})
-    dev = _table(data['developer'], f'{label}.developer',
+    try:
+        runtime.descriptor_dir(solver['product'])
+    except ConfigError as e:
+        raise ConfigError(f'{label} [solver] product: {e}') from None
+    dev = _table(data['developer'], f'{label} [developer]',
                  {'product': str, 'model': str, 'hours': NUMBER, 'requests': int})
     if dev['product'] != 'claude-code':
-        raise ConfigError(f'{label}.developer.product: only claude-code is supported')
-    limits = _table(data['limits'], f'{label}.limits',
+        raise ConfigError(f'{label} [developer] product = {show(dev["product"])}: '
+                          'only claude-code is supported')
+    limits = _table(data['limits'], f'{label} [limits]',
                     {'score_seconds': NUMBER, 'enter_seconds': NUMBER, 'parallel_runs': int,
                      'run_budget': dict})
-    _table(limits['run_budget'], f'{label}.limits.run_budget', {}, dict.fromkeys(CAP_KEYS, int))
-    limits = scenario.check_limits({**limits,
-        'run_seconds': _positive(solver['hours_per_task'] * 3600, f'{label}.solver.hours_per_task'),
-        'dev_seconds': _positive(dev['hours'] * 3600, f'{label}.developer.hours'),
-        'dev_budget': {'requests': dev['requests']}})
-    exam = _table(data['exam'], f'{label}.exam',
+    _table(limits['run_budget'], f'{label} [limits] run_budget', {}, dict.fromkeys(CAP_KEYS, int))
+    try:
+        limits = scenario.check_limits({
+            **limits,
+            'run_seconds': _positive(solver['hours_per_task'], f'{label} [solver] hours_per_task') * 3600,
+            'dev_seconds': _positive(dev['hours'], f'{label} [developer] hours') * 3600,
+            'dev_budget': {'requests': dev['requests']}})
+    except scenario.ScenarioError as e:
+        raise ConfigError(f'{label} [limits]: {e}') from None
+    exam = _table(data['exam'], f'{label} [exam]',
                   {'repeats': int, 'aggregate': str, 'failure_score': NUMBER,
                    'invalid_reruns': int, 'uses': int, 'without_model': bool})
-    state = plain_path(path.parent, data['state'], f'{label}.state')
-    task_root = plain_path(path.parent, tasks['path'], f'{label}.tasks.path')
-    materials = tuple(plain_path(path.parent, m, f'{label}.materials.paths')
-                      for m in _strings(materials, f'{label}.materials.paths'))
-    result = Project(path, data['name'], state, task_root, materials, split, groups,
-                   _task_options(tasks), solver['product'], dev['product'],
-                   {'solver': solver['model'], 'developer': dev['model']},
-                   _solver_settings(solver), limits, dict(exam, compare={'baseline': 'harness'}),
-                   reference, manifest_sha256, exam_group, bank, exam_root, digest)
-    if bank is not None:
-        # Reject aliases before static preflight opens either side of this split.
-        _check_private_paths(result, site)
-        for material in materials:
-            disjoint(material, bank, 'public materials and task bank')
-    return result
+    options = {k: tasks[k] for k in TASK_OPTIONS.keys() - {'groups'} if k in tasks}
+    result = Project(path, data['name'], resolve(path.parent, data['state']),
+                     resolve(path.parent, tasks['path']), (), split, groups,
+                     options, solver['product'], dev['product'],
+                     {'solver': solver['model'], 'developer': dev['model']},
+                     _solver_settings(solver, f'{label} [solver]'), limits,
+                     dict(exam, compare={'baseline': 'harness'}),
+                     reference, manifest_sha256, exam_group, bank, exam_root, digest)
+    paths = [resolve(path.parent, m) for m in _strings(materials, f'{label} [materials] paths')]
+    keep_apart = [*result.keep_apart(), ('the scenario directory', result.scenario),
+                  ('the state directory', result.state)]
+    materials = check_materials(paths, f'{label} [materials] paths', keep_apart)
+    return replace(result, materials=materials)
 
 
-def _url(value, env):
+def load_site(path) -> Site:
+    path, data, digest = _read(path)
+    label = str(path)
+    _table(data, label, {'harbor': str, 'reserve_seconds': NUMBER, 'stop_grace_seconds': NUMBER,
+                         'gateway_wait_share_max': NUMBER, 'models': dict, 'developer': dict,
+                         'products': dict}, {'task_bank': str})
+    models = _table(data['models'], f'{label} [models]',
+                    {'upstream_url': str, 'upstream_key_env': str}, scenario.MODEL_OPTIONAL)
+    if not ENV_VAR.fullmatch(models['upstream_key_env']):
+        raise ConfigError(f'{label} [models] upstream_key_env = {show(models["upstream_key_env"])}: '
+                          'write the name of the environment variable that holds the key, '
+                          'not the key itself')
+    dev = _table(data['developer'], f'{label} [developer]', {'image': str},
+                 {'args': list, 'python': str, 'memory': str, 'cpus': NUMBER, 'pids_limit': int})
+    _strings(dev.get('args', []), f'{label} [developer] args')
+    adapter = {k: data[k] for k in ('reserve_seconds', 'stop_grace_seconds', 'gateway_wait_share_max')}
+    _positive(adapter['reserve_seconds'], f'{label} reserve_seconds')
+    _positive(adapter['stop_grace_seconds'], f'{label} stop_grace_seconds')
+    if not 0 <= adapter['gateway_wait_share_max'] <= 1:
+        raise ConfigError(f'{label} gateway_wait_share_max = {adapter["gateway_wait_share_max"]}: '
+                          'must be between 0 and 1')
+    products = {}
+    for name, item in data['products'].items():
+        try:
+            runtime.descriptor_dir(name)
+        except ConfigError as e:
+            raise ConfigError(f'{label} [products.{name}]: {e}') from None
+        _table(item, f'{label} [products.{name}]', {'path': str})
+        products[name] = resolve(path.parent, item['path'])
+    harbor = data['harbor']
+    if '/' in harbor:
+        harbor = os.path.normpath(path.parent / Path(harbor).expanduser())
+    bank = resolve(path.parent, data['task_bank']) if 'task_bank' in data else None
+    return Site(path, harbor, products, models, dev, adapter, bank, digest)
+
+
+def _url_problem(value, env) -> str | None:
     try:
         text = expand_env(value, env)
     except GatewayError as e:
-        raise ConfigError(str(e)) from None
-    try:
-        u = urlsplit(text)
-        if (u.scheme not in ('http', 'https') or not u.hostname or u.username is not None
-                or u.password is not None or u.query or u.fragment or any(c.isspace() for c in text)):
-            raise ValueError
-        _ = u.port
-    except ValueError:
-        raise ConfigError('site.toml models.upstream_url: use an HTTP(S) URL without credentials, '
-                          'query or fragment') from None
+        return str(e)
+    u = urlsplit(text)
+    if u.scheme not in ('http', 'https') or not u.hostname:
+        return f'upstream_url {show(text)} is not an http(s):// address'
+    return None
 
 
-def load_site(path=SITE_NAME) -> Site:
-    path, data, digest = _read(path)
-    label = 'site.toml'
-    _table(data, label, {'harbor': str, 'runtime_store': str, 'reserve_seconds': NUMBER,
-                        'stop_grace_seconds': NUMBER, 'gateway_wait_share_max': NUMBER,
-                        'models': dict, 'developer': dict, 'products': dict}, {'task_bank': str})
-    models = dict(data['models'])
-    prefix = models.pop('upstream_auth_prefix', None)
-    _table(models, f'{label}.models', {'upstream_url': str, 'upstream_key_env': str},
-           {k: v for k, v in scenario.MODEL_OPTIONAL.items() if k != 'upstream_auth_prefix'})
-    if 'upstream_auth_prefix' in data['models']:
-        if type(prefix) is not str or any(c in prefix for c in '\r\n\0'):
-            raise ConfigError(f'{label}.models.upstream_auth_prefix: expected a header prefix string')
-        models['upstream_auth_prefix'] = prefix
-    if not ENV_VAR.fullmatch(models['upstream_key_env']):
-        raise ConfigError(f'{label}.models.upstream_key_env: expected an environment variable name')
-    if 'listen_port' in models and not 0 <= models['listen_port'] <= 65535:
-        raise ConfigError(f'{label}.models.listen_port: expected 0 through 65535')
-    if 'upstream_auth_header' in models and not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+",
-                                                           models['upstream_auth_header']):
-        raise ConfigError(f'{label}.models.upstream_auth_header: expected an HTTP header name')
-    if '${' not in models['upstream_url']:
-        _url(models['upstream_url'], {})
-    dev = _table(data['developer'], f'{label}.developer', {'image': str, 'command': list},
-                 {k: v for k, v in scenario.DEVELOPER_OPTIONAL.items()
-                  if k not in ('image', 'product_runtime', 'product_runtime_sha256')})
-    command = _strings(dev['command'], f'{label}.developer.command', nonempty=True)
-    entry = runtime.descriptor('claude-code')['version_command'][0]
-    if command[0] != entry:
-        raise ConfigError(f'{label}.developer.command: first argument must be {entry}')
-    for k in ('cpus', 'pids_limit'):
-        if k in dev:
-            _positive(dev[k], f'{label}.developer.{k}')
-    adapter = {k: data[k] for k in ('reserve_seconds', 'stop_grace_seconds', 'gateway_wait_share_max')}
-    if not 0 <= adapter['gateway_wait_share_max'] <= 1:
-        raise ConfigError(f'{label}.gateway_wait_share_max: must be between 0 and 1')
-    _positive(adapter['reserve_seconds'], f'{label}.reserve_seconds')
-    _positive(adapter['stop_grace_seconds'], f'{label}.stop_grace_seconds')
-    products = {}
-    store = plain_path(path.parent, data['runtime_store'], f'{label}.runtime_store')
-    disjoint(store, path, 'site config and runtime_store')
-    for name, item in data['products'].items():
-        runtime.descriptor_dir(name)
-        field = f'{label}.products.{name}'
-        _table(item, field, {'source': str, 'sha256': str})
-        if not re.fullmatch(r'[a-fA-F0-9]{64}', item['sha256']):
-            raise ConfigError(f'{field}.sha256: expected a 64 digit external tree_hash')
-        source = plain_path(path.parent, item['source'], f'{field}.source')
-        disjoint(source, path, 'site config and runtime source')
-        disjoint(source, store, 'product source and runtime_store')
-        products[name] = runtime.Runtime(source, item['sha256'].lower())
-    harbor = data['harbor']
-    if '/' in harbor:
-        harbor = os.path.normpath(path.parent / harbor)
-    bank = plain_path(path.parent, data['task_bank'], 'site.toml task_bank') if 'task_bank' in data else None
-    if bank is not None:
-        for other in [path, store, *(r.source for r in products.values())]:
-            disjoint(bank, other, 'task bank and site paths')
-    return Site(path, harbor, store, products, models, dev, adapter, bank, digest)
-
-
-def _site_paths(site):
-    return [site.path, site.runtime_store, *(r.source for r in site.products.values())] if site else []
-
-
-def protected_paths(project, site):
-    paths = _site_paths(site)
-    if site and site.task_bank is not None:
-        paths.append(site.task_bank)
-    if project is not None:
-        if project.task_bank is not None and project.task_bank not in paths:
-            paths.append(project.task_bank)
-        paths.extend([project.path, project.scenario, project.state, project.task_root])
-        default_site = project.root / SITE_NAME
-        if site is None or default_site != site.path:
-            paths.append(default_site)
-    return paths
-
-
-def _check_private_paths(project: Project, site: Site | None) -> None:
-    if project.task_bank is not None:
-        plain_path(project.root, project.task_bank, 'task bank')
-        if site and project.task_bank != site.task_bank:
-            raise ConfigError('selected task bank differs from the setup site')
-    for label, path in [('scenario', project.scenario), ('state', project.state), ('tasks.path', project.task_root)]:
-        plain_path(project.root, path, label)
-    private = protected_paths(project, site)
-    for i, a in enumerate(private):
-        for b in private[:i]:
-            disjoint(a, b, 'project/site paths')
-
-
-def check_project_paths(project: Project, site: Site | None) -> None:
-    """Reject aliases and source/output overlaps before copying or creating anything."""
-    _check_private_paths(project, site)
-    for i, material in enumerate(project.materials):
-        check_material(material, project, site, *project.materials[:i])
-
-
-def check_material(path, project: Project | None, site: Site | None, *extra,
-                   allow_file=False) -> Path:
-    path = plain_path(Path.cwd(), path, 'public materials')
-    protected = [*protected_paths(project, site), *extra]
-    if project and (path == project.root or path in project.root.parents):
-        raise ConfigError('public materials must not contain the project directory')
-    for other in protected:
-        if other is not None:
-            disjoint(path, other, 'public materials and protected paths')
-    if allow_file and path.is_file():
-        if path.stat().st_nlink != 1 or credential_file(path.name):
-            raise ConfigError('public materials: expected a singly linked, non-credential file')
-        return path
-    if not path.is_dir():
-        raise ConfigError(f'public materials: directory not found: {path}')
-    for _ in tree_entries(path, 'public materials', reject_credentials=True):
-        pass
-    return path
-
-
-def install_product(site: Site, name: str) -> Path:
-    return runtime.install(site.runtime_store, site.products, name)
-
-
-def doctor(site: Site, env=None, products=None) -> list[str]:
-    """Static checks only; do not start commands, bind sockets or disclose key values."""
+def doctor(site: Site, env=None) -> list[tuple[str, str | None]]:
+    """(what was checked, the problem and what to do, or None). Starts nothing."""
     env = os.environ if env is None else env
-    issues = []
-    if not shutil.which('docker', path=env.get('PATH', os.defpath)):
-        issues.append('Docker CLI not found; install Docker and put docker on PATH')
-    if not shutil.which(site.harbor, path=env.get('PATH', os.defpath)):
-        issues.append('Harbor command not found or not executable; correct site.toml harbor')
-    name = site.models['upstream_key_env']
-    if not env.get(name):
-        issues.append(f'export {name} with the upstream key before using the model gateway')
-    try:
-        _url(site.models['upstream_url'], env)
-    except ConfigError as e:
-        issues.append(str(e))
-    for name in (site.products if products is None else products):
-        try:
-            runtime.require_installed(site.runtime_store, site.products, name)
-        except (ConfigError, OSError) as e:
-            issues.append(f'{name}: {e}; check its site.toml product and install a verified runtime')
-    return issues
+    search = env.get('PATH', os.defpath)
+    key = site.models['upstream_key_env']
+    url = _url_problem(site.models['upstream_url'], env)
+    rows = [('docker', None if shutil.which('docker', path=search) else
+             'not found on PATH; install Docker and put docker on PATH'),
+            (f'harbor ({site.harbor})', None if shutil.which(site.harbor, path=search) else
+             f'not found or not executable; correct harbor in {site.path}'),
+            (f'model key ${key}', None if env.get(key) else
+             f'not set; export {key}=<the key> in this shell before check, baseline, develop or exam'),
+            ('model service address', url and f'{url}; correct [models] in {site.path}')]
+    for name, path in site.products.items():
+        problem = runtime.problem(path, name)
+        rows.append((f'product {name} ({path})',
+                     problem and f'{problem}; correct [products.{name}] path in {site.path}'))
+    return rows
 
 
-PROJECT_EXAMPLE = '''# Example only: replace every experiment choice before setup.
-name = {name!r}
+PROJECT_EXAMPLE = '''# 项目配置：一次实验的全部选择。每个值都要写；下面的值是示例，请换成你的选择。
+# 相对路径从本文件所在的文件夹算起。改完后运行 hb-host setup（可以反复运行）。
+
+# 项目名：字母、数字、.、_、-
+name = "{name}"
+# 状态文件夹：运行记录、各个 harness 版本和考试结果都写在这里
 state = "state"
 
 [tasks]
+# 题目文件夹：每道题是其中一个 Harbor 格式的子文件夹，子文件夹名就是题号
 path = "tasks"
-practice = ["example-practice"]
-exam = ["example-exam"]
+# 练习题：开发 agent 能看到、能反复运行的题，例如 practice = ["opamp-01", "opamp-02"]
+practice = {practice}
+# 考试题：开发 agent 看不到，只在最后的考试里用，例如 exam = ["opamp-03"]
+exam = {exam}
+# 可选：相关的题写同一个组名，同组的题必须在同一侧，例如
+# groups = {{ opamp-01 = "opamp", opamp-02 = "opamp" }}
 
 [materials]
+# 给开发 agent 读的参考资料（文件夹），例如 paths = ["materials", "/data/papers/ldo"]
+# 不能与题目文件夹、scenario 文件夹或状态文件夹重叠
 paths = ["materials"]
 
 [solver]
+# 做题的 agent 产品：dsh 或 claude-code
 product = "dsh"
-model = "example-model"
+# 做题模型：模型服务里的模型名
+model = "<做题模型名>"
+# 每道题最多做几小时，例如 0.5 是 30 分钟
 hours_per_task = 0.5
+# 研究员固定的做题设置，harness 改不了；dsh 可写 reasoning_effort = "high" 或 "max"
 settings = {{ reasoning_effort = "high" }}
 
 [developer]
+# 开发 agent 产品：目前只有 claude-code
 product = "claude-code"
-model = "example-model"
+# 开发模型：模型服务里的模型名
+model = "<开发模型名>"
+# 整个开发阶段最多几小时
 hours = 1
+# 整个开发阶段最多几次模型请求（开发 agent 自己的加上它发起的运行）
 requests = 100
 
 [limits]
+# 一次判卷最多几秒
 score_seconds = 60
+# 一次进入题目环境执行命令最多几秒
 enter_seconds = 60
+# 同时进行几个运行
 parallel_runs = 1
+# 一次做题的模型用量上限，可用 requests、input_tokens、output_tokens、total_tokens 等，
+# 例如 {{ requests = 200, total_tokens = 5000000 }}
 run_budget = {{ requests = 10 }}
 
 [exam]
+# 每道考试题、每个对比对象做几次
 repeats = 1
+# 几次的分数怎么合成一个：mean、median、min、max 或 sum
 aggregate = "mean"
+# 一次运行没有得到分数时记几分
 failure_score = 0
+# 被判为无效的运行最多重做几次
 invalid_reruns = 1
+# 这些考试题最多考几次
 uses = 1
+# 是否加一组“交付的 harness、但不许调用模型”的对照：true 或 false
 without_model = false
 '''
-SITE_EXAMPLE = '''# Example only: point at real local installations and use independently trusted hashes.
+SITE_EXAMPLE = '''# 站点配置：描述这台服务器，每台机器写一次，多个项目共用。
+# hb-host 依次找：--site 选项、环境变量 HB_SITE、项目文件夹里的 site.toml、
+# ~/.config/harness-builder/site.toml。相对路径从本文件所在的文件夹算起。
+
+# Harbor 命令：命令名或路径，例如 "harbor" 或 "/opt/harbor/bin/harbor"
 harbor = "harbor"
-runtime_store = "runtimes"
+# 每次做题的时限里留给准备环境和收卷的秒数
 reserve_seconds = 20
+# 做题时间用完后再等几秒才强行停止
 stop_grace_seconds = 10
+# 等模型服务的时间超过做题时间的这个比例，这次运行算无效（0 到 1 之间）
 gateway_wait_share_max = 0.9
+# 可选：共用考试题库所在的文件夹，例如 task_bank = "/data/hb-task-bank"
 
 [models]
-upstream_url = "https://example.invalid"
+# 上游模型服务的地址，例如 "https://llm.example.com"；也可以写 "${{变量名}}" 从环境变量取
+upstream_url = "<模型服务地址>"
+# 存放上游密钥的环境变量名；这里只写变量名，不写密钥本身
 upstream_key_env = "HB_UPSTREAM_KEY"
+# 可选：OpenAI 式服务加 upstream_auth_header = "authorization" 和 upstream_auth_prefix = "Bearer "
 
 [developer]
-image = "example-developer-image"
-command = ["/opt/hb/product/bin/claude"]
+# 开发沙盒用的 Docker 镜像，镜像里要有 python3
+image = "<开发沙盒镜像>"
+# 传给开发 agent 产品的额外参数，例如 ["--effort", "max"]；不需要就写 []
+args = []
+# 可选：python = "/usr/bin/python3"、memory = "16g"、cpus = 4、pids_limit = 1024
 
+# agent 产品的运行包文件夹，只读挂进容器。文件夹里要有产品的程序：
+# dsh 是 {dsh}，claude-code 是 {claude}
 [products.dsh]
-source = "example-dsh-runtime"
-sha256 = "{digest}"
+path = "<DSH 运行包文件夹>"
 
 [products.claude-code]
-source = "example-claude-runtime"
-sha256 = "{digest}"
+path = "<Claude Code 运行包文件夹>"
 '''
 
 
-def new(name: str, *, example: str | None = None) -> Path:
-    if example not in (None, 'tiny'):
-        raise ConfigError('unknown project example')
+def new(name: str, *, example: str | None = None, site=None) -> tuple[Path, Path, bool]:
+    """Create the project folder; (folder, the site file it will use, whether a template was written)."""
     if not IDENTIFIER.fullmatch(name):
-        raise ConfigError('project name must be one component using letters, digits, ., _, -')
+        raise ConfigError(f'project name {show(name)}: use one name of letters, digits, ., _, -')
+    found = find_site(site, required=False)
     root = Path.cwd() / name
-    vacant(root, 'new project')
-    with TemporaryDirectory(prefix='.hb-new-', dir=root.parent) as scratch:
-        stage = Path(scratch) / 'project'
-        stage.mkdir()
-        (stage / PROJECT_NAME).write_text(PROJECT_EXAMPLE.format(name=name), encoding='utf-8')
-        (stage / SITE_NAME).write_text(SITE_EXAMPLE.format(digest='0' * 64), encoding='utf-8')
-        (stage / 'materials').mkdir()
-        if example == 'tiny':
-            source = Path(__file__).parent / 'examples' / 'tiny'
-            shutil.copytree(source / 'tasks', stage / 'tasks')
-            shutil.copyfile(source / 'README.md', stage / 'README.md')
-            for task in (stage / 'tasks').iterdir():
-                for script in ('solution/solve.sh', 'tests/test.sh'):
-                    (task / script).chmod(0o755)
-        publish(stage, root, 'new project')
-    return root
+    try:
+        root.mkdir()
+    except FileExistsError:
+        raise ConfigError(f'{root} already exists; choose another name') from None
+    ids = (['example-practice'], ['example-exam']) if example == 'tiny' else ([], [])
+    (root / PROJECT_NAME).write_text(PROJECT_EXAMPLE.format(
+        name=name, practice=show(ids[0]), exam=show(ids[1])), encoding='utf-8')
+    if found is None:
+        (root / SITE_NAME).write_text(SITE_EXAMPLE.format(
+            dsh=runtime.executable('dsh'), claude=runtime.executable('claude-code')), encoding='utf-8')
+    (root / 'materials').mkdir()
+    if example == 'tiny':
+        source = Path(__file__).parent / 'examples' / 'tiny'
+        shutil.copytree(source / 'tasks', root / 'tasks')
+        shutil.copyfile(source / 'README.md', root / 'README.md')
+        for task in (root / 'tasks').iterdir():
+            for script in ('solution/solve.sh', 'tests/test.sh'):
+                (task / script).chmod(0o755)
+    return root, found or root / SITE_NAME, found is None

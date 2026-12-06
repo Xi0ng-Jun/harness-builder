@@ -252,6 +252,7 @@ def demo(wheel, output):
     host('new', 'my-project', '--example', 'tiny', text=True)
     # Enable the optional no-model control BEFORE setup/split lock; never modify state or staged scenario.
     path = project/'project.toml'; raw = path.read_text(); assert raw.count('without_model = false') == 1
+    raw = raw.replace('<做题模型名>', 'offline-solver').replace('<开发模型名>', 'offline-developer')
     path.write_text(raw.replace('without_model = false', 'without_model = true'))
     project_bytes = path.read_bytes(); config = tomllib.loads(path.read_text()); tasks = project/config['tasks']['path']
     original = tree(tasks)
@@ -265,19 +266,16 @@ def demo(wheel, output):
         srv.calls = []; threading.Thread(target=srv.serve_forever, daemon=True).start()
         site = site.replace(data['models']['upstream_url'], f'http://127.0.0.1:{srv.server_port}')
         env[data['models']['upstream_key_env']] = KEY
+        site = site.replace(data['developer']['image'], 'offline-unused-image')
         scripts = {'dsh': ('dsh', wrapper(script, 'solver')), 'claude-code': ('claude', wrapper(script, 'developer'))}
-        dirs = {}
         for name, spec in data['products'].items():
-            entry, body = scripts[name]; binary = project/spec['source']/'bin'/entry
+            entry, body = scripts[name]; binary = project/'runtimes'/name/'bin'/entry
             binary.parent.mkdir(parents=True); binary.write_text(body); binary.chmod(0o755)
-            pin = host('product', 'hash', spec['source'], text=True)
-            site = site.replace(spec['sha256'], pin, 1); dirs[name] = project/data['runtime_store']/pin
+            site = site.replace(spec['path'], f'runtimes/{name}', 1)
         path.write_text(site)
-        for name, dest in dirs.items():
-            assert Path(host('product','install',name,text=True)) == dest
-        doctor = host('doctor'); assert doctor['ok'] and not doctor['issues']
-        setup = host('setup'); scene, state = project/'scenario', project/config['state']
-        assert Path(setup['scenario']) == scene and Path(setup['state']) == state and not state.exists()
+        doctor = host('doctor', text=True); assert 'PROBLEM' not in doctor, doctor
+        setup = host('setup', text=True); scene, state = project/'scenario', project/config['state']
+        assert f'scenario: {scene} (new)' in setup and f'state:    {state}' in setup and not state.exists()
         staged = tree(scene)
         check = host('check','--sandbox','none'); steps = {s['step']:s for s in check['steps']}
         assert list(steps) == ['enter','score_empty','run_initial','score_again'] and all(s['ok'] for s in steps.values())

@@ -17,7 +17,7 @@ class AuthorCaseTest(unittest.TestCase):
                             doc.read_text(encoding='utf-8'), re.S)
         self.assertEqual([name for name, _ in blocks], ['package', 'replay'])
         with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
-            demo = project.new('stock-demo', example='tiny')
+            demo, _, _ = project.new('stock-demo', example='tiny')
             for _, script in blocks:
                 output = subprocess.run(['sh', '-eu'], input=script, cwd=demo, text=True,
                                         capture_output=True, timeout=10,

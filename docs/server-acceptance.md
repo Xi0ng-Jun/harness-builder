@@ -1,10 +1,10 @@
 # 首版服务器验收（研究员）
 
-只在独立的 Linux 目录和新虚拟环境操作；不要修改、挂载或复用运行中的 DSH 场景或状态。先备好 Python 3.12+、Harbor 0.24.0、Docker、缓存镜像、可信本地产品运行包及其树哈希、已授权题包、模型网关和预算。题目构建与参考解会执行代码，只使用管理员审查的题库，在隔离评测机运行。公开材料和私有审计目录不能重叠。
+只在独立的 Linux 目录和新虚拟环境操作；不要修改、挂载或复用运行中的 DSH 场景或状态。先备好 Python 3.12+、Harbor 0.24.0、Docker、缓存镜像、本地产品运行包文件夹、已授权题包、模型网关和预算。题目构建与参考解会执行代码，只使用管理员审查的题库，在隔离评测机运行。公开材料和私有审计目录不能重叠。
 
 从离线演示转到真实站点时，另建项目，核对四处配置：
 
-1. `site.toml`：Harbor 命令、开发镜像、`runtime_store` 和各产品运行包的 `source`、可信树哈希。
+1. `site.toml`：Harbor 命令、开发镜像和参数（`[developer]` 的 `image`、`args`）、各产品运行包文件夹（`[products.<名称>] path`）。
 2. `site.toml` 的 `[models]`：真实 `upstream_url` 与密钥的**环境变量名**；真正的值由管理员注入。
 3. `project.toml`：换成获准使用的题目目录、练习与考试划分，填入求解端和开发端的实际产品、模型名。
 4. `project.toml` 的预算、时限和 `[exam]`：保留新建模板里的完整字段，确认重复次数和无模型对照是本次实验的选择，而不是演示设置。
@@ -24,14 +24,14 @@ cd smoke
 hb-host tasks check > static.json
 ```
 
-预期 `static_ok: true`。在站点配置里指定镜像、上游 URL、密钥环境变量名和本地 runtime；在项目中设置真实模型、预算与时限。不要把密钥写入文件。下方命令假设项目目录含有效 `site.toml`；复用外部站点时，把 `--site "$SITE"` 放在子命令前，尤其是使用共享题库时。安装说明见 `docs/project-setup.md`。
+预期 `static_ok: true`。在站点配置里指定镜像、上游 URL、密钥环境变量名和运行包文件夹；在项目中设置真实模型、预算与时限。不要把密钥写入文件。站点文件按 `--site`、`HB_SITE`、项目里的 `site.toml`、`~/.config/harness-builder/site.toml` 的顺序查找，`doctor` 第一行显示用的是哪一份。说明见 `docs/project-setup.md`。
 
 ```sh
-hb-host product install dsh
-hb-host product install claude-code
 hb-host doctor
-hb-host setup > assembly.json
+hb-host setup > assembly.txt
 ```
+
+`doctor` 每项一行，`ok` 或问题及处理办法。`setup` 可以反复运行；改了配置就再运行一次。
 
 ### 2. 单道教学题动态检查 → 首份基线
 

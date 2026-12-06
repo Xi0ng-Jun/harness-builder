@@ -10,7 +10,7 @@ In the existing `site.toml`, add a **top-level** key (before the first table):
 task_bank = "/srv/hb-private/task-bank"
 ```
 
-An operator provisions licensed local Harbor task directories under `<task_bank>/alw/<task-id>/`. There is no downloader. Keep the bank private to the researcher account, writable for usage records, on a local Linux filesystem supporting `flock`. Do not edit task contents during setup. The practice source, public materials, runtime sources/store, configuration files, scenario and state must not overlap the bank; don't place links into it.
+An operator provisions licensed local Harbor task directories under `<task_bank>/alw/<task-id>/`. There is no downloader. Keep the bank private to the researcher account and writable for the usage record. Public materials must not overlap the bank.
 
 In `project.toml`, replace **only the `[tasks]` table**, keeping the rest of your experiment configuration:
 
@@ -32,10 +32,8 @@ hb-host --site /srv/hb/site.toml tasks check
 hb-host --site /srv/hb/site.toml setup
 ```
 
-`tasks list` needs only the site configuration and bank directory. It prints, for example, `{"groups":[{"id":"alw/reserve","tasks":14,"uses":0}]}`. This is a catalog, **not an inventory check**: listing never opens the task directories. Preflight checks the selected source directories; setup copies them into a private scenario and exposes only the practice instructions to the developer.
+`tasks list` needs only the site configuration and bank directory. It prints, for example, `{"groups":[{"id":"alw/reserve","tasks":14,"uses":0}]}`. This is a catalog, **not an inventory check**: listing never opens the task directories. Preflight checks the selected source directories; setup copies them into a private scenario and shows the developer only the practice tasks (without `tests/` and `solution/`).
 
 ## What counts as a use?
 
-`uses` counts **distinct projects that published a scenario with this group**. The private `.hb-usage.json` file in the bank records the group ID, project name, absolute project configuration path (its identity) and UTC timestamp of first publication. Preflight, listing, duplicate setup attempts and failed publications do not count. Rebuilding at the same path is still one use; a different project path counts separately, even for the same name. This is not an exam-attempt counter.
-
-Setup serializes publication with a lock on the bank directory and atomically replaces the ledger. A pending record is counted only when its unique receipt was renamed into the final scenario. If a process dies during publication, leave the bank and scenario in place: listing resolves the receipt without writing, and the next new publication checkpoints recovered records. Back up the private ledger; don't delete receipts or manually edit it. The lock coordinates cooperating local setup processes, not arbitrary filesystem writers or privileged users.
+`uses` counts **distinct projects that ran setup with this group**. Setup appends one line (group ID, project name, absolute path of `project.toml`, UTC time) to `usage.jsonl` in the bank folder, unless that group and project path are already there. Running setup again for the same project is still one use; a different project path counts separately, even for the same name. Preflight and listing do not count. This is not an exam-attempt counter.

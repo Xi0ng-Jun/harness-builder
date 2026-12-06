@@ -1,219 +1,214 @@
-"""Stage packaged Harbor commands, a product adapter, and an isolated local split."""
+"""Assemble the scenario directory from project.toml and site.toml; run again to rebuild it."""
 from __future__ import annotations
 
-from hashlib import file_digest
+from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 import tomllib
 
-from . import bank, runtime, scenario
+from . import bank, runtime, scenario, split_lock
 from .harbor.files.artifacts import declared
 from .harbor.files.job import outputs
-from .project import Project, Site, check_material, check_project_paths, load_site, protected_paths
-from .project_paths import (ConfigError, disjoint, package_extra, plain_path, publish, require_dir,
-                            tree_entries, vacant)
+from .harness_repo import tree_hash
+from .project import Project, Site
+from .project_paths import ConfigError
+from .state import holder
 
 PACKAGE = Path(__file__).parent
-PROTECTED = 'project_protected_paths'
-CONFIGURED_STATE = 'configured_state'
+MARK = 'generated_by'  # site.json key: this scenario directory was made by setup
+PRIVATE = ('tests', 'solution')  # the parts of a practice task the developer agent does not get
+_ignore = shutil.ignore_patterns('__pycache__', '*.pyc', '*.pyo')
+
+
+def site_data(scene) -> dict:
+    try:
+        data = json.loads((Path(scene) / 'site.json').read_bytes())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def is_generated(scene) -> bool:
-    return (Path(scene) / 'site.json').is_file() and bool(_protected_paths(scene))
+    return site_data(scene).get(MARK) == 'hb-host setup'
 
 
-def _site_data(scene) -> dict:
-    path = Path(scene) / 'site.json'
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_bytes())
-        return data if isinstance(data, dict) else {}
-    except ValueError:
-        return {}  # Existing hand-written scenarios need not use setup's site.json.
+def _replaceable(dest: Path) -> bool:
+    """Whether there is an earlier generated scenario to replace; refuse anything else."""
+    if not dest.exists() and not dest.is_symlink():
+        return False
+    if dest.is_symlink():
+        what = f'a symbolic link to {os.readlink(dest)}'
+    elif not dest.is_dir():
+        what = 'a file'
+    elif not is_generated(dest):
+        what = 'a folder that hb-host setup did not make (no setup mark in its site.json)'
+    else:
+        return True
+    raise ConfigError(f'{dest} exists and is {what}; setup replaces only a scenario it made '
+                      'itself, so move it away first')
 
 
-def _protected_paths(scene) -> tuple[Path, ...]:
-    rows = _site_data(scene).get(PROTECTED, ())
-    return tuple(Path(row) for row in rows)
-
-
-def check_active_paths(project: Project | None, scene, state) -> None:
-    scene = plain_path(Path.cwd(), scene, 'scenario')
-    state = plain_path(Path.cwd(), state, 'state')
-    disjoint(scene, state, 'scenario and state')
-    roots = list(_protected_paths(scene))
-    if project:
-        roots.extend((project.path, project.path.with_name('site.toml'), project.task_root,
-                      *project.materials))
-        if project.task_bank is not None:
-            roots.append(project.task_bank)
-    for other in roots:
-        disjoint(scene, other, 'scenario and project inputs')
-        disjoint(state, other, 'state and project inputs')
-
-
-def check_materials(paths, project, scene, state, *, site_path=None, allow_file=False):
-    site = load_site(site_path) if site_path else None
-    configured_state = _site_data(scene).get(CONFIGURED_STATE)
-    protected = (plain_path(Path.cwd(), scene, 'scenario'), plain_path(Path.cwd(), state, 'state'),
-                 Path(configured_state) if configured_state else None, *_protected_paths(scene))
-    result = []
-    for path in paths:
-        checked = check_material(path, project, site, *protected, allow_file=allow_file)
-        if checked not in result:
-            for other in result:
-                disjoint(checked, other, 'public materials')
-            result.append(checked)
-    return tuple(result)
-
-
-def _harbor_command(harbor: str) -> str:
-    executable = shutil.which(harbor)
-    return str(Path(executable).absolute()) if executable is not None else harbor
+def _fits_state(project: Project, built: scenario.Scenario) -> None:
+    """Say here what the core would refuse at the next command, before replacing anything."""
+    held = holder(project.state)
+    if held:
+        raise ConfigError(f'{project.state} is in use by a running {held["what"]} '
+                          f'(process {held["pid"]}); stop it or wait for it, then run setup again')
+    lock = project.state / split_lock.LOCK_NAME
+    if lock.is_file():
+        locked = json.loads(lock.read_text()).get('split') or {}
+        new = split_lock.split_of(built)
+        changed = [k for k in ('practice', 'exam', 'groups') if locked.get(k) != new[k]]
+        if changed:
+            raise ConfigError(
+                f'project.toml [tasks]: {", ".join(changed)} differ from the split locked in '
+                f'{lock} when this state was first used; put [tasks] back as it was, or start '
+                'a new project for a different split')
 
 
 def _json(path: Path, data: dict) -> None:
     path.write_text(json.dumps(data, indent=2, allow_nan=False) + '\n', encoding='utf-8')
 
 
-def _ignore(_folder, names):
-    return [name for name in names if package_extra(name)]
-
-
-def _copy_tasks(project: Project, stage: Path, site_data: dict) -> list[dict]:
-    tasks = []
-    instruction_sides = {}
+def _copy_tasks(project: Project, stage: Path, site_json: dict) -> list[dict]:
+    """Full tasks into the private tasks/ (no sandbox mounts it); practice tasks without
+    tests/ and solution/ into practice/, which the developer agent reads."""
+    rows, sides = [], {}
     private, public = stage / 'tasks', stage / 'practice'
-    private.mkdir(mode=0o700)
+    private.mkdir()
     public.mkdir()
     for side, ids in project.split.items():
         for tid in ids:
-            label = f'task {tid}'
-            src = plain_path(project.root, project.task_source(side, tid), label)
-            require_dir(src, label)
-            # No ancestor or nested links (including hard links) into private or unrelated data.
-            for _ in tree_entries(src, label, reject_credentials=True):
-                pass
+            src = project.task_source(side, tid)
+            label = f'task {tid} ({side})'
+            if not src.is_dir():
+                raise ConfigError(f'{label}: folder {src} not found')
             dst = private / tid
-            # The task's build context and verifier fixtures are experiment inputs.
-            # Package-data filtering applies only to our own staged adapter files.
-            shutil.copytree(src, dst, symlinks=True)
-            for _ in tree_entries(dst, label, reject_credentials=True):
-                pass
-            instruction = dst / 'instruction.md'
+            shutil.copytree(src, dst)
             try:
-                if not instruction.is_file():
-                    raise OSError('missing instruction.md')
                 spec = tomllib.loads((dst / 'task.toml').read_text(encoding='utf-8'))
-                opts = {} if project.exam_group and side == 'practice' else site_data
-                declared(outputs(opts, spec)[0])
-            except (OSError, ValueError) as e:
-                if type(e) is ValueError:  # adapter's artifact diagnostic, not the TOML input
-                    raise ConfigError(f'{label}: {e}') from None
-                raise ConfigError(f'{label}: requires instruction.md and valid task.toml') from None
-            # Compare the staged bytes, not paths or IDs: identical prompts can
-            # otherwise leak an exam question under another name.
-            with instruction.open('rb') as stream:
-                digest = file_digest(stream, 'sha256').digest()
-            if instruction_sides.setdefault(digest, side) != side:
-                raise ConfigError(f'{label}: identical instruction.md across practice and exam')
+            except FileNotFoundError:
+                raise ConfigError(f'{label}: {src / "task.toml"} not found') from None
+            except (tomllib.TOMLDecodeError, UnicodeError) as e:
+                raise ConfigError(f'{label}: {src / "task.toml"}: TOML syntax error: {e}') from None
+            try:
+                declared(outputs({} if project.exam_group and side == 'practice' else site_json,
+                                 spec)[0])
+            except ValueError as e:
+                raise ConfigError(f'{label}: {src / "task.toml"} artifacts: {e}') from None
+            instruction = dst / 'instruction.md'
+            if not instruction.is_file():
+                raise ConfigError(f'{label}: {src / "instruction.md"} not found')
+            # Compare the bytes, not the ids: the same question under another name on the
+            # practice side would show an exam task to the developer agent (rule 1).
+            seen = sides.setdefault(sha256(instruction.read_bytes()).digest(), (side, tid))
+            if seen[0] != side:
+                raise ConfigError(f'{label} and task {seen[1]} ({seen[0]}) have the same '
+                                  'instruction.md; a task cannot be on both sides')
             row = {'id': tid, 'group': project.groups[tid]}
             if side == 'practice':
-                folder = public / tid
-                folder.mkdir()
-                shutil.copyfile(instruction, folder / 'instruction.md')
-                row['files'] = folder.relative_to(stage).as_posix()
-            tasks.append(row)
-    return tasks
+                shutil.copytree(dst, public / tid, ignore=lambda folder, names: [
+                    n for n in names if n in PRIVATE and folder == str(dst)])
+                row['files'] = f'practice/{tid}'
+            rows.append(row)
+    return rows
 
 
-def estimate(s: scenario.Scenario) -> dict:
-    exam = s.exam_settings
-    objects = [scenario.DELIVERED, *exam['compare']]
-    if exam.get('without_model'):
-        objects.append(scenario.WITHOUT_MODEL)
-    slots = len(s.exam) * len(objects) * exam['repeats']
-    maximum = slots * (1 + exam['invalid_reruns'])
-    per_attempt = s.limits['run_seconds'] + 2 * s.limits['score_seconds']
-    return {'practice_tasks': len(s.practice), 'exam_tasks': len(s.exam),
-            'exam': {'objects': objects, 'repeats': exam['repeats'], 'uses_limit': exam['uses'],
-                     'invalid_reruns_per_slot': exam['invalid_reruns'],
-                     'slots_per_exam': slots, 'attempts_per_exam_upper_bound': maximum,
-                     'attempts_all_exams_upper_bound': maximum * exam['uses'],
-                     'command_timeout_sum_seconds_per_exam_at_max_attempts': maximum * per_attempt,
-                     'command_timeout_sum_seconds_all_exams_at_max_attempts': (
-                         maximum * per_attempt * exam['uses'])},
-            'limits': {'run_seconds': s.limits['run_seconds'], 'score_seconds': s.limits['score_seconds'],
-                       'invalid_seconds': s.limits['score_seconds'],
-                       'enter_seconds': s.limits['enter_seconds'], 'dev_seconds': s.limits['dev_seconds'],
-                       'parallel_runs': s.limits['parallel_runs']},
-            'development_attempts': 'unknown (researcher/agent driven)',
-            'timing_note': 'Serial run + score + invalid command timeouts only; not a wall-clock '
-                           'guarantee. Excludes setup, process termination grace and other overhead.'}
+def setup(project: Project, site: Site) -> tuple[scenario.Scenario, bool]:
+    """Build the scenario next to its destination, then put it in place.
 
-
-def setup(project: Project, site: Site) -> dict:
+    Returns the scenario as built and whether an earlier one was replaced.
+    """
     dest = project.scenario
-    vacant(dest, 'setup')
-    check_project_paths(project, site)
-    require_dir(project.task_root, 'tasks.path')
+    replacing = _replaceable(dest)
+    if not project.task_root.is_dir():
+        raise ConfigError(f'project.toml [tasks] path: folder {project.task_root} not found')
+    for path in project.materials:
+        if not path.exists():
+            raise ConfigError(f'project.toml [materials] paths: {path} not found')
     if site.adapter['reserve_seconds'] >= project.limits['run_seconds']:
-        raise ConfigError('site.toml reserve_seconds must leave time within solver.hours_per_task')
+        raise ConfigError(f'{site.path} reserve_seconds = {site.adapter["reserve_seconds"]}: must be '
+                          f'less than project.toml [solver] hours_per_task '
+                          f'({project.limits["run_seconds"]:g} s)')
     solver, developer = project.solver_product, project.developer_product
-    installed = {name: runtime.require_installed(site.runtime_store, site.products, name)
-                 for name in dict.fromkeys((solver, developer))}
-    if any(c in str(path) for path in installed.values() for c in ':$'):
-        raise ConfigError('runtime_store contains characters not supported by Docker Compose mounts')
-    with TemporaryDirectory(prefix='.hb-setup-', dir=project.root) as scratch:
+    runtimes = {}
+    for name in dict.fromkeys((solver, developer)):
+        if name not in site.products:
+            raise ConfigError(f'{site.path}: no [products.{name}]; add one with '
+                              f'path = "<runtime folder of {name}>"')
+        problem = runtime.problem(site.products[name], name)
+        if problem:
+            raise ConfigError(f'{site.path} [products.{name}] path: {problem}')
+        runtimes[name] = site.products[name]
+    for label, path in [*((f'{site.path} [products.{n}] path', p) for n, p in runtimes.items()),
+                        ('scenario directory', dest), ('project.toml state', project.state)]:
+        if ':' in str(path) or '$' in str(path):
+            raise ConfigError(f'{label} {path}: contains ":" or "$", which a Docker Compose '
+                              'mount cannot express; move or rename it')
+    hashes = {name: tree_hash(path) for name, path in runtimes.items()}
+    with TemporaryDirectory(prefix='.hb-setup-', dir=dest.parent) as scratch:
         stage = Path(scratch) / 'scenario'
-        shutil.copytree(PACKAGE / 'harbor' / 'files', stage, ignore=_ignore, symlinks=True)
-        # Built-in resources are trusted package files; never read a linked-in file.
-        for _ in tree_entries(stage, 'packaged Harbor adapter', reject_credentials=True):
-            pass
-        stage.chmod(0o700)
-        desc = runtime.descriptor(solver)
-        product = runtime.descriptor_dir(solver)
-        for path in ('product.json', desc['launcher'], desc['harness']):
-            plain_path(product, path, 'packaged product')
-        for _ in tree_entries(product / desc['harness'], 'packaged harness', skip=package_extra,
-                              reject_credentials=True):
-            pass
+        shutil.copytree(PACKAGE / 'harbor' / 'files', stage, ignore=_ignore)
+        desc, product = runtime.descriptor(solver), runtime.descriptor_dir(solver)
         shutil.copyfile(product / 'product.json', stage / 'product.json')
         shutil.copyfile(product / desc['launcher'], stage / 'launch.py')
-        shutil.copytree(product / desc['harness'], stage / 'harness', ignore=_ignore, symlinks=True)
+        shutil.copytree(product / desc['harness'], stage / 'harness', ignore=_ignore)
         # Some wheel installers materialize package data without any executable bits.
         (stage / 'harness' / scenario.START_NAME).chmod(0o755)
-        site_data = {**site.adapter, **project.task_options, 'tasks_dir': 'tasks',
-                     'harbor': _harbor_command(site.harbor),
-                     'product_runtime': str(installed[solver]),
-                     'product_runtime_sha256': site.products[solver].sha256,
+        site_json = {**site.adapter, **project.task_options, 'tasks_dir': 'tasks',
+                     'harbor': shutil.which(site.harbor) or site.harbor,
+                     'product_runtime': str(runtimes[solver]),
+                     'product_runtime_sha256': hashes[solver],
                      'project_sha256': project.sha256, 'site_sha256': site.sha256,
-                     CONFIGURED_STATE: str(project.state),
-                     PROTECTED: [str(path) for path in protected_paths(project, site)
-                                 if path not in (project.scenario, project.state)]}
+                     MARK: 'hb-host setup'}
         if project.manifest_sha256:
-            site_data['task_manifest_sha256'] = project.manifest_sha256
-        tasks = _copy_tasks(project, stage, site_data)
-        dev = {**site.developer, 'product_runtime': str(installed[developer]),
-               'product_runtime_sha256': site.products[developer].sha256}
+            site_json['task_manifest_sha256'] = project.manifest_sha256
+        tasks = _copy_tasks(project, stage, site_json)
+        dev = {k: v for k, v in site.developer.items() if k != 'args'}
+        dev.update(command=[runtime.descriptor(developer)['version_command'][0],
+                            *site.developer.get('args', [])],
+                   product_runtime=str(runtimes[developer]),
+                   product_runtime_sha256=hashes[developer])
         cfg = {'tasks': tasks, 'split': project.split,
                'commands': {cmd: ['python3', '-B', f'{cmd}.py']
                             for cmd in (*scenario.COMMANDS, *scenario.OPTIONAL_COMMANDS)},
                'score': {'file': 'score.json', 'key': 'score'}, 'initial_harness': 'harness',
-               'limits': project.limits, 'models': {'url_host': 'host.docker.internal', **site.models, **project.models},
+               'limits': project.limits,
+               'models': {'url_host': 'host.docker.internal', **site.models, **project.models},
                'developer': dev, 'solver_settings': project.settings, 'exam': project.exam}
-        _json(stage / 'site.json', site_data)
+        _json(stage / 'site.json', site_json)
         _json(stage / scenario.CONFIG_NAME, cfg)
-        loaded = scenario.load(stage)
-        loaded.compare_folder('baseline')
-        summary = estimate(loaded)
-        if project.exam_group:
-            warning = bank.publish_use(project, stage)
-            if warning:
-                summary['bank_warning'] = warning
-        else:
-            publish(stage, dest, 'setup')
-    return {'project': project.name, 'scenario': str(dest), 'state': str(project.state), **summary}
+        built = scenario.load(stage)
+        built.compare_folder('baseline')
+        _fits_state(project, built)
+        if replacing:
+            os.rename(dest, Path(scratch) / 'old')  # deleted with the scratch folder
+        os.rename(stage, dest)
+    if project.exam_group:
+        bank.record_use(project)
+    return built, replacing
+
+
+def describe(built: scenario.Scenario, project: Project, replaced: bool) -> str:
+    exam, limits = built.exam_settings, built.limits
+    objects = [scenario.DELIVERED, *exam['compare']]
+    if exam.get('without_model'):
+        objects.append(scenario.WITHOUT_MODEL)
+    runs = len(objects) * len(built.exam) * exam['repeats']
+    most = runs * (1 + exam['invalid_reruns'])
+    run, score = limits['run_seconds'], limits['score_seconds']
+    hours = most * (run + 2 * score) / 3600
+    return '\n'.join([
+        f'scenario: {project.scenario} ({"rebuilt" if replaced else "new"})',
+        f'state:    {project.state}',
+        f'tasks:    {len(built.practice)} practice, {len(built.exam)} exam',
+        f'exam:     {len(objects)} objects ({", ".join(objects)}) x {len(built.exam)} exam tasks'
+        f' x {exam["repeats"]} repeats = {runs} runs',
+        f'          with up to {exam["invalid_reruns"]} reruns of each invalid run: at most {most} runs,',
+        f'          at most {hours:.1f} hours by the time limits one run at a time '
+        f'({run:g} s run + {score:g} s score + {score:g} s invalid check each;',
+        f'          parallel_runs = {limits["parallel_runs"]}); the exam may be held {exam["uses"]} time(s)',
+        'next:     hb-host check'])

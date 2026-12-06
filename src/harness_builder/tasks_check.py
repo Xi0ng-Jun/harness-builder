@@ -16,7 +16,6 @@ import tomllib
 from . import project, scenario
 from .harbor.files.artifacts import declared
 from .harbor.files.job import outputs
-from .project_paths import credential_file
 
 _NOT_RUN = dict.fromkeys(('qualified', 'oracle', 'nop', 'native_score_replay', 'product_launch'), 'not_run')
 _TEXT_LIMIT = 8 * 1024 * 1024
@@ -48,6 +47,11 @@ def _absolute_dir(path: Path):
         yield fd
     finally:
         os.close(fd)
+
+
+def credential_file(name):
+    return (name in {'.env', '.envrc', '.npmrc', '.netrc', '.git-credentials', '.ssh',
+                     'id_rsa', 'id_ed25519'} or (name.startswith('.env.') and name not in {'.env.example', '.env.sample', '.env.template'}))
 
 
 def _regular(info):
@@ -324,9 +328,9 @@ def _project_issue(exc):
     # values. Classify stable diagnostics; never echo the exception itself.
     if isinstance(exc, project.ConfigError):
         message = str(exc)
-        if message == 'project.toml tasks: duplicate task id':
+        if 'duplicate task id' in message:
             return 'tasks', 'duplicate task ID; select each task only once'
-        if message == 'project.toml tasks.groups: related tasks cannot be on both sides':
+        if 'has tasks on both sides' in message:
             return 'tasks.groups', 'a group spans practice and exam; keep each group on one side'
         if ': proposed split not approved;' in message:
             return ('tasks.accepted_manifest_sha256',
@@ -335,12 +339,12 @@ def _project_issue(exc):
             return 'tasks.accepted_manifest_sha256', 'manifest hash changed; review and re-pin the packaged split'
         if message.startswith('tasks.taskset:'):
             return 'tasks.taskset', 'choose a valid, packaged task set'
-        for field in ('tasks.practice', 'tasks.exam', 'tasks.groups', 'tasks.path'):
-            if message.startswith((field + ':', 'project.toml ' + field + ':')):
-                return field, 'invalid selection, group mapping or task root path'
-        if 'invalid UTF-8 or TOML' in message:
+        for field in ('practice', 'exam', 'groups', 'path'):
+            if message.startswith('tasks.' + field + ':') or f'[tasks] {field}' in message:
+                return 'tasks.' + field, 'invalid selection, group mapping or task root path'
+        if 'TOML syntax error' in message or 'not UTF-8 text' in message:
             return 'project.toml', 'invalid UTF-8 or TOML syntax'
-        if 'cannot open configuration file' in message:
+        if 'cannot read it' in message:
             return 'project.toml', 'configuration file is missing or unreadable'
     return 'project.toml', 'invalid or unsafe project configuration; check required fields and local paths'
 

@@ -21,7 +21,6 @@ from pathlib import Path
 from .harness_repo import make_read_only, remove_tree
 from .materials import Materials
 from . import runtime
-from .project_paths import ConfigError
 from .ops import OpsServer
 from .runs import Runner, result_dict
 from .sandbox import ContainerSandbox, Layout, LocalSandbox, install_bin
@@ -139,16 +138,10 @@ def make_sandbox(scenario, kind: str):
     product = dev.get("product_runtime")
     if product is not None:
         product = Path(product)
-        if not product.is_absolute() or product != product.resolve() or not product.is_dir():
-            raise SessionRefused("developer product runtime missing or linked; check its local installation")
-        digest = dev.get("product_runtime_sha256")
-        if digest is not None:
-            try:
-                runtime.validate(product, "claude-code", digest)
-            except (ConfigError, OSError) as e:
-                raise SessionRefused(f"developer runtime: {e}") from None
-        elif not (product / "bin/claude").is_file() or not os.access(product / "bin/claude", os.X_OK):
-            raise SessionRefused("developer runtime requires an executable bin/claude")
+        problem = runtime.problem(product, "claude-code")
+        if problem:
+            raise SessionRefused(f"developer product runtime: {problem}; correct "
+                                 "[products.claude-code] path in the site file and run setup again")
     if kind == "local":
         return LocalSandbox(python=dev.get("python"), product_runtime=product)
     if kind == "container":

@@ -6,7 +6,7 @@ import shutil
 import pytest
 
 from harness_builder import cli, project, setup
-from test_project_setup import configured, install, call
+from test_project_setup import configured, call
 
 
 @pytest.fixture
@@ -14,7 +14,6 @@ def assembled(configured, capsys):
     root, site = configured
     for folder in (setup.PACKAGE / 'examples/tiny/tasks').iterdir():
         shutil.copytree(folder, root / 'tasks' / folder.name, dirs_exist_ok=True)
-    install(site)
     assert call(site, 'setup') == 0
     capsys.readouterr()
     return root, site

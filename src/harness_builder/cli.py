@@ -7,14 +7,11 @@ The name ``hb`` is the developer agent's command inside the sandbox (client.py);
 the host side is called ``hb-host`` so the two cannot be confused.
 
   new NAME [--example tiny]
-                      create project.toml and site.toml, optionally with two tutorial tasks
-  doctor              statically check a local site without starting services
-  setup               assemble and validate the current project's scenario
+                      create a project folder with project.toml (and a site.toml template
+                      when no site file is found), optionally with two tutorial tasks
+  doctor              check the site file and this machine without starting anything
+  setup               build (or rebuild) the current project's scenario directory
   tasks check         validate offline by default; --dynamic runs private Harbor qualification
-  product hash DIRECTORY
-                      print the tree hash of a local runtime for site.toml
-  product install NAME
-                      verify and install a local product runtime
   check [--task TASK] [--seconds N] [--sandbox container|none] [--enter-command ARG...]
                       try the scenario's commands and the developer sandbox once and
                       say which steps went through
@@ -45,6 +42,10 @@ Exit status: 0 done, 1 refused or failed, 2 usage error. While a session runs,
 given before development and must not come from anyone who has seen exam tasks,
 their answers or exam results (rule 5); once the first development session has
 started they are no longer accepted.
+
+The site file (site.toml, one per machine) is found in this order: --site, the
+environment variable HB_SITE, site.toml in the project folder,
+~/.config/harness-builder/site.toml.
 """
 from __future__ import annotations
 
@@ -62,6 +63,7 @@ from .gateway import Gateway, GatewayError
 from .harness_repo import HarnessError, tree_hash
 from .ledger import LedgerError
 from .materials import Materials, MaterialsError
+from .project_paths import check_materials
 from .runs import RunRefused
 from .split_lock import SplitChanged
 from .state import Busy, State, holder, open_state
@@ -110,12 +112,16 @@ def _on_term(signum, frame):
     raise KeyboardInterrupt
 
 
+def _check_materials(ns, paths, where):
+    """Materials must stay apart from tasks, the scenario and the state (rule 1)."""
+    keep_apart = [("the scenario directory", ns.scenario), ("the state directory", ns.state),
+                  *(ns.project.keep_apart() if ns.project else ())]
+    return check_materials(paths, where, keep_apart)
+
+
 def _develop(ns) -> int:
-    if ns.project or setup.is_generated(ns.scenario):
-        extras = tuple(Path(path) for path in ns.materials)
-        materials = ns.project.materials if ns.project else ()
-        ns.materials = setup.check_materials((*materials, *extras), ns.project, ns.scenario,
-                                             ns.state, site_path=ns.site)
+    _check_materials(ns, ns.materials, "--materials")
+    ns.materials = [*(ns.project.materials if ns.project else ()), *ns.materials]
     state = _open(ns)
     _before_exam(state, "its development cannot continue")
     with _gateway(state) as gateway:
@@ -168,9 +174,7 @@ def _baseline(ns) -> int:
 
 
 def _add_material(ns) -> int:
-    if ns.project or setup.is_generated(ns.scenario):
-        ns.path, = setup.check_materials((Path(ns.path),), ns.project, ns.scenario, ns.state,
-                                         site_path=ns.site, allow_file=True)
+    _check_materials(ns, [ns.path], "add-material")
     _print(_materials(_open(ns)).add(ns.path, note=ns.note))
     return 0
 
@@ -288,20 +292,35 @@ def _verify(ns) -> int:
 
 
 def _new(ns) -> int:
-    print(project.new(ns.name, example=ns.example))
+    root, site, template = project.new(ns.name, example=ns.example, site=ns.site)
+    print(f"project: {root}")
+    if template:
+        print(f"site:    {site} (a template: fill it in; or put one site file for this machine "
+              f"at {project.HOME_SITE} and delete this one)")
+    else:
+        print(f"site:    {site} (found; the project uses it)")
+    files = "project.toml and site.toml" if template else "project.toml"
+    tasks = "" if ns.example else "put each task in tasks/<task id>/, "
+    print(f"next:    cd {ns.name}; fill in {files}, {tasks}then run hb-host doctor and "
+          "hb-host setup")
     return 0
 
 
 def _doctor(ns) -> int:
-    issues = project.doctor(project.load_site(ns.site or project.SITE_NAME))
-    _print({"ok": not issues, "issues": issues, "scope": "static local checks"})
-    return 1 if issues else 0
+    path = project.find_site(ns.site, Path.cwd())
+    rows = project.doctor(project.load_site(path))
+    print(f"site file: {path}")
+    for what, problem in rows:
+        print(f"{'ok' if problem is None else 'PROBLEM'}  {what}" + (f": {problem}" if problem else ""))
+    return 1 if any(problem for _, problem in rows) else 0
 
 
 def _setup(ns) -> int:
     config = project.load_project(site_path=ns.site)
-    site = project.load_site(ns.site or config.root / project.SITE_NAME)
-    _print(setup.setup(config, site))
+    site = project.load_site(project.find_site(ns.site, config.root))
+    built, replaced = setup.setup(config, site)
+    print(f"site:     {site.path}")
+    print(setup.describe(built, config, replaced))
     return 0
 
 
@@ -323,27 +342,15 @@ def _tasks_check(ns) -> int:
 
 def _tasks_list(ns) -> int:
     from . import bank
-    _print(bank.list_groups(project.load_site(ns.site or project.SITE_NAME)))
-    return 0
-
-
-def _product_hash(ns) -> int:
-    try:
-        print(tree_hash(ns.directory))
-    except OSError as e:
-        raise Refused(f'cannot hash runtime directory: {e}') from None
-    return 0
-
-
-def _install(ns) -> int:
-    print(project.install_product(project.load_site(ns.site or project.SITE_NAME), ns.name))
+    _print(bank.list_groups(project.load_site(project.find_site(ns.site, Path.cwd()))))
     return 0
 
 
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog=PROG, description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--site", help="site.toml path for setup, doctor and product install")
+    p.add_argument("--site", help="the site file (default: $HB_SITE, ./site.toml, "
+                   "~/.config/harness-builder/site.toml)")
     p.add_argument("--scenario", help="scenario directory (default in a project: ./scenario)")
     p.add_argument("--state", help="state directory (default in a project: project.toml state)")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -356,8 +363,8 @@ def _parser() -> argparse.ArgumentParser:
     c = command("new", _new, "create a local project with example configuration")
     c.add_argument("name")
     c.add_argument("--example", choices=("tiny",), help="include two synthetic Harbor tutorial tasks")
-    command("doctor", _doctor, "check local site configuration and dependencies")
-    command("setup", _setup, "assemble the current project's scenario")
+    command("doctor", _doctor, "check the site file and this machine")
+    command("setup", _setup, "build or rebuild the current project's scenario")
     c = sub.add_parser("tasks", help="inspect the current project's tasks")
     tasks_sub = c.add_subparsers(dest="tasks_cmd", required=True)
     tasks_sub.add_parser("list", help="list local bank groups and usage counts").set_defaults(func=_tasks_list)
@@ -375,14 +382,6 @@ def _parser() -> argparse.ArgumentParser:
     preflight.add_argument("--reference-product", help="saved HB product root (one archive task only)")
     preflight.add_argument("--expected-score", help="known historical score for the saved product")
     preflight.set_defaults(func=_tasks_check)
-    c = sub.add_parser("product", help="manage local product runtimes")
-    product_sub = c.add_subparsers(dest="product_cmd", required=True)
-    digest = product_sub.add_parser("hash", help="print the tree hash of a local runtime (no site required)")
-    digest.add_argument("directory")
-    digest.set_defaults(func=_product_hash)
-    install = product_sub.add_parser("install", help="verify and install a local runtime")
-    install.add_argument("name")
-    install.set_defaults(func=_install)
     c = command("develop", _develop, "start or continue development")
     c.add_argument("--sandbox", choices=("container", "local"), default="container",
                    help="'local' gives no isolation and is for tests only")
@@ -427,7 +426,7 @@ def main(argv=None) -> int:
     ns = parser.parse_args(argv)
     ns.project = None
     try:
-        if ns.cmd not in ("new", "doctor", "setup", "product", "tasks"):
+        if ns.cmd not in ("new", "doctor", "setup", "tasks"):
             need_scenario = ns.cmd != "view" and ns.scenario is None
             if need_scenario or ns.state is None:
                 if not (Path(project.PROJECT_NAME).exists() or Path(project.PROJECT_NAME).is_symlink()):
@@ -439,8 +438,6 @@ def main(argv=None) -> int:
                     ns.state = ns.project.state
                 if need_scenario:
                     ns.scenario = ns.project.scenario
-            if ns.cmd != "view" and (ns.project or setup.is_generated(ns.scenario)):
-                setup.check_active_paths(ns.project, ns.scenario, ns.state)
         return ns.func(ns)
     except ERRORS + (OSError,) as e:
         print(f"{PROG}: {e}", file=sys.stderr)

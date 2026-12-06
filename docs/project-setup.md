@@ -1,36 +1,63 @@
-# 从配置组装本机场景（第 4 步）
+# 从配置组装场景
 
-在 Linux 或 WSL 上创建项目：
+一个项目由两份文件描述：`project.toml` 是这次实验的选择（题目、模型、预算、考试），`site.toml` 是这台服务器的情况（Harbor、模型服务、开发沙盒镜像、各产品的运行包）。`hb-host setup` 把两者变成核心读取的场景目录 `scenario/`。
+
+## 步骤
 
 ```sh
 hb-host new my-project
 cd my-project
-```
-
-编辑生成的 `project.toml` 和 `site.toml`。模板里的模型、题号、预算和哈希都要换成实验实际值。将练习题和考试题分别放入 `tasks/<题号>/`，把准备给开发 agent 阅读的材料放入 `materials/`。为每个使用的产品准备本地运行包，在站点配置里填写运行包目录及可信来源提供的树哈希（`harness_builder.harness_repo.tree_hash`，不是压缩包的 SHA-256）。项目文件里的相对路径从项目文件所在目录解析，站点文件同理。
-
-若由你准备运行包，可在可信原件所在的机器上用 `hb-host product hash /path/to/runtime` 得到 `[products.<名称>].sha256`，不需要已有项目、站点或网络；将该值与包一起交给站点管理员。接收方应使用可信来源提供的值，不应在安装报错后直接用新算的值替换。
-
-以 DSH 做题、Claude Code 开发为例，在项目目录执行：
-
-```sh
-hb-host product install dsh
-hb-host product install claude-code
+# 填好 project.toml（以及 site.toml，如果 new 写了模板）
+# 把每道题放到 tasks/<题号>/，参考资料放到 materials/
 hb-host doctor
 hb-host setup
+hb-host check
 ```
 
-多项目共用站点配置时，把 `--site /path/to/site.toml` 放在 `product`、`doctor` 或 `setup` 前。`setup` 输出场景和状态路径、考试对照组、每次考试最多尝试次数以及对应的命令时限总和。此后从项目目录调用 `hb-host status` 等核心命令即可使用生成的场景。
+模板里每组键上面都有说明和例子。所有值都要写明，没有隐含的默认值；`<...>` 是待填的占位，两个题号列表起初是空的。`hb-host new 名字 --example tiny` 另带两道教学题，见项目里的 `README.md`。
 
-| 用户填写 | 生成 / 交给核心 |
-|---|---|
-| `name`, `state`, `[materials].paths` | 生成 `scenario/`；`state` 在场景之外。只有 `develop` 导入研究员主动提供的公开材料；`setup` 不初始化状态。 |
-| `[tasks].path`；`practice`、`exam` 两个题号数组；可选 `groups`（题号 → 相关题组） | 从 `path/<题号>/` 复制所选 Harbor 题；完整目录只给主机。考试题不设 `files`；练习题 `files` 仅指向单独的公开副本，默认只公开 `instruction.md`。不要默认公开任意环境目录，镜像构建上下文也可能含答案。 |
-| `[tasks]` 可选 `artifacts`、`build_args`、`reward_key`、`public_verifier_files` | 题集覆盖项进入 `site.json`，不覆盖题目自己声明的交卷位置。不要将私有判卷输出列为公开。命名题集、划分的确认方式和静态预检见[题集检查指南](task-preflight.md)。 |
-| `[solver]`：`product`, `model`, `settings`, `hours_per_task`；`[developer]`：`product`, `model`, `hours`, `requests` | 由产品描述核对设置，把小时换为秒；生成 `models`、`solver_settings`、`limits.run_seconds/dev_seconds/dev_budget`、四条通用命令、分数位置、初始外挂。开发角色首版仅支持 Claude Code。 |
-| `[limits]`：`score_seconds`, `enter_seconds`, `parallel_runs`, `run_budget`；`[exam]`：`repeats`, `aggregate`, `failure_score`, `invalid_reruns`, `uses`, `without_model` | 原样给核心检查。基线对照为随场景固化的初始外挂。不把开发阶段可能无限次尝试的动作算作固定工作量。 |
-| 站点 `harbor`, `runtime_store`, `reserve_seconds`, `stop_grace_seconds`, `gateway_wait_share_max`；`[models]` 网关参数；`[developer]` 镜像及启动参数；`[products.<名称>]` 含本地 `source` 和 `sha256` | `product install <名称>` 按已知树哈希校验、复制到站点的内容寻址目录，已有副本也须校验。不下载、不运行产品。运行包留在场景外，做题和开发侧各只读挂入所选产品；场景记录哈希。密钥只记录环境变量名，不读取值写入场景。 |
+## site.toml：每台机器一份
 
-站点的 `[developer].command` 填参数数组，第一项为 `/opt/hb/product/bin/claude`。开发沙盒将说明通过标准输入交给 Claude Code，将模型请求送往沙盒网关。做题端使用独立启动器，读取场景固定的模型设置。
+按下面的顺序找，第一个找到的生效：
 
-`doctor` 静态检查 Docker 和 Harbor 命令、站点声明的运行包以及网关环境变量。真实容器、镜像与网关连通性留给 `check` 和服务器验收。`setup` 用核心加载器检查新场景，再使用 Linux 的原子重命名发布目录，目标已存在时会报错。考试估算给出重试上限和命令时限之和，实际耗时还取决于并行度、进程退出和环境准备。已有项目仍可显式指定 `--scenario` 和 `--state`。
+1. 命令行 `--site 路径`（放在子命令前）；
+2. 环境变量 `HB_SITE`；
+3. 项目文件夹里的 `site.toml`；
+4. `~/.config/harness-builder/site.toml`。
+
+`new` 找到了站点文件就不再写模板，并打印项目将用哪一份；`doctor`、`setup`、`tasks list` 都用同一个顺序，找不到时列出找过的位置。推荐管理员把这台机器的文件放在第 4 个位置，各项目共用。
+
+产品运行包是一个文件夹，里面是产品自己的运行环境（DSH 约 1.2 GB），运行时只读挂进题目容器和开发沙盒：
+
+```toml
+[products.dsh]
+path = "/data/runtimes/dsh"
+```
+
+文件夹里要有产品的程序（DSH 是 `bin/dsh`，Claude Code 是 `bin/claude`）。不用复制、不用填哈希；`setup` 计算一次文件夹的树哈希并写进生成的场景，报告里因此能看出用的是哪个运行包。
+
+开发 agent 在 `[developer]` 里配置：`image` 是开发沙盒的 Docker 镜像，`args` 是传给开发 agent 产品的额外参数（例如 `["--effort", "max"]`，不需要就写 `[]`）；可选 `python`、`memory`、`cpus`、`pids_limit`。
+
+密钥不写进任何文件：`[models] upstream_key_env` 只写存放密钥的环境变量名。
+
+## 路径
+
+两份文件里的相对路径从该文件所在的文件夹算起，`~` 表示家目录。符号链接可以出现在任何地方（家目录、数据目录、运行包里）。
+
+唯一的限制是参考资料：`[materials] paths`、`develop --materials` 和 `add-material` 给的路径，不能是、不能包含、也不能位于题目文件夹、共享题库、场景目录或状态目录之中。这些资料会交给开发 agent，考试题和答案不能经它们进入沙盒。另外，因为 Docker Compose 的挂载写法，运行包、场景和状态的路径里不能有 `:` 或 `$`。
+
+## setup 做什么
+
+- 把每道题完整复制到 `scenario/tasks/<题号>/`，只给 Harbor 用，不进开发沙盒。
+- 练习题另复制一份到 `scenario/practice/<题号>/`，去掉 `tests/` 和 `solution/`，这是开发 agent 能读到的部分。考试题没有这样的副本。两侧有字节相同的 `instruction.md` 时拒绝。
+- 打印场景和状态目录、题数、考试要跑多少次（对比对象 × 考试题 × 重复次数）、算上无效重跑最多多少次及按时限算的最长小时数，以及下一步 `hb-host check`。
+
+改了配置（模型名、时限、题目……）就再运行一次 `setup`。它先在旁边的临时文件夹里组装，成功后才替换旧的 `scenario/`；它只替换自己生成过的场景目录（`site.json` 里有标记），别的东西占着 `scenario/` 时会拒绝并说明那是什么。
+
+状态目录已经打开过之后再 `setup` 也没有问题：
+
+- 划分（哪道题在哪一侧、怎么分组）在第一次打开状态目录时锁定。划分改了，`setup` 当场拒绝并保留原来的场景；要换划分就新建一个项目。
+- 有开发会话、基线、交付检查或考试正在进行时，`setup` 拒绝替换场景，等它结束或先 `hb-host stop`。
+- 其他改动（模型、时限、预算等）在下一次打开状态目录时连同新配置写进记录。
+
+使用共享考试题组（`exam_group`）的项目，`setup` 在题库文件夹的 `usage.jsonl` 里记一行（题组、项目名、项目路径、时间）；同一个项目再 `setup` 不重复记。`hb-host tasks list` 显示每个题组被多少个项目用过。题组的配置见 `task-bank.md`。

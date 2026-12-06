@@ -30,7 +30,8 @@ def test_package_splits_are_closed_and_family_disjoint():
 
 
 def test_project_can_load_named_alw_without_site_or_server(tmp_path):
-    config = project.PROJECT_EXAMPLE.format(name='sample').replace('path = "tasks"', 'taskset = "alw"\npath = "tasks"').replace('["example-practice"]', '"practice"').replace('["example-exam"]', '"exam"')
+    config = project.PROJECT_EXAMPLE.format(name='sample', practice='"practice"', exam='"exam"').replace(
+        'path = "tasks"', 'taskset = "alw"\npath = "tasks"')
     path = tmp_path / 'project.toml'
     path.write_text(config)
     loaded = project.load_project(path)

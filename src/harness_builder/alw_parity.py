@@ -13,7 +13,7 @@ import tomllib
 from . import scenario
 from .harbor.files.artifacts import declared
 from .harbor.files.job import HOST_ENV, outputs
-from .project_paths import ConfigError, disjoint, plain_path, require_dir, tree_entries
+from .project_paths import ConfigError, disjoint, resolve
 
 
 LAYOUT = 'alb-workspace/submission'
@@ -24,11 +24,14 @@ def _digest(root):
     """Hash relative names, entry kinds and every file's bytes (including dotfiles)."""
     digest = sha256()
     files = 0
-    for path, mode in sorted(tree_entries(root, 'audit input', reject_credentials=True)):
+    for path in sorted(Path(root).rglob('*')):
+        mode = path.lstat().st_mode
         name = os.fsencode(path.relative_to(root))
         digest.update(len(name).to_bytes(8, 'big') + name)
         if stat.S_ISDIR(mode):
             digest.update(b'D')
+        elif stat.S_ISLNK(mode):
+            digest.update(b'L' + os.fsencode(os.readlink(path)))
         else:
             with path.open('rb') as f:
                 digest.update(b'F' + bytes([bool(mode & 0o111)]) + file_digest(f, 'sha256').digest())
@@ -48,7 +51,7 @@ def _result(side, scene, task, product, root):
     record = {'exit_code': result.exit_code, 'timed_out': result.timed_out, 'score': None}
     if result.exit_code == 0 and not result.timed_out:
         try:
-            p = plain_path(out, SCORES[side], 'score')
+            p = out / SCORES[side]
             st = p.lstat()
             if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size <= 8 * 1024**2:
                 value = json.loads(p.read_bytes(), parse_int=Decimal, parse_float=Decimal)['score']
@@ -71,7 +74,7 @@ def _expected(value):
 
 def compare(legacy, native, task, submission, audit, *, expected_score=None, check_empty=False):
     expected = _expected(expected_score) if expected_score is not None else None
-    legacy, native, submission, audit = [plain_path(Path.cwd(), p, 'input')
+    legacy, native, submission, audit = [resolve(Path.cwd(), p)
                                          for p in (legacy, native, submission, audit)]
     disjoint(legacy, native, 'scenario roots')
     scenes = {k: scenario.load(p) for k, p in [('legacy', legacy), ('native', native)]}
@@ -81,12 +84,12 @@ def compare(legacy, native, task, submission, audit, *, expected_score=None, che
         if scene.config['score'] != {'file': SCORES[side], 'key': 'score'}:
             raise ValueError('unexpected ALW score contract for ' + side)
     sites = {k: json.loads((s.root / 'site.json').read_bytes()) for k, s in scenes.items()}
-    old_repo = plain_path(legacy, sites['legacy']['alw_repo'], 'legacy checkout')
-    new_tasks = plain_path(native, sites['native']['tasks_dir'], 'native tasks')
+    old_repo = resolve(legacy, sites['legacy']['alw_repo'])
+    new_tasks = resolve(native, sites['native']['tasks_dir'])
     for p in (legacy, native, submission, new_tasks, old_repo):
         disjoint(audit, p, 'audit directory and inputs')
-    old_task = plain_path(old_repo, Path('tasks') / task, 'legacy task')
-    new_task = plain_path(new_tasks, task, 'native task')
+    old_task = old_repo / 'tasks' / task
+    new_task = new_tasks / task
     task_hash, _ = _digest(old_task)
     if _digest(new_task)[0] != task_hash:
         raise ValueError('task files differ between the two scenarios')
@@ -94,7 +97,8 @@ def compare(legacy, native, task, submission, audit, *, expected_score=None, che
         artifacts = declared(outputs(sites['native'], tomllib.load(f))[0])
     if set(artifacts) != {'/' + LAYOUT}:
         raise ValueError('native task does not score just the ALW submission directory')
-    require_dir(submission, 'archived submission')
+    if not submission.is_dir():
+        raise ValueError(f'archived submission {submission} is not a folder')
     audit.mkdir(mode=0o700)  # Never merge into any previous run, even an empty one.
     snapshot = audit / 'snapshot'
     digest, count = _digest(submission)
