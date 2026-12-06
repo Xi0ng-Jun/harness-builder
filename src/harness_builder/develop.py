@@ -138,7 +138,7 @@ def make_sandbox(scenario, kind: str):
     product = dev.get("product_runtime")
     if product is not None:
         product = Path(product)
-        problem = runtime.problem(product, "claude-code")
+        problem = runtime.problem(product, runtime.built_in("claude-code"))
         if problem:
             raise SessionRefused(f"developer product runtime: {problem}; correct "
                                  "[products.claude-code] path in the site file and run setup again")

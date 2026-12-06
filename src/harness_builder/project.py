@@ -163,7 +163,8 @@ class Project:
 class Site:
     path: Path
     harbor: str
-    products: dict[str, Path]
+    products: dict[str, Path]  # product name -> its runtime folder
+    descriptions: dict[str, Path]  # product name -> its description folder (adapter or built in)
     models: dict
     developer: dict
     adapter: dict
@@ -202,9 +203,8 @@ def _split(tasks, label):
     return split, group
 
 
-def _solver_settings(solver, label):
+def _solver_settings(solver, accepted, label):
     product = solver['product']
-    accepted = runtime.descriptor(product)['settings']
     result = {}
     for key, value in solver['settings'].items():
         spec = accepted.get(key)
@@ -226,6 +226,9 @@ def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
     label = PROJECT_NAME
     _table(data, label, {'name': str, 'state': str, 'tasks': dict, 'materials': dict,
                          'solver': dict, 'developer': dict, 'limits': dict, 'exam': dict})
+    # A project of built-in products loads without a site file; a site may add products.
+    found = find_site(site_path, path.parent, required='exam_group' in data['tasks'])
+    site = found and load_site(found)
     if not IDENTIFIER.fullmatch(data['name']):
         raise ConfigError(f'{label} name = {show(data["name"])}: use letters, digits, ., _, -')
     tasks, tlabel = data['tasks'], f'{label} [tasks]'
@@ -252,7 +255,6 @@ def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
         tasks = {'path': tasks['path'], 'practice': practice, 'exam': members, 'groups': groups,
                  'artifacts': manifest['options']['artifacts']}
         reference = manifest['reference']
-        site = load_site(find_site(site_path, path.parent))
         bank = site.task_bank
         if bank is None:
             raise ConfigError(f'{site.path}: task_bank is not set; it is needed for '
@@ -272,14 +274,17 @@ def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
     solver = _table(data['solver'], f'{label} [solver]',
                     {'product': str, 'model': str, 'hours_per_task': NUMBER, 'settings': dict})
     try:
-        runtime.descriptor_dir(solver['product'])
+        described = runtime.descriptor(runtime.folder(solver['product'],
+                                                      site.descriptions if site else {}))
     except ConfigError as e:
-        raise ConfigError(f'{label} [solver] product: {e}') from None
+        raise ConfigError(f'{label} [solver] product = {show(solver["product"])}'
+                          f'{f" (site file {site.path})" if site else " (no site file found)"}: '
+                          f'{e}') from None
     dev = _table(data['developer'], f'{label} [developer]',
                  {'product': str, 'model': str, 'hours': NUMBER, 'requests': int})
     if dev['product'] != 'claude-code':
         raise ConfigError(f'{label} [developer] product = {show(dev["product"])}: '
-                          'only claude-code is supported')
+                          'only claude-code is supported; developer products: claude-code')
     limits = _table(data['limits'], f'{label} [limits]',
                     {'score_seconds': NUMBER, 'enter_seconds': NUMBER, 'parallel_runs': int,
                      'run_budget': dict})
@@ -300,7 +305,7 @@ def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
                      resolve(path.parent, tasks['path']), (), split, groups,
                      options, solver['product'], dev['product'],
                      {'solver': solver['model'], 'developer': dev['model']},
-                     _solver_settings(solver, f'{label} [solver]'), limits,
+                     _solver_settings(solver, described['settings'], f'{label} [solver]'), limits,
                      dict(exam, compare={'baseline': 'harness'}),
                      reference, manifest_sha256, exam_group, bank, exam_root, digest, proposed)
     paths = [resolve(path.parent, m) for m in _strings(materials, f'{label} [materials] paths')]
@@ -331,19 +336,23 @@ def load_site(path) -> Site:
     if not 0 <= adapter['gateway_wait_share_max'] <= 1:
         raise ConfigError(f'{label} gateway_wait_share_max = {adapter["gateway_wait_share_max"]}: '
                           'must be between 0 and 1')
-    products = {}
+    products, descriptions = {}, {}
     for name, item in data['products'].items():
-        try:
-            runtime.descriptor_dir(name)
-        except ConfigError as e:
-            raise ConfigError(f'{label} [products.{name}]: {e}') from None
-        _table(item, f'{label} [products.{name}]', {'path': str})
+        _table(item, f'{label} [products.{name}]', {'path': str}, {'adapter': str})
         products[name] = resolve(path.parent, item['path'])
+        if 'adapter' in item:  # read when it is used
+            descriptions[name] = resolve(path.parent, item['adapter'])
+        elif name in runtime.BUILT_IN:
+            descriptions[name] = runtime.built_in(name)
+        else:
+            raise ConfigError(f'{label} [products.{name}]: {name} is not a built-in product '
+                              f'({", ".join(runtime.BUILT_IN)}); add adapter = '
+                              '"<product description folder>"')
     harbor = data['harbor']
     if '/' in harbor:
         harbor = os.path.normpath(path.parent / Path(harbor).expanduser())
     bank = resolve(path.parent, data['task_bank']) if 'task_bank' in data else None
-    return Site(path, harbor, products, models, dev, adapter, bank, digest)
+    return Site(path, harbor, products, descriptions, models, dev, adapter, bank, digest)
 
 
 def _url_problem(value, env) -> str | None:
@@ -371,9 +380,15 @@ def doctor(site: Site, env=None) -> list[tuple[str, str | None]]:
              f'not set; export {key}=<the key> in this shell before check, baseline, develop or exam'),
             ('model service address', url and f'{url}; correct [models] in {site.path}')]
     for name, path in site.products.items():
-        problem = runtime.problem(path, name)
-        rows.append((f'product {name} ({path})',
-                     problem and f'{problem}; correct [products.{name}] path in {site.path}'))
+        where = site.descriptions[name]
+        adapter = '' if where.parent == runtime.PACKAGE_PRODUCTS else f'; adapter {where}'
+        what = f'product {name} ({path}{adapter})'
+        try:
+            problem = runtime.problem(path, where)
+            problem = problem and f'{problem}; correct [products.{name}] path in {site.path}'
+        except ConfigError as e:
+            problem = f'{e}; fix that folder, or correct [products.{name}] adapter in {site.path}'
+        rows.append((what, problem))
     return rows
 
 
@@ -401,7 +416,7 @@ exam = {exam}
 paths = ["materials"]
 
 [solver]
-# 做题的 agent 产品：dsh 或 claude-code
+# 做题的 agent 产品：dsh、claude-code，或站点文件 [products.<名称>] 里加的产品
 product = "dsh"
 # 做题模型：模型服务里的模型名
 model = "<做题模型名>"
@@ -480,6 +495,11 @@ path = "<DSH 运行包文件夹>"
 
 [products.claude-code]
 path = "<Claude Code 运行包文件夹>"
+
+# 其他产品：再写一节，加上 adapter（产品描述文件夹，见 docs/add-a-product.md），例如
+# [products.my-agent]
+# path = "/data/runtimes/my-agent"
+# adapter = "/data/hb-products/my-agent"
 '''
 
 
@@ -498,7 +518,8 @@ def new(name: str, *, example: str | None = None, site=None) -> tuple[Path, Path
         name=name, practice=show(ids[0]), exam=show(ids[1])), encoding='utf-8')
     if found is None:
         (root / SITE_NAME).write_text(SITE_EXAMPLE.format(
-            dsh=runtime.executable('dsh'), claude=runtime.executable('claude-code')), encoding='utf-8')
+            dsh=runtime.executable(runtime.built_in('dsh')),
+            claude=runtime.executable(runtime.built_in('claude-code'))), encoding='utf-8')
     (root / 'materials').mkdir()
     if example == 'tiny':
         source = Path(__file__).parent / 'examples' / 'tiny'

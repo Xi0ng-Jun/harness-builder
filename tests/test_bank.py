@@ -32,14 +32,14 @@ def study(tmp_path, monkeypatch):
     cfg = root / 'project.toml'
     cfg.write_text(cfg.read_text().replace('practice = []', 'practice = ["example-practice"]')
                    .replace('exam = []', f'exam_group = "{GROUP}"'))
-    for name in runtime.PRODUCTS:
-        entry = tmp_path / 'runtimes' / name / runtime.executable(name)
+    for name in runtime.BUILT_IN:
+        entry = tmp_path / 'runtimes' / name / runtime.executable(runtime.built_in(name))
         entry.parent.mkdir(parents=True)
         entry.write_text('#!/bin/sh\n')
         entry.chmod(0o755)
     path = tmp_path / 'standalone.toml'
     site = (root / 'site.toml').read_text()
-    for name in runtime.PRODUCTS:
+    for name in runtime.BUILT_IN:
         site = site.replace(f'[products.{name}]\npath = ', f'[products.{name}]\npath = "runtimes/{name}" #')
     path.write_text('task_bank="local-bank"\n' + site)
     site = project.load_site(path)

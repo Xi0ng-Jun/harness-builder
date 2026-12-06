@@ -24,7 +24,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from .runtime import PRODUCT_MOUNT, descriptor_dir
+from .runtime import PRODUCT_MOUNT, built_in
 from .scenario import CommandResult, call
 
 PACKAGE = Path(__file__).parent
@@ -74,7 +74,7 @@ def install_bin(bin_dir: Path, *, developer_product=False) -> None:
     shutil.copy(PACKAGE / "client.py", bin_dir / "hb_client.py")
     shutil.copy(PACKAGE / "forward.py", bin_dir / "hb_forward.py")
     if developer_product:
-        adapter = descriptor_dir("claude-code")
+        adapter = built_in("claude-code")
         shutil.copy(adapter / "launch.py", bin_dir / "hb_claude.py")
         shutil.copy(adapter / "developer.py", bin_dir / "hb_developer.py")
 

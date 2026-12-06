@@ -38,6 +38,22 @@ path = "/data/runtimes/dsh"
 
 文件夹里要有产品的程序（DSH 是 `bin/dsh`，Claude Code 是 `bin/claude`）。不用复制、不用填哈希；`setup` 计算一次文件夹的树哈希并写进生成的场景，报告里因此能看出用的是哪个运行包。
 
+### 加一个做题产品：`adapter`
+
+内置的做题产品是 `dsh` 和 `claude-code`。别的产品（另一个编程 agent，或同事自己调用模型的程序）不用改软件包，在站点文件里写一节，多一个 `adapter`：
+
+```toml
+[products.my-agent]
+path    = "/data/runtimes/my-agent"      # 运行包文件夹，只读挂到 /opt/hb/product
+adapter = "/data/hb-products/my-agent"   # 产品描述文件夹
+```
+
+`adapter` 文件夹里是 `product.json`、它指定的启动器和它指定的初始外挂文件夹（里面有可执行的 `start`），写法见 `add-a-product.md`。之后 `project.toml` 里写 `[solver] product = "my-agent"`，`settings` 按这个 `product.json` 检查，`setup` 把它的启动器和外挂放进场景，`doctor` 检查它的运行包和程序，`tasks check --run` 启动它的查版本命令。消息和记录里用的产品名是站点文件里的名字，`product.json` 里的 `name` 只作说明。
+
+`adapter` 文件夹在用到时才读；有问题时消息会说出是哪个文件夹、缺了哪一样。`setup` 把用到的描述文件夹路径和树哈希写进 `site.json`（`product_adapter`、`product_adapter_sha256`），与运行包的路径和哈希放在一起；内置产品也这样记下包里那个文件夹的哈希。
+
+给内置产品写 `adapter`，就用给出的文件夹代替内置的，例如想试一个改过的启动器而不重装软件包。没有 `adapter` 的一节必须是内置产品。开发 agent 一侧只支持内置的 `claude-code`，不受 `adapter` 影响。
+
 开发 agent 在 `[developer]` 里配置：`image` 是开发沙盒的 Docker 镜像，`args` 是传给开发 agent 产品的额外参数（例如 `["--effort", "max"]`，不需要就写 `[]`）；可选 `python`、`memory`、`cpus`、`pids_limit`。
 
 密钥不写进任何文件：`[models] upstream_key_env` 只写存放密钥的环境变量名。

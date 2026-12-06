@@ -2,11 +2,12 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 
 import pytest
 
-from harness_builder import cli, runtime, scenario
+from harness_builder import cli, project, runtime, scenario
 from harness_builder.develop import copy_practice_tasks, make_sandbox, DevSession
 from harness_builder.harness_repo import tree_hash
 from harness_builder.ledger import Ledger
@@ -35,7 +36,7 @@ path = "study/runtimes/claude-code"
 
 
 def make_runtime(folder: Path, name: str) -> Path:
-    entry = folder / runtime.executable(name)
+    entry = folder / runtime.executable(runtime.built_in(name))
     entry.parent.mkdir(parents=True)
     entry.write_text('#!/bin/sh\nexit 99\n')
     entry.chmod(0o755)
@@ -71,7 +72,7 @@ def configured(tmp_path, monkeypatch, capsys):
     capsys.readouterr()
     root = tmp_path / 'study'
     monkeypatch.chdir(root)
-    for name in runtime.PRODUCTS:
+    for name in runtime.BUILT_IN:
         make_runtime(root / 'runtimes' / name, name)
     fill(root / 'project.toml')
     make_task(root / 'tasks', 'example-practice', 'practice')
@@ -132,8 +133,11 @@ def test_setup_builds_a_scenario_the_core_loads(configured, capsys, tmp_path, mo
     assert data['product_runtime'] == str(dsh) and data['product_runtime_sha256'] == tree_hash(dsh)
     assert s.developer['product_runtime'] == str(claude)
     assert s.developer['product_runtime_sha256'] == tree_hash(claude)
-    assert s.developer['command'] == runtime.descriptor('claude-code')['version_command'][:1]
+    assert s.developer['command'] == runtime.descriptor(runtime.built_in('claude-code'))['version_command'][:1]
     assert s.developer['image'] == 'example-developer-image' and 'args' not in s.developer
+    builtin = runtime.built_in('dsh')
+    assert data['product'] == 'dsh' and data['product_adapter'] == str(builtin)
+    assert data['product_adapter_sha256'] == tree_hash(builtin)
     assert 'upstream-canary' not in (scene / 'scenario.json').read_text()
     # The practice task without tests/ and solution/; the exam task only in the private copy.
     visible = tmp_path / 'visible'
@@ -158,7 +162,7 @@ def test_project_and_runtime_reached_through_links(tmp_path, monkeypatch, capsys
     assert cli.main(['new', 'study']) == 0
     project = tmp_path / 'link/study'
     monkeypatch.chdir(project)
-    for name in runtime.PRODUCTS:
+    for name in runtime.BUILT_IN:
         # The runtime folder is itself a link, and its program is a link inside it.
         real = tmp_path / 'data' / name
         entry = make_runtime(real, name)
@@ -380,7 +384,7 @@ def test_doctor_says_what_is_wrong_and_what_to_do(configured, capsys, monkeypatc
     root, site = configured
     monkeypatch.setenv('PATH', '/missing-local-tools')
     monkeypatch.delenv('HB_UPSTREAM_KEY', raising=False)
-    (root / 'runtimes/claude-code' / runtime.executable('claude-code')).chmod(0o644)
+    (root / 'runtimes/claude-code' / runtime.executable(runtime.built_in('claude-code'))).chmod(0o644)
     assert call(site, 'doctor') == 1
     out = capsys.readouterr().out.splitlines()
     assert out[0] == f'site file: {site}'
@@ -393,7 +397,7 @@ def test_doctor_says_what_is_wrong_and_what_to_do(configured, capsys, monkeypatc
 
 def test_developer_launch_and_readonly_mount(configured, tmp_path, monkeypatch):
     root, site = configured
-    entry = root / 'runtimes/claude-code' / runtime.executable('claude-code')
+    entry = root / 'runtimes/claude-code' / runtime.executable(runtime.built_in('claude-code'))
     entry.write_text(f'#!{sys.executable}\n' + '''import json, os, sys
 from pathlib import Path
 Path('launch.json').write_text(json.dumps({
@@ -441,3 +445,176 @@ def test_setup_refuses_duplicate_instruction(configured, capsys):
     assert call(site, 'setup') == 1
     assert 'have the same instruction.md' in capsys.readouterr().err
     assert not (root / 'scenario').exists()
+
+
+MY_AGENT = {'name': 'informational only', 'launcher': 'run.py', 'harness': 'initial',
+            'version_command': ['/opt/hb/product/bin/my-agent', '--version'],
+            'settings': {'mode': {'values': ['fast', 'careful'], 'request_path': 'metadata.mode'}}}
+
+
+def make_adapter(folder: Path, desc=MY_AGENT) -> Path:
+    (folder / desc['harness']).mkdir(parents=True)
+    (folder / 'product.json').write_text(json.dumps(desc))
+    (folder / desc['launcher']).write_text('# my-agent launcher\n')
+    start = folder / desc['harness'] / 'start'
+    start.write_text('#!/bin/sh\nexec python3 -B /opt/hb/launch.py\n')
+    start.chmod(0o755)
+    (folder / desc['harness'] / 'MANIFEST.md').write_text('my-agent harness\n')
+    return folder
+
+
+@pytest.fixture
+def my_agent(configured):
+    """The project's solver is my-agent, a product the site defines by an adapter folder."""
+    root, site = configured
+    entry = root / 'runtimes/my-agent/bin/my-agent'
+    entry.parent.mkdir(parents=True)
+    entry.write_text('#!/bin/sh\n')
+    entry.chmod(0o755)
+    adapter = make_adapter(site.parent / 'adapters/my-agent')
+    site.write_text(site.read_text() + '\n[products.my-agent]\npath = "study/runtimes/my-agent"\n'
+                    'adapter = "adapters/my-agent"\n')
+    config = root / 'project.toml'
+    config.write_text(config.read_text().replace('product = "dsh"', 'product = "my-agent"')
+                      .replace('reasoning_effort = "high"', 'mode = "careful"'))
+    return root, site, adapter
+
+
+def test_a_product_added_by_an_adapter_folder(my_agent, capsys):
+    root, site, adapter = my_agent
+    capsys.readouterr()
+    call(site, 'doctor')
+    assert (f'ok  product my-agent ({root / "runtimes/my-agent"}; adapter {adapter})'
+            in capsys.readouterr().out.splitlines())
+    assert call(site, 'setup') == 0, capsys.readouterr().err
+    scene = root / 'scenario'
+    s = scenario.load(scene)
+    assert s.solver_settings == {'mode': 'careful'}
+    assert (scene / 'launch.py').read_text() == '# my-agent launcher\n'
+    assert json.loads((scene / 'product.json').read_bytes()) == MY_AGENT
+    assert (scene / 'harness/MANIFEST.md').read_text() == 'my-agent harness\n'
+    assert os.access(scene / 'harness/start', os.X_OK) and s.initial_harness == scene / 'harness'
+    data = json.loads((scene / 'site.json').read_bytes())
+    assert data['product'] == 'my-agent'
+    assert data['product_runtime'] == str(root / 'runtimes/my-agent')
+    assert data['product_runtime_sha256'] == tree_hash(root / 'runtimes/my-agent')
+    assert data['product_adapter'] == str(adapter)
+    assert data['product_adapter_sha256'] == tree_hash(adapter)
+    # The developer side stays the built-in Claude Code.
+    assert s.developer['command'] == runtime.descriptor(runtime.built_in('claude-code'))['version_command'][:1]
+    config = root / 'project.toml'
+    config.write_text(config.read_text().replace('mode = "careful"', 'reasoning_effort = "high"'))
+    assert call(site, 'setup') == 1
+    err = capsys.readouterr().err
+    assert 'reasoning_effort is not a setting of my-agent; my-agent accepts mode' in err
+    config.write_text(config.read_text().replace('reasoning_effort = "high"', 'mode = "quick"'))
+    assert call(site, 'setup') == 1
+    assert 'settings mode = "quick": my-agent accepts "fast" or "careful"' in capsys.readouterr().err
+    config.write_text(config.read_text().replace('mode = "quick"', 'mode = "careful"')
+                      .replace('product = "claude-code"', 'product = "my-agent"'))
+    assert call(site, 'setup') == 1
+    assert 'only claude-code is supported; developer products: claude-code' in capsys.readouterr().err
+
+
+def test_a_built_in_product_with_its_own_adapter(configured, capsys):
+    root, site = configured
+    changed = site.parent / 'adapters/dsh-changed'
+    shutil.copytree(runtime.built_in('dsh'), changed, ignore=shutil.ignore_patterns('__pycache__'))
+    (changed / 'launch.py').write_text((changed / 'launch.py').read_text() + '# changed\n')
+    site.write_text(site.read_text().replace('path = "study/runtimes/dsh"',
+                                             'path = "study/runtimes/dsh"\nadapter = "adapters/dsh-changed"'))
+    assert call(site, 'setup') == 0, capsys.readouterr().err
+    assert (root / 'scenario/launch.py').read_text().endswith('# changed\n')
+    data = json.loads((root / 'scenario/site.json').read_bytes())
+    assert data['product_adapter'] == str(changed) and data['product_adapter_sha256'] == tree_hash(changed)
+
+
+def _no_folder(adapter):
+    shutil.rmtree(adapter)
+    return 'product folder', 'not found'
+
+
+def _no_json(adapter):
+    (adapter / 'product.json').unlink()
+    return 'product.json is missing', ''
+
+
+def _bad_json(adapter):
+    (adapter / 'product.json').write_text('{"launcher": "run.py",}')
+    return 'product.json: not valid JSON', 'line 1 column 22'
+
+
+def _no_key(adapter):
+    (adapter / 'product.json').write_text(json.dumps({k: v for k, v in MY_AGENT.items() if k != 'harness'}))
+    return 'product.json: missing key harness', ''
+
+
+def _no_launcher(adapter):
+    (adapter / 'run.py').unlink()
+    return 'the launcher run.py named in product.json is missing', ''
+
+
+def _start_not_executable(adapter):
+    (adapter / 'initial/start').chmod(0o644)
+    return 'the harness folder initial named in product.json has no executable start', ''
+
+
+def _no_harness(adapter):
+    shutil.rmtree(adapter / 'initial')
+    return 'the harness folder initial named in product.json has no executable start', ''
+
+
+def _program_outside(adapter):
+    (adapter / 'product.json').write_text(json.dumps(dict(MY_AGENT, version_command=['/usr/bin/my-agent'])))
+    return 'version_command = ["/usr/bin/my-agent"]', 'under /opt/hb/product'
+
+
+@pytest.mark.parametrize('defect', [_no_folder, _no_json, _bad_json, _no_key, _no_launcher,
+                                    _start_not_executable, _no_harness, _program_outside])
+def test_what_is_wrong_with_an_adapter_folder(my_agent, capsys, defect):
+    root, site, adapter = my_agent
+    said, more = defect(adapter)
+    capsys.readouterr()
+    assert call(site, 'setup') == 1
+    err = capsys.readouterr().err
+    assert str(adapter) in err and said in err and more in err, err
+    assert 'project.toml [solver] product = "my-agent"' in err and str(site) in err
+    assert call(site, 'doctor') == 1
+    row = [line for line in capsys.readouterr().out.splitlines() if 'product my-agent' in line][0]
+    assert row.startswith('PROBLEM') and said in row and '[products.my-agent] adapter' in row
+    assert not (root / 'scenario').exists()
+
+
+def test_a_site_product_without_adapter_must_be_built_in(configured, capsys):
+    root, site = configured
+    site.write_text(site.read_text() + '\n[products.my-agent]\npath = "study/runtimes/my-agent"\n')
+    assert call(site, 'doctor') == 1
+    err = capsys.readouterr().err
+    assert f'{site} [products.my-agent]: my-agent is not a built-in product' in err and 'adapter' in err
+
+
+def test_built_in_products_need_no_site_file(configured, capsys):
+    root, _ = configured
+    assert project.find_site(None, root, required=False) is None
+    loaded = project.load_project(root / 'project.toml')
+    assert loaded.solver_product == 'dsh' and loaded.settings == {'reasoning_effort': 'high'}
+    capsys.readouterr()
+    cli.main(['tasks', 'check'])  # the made-up tasks have problems of their own
+    assert capsys.readouterr().out.splitlines()[-1] == '2 tasks, 2 with problems'
+    config = root / 'project.toml'
+    config.write_text(config.read_text().replace('product = "dsh"', 'product = "my-agent"'))
+    assert cli.main(['tasks', 'check']) == 1
+    err = capsys.readouterr().err
+    assert "(no site file found): unknown product 'my-agent'" in err
+    assert 'products the site file defines: none' in err
+
+
+def test_unknown_product_lists_built_in_and_site_products(my_agent, capsys):
+    root, site, _ = my_agent
+    config = root / 'project.toml'
+    config.write_text(config.read_text().replace('product = "my-agent"', 'product = "aider"'))
+    assert call(site, 'setup') == 1
+    err = capsys.readouterr().err
+    assert "unknown product 'aider'; built-in products: claude-code, dsh; " \
+           'products the site file defines: my-agent' in err
+    assert '[products.aider] with path = "<runtime folder>" and adapter = ' in err

@@ -1,6 +1,6 @@
 # 通用 Harbor 接入
 
-这份说明写给两种读者：要弄清一个由 `setup` 生成的场景目录里有什么的人，和要给一个新的 agent 产品写适配的人。场景与外部程序之间的约定见 `scenario-interface.md`；这里说的是那四条命令（做题、判卷、进环境、无效判定）对任何 Harbor 格式题集的通用实现，代码在 `src/harness_builder/harbor/files/`，产品适配在 `src/harness_builder/products/<产品>/`。
+这份说明写给两种读者：要弄清一个由 `setup` 生成的场景目录里有什么的人，和要给一个新的 agent 产品写适配的人。场景与外部程序之间的约定见 `scenario-interface.md`；这里说的是那四条命令（做题、判卷、进环境、无效判定）对任何 Harbor 格式题集的通用实现，代码在 `src/harness_builder/harbor/files/`，内置产品的适配在 `src/harness_builder/products/<产品>/`，站点加的产品在 `[products.<名称>] adapter` 指定的文件夹里。
 
 状态：代码和本机测试已有；在真实的 Docker 和 Harbor 上还没有跑过。只能在服务器上确认的事列在最后一节。
 
@@ -13,12 +13,12 @@
   scenario.json                  外部程序读的配置
   site.json                      这台机器和这个题集的事实（第 2 节）
   product.json                   所选产品的描述（第 4 节）
-  launch.py                      所选产品的启动器，从 products/<产品>/launch.py 复制
+  launch.py                      所选产品的启动器，从产品描述文件夹复制（product.json 的 launcher）
   run.py score.py enter.py invalid.py
   job.py bridge.py artifacts.py submission.py outcome.py isolation.py
   hb_agents.py score_agent.py enter_agent.py
   container/entry.py container/forward.py     挂进题目容器的两个文件
-  harness/                       初始外挂，从 products/<产品>/harness 复制
+  harness/                       初始外挂，从产品描述文件夹复制（product.json 的 harness）
   <site.json 的 tasks_dir>/<题号>/   完整的 Harbor 题目目录（含 tests/ 和 solution/）
   practice/<题号>/               练习题去掉 tests/ 和 solution/ 的副本
 ```
@@ -35,6 +35,8 @@
 | `tasks_dir` | 必需 | 题目目录，相对场景目录 |
 | `product_runtime` | 做题必需 | 主机上产品运行包的绝对路径（站点 `[products.<名称>] path` 解析后的真实路径），只读挂到容器的 `/opt/hb/product` |
 | `product_runtime_sha256` | 记录 | `setup` 时算出的运行包树哈希，报告据此说明用的是哪个运行包；之后不再校验 |
+| `product` | 记录 | 做题产品的名字，即站点文件 `[products.<名称>]` 里的名称 |
+| `product_adapter`、`product_adapter_sha256` | 记录 | 用到的产品描述文件夹（站点的 `adapter`，或包里的内置文件夹）的路径和树哈希 |
 | `reserve_seconds` | 做题必需 | 从一次运行的时限里留给起环境和收卷的秒数 |
 | `stop_grace_seconds` | 做题必需 | 做题时间用完之后，Harbor 再等多少秒才算超时 |
 | `gateway_wait_share_max` | 无效判定必需 | 等模型服务的时间占做题时间的比例超过它，这次运行算无效 |
@@ -64,23 +66,23 @@ Harbor 自己把下载的文件放在哪里（`destination`）与此无关；做
 
 ## 4. 产品适配
 
-一个产品是 `products/<产品>/` 下的三样东西。
+一个产品由一个产品描述文件夹里的三样东西描述。内置的两个在软件包的 `products/<产品>/` 下；站点可以用 `[products.<名称>] adapter` 指定别的文件夹，加一个新产品或代替内置的（见 `project-setup.md`）。怎样写一个新产品见 `add-a-product.md`。
 
 **`product.json`**
 
 | 键 | 含义 |
 |---|---|
-| `name` | 产品名 |
-| `launcher` | 启动器文件名 |
+| `name` | 产品名，只作说明；消息和记录用站点文件里的名称 |
+| `launcher` | 启动器文件名；`setup` 把它复制成场景里的 `launch.py` |
 | `harness` | 初始外挂的目录名 |
-| `version_command` | 在容器里查产品版本的命令，题目检查用它确认产品能在题目镜像里启动 |
+| `version_command` | 在容器里查产品版本的命令，题目检查用它确认产品能在题目镜像里启动；第一项是产品的程序，必须在 `/opt/hb/product` 之下 |
 | `settings` | 这个产品接受的固定设置。每项给出允许的值（`values`）或类型（`type: positive_integer`），以及它应当出现在模型请求的哪个字段（`request_path`）。无效判定据此核对模型出口记录到的请求 |
 
 **启动器 `launch.py`**：在容器里位于 `/opt/hb/launch.py`，只读。它读 `/opt/hb/fixed.json`（这次运行的模型名和固定设置，只读，外挂改不了），从环境变量拿模型地址和密钥（`HB_MODEL_URL`、`HB_MODEL_KEY`），把它们写成产品自己的配置，再启动 `/opt/hb/product` 里的产品。题面从标准输入来。产品自己的记录要写到 `$HB_LOGS` 下，这样才会随运行留下来。
 
 **初始外挂 `harness/`**：`start` 和 `MANIFEST.md`。`start` 做外挂自己的事，然后调用启动器。
 
-现有两个产品：
+内置的两个产品：
 
 | | Claude Code | DSH |
 |---|---|---|

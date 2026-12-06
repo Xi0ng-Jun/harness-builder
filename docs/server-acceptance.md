@@ -1,67 +1,116 @@
-# 首版服务器验收（研究员）
+# 服务器验收
 
-只在独立的 Linux 目录和新虚拟环境操作；不要修改、挂载或复用运行中的 DSH 场景或状态。先备好 Python 3.12+、Harbor 0.24.0、Docker、缓存镜像、本地产品运行包文件夹、已授权题包、模型网关和预算。题目构建与参考解会执行代码，只使用管理员审查的题库，在隔离评测机运行。参考资料不能与项目里的 `task-check/` 重叠。
+目的：在真实的 Docker 和 Harbor 上确认 `product-design.md` §6 和 `harbor-adapter.md` §6 列出的假设。本机测试用的都是假 Harbor 和假 Docker，这些假设至今一项都没有确认过。
 
-从离线演示转到真实站点时，另建项目，核对四处配置：
+约定：
 
-1. `site.toml`：Harbor 命令、开发镜像和参数（`[developer]` 的 `image`、`args`）、各产品运行包文件夹（`[products.<名称>] path`）。
-2. `site.toml` 的 `[models]`：真实 `upstream_url` 与密钥的**环境变量名**；真正的值由管理员注入。
-3. `project.toml`：换成获准使用的题目目录、练习与考试划分，填入求解端和开发端的实际产品、模型名。
-4. `project.toml` 的预算、时限和 `[exam]`：保留新建模板里的完整字段，确认重复次数和无模型对照是本次实验的选择，而不是演示设置。
+- 代码只经 Git 到服务器。用新的代码目录和新的项目目录，不碰 `~/autoalw/harness-builder`、`~/autoalw/hb-dsh-alw` 和 `/localdata/<用户>/hb-alw-dsh-formal-01`。
+- 每段命令不超过 600 字节，由研究员执行并把输出贴回。第 1 步只读；第 5 步的 `check` 和 `baseline` 会调用真实模型，量很小。
+- 不发起考试。某一步不成立就停下来，把输出贴回，不绕过去。
 
-### 1. 安装及无消耗冒烟
+下面用到的服务器事实来自已经在那里跑过的脚本（`experiments/alw-dsh/server-check.sh`、`SERVER.md`）：模型服务地址和密钥在环境变量 `SSAP_GATEWAY`、`SSAP_UPSTREAM_KEY` 里；Harbor 是 0.24.0；数据盘是 `/localdata/<用户>`；镜像 `ssap-alw-agent:2.1.302` 里有 Claude Code 2.1.302；做题模型的部署名在 `experiments/alw-dsh/solver-deployment.txt`。标着“待确认”的地方是还没有核实的。
 
-解开交付包，在包目录执行（SHA256SUMS 校验传输完整性，不能替代可信来源）：
+## 1. 只读探针
 
-```sh
-sha256sum -c SHA256SUMS
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install --no-deps --no-index ./harness_builder-*.whl
-umask 077
-hb-host new smoke --example tiny
-cd smoke
-hb-host tasks check
-```
+两个产品现在都装在镜像里，主机上没有运行包文件夹。先看清镜像里的布局，才能写第 3 步。
 
-预期两行 `ok` 和 `2 tasks, 0 with problems`。在站点配置里指定镜像、上游 URL、密钥环境变量名和运行包文件夹；在项目中设置真实模型、预算与时限。不要把密钥写入文件。站点文件按 `--site`、`HB_SITE`、项目里的 `site.toml`、`~/.config/harness-builder/site.toml` 的顺序查找，`doctor` 第一行显示用的是哪一份。说明见 `docs/project-setup.md`。
+Claude Code：
 
 ```sh
-hb-host doctor
-hb-host setup > assembly.txt
+docker run --rm --network none --entrypoint sh ssap-alw-agent:2.1.302 -c 'ls -la /opt/claude-code /opt/claude-code/bin; du -sh /opt/claude-code; readlink -f /opt/claude-code/bin/claude; head -c 4 /opt/claude-code/bin/claude | od -c | head -2; find /opt/claude-code -maxdepth 3 -type l | head'
 ```
 
-`doctor` 每项一行，`ok` 或问题及处理办法。`setup` 可以反复运行；改了配置就再运行一次。
-
-### 2. 教学题在 Harbor 里跑一遍 → 首份基线
+DSH（正式基线用的镜像）：
 
 ```sh
-hb-host tasks check --run
+I=sha256:74c0ef7ebc645070b9e25a46cb715e74b82b958d6eea61ecbab1d18276d4dd03; docker image inspect --format '{{.RepoTags}}' $I; docker run --rm --network none --entrypoint sh $I -c 'ls -la /opt/hb-dsh /opt/hb-dsh/bin; du -sh /opt/hb-dsh; grep -A4 "\"bin\"" /opt/hb-dsh/runtime/package.json; find /opt/hb-dsh -maxdepth 5 -type l -lname "/*" | head'
 ```
 
-预期两道题都是 `ok`：参考分高于 nop、参考的交卷重判等于参考分、题目用户能运行 Python 和产品的版本命令。结果在屏幕最后一行给出的 `task-check/<时间>/` 里。某道题失败时，那一行写着失败在哪一步和原因，日志和 `traceback.txt` 在该题的子文件夹；不要通过放宽容器权限、忽略失败或改题面来绕过。
+镜像不存在时改贴 `docker images | grep -i dsh`。
+
+主机：
 
 ```sh
-hb-host check --task example-practice --fail-fast > check.json
-hb-host baseline --task example-practice > baseline.json
-hb-host view --out first-baseline.html
+command -v harbor docker python3; harbor --version; python3 --version; docker --version; docker compose version; df -h /localdata | tail -1; docker image inspect --format '{{.Id}}' python:3.12-bookworm; grep -o '"python": *"[^"]*"' ~/autoalw/harness-builder/scenarios/alw/scenario.json
 ```
 
-`check` 会查真实开发沙盒；不要加 `--sandbox none`。这两步才需要真实求解模型；两次都检查用量、模型名和固定参数。若需检查只读查看器兼容性，先用**复制出的**旧状态目录执行 `hb-host --state "$COPY" view --out "$OUTSIDE"`，确认查看前后的账本及头摘要不变。
+最后两项：教学题的基础镜像在不在本地；旧场景里开发沙盒用的是镜像里的哪个 python。
 
-### 3. ALW × DSH：只用一份已知交付物
+## 2. 取代码
 
-在另一个新项目里按 `docs/task-preflight.md` 选 ALW 配置，先 `tasks check`、`doctor`、`setup`。准备一份练习题归档和当时的分数；不读取考试成绩。用文档中的 `python -m harness_builder.alw_parity` 命令分别运行旧、新判卷，追加 `--expected-score "$ARCHIVED_SCORE" --check-empty`。确认三方得分一致且高于空交付，再 `hb-host tasks check --run "$PRACTICE_ID" --reference "$PRODUCT" --score "$ARCHIVED_SCORE"`（`$PRODUCT` 下是 `artifacts/alb-workspace/submission/`，不是旧产品的 `submission/` 路径），最后 `hb-host check --task "$PRACTICE_ID" --fail-fast`。
-
-### 4. ADB 换题集验收
-
-使用新项目。**看成绩之前**核准 CC BY-NC 4.0 用途和题族划分（划分仍是提案，`setup` 和 `tasks check` 会打印一行提示）。不把题目或答案发出公司。只改项目/站点/题集数据，不写 Python。选定 3 道练习题 A/B/C。先 `tasks check` 读全部题目并 `setup`，再从单道 A 的 `--run` 开始，成功后扩大到约定范围（不写题号即两侧全部，含考试题）。
+待确认：服务器能否访问新仓库 `git@github.com:Xi0ng-Jun/harness-builder.git`。
 
 ```sh
-hb-host tasks check --run "$A"
-hb-host check --task "$A" --fail-fast > adb-check.json
-hb-host baseline --task "$A" --task "$B" --task "$C" > adb-baseline.json
-hb-host view --out adb-baseline.html
+cd ~/autoalw && test ! -e hb-product && git clone -b feat/hb-product git@github.com:Xi0ng-Jun/harness-builder.git hb-product && git -C hb-product log -1 --format='%h %s'
 ```
 
-记录：Harbor/Docker/产品版本、镜像标识、选中题号、`tasks check` 和 `--run` 的通过数、三题基线有效性、ADB 专用新增代码行数（目标 0）。没有声明可判卷交付物、依赖商业 EDA 在线许可证或镜像无法断网执行，均记为未满足的条件，不算通过。无需执行 `develop` 或正式 `exam` 来验收此阶段。反馈只需失败的命令、退出码、失败的步骤与原因；不要发送整个 `task-check/` 文件夹、答案、轨迹或密钥。
+之后的命令都用这个函数代替 `hb-host`（不安装；`python3` 须为 3.12 以上，以第 1 步的输出为准）：
+
+```sh
+hb() { PYTHONPATH=$HOME/autoalw/hb-product/src PYTHONDONTWRITEBYTECODE=1 python3 -B -m harness_builder "$@"; }
+```
+
+## 3. 准备两个运行包文件夹
+
+**待定稿，等第 1 步的输出。** 做法是把产品从镜像里拷到 `/localdata/<用户>/hb-runtimes/<产品>/`，并补上不依赖固定路径的启动脚本，使文件夹里有 `bin/claude`，以及 `bin/dsh` 和 `bin/dsh-from-snapshot`。
+
+## 4. 站点文件
+
+每台机器一份，放在 `~/.config/harness-builder/site.toml`。内容待第 1、3 步定稿后给出；已知的部分：
+
+```toml
+harbor = "harbor"
+reserve_seconds = 300
+stop_grace_seconds = 60
+gateway_wait_share_max = 0.35
+
+[models]
+upstream_url = "${SSAP_GATEWAY}"
+upstream_key_env = "SSAP_UPSTREAM_KEY"
+
+[developer]
+image = "ssap-alw-agent:2.1.302"
+args = []
+
+[products.dsh]
+path = "/localdata/<用户>/hb-runtimes/dsh"
+
+[products.claude-code]
+path = "/localdata/<用户>/hb-runtimes/claude-code"
+```
+
+三个数是这次验收的取值，不是默认值：`gateway_wait_share_max` 沿用 ALW 实验的 0.35，另两个按教学题的规模取。
+
+## 5. 教学题走一遍
+
+```sh
+cd /localdata/$(id -un) && test ! -e hb-tiny && hb new hb-tiny --example tiny && cd hb-tiny && M=$(cat ~/autoalw/hb-product/experiments/alw-dsh/solver-deployment.txt) && sed -i "s/<做题模型名>/$M/; s/<开发模型名>/$M/; s/^hours_per_task = .*/hours_per_task = 0.25/" project.toml && grep -n "^model\|^hours" project.toml
+```
+
+```sh
+cd /localdata/$(id -un)/hb-tiny && hb doctor && hb setup && hb tasks check
+```
+
+```sh
+cd /localdata/$(id -un)/hb-tiny && hb tasks check --run 2>&1 | tail -8
+```
+
+这一步不调用模型。它确认：参考解和空答案在 Harbor 里能跑并有分数；我们的判卷命令对同一份交卷给出相同分数；运行包挂进题目镜像后能由题目的用户启动。
+
+```sh
+cd /localdata/$(id -un)/hb-tiny && hb check --task example-practice --fail-fast > check.json; echo rc=$?; python3 -c 'import json;d=json.load(open("check.json"));print(d["ok"]);[print(s["step"],s["ok"]) for s in d["steps"]]'
+```
+
+这一步有一次真实的做题运行。它确认：断网容器经 Unix socket 到模型出口的路是通的；隔离核对通过；固定设置出现在请求参数里；开发沙盒的各项探针。
+
+```sh
+cd /localdata/$(id -un)/hb-tiny && hb baseline --task example-practice > baseline.json; echo rc=$?; hb view --out tiny.html && ls -l tiny.html
+```
+
+## 6. 贴回什么
+
+每一步的命令、退出码和输出。`tasks check --run` 失败时，另贴那一行给出的日志文件的最后 40 行。`check` 某一步没走通时，另贴 `head -c 3000 check.json`，以及 `state/check/c0001/runs/r0001/` 下 `run.stderr`、`score.stderr` 的最后 40 行和 `usage.json`；判卷出错的完整原因在 `state/private-scoring/check/c0001/` 下的 `error.txt`。再次执行 `check` 时目录是 `c0002`，依此类推。不要贴密钥和 `SSAP_GATEWAY` 的值。
+
+## 7. 之后
+
+教学题全部走通之后，才做 ALW × DSH 一道练习题（新旧判卷对同一份交卷的分数，见 `task-preflight.md`）和 ADB（静态检查、一道题的 `--run`、三道题的基线，统计为 ADB 新写的代码行数，目标是 0）。ADB 的划分和 CC BY-NC 4.0 的用途要在看成绩之前确认。

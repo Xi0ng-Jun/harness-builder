@@ -135,15 +135,18 @@ def setup(project: Project, site: Site) -> tuple[scenario.Scenario, bool]:
                           f'less than project.toml [solver] hours_per_task '
                           f'({project.limits["run_seconds"]:g} s)')
     solver, developer = project.solver_product, project.developer_product
-    runtimes = {}
-    for name in dict.fromkeys((solver, developer)):
+    for name in (solver, developer):
         if name not in site.products:
             raise ConfigError(f'{site.path}: no [products.{name}]; add one with '
                               f'path = "<runtime folder of {name}>"')
-        problem = runtime.problem(site.products[name], name)
+    product = site.descriptions[solver]  # load_project has read it
+    desc = runtime.descriptor(product)
+    # The developer side is always the built-in Claude Code.
+    for name, where in ((solver, product), (developer, runtime.built_in(developer))):
+        problem = runtime.problem(site.products[name], where)
         if problem:
             raise ConfigError(f'{site.path} [products.{name}] path: {problem}')
-        runtimes[name] = site.products[name]
+    runtimes = {name: site.products[name] for name in (solver, developer)}
     for label, path in [*((f'{site.path} [products.{n}] path', p) for n, p in runtimes.items()),
                         ('scenario directory', dest), ('project.toml state', project.state)]:
         if ':' in str(path) or '$' in str(path):
@@ -153,7 +156,6 @@ def setup(project: Project, site: Site) -> tuple[scenario.Scenario, bool]:
     with TemporaryDirectory(prefix='.hb-setup-', dir=dest.parent) as scratch:
         stage = Path(scratch) / 'scenario'
         shutil.copytree(PACKAGE / 'harbor' / 'files', stage, ignore=_ignore)
-        desc, product = runtime.descriptor(solver), runtime.descriptor_dir(solver)
         shutil.copyfile(product / 'product.json', stage / 'product.json')
         shutil.copyfile(product / desc['launcher'], stage / 'launch.py')
         shutil.copytree(product / desc['harness'], stage / 'harness', ignore=_ignore)
@@ -161,15 +163,16 @@ def setup(project: Project, site: Site) -> tuple[scenario.Scenario, bool]:
         (stage / 'harness' / scenario.START_NAME).chmod(0o755)
         site_json = {**site.adapter, **project.task_options, 'tasks_dir': 'tasks',
                      'harbor': shutil.which(site.harbor) or site.harbor,
-                     'product_runtime': str(runtimes[solver]),
+                     'product': solver, 'product_runtime': str(runtimes[solver]),
                      'product_runtime_sha256': hashes[solver],
+                     'product_adapter': str(product), 'product_adapter_sha256': tree_hash(product),
                      'project_sha256': project.sha256, 'site_sha256': site.sha256,
                      MARK: 'hb-host setup'}
         if project.manifest_sha256:
             site_json['task_manifest_sha256'] = project.manifest_sha256
         tasks = _copy_tasks(project, stage, site_json)
         dev = {k: v for k, v in site.developer.items() if k != 'args'}
-        dev.update(command=[runtime.descriptor(developer)['version_command'][0],
+        dev.update(command=[runtime.descriptor(runtime.built_in(developer))['version_command'][0],
                             *site.developer.get('args', [])],
                    product_runtime=str(runtimes[developer]),
                    product_runtime_sha256=hashes[developer])

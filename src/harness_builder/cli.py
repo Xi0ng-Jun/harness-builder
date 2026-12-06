@@ -418,6 +418,11 @@ def main(argv=None) -> int:
     ns = parser.parse_args(argv)
     ns.project = None
     try:
+        # Real paths, as inside a project: the scenario's commands refuse what is reached
+        # through a link (score.py), and the records should name what was used.
+        for key in ("scenario", "state"):
+            if getattr(ns, key) is not None:
+                setattr(ns, key, Path(getattr(ns, key)).resolve())
         if ns.cmd not in ("new", "doctor", "setup", "tasks"):
             need_scenario = ns.cmd != "view" and ns.scenario is None
             if need_scenario or ns.state is None:

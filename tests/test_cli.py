@@ -188,3 +188,24 @@ def test_module_entry_and_usage_errors(host):
     # the state directory may not be inside the scenario directory
     assert cli.main(["--scenario", str(host.scenario), "--state",
                      str(host.scenario / "state"), "status"]) == 1
+
+
+def test_scenario_and_state_given_through_links(host, tmp_path, edit_config):
+    """Explicit --scenario and --state are used as their real paths, as in a project."""
+    edit_config(lambda c: c["developer"].update(command=["true"]))
+    # Like the generic score.py: refuse a product or output folder reached through a link.
+    score = host.scenario / "score.py"
+    score.write_text('import os, sys\nif any(os.path.realpath(os.environ[k]) != os.environ[k] '
+                     'for k in ("HB_PRODUCT", "HB_OUT")):\n    sys.exit("not a real path")\n'
+                     + score.read_text())
+    links = tmp_path / "links"
+    links.mkdir()
+    (links / "scenario").symlink_to(host.scenario)
+    (links / "data").symlink_to(tmp_path)  # the state does not exist yet
+    code = cli.main(["--scenario", str(links / "scenario"), "--state", str(links / "data/state"),
+                     "baseline", "--task", "p1"])
+    assert code == 0 and host.state.is_dir()
+    ledger = Ledger(host.state / "ledger")
+    assert ledger.last("scenario")["data"]["path"] == str(host.scenario.resolve())
+    run = ledger.last("run_finished")["data"]
+    assert run["score_result"]["exit_code"] == 0

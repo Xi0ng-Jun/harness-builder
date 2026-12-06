@@ -29,6 +29,6 @@ hb-host tasks check
 
 项目内的[快速上手指南](src/harness_builder/examples/tiny/README.md)也会随 `new --example tiny` 复制到新项目。按它接入已有站点、运行 `check` 和 `baseline`，再用 `view` 打开第一份练习题报告。真实基线需要本地可用的镜像、产品运行包及模型服务；静态检查不能代替它。
 
-正式项目用 `hb-host new NAME` 创建空模板。换题集前先做[题目检查](docs/task-preflight.md)。可按[站点与项目配置](docs/project-setup.md)接入服务器，用[本地题库](docs/task-bank.md)组合自带练习题和私有考题，或参照[制题指南](docs/author-a-task.md)打包自己的案例。
+正式项目用 `hb-host new NAME` 创建空模板。换题集前先做[题目检查](docs/task-preflight.md)。可按[站点与项目配置](docs/project-setup.md)接入服务器，用[本地题库](docs/task-bank.md)组合自带练习题和私有考题，或参照[制题指南](docs/author-a-task.md)打包自己的案例；要用内置之外的做题产品，见[加一个做题产品](docs/add-a-product.md)。
 
 收到首版候选包后，从[服务器验收手册](docs/server-acceptance.md)开始。教学示例的本地测试不等同于真实 ALW 对分或 ADB 基线验收。

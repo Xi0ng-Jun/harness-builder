@@ -168,7 +168,7 @@ def test_legacy_scenario_check_still_bypasses_project(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
     def legacy_check(ns):
-        assert ns.scenario == 'manual' and ns.state == 'scratch'
+        assert ns.scenario == tmp_path.resolve() / 'manual' and ns.state == tmp_path.resolve() / 'scratch'
         assert ns.task == 'demo' and ns.seconds == 3 and ns.sandbox == 'none'
         return 17
 
