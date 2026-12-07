@@ -104,3 +104,52 @@ def test_main_accepts_omitted_gateway_wait_share_max(tmp_path, evidence):
     proc = subprocess.run([sys.executable, '-B', str(tmp_path / 'invalid.py')],
                           env={'HB_RUN': str(run)}, capture_output=True, timeout=5)
     assert proc.returncode == 0, proc.stderr.decode()
+
+
+def test_upstream_failure_invalidation_cases(evidence):
+    meta, usage, rules = evidence
+    assert invalid.issue({**meta}, {**usage, 'successful_responses': 0, 'upstream_errors': 1},
+                         rules, .5, False) == 'upstream errors and no successful model response'
+    # Non-429 4xx-only runs (upstream_errors == 0 or omitted) stay valid so broken harnesses score 0
+    assert invalid.issue({**meta}, {**usage, 'successful_responses': 0, 'upstream_errors': 0},
+                         rules, .5, False) is None
+    assert invalid.issue({**meta}, {**usage, 'successful_responses': 0}, rules, .5, False) is None
+    # At least one successful response with upstream errors stays valid
+    assert invalid.issue({**meta}, {**usage, 'successful_responses': 1, 'upstream_errors': 2},
+                         rules, .5, False) is None
+    # Omitted successful_responses stays backward-compatible
+    assert invalid.issue({**meta}, {**usage, 'upstream_errors': 1}, rules, .5, False) is None
+    # requests <= 0 takes precedence over successful_responses == 0 + upstream_errors
+    assert invalid.issue({**meta}, {**usage, 'requests': 0, 'successful_responses': 0,
+                                    'upstream_errors': 1}, rules, .5, False) == 'no model requests recorded'
+    # Upstream failure is checked before gateway_wait_share_max on timeout
+    timed_out_meta = {**meta, 'timed_out': True}
+    slow_usage = {**usage, 'wait_seconds': 99, 'successful_responses': 0, 'upstream_errors': 1}
+    assert invalid.issue(timed_out_meta, slow_usage, rules, .5, False) == (
+        'upstream errors and no successful model response')
+    # no_model=True skips model checks even with failing/malformed usage
+    assert invalid.issue({**meta}, {**usage, 'successful_responses': -1, 'upstream_errors': 1},
+                         rules, .5, True) is None
+
+
+@pytest.mark.parametrize('bad_ok', [-1, True, False, 1.0, '0', []])
+def test_malformed_successful_responses_rejected(evidence, bad_ok):
+    meta, usage, rules = evidence
+    assert invalid.issue(meta, {**usage, 'successful_responses': bad_ok},
+                         rules, .5, False) == 'incomplete request accounting'
+
+
+def test_main_exits_10_on_upstream_errors_with_no_success(tmp_path, evidence):
+    meta, usage, rules = evidence
+    usage = {**usage, 'successful_responses': 0, 'upstream_errors': 2}
+    shutil.copyfile(invalid.__file__, tmp_path / 'invalid.py')
+    (tmp_path / 'site.json').write_text(json.dumps({}))
+    (tmp_path / 'product.json').write_text(json.dumps(dict(settings=rules)))
+    run = tmp_path / 'run'
+    (run / 'out').mkdir(parents=True)
+    (run / 'out/meta.json').write_text(json.dumps(meta))
+    (run / 'usage.json').write_text(json.dumps(usage))
+    proc = subprocess.run([sys.executable, '-B', str(tmp_path / 'invalid.py')],
+                          env={'HB_RUN': str(run)}, capture_output=True, timeout=5)
+    assert proc.returncode == 10
+    assert proc.stdout.decode().strip() == 'upstream errors and no successful model response'

@@ -24,6 +24,12 @@ def issue(meta, usage, rules, share, no_model):
     requests = usage.get('requests')
     if type(requests) is not int or requests <= 0:
         return 'no model requests recorded'
+    ok = usage.get('successful_responses')
+    if ok is not None:
+        if type(ok) is not int or ok < 0:
+            return 'incomplete request accounting'
+        if ok == 0 and usage.get('upstream_errors'):
+            return 'upstream errors and no successful model response'
     if share is not None:
         if not number(share) or share > 1:
             raise ValueError('invalid gateway_wait_share_max')

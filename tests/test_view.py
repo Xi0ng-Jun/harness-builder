@@ -246,6 +246,36 @@ def test_view_exam_comparison_columns_and_cost_joining(
     assert by_obj["delivered-without-model"][-2:] == ["0", "0"]
     assert by_obj["general"][3:5] == ["0.0", "—"]
     assert by_obj["general"][-2:] == ["0", "0"]
+    assert "上游错误" not in page
+
+
+def test_view_exam_shows_nonzero_upstream_errors_inline(open_stub_state, tmp_path):
+    state = open_stub_state()
+    state.ledger.append("exam_started", exam="x0001",
+                        objects=[{"name": "delivered", "version": "v1", "hash": "h1"}],
+                        tasks=["e1", "e2"],
+                        settings={"repeats": 1, "aggregate": "mean", "failure_score": 0})
+    for run_id, task, err_n in (("r0001", "e1", 2), ("r0002", "e2", 0)):
+        state.ledger.append("run_finished", area="exam/x0001", pool="exam", run=run_id,
+                            task=task, version="v1", run_result={"seconds": 1.0, "exit_code": 0},
+                            score_result={"exit_code": 0, "timed_out": False},
+                            usage={"requests": 3, "total_tokens": 100, "upstream_errors": err_n},
+                            invalid={"verdict": "valid"})
+        state.ledger.append("exam_run", exam="x0001", object="delivered", task=task,
+                            repeat=1, attempt=1, area="exam/x0001", run=run_id,
+                            outcome="scored", score=1.0)
+    state.ledger.append("exam_finished", exam="x0001",
+                        results={"delivered": {"aggregate": 1.0, "counted": 2,
+                                               "no_score": 0, "without_valid_run": []}},
+                        changed_since_start=[])
+    page = render(state.root, tmp_path / "view-err.html")
+    rows = TableRows(page).rows
+    header = next(r for r in rows if r and r[0] == "对象")
+    assert header == ["对象", "版本", "模型", "汇总（mean）", "相对基线", "e1", "e2", "耗时", "请求数", "Token"]
+    delivered_row = next(r for r in rows if r and r[0] == "delivered")
+    assert "第 1 次 / 尝试 1：1.0（scored） · 上游错误 2" == delivered_row[5]
+    assert "第 1 次 / 尝试 1：1.0（scored）" == delivered_row[6]
+    assert "上游错误 0" not in page
 
 
 if __name__ == "__main__":

@@ -81,6 +81,8 @@ def test_every_number_in_the_report_is_in_the_records(course):
         assert x["results"][name]["aggregate"] == statistics.fmean(counted[name])
     assert x["results"]["delivered"]["aggregate"] == 1.0
     assert x["results"]["general"]["aggregate"] == 0.0
+    assert x["upstream_errors"] == {"delivered": 0, "general": 0}
+    assert x["scores"]["delivered"]["e1"][0]["attempts"][0]["upstream_errors"] == 0
 
     # costs
     dev = r["costs"]["development"]
@@ -321,3 +323,23 @@ def test_comparison_table_deltas_partial_missing_and_no_baseline():
     rendered = report.render(fake_report)
     assert "最新考试：x0002" in rendered
     assert "本次考试没有基线对象" in rendered
+    assert "注：本次考试上游错误合计" not in rendered
+
+
+def test_report_upstream_errors_conditional_summary_and_per_run_lines(open_stub_state, designate, make_harness):
+    state = open_stub_state()
+    designate(state, make_harness("correct"))
+    delivery.check(state, None)
+    exam.run(state, None)
+    # Rewrite usage on one delivered run_finished ledger-derived report via build + render
+    r = report.build(state)
+    assert "注：本次考试上游错误合计" not in report.render(r)
+    x = r["exams"][0]
+    x["upstream_errors"] = {"delivered": 3, "general": 0}
+    x["scores"]["delivered"]["e1"][0]["attempts"][0]["upstream_errors"] = 3
+    x["scores"]["general"]["e1"][0]["attempts"][0]["upstream_errors"] = None
+    rendered = report.render(r)
+    assert "注：本次考试上游错误合计：delivered 3，general 0。" in rendered
+    assert "delivered / e1 / 第 1 次 / 尝试 1：已得分（scored），分数 1.0，" in rendered
+    assert "，上游错误 3" in rendered
+    assert "，上游错误 —" in rendered

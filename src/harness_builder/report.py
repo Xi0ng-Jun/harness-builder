@@ -242,6 +242,7 @@ def _exam(sitting: dict, run_entries: dict) -> dict:
     scores: dict = {}
     costs = {o["name"]: {"seconds": 0.0, **dict.fromkeys(COUNTERS, 0), "runs": 0}
              for o in start["objects"]}
+    upstream_errors = {o["name"]: 0 for o in start["objects"]}
     sent: dict = {o["name"]: {} for o in start["objects"]}  # parameter group -> requests
     for slot in exam.slots(start):
         repeat, task, name = slot
@@ -251,10 +252,14 @@ def _exam(sitting: dict, run_entries: dict) -> dict:
             finished = run_entries.get((d["area"], d["run"]))
             usage = (finished["data"].get("usage") or {}) if finished else {}
             seconds = finished["data"]["run_result"]["seconds"] if finished else None
+            err = usage.get("upstream_errors")
+            if type(err) is int:
+                upstream_errors[name] += err
             rows.append({"attempt": d["attempt"], "outcome": d["outcome"], "score": d["score"],
                          "run": f"{d['area']}/runs/{d['run']}", "record": e["seq"],
                          "run_record": finished["seq"] if finished else None,
                          "run_seconds": seconds,
+                         "upstream_errors": err,
                          "usage": {k: usage[k] for k in COUNTERS if k in usage}})
             cost = costs[name]
             cost["runs"] += 1
@@ -279,6 +284,7 @@ def _exam(sitting: dict, run_entries: dict) -> dict:
             "results_record": end["seq"] if end else None,
             "changed_since_start": end["data"]["changed_since_start"] if end else None,
             "costs": costs,
+            "upstream_errors": upstream_errors,
             "comparison": build_exam_comparison(
                 start, [e["data"] for e in sitting["runs"]], end, run_entries
             ),
@@ -443,6 +449,14 @@ def render(r: dict) -> str:
             out += ["本次考试没有基线对象。", ""]
         if any(row.get("delta_approx") for row in comp["rows"]):
             out += ["注：带 * 的差值表示参与对比的一方存在无正式分或无效缺失的运行。", ""]
+        err_totals = latest.get("upstream_errors") or {}
+        if any(type(v) is int and v > 0 for v in err_totals.values()):
+            parts = [f"{row['object']} {err_totals[row['object']]}"
+                     for row in comp["rows"] if row["object"] in err_totals]
+            for k, v in err_totals.items():
+                if all(row["object"] != k for row in comp["rows"]):
+                    parts.append(f"{k} {v}")
+            out += [f"注：本次考试上游错误合计：{'，'.join(parts)}。", ""]
 
     out += [
         "## 详细记录",
@@ -484,10 +498,12 @@ def render(r: dict) -> str:
                 for rep in repeats:
                     for a in rep["attempts"]:
                         outcome_zh = _OUTCOME_ZH.get(a["outcome"], a["outcome"])
+                        err_val = a.get("upstream_errors")
+                        err_str = "—" if err_val is None else str(err_val)
                         out.append(
                             f"- {name} / {task} / 第 {rep['repeat']} 次 / 尝试 {a['attempt']}："
                             f"{outcome_zh}（{a['outcome']}），分数 {_number(a['score'])}，"
-                            f"{a['run']}{_refs(a['record'])}"
+                            f"{a['run']}，上游错误 {err_str}{_refs(a['record'])}"
                         )
                     if not rep["attempts"]:
                         out.append(f"- {name} / {task} / 第 {rep['repeat']} 次：未运行")

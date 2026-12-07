@@ -36,7 +36,8 @@ def test_all_steps_go_through_and_report_what_was_seen(general_calls_model, open
     first = s["run_initial"]
     assert first["score"] == 1.0 and first["run_seconds"] == 60
     assert first["invalid"] == {"verdict": "valid"} and first["solver_settings"] == SETTINGS
-    assert first["model"]["requests"] == 1 and first["model"]["upstream_errors"] == 0
+    assert first["model"]["requests"] == 1 and first["model"]["successful_responses"] == 1
+    assert first["model"]["upstream_errors"] == 0
     assert first["model"]["response_models"] == ["stub-solver"]
     assert first["model"]["request_params"] == [
         {"requests": 1, "params": {"max_tokens": 16, "model": "stub-solver"}}]
@@ -229,3 +230,15 @@ def test_check_text(general_calls_model, stub_dir, tmp_path, stub_model, monkeyp
     assert "refused=2 (budget=2)" in long_out
     assert "usage.json" in long_out
     assert all(len(line) <= 100 for line in long_out.splitlines())
+
+
+def test_check_reports_zero_successful_responses_on_upstream_500(
+    general_calls_model, open_stub_state, make_gateway, stub_model
+):
+    stub_model.fail_status = 500
+    state, gw = open_stub_state(), make_gateway()
+    r = check.run(state, gw)
+    first = by_step(r)["run_initial"]
+    assert first["model"]["requests"] == 1
+    assert first["model"]["successful_responses"] == 0
+    assert first["model"]["upstream_errors"] == 1

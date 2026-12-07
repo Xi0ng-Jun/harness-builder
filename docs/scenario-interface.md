@@ -298,7 +298,7 @@
 | `HB_NO_MODEL` | 值为 `1`：这次运行是按设置不给模型的。判定条件里凡是针对模型服务的（例如「没有任何模型请求」「等模型的时间占比过高」），对这种运行不应该算数，否则它们会全部被判无效。其他运行没有这个变量 |
 | `HB_RUN` | 这次运行的记录目录，只读。其中 `out/` 是运行的输出目录，`score/` 是打分的原始输出，`run.stdout`、`run.stderr`、`score.stdout`、`score.stderr` 是两条命令的输出，`usage.json` 是这次运行经模型出口的用量（见下） |
 
-`usage.json` 的字段：`requests`、四种 token 计数和 `total_tokens`；`request_params`（发出过的每一组请求参数和次数，见 2.8）；`upstream_errors`（上游返回 429、5xx 或连不上的次数）；`refused`（被拒绝的请求数，按原因 `model` 或 `budget` 分）；`response_models`（响应里出现过的模型名）；`wait_seconds`（等上游开始回应的累计秒数）；`seconds`（请求的累计秒数）；`in_flight_at_close`（运行结束收回凭据时仍未完成的请求数，正常为 0；这些请求的用量计入开发预算，但不在这份记录里）；以及 `owner`、`pool`、`model`、`caps`。判定条件可以用这些字段，例如上游出错就算无效。
+`usage.json` 的字段：`requests`、四种 token 计数和 `total_tokens`；`request_params`（发出过的每一组请求参数和次数，见 2.8）；`upstream_errors`（上游返回 429、5xx、连不上或读取响应失败的次数）；`successful_responses`（收到 2xx 状态且完整读完响应体的请求数）；`refused`（被拒绝的请求数，按原因 `model` 或 `budget` 分）；`response_models`（响应里出现过的模型名）；`wait_seconds`（等上游开始回应的累计秒数）；`seconds`（请求的累计秒数）；`in_flight_at_close`（运行结束收回凭据时仍未完成的请求数，正常为 0；这些请求的用量计入开发预算，但不在这份记录里）；以及 `owner`、`pool`、`model`、`caps`。判定条件可以用这些字段，例如上游出错且无任何成功响应就算无效。
 
 退出码：
 

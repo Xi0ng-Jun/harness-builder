@@ -193,3 +193,7 @@ hb-host tasks check --run sky130-ota-5t-gain40-pm60-noise50uv-pvt
 - `tasks check --run` 失败：查看项目内 `task-check/<UTC时间>/` 下对应题目的 `harbor.log` 和 `traceback.txt`。
 - `check` 失败：先看 `check.json` 失败步骤，再查 `state/check/c0001/runs/r0001/` 下的 `run.stderr`、`score.stderr`、`usage.json` 与 `state/private-scoring/check/c0001/`。
 - `baseline` 失败：查看 `state/dev/runs/r0001/` 下运行日志与 `usage.json`。注意切勿粘贴或上传 `ANTHROPIC_AUTH_TOKEN` 的值。
+- 检查残留容器（同时覆盖开发沙盒 `name=hb-` 与 Harbor 试跑/考试 `label=hb.run`）：
+  `docker ps -a --filter label=hb.run --format '{{.Names}} {{.Status}}'` 与 `docker ps -a --filter name=hb- --format '{{.Names}} {{.Status}}'`。
+- 若在 rootful Docker 主机上因中途强杀导致 `state/` 下残留 `root` 属主文件（例如 `trial/agent/hb/`）而无法清理项目目录，可用一次性 `python:3.12-bookworm` 容器归还当前用户属主（单行、零密钥）：
+  `docker run --rm -v "$PWD/state:/s" python:3.12-bookworm chown -R "$(id -u):$(id -g)" /s`

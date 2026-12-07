@@ -69,6 +69,7 @@ class Usage:
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
     upstream_errors: int = 0
+    successful_responses: int = 0
     refused: dict = field(default_factory=dict)
     response_models: set = field(default_factory=set)
     wait_seconds: float = 0.0
@@ -81,7 +82,7 @@ class Usage:
         return getattr(self, key)
 
     def add(self, other: "Usage") -> None:
-        for k in ("requests", *TOKEN_COUNTERS, "upstream_errors"):
+        for k in ("requests", *TOKEN_COUNTERS, "upstream_errors", "successful_responses"):
             setattr(self, k, getattr(self, k) + getattr(other, k))
         for k, n in other.refused.items():
             self.refused[k] = self.refused.get(k, 0) + n
@@ -96,7 +97,9 @@ class Usage:
     def to_dict(self) -> dict:
         return {"requests": self.requests, **{k: getattr(self, k) for k in TOKEN_COUNTERS},
                 "total_tokens": self.value("total_tokens"),
-                "upstream_errors": self.upstream_errors, "refused": dict(self.refused),
+                "upstream_errors": self.upstream_errors,
+                "successful_responses": self.successful_responses,
+                "refused": dict(self.refused),
                 "response_models": sorted(self.response_models),
                 "wait_seconds": round(self.wait_seconds, 3), "seconds": round(self.seconds, 3),
                 "request_params": [
@@ -194,6 +197,7 @@ class Gateway:
             if not e.get("pool"):
                 continue
             u = Usage(requests=e.get("requests", 0), upstream_errors=e.get("upstream_errors", 0),
+                      successful_responses=e.get("successful_responses", 0),
                       **{k: e.get(k, 0) for k in TOKEN_COUNTERS})
             if u.requests and isinstance(e.get("params"), dict):
                 u.request_params = {json.dumps(e["params"], sort_keys=True): u.requests}
@@ -611,13 +615,15 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             data = resp.read()
         except (OSError, http.client.HTTPException) as e:
-            u.upstream_errors += 1
+            u.upstream_errors = 1
             settle(502)
             self._reply(502, "api_error", f"upstream read failed: {e}")
             return
         reader = _UsageReader(sse=False)
         reader.feed(data)
         self._take(reader, u)
+        if 200 <= resp.status < 300:
+            u.successful_responses = 1
         settle(resp.status)
         if not self._send_head(resp, len(data)):
             self.close_connection = True
@@ -637,7 +643,7 @@ class _Handler(BaseHTTPRequestHandler):
             try:
                 chunk = resp.read1(65536)
             except (OSError, http.client.HTTPException):
-                u.upstream_errors += 1
+                u.upstream_errors = 1
                 break
             if not chunk:
                 complete = True
@@ -650,6 +656,8 @@ class _Handler(BaseHTTPRequestHandler):
                 except OSError:
                     client_ok = False
         self._take(reader, u)
+        if complete and 200 <= resp.status < 300:
+            u.successful_responses = 1
         settle(resp.status)
         if client_ok and complete:
             try:

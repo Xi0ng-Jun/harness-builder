@@ -53,12 +53,12 @@ hb-host check               # 试跑 1 道练习题和沙盒探针；花少量�
 hb-host baseline            # 用初始原版跑练习题基线（须在 develop 前）；花单独额度，题多时可跑较久
 hb-host develop             # 启动或继续开发会话；花开发预算，可跑数小时
 # 运行进行中，在另一个终端查看或控制：
-hb-host status              # 一屏查看 go 与当前持有者、预算、运行、交付和考试结果
-hb-host view                # 生成只读网页快照 hb-view.html（含考试对比汇总、差值与花费列）
+hb-host status              # 一屏查看 go 与当前持有者、预算、运行（含无效数）、交付和考试结果
+hb-host view                # 生成只读网页快照 hb-view.html（含考试对比汇总、差值、花费列与行内上游错误提示）
 hb-host stop                # 叫停正在进行的 go 或开发会话（在跑的任务先收尾）
 hb-host deliver             # 冻结最后交付版并在新环境试跑 1 道练习题；花 1 次做题额度
 hb-host exam                # 在保留的考试题上对比各对象；花考试额度，可跑数小时
-hb-host report              # 生成并打印中文 report.md（置顶对比汇总表）和 report.json（带账本序号）
+hb-host report              # 生成并打印中文 report.md（置顶对比汇总表与上游错误）和 report.json（带账本序号）
 hb-host export DIR          # 只读导出通过验收的外挂到 DIR/harness/ 并生成 DIR/README.md（可在下一轮 project.toml [solver] harness 复用）
 ```
 
@@ -84,7 +84,7 @@ hb-host export DIR          # 只读导出通过验收的外挂到 DIR/harness/ 
 | [本地题库](docs/task-bank.md) | 怎么把共用考试题组（`exam_group`）和自己的练习题拼成一个项目 |
 | [制题指南](docs/author-a-task.md) | 怎么把自己的案例做成 Harbor 练习题并在本机重放对错交付 |
 | [加一个做题产品](docs/add-a-product.md) | 怎么不改工具代码，用 `adapter` 接入新的做题产品 |
-| [服务器验收手册](docs/server-acceptance.md) | 怎么在真实的 Docker + Harbor 服务器上逐步验收 |
+| [服务器验收手册](docs/server-acceptance.md) | 怎么在真实的 Docker + Harbor 服务器上逐步验收（含残留容器与 root 文件排查） |
 | [本地离线演示](tools/offline_demo.py) | 没有服务器时，用从本克隆打出的 wheel 在本地离线走通一次完整流程（本地脚本代替 Docker、Harbor 和模型服务）；运行 `python3 tools/offline_demo.py WHEEL [--output-dir NEW_DIRECTORY]` |
 
 下面几份是给**改工具或查内部设计的人**看的背景资料，普通使用者不必先读：

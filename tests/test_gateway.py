@@ -10,7 +10,7 @@ import pytest
 from stub_model import ANTHROPIC_COUNTED, OPENAI_COUNTED
 
 from harness_builder import scenario as sc
-from harness_builder.gateway import Gateway, GatewayError, expand_env
+from harness_builder.gateway import Gateway, GatewayError, Usage, expand_env
 from harness_builder.runs import Runner, RunRefused
 
 TOKENS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
@@ -70,14 +70,16 @@ def test_usage_is_counted_per_credential(make_gateway, path, stream, counted):
         if stream:
             assert b"data:" in data
     u = usage_of(gw, key)
-    assert u["requests"] == 2 and u["upstream_errors"] == 0
+    assert u["requests"] == 2 and u["upstream_errors"] == 0 and u["successful_responses"] == 2
     for k in TOKENS:
         assert u[k] == 2 * counted[k], k
     assert u["total_tokens"] == 2 * sum(counted.values())
     assert u["response_models"] == ["stub-solver"]
     assert u["owner"] == "run-1" and u["model"] == "stub-solver"
-    assert usage_of(gw, other)["requests"] == 0
-    assert gw.pool_usage("dev")["requests"] == 2
+    other_u = usage_of(gw, other)
+    assert other_u["requests"] == 0 and other_u["successful_responses"] == 0
+    pool_u = gw.pool_usage("dev")
+    assert pool_u["requests"] == 2 and pool_u["successful_responses"] == 2
 
 
 def test_bearer_auth_is_accepted(make_gateway):
@@ -161,7 +163,7 @@ def test_other_models_are_refused_and_not_forwarded(make_gateway, stub_model, kw
     assert status == 403 and b"not allowed" in data
     assert stub_model.received == []
     u = usage_of(gw, key)
-    assert u["requests"] == 0 and u["refused"] == {"model": 1}
+    assert u["requests"] == 0 and u["successful_responses"] == 0 and u["refused"] == {"model": 1}
 
 
 def test_unknown_and_revoked_keys_are_refused(make_gateway, stub_model):
@@ -258,7 +260,8 @@ def test_upstream_error_is_relayed_and_counted(make_gateway, stub_model):
     gw = make_gateway()
     key = gw.issue("run-1", "dev", "stub-solver")
     assert call(gw, key)[0] == 500
-    assert usage_of(gw, key)["upstream_errors"] == 1
+    u = usage_of(gw, key)
+    assert u["upstream_errors"] == 1 and u["successful_responses"] == 0
 
 
 def test_unreachable_upstream_gives_502(tmp_path):
@@ -270,9 +273,130 @@ def test_unreachable_upstream_gives_502(tmp_path):
         try:
             key = gw.issue("run-1", "dev", "stub-solver")
             assert call(gw, key)[0] == 502
-            assert usage_of(gw, key)["upstream_errors"] == 1
+            u = usage_of(gw, key)
+            assert u["upstream_errors"] == 1 and u["successful_responses"] == 0
         finally:
             gw.stop()
+
+
+@pytest.mark.parametrize("status,exp_err", [(400, 0), (429, 1), (500, 1)])
+def test_non_2xx_statuses_do_not_count_successful_responses(make_gateway, stub_model, status, exp_err):
+    stub_model.fail_status = status
+    gw = make_gateway()
+    key = gw.issue("run-1", "dev", "stub-solver")
+    assert call(gw, key)[0] == status
+    u = usage_of(gw, key)
+    assert u["requests"] == 1 and u["successful_responses"] == 0 and u["upstream_errors"] == exp_err
+
+
+def test_sse_client_disconnect_still_counts_successful_response(make_gateway):
+    gw = make_gateway()
+    key = gw.issue("run-1", "dev", "stub-solver")
+    u = urllib.parse.urlsplit(gw.url)
+    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
+    body = json.dumps({"model": "stub-solver", "stream": True,
+                       "messages": [{"role": "user", "content": "x"}]})
+    conn.request("POST", "/v1/messages", body=body,
+                 headers={"content-type": "application/json", "x-api-key": key})
+    resp = conn.getresponse()
+    assert resp.status == 200
+    resp.read1(16)
+    conn.close()  # client disconnects early; gateway drains upstream to EOF
+    used = usage_of(gw, key)
+    assert used["requests"] == 1 and used["successful_responses"] == 1 and used["upstream_errors"] == 0
+
+
+def _start_raw_server(raw_reply: bytes):
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+
+    def serve():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(2)
+                try:
+                    buf = b""
+                    while b"\r\n\r\n" not in buf:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    conn.sendall(raw_reply)
+                except OSError:
+                    pass
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    return srv, port, t
+
+
+@pytest.mark.parametrize("status,stream", [
+    (200, False),
+    (200, True),
+    (429, False),
+    (429, True),
+    (500, False),
+    (500, True),
+])
+def test_truncated_upstream_body_single_counts_error_and_zero_success(status, stream):
+    if stream:
+        raw = (f"HTTP/1.1 {status} Err\r\nContent-Type: text/event-stream\r\n"
+               "Transfer-Encoding: chunked\r\n\r\n5\r\ndata:\r\n").encode()
+    else:
+        raw = (f"HTTP/1.1 {status} Err\r\nContent-Type: application/json\r\n"
+               "Content-Length: 100\r\n\r\n{{\"partial\":").encode()
+    srv, port, t = _start_raw_server(raw)
+    try:
+        gw = Gateway(upstream_url=f"http://127.0.0.1:{port}", upstream_key="k").start()
+        try:
+            key = gw.issue("run-1", "dev", "stub-solver")
+            u = urllib.parse.urlsplit(gw.url)
+            conn = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
+            body = json.dumps({"model": "stub-solver", "stream": stream,
+                               "messages": [{"role": "user", "content": "x"}]})
+            conn.request("POST", "/v1/messages", body=body,
+                         headers={"content-type": "application/json", "x-api-key": key})
+            resp = conn.getresponse()
+            try:
+                resp.read()
+            except http.client.HTTPException:
+                pass
+            conn.close()
+            used = usage_of(gw, key)
+            assert used["requests"] == 1
+            assert used["successful_responses"] == 0
+            assert used["upstream_errors"] == 1
+        finally:
+            gw.stop()
+    finally:
+        srv.close()
+        t.join(timeout=2)
+
+
+def test_usage_add_to_dict_and_load_log_legacy_compatibility(tmp_path):
+    a = Usage(requests=2, upstream_errors=1, successful_responses=1, input_tokens=10)
+    b = Usage(requests=1, upstream_errors=0, successful_responses=1, input_tokens=5)
+    a.add(b)
+    d = a.to_dict()
+    assert d["requests"] == 3 and d["upstream_errors"] == 1 and d["successful_responses"] == 2
+    assert d["input_tokens"] == 15
+
+    log_path = tmp_path / "requests.jsonl"
+    log_path.write_text(
+        json.dumps({"pool": "dev", "requests": 2, "upstream_errors": 1, "input_tokens": 20}) + "\n"
+        + json.dumps({"pool": "dev", "requests": 3, "upstream_errors": 0,
+                      "successful_responses": 2, "input_tokens": 30}) + "\n"
+    )
+    gw = Gateway(upstream_url="http://127.0.0.1:1", upstream_key="k", log_path=log_path)
+    pool = gw.pool_usage("dev")
+    assert pool["requests"] == 5 and pool["upstream_errors"] == 1 and pool["successful_responses"] == 2
+    assert pool["input_tokens"] == 50
 
 
 # --- configuration -------------------------------------------------------------------------

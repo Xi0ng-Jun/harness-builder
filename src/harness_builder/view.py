@@ -309,8 +309,11 @@ def _exams(entries):
         cells = defaultdict(list)
         for d in sitting['rows']:
             value = d.get('score')
+            finished = run_entries.get((d.get('area'), d.get('run')))
+            err_n = (((finished or {}).get('data') or {}).get('usage') or {}).get('upstream_errors')
+            err_part = f' · 上游错误 {err_n}' if type(err_n) is int and err_n > 0 else ''
             cells[d['object'], d['task']].append(f"第 {d['repeat']} 次 / 尝试 {d['attempt']}："
-                                               f"{value if value is not None else DASH}（{d['outcome']}）")
+                                               f"{value if value is not None else DASH}（{d['outcome']}）{err_part}")
         comp = report.build_exam_comparison(start, sitting['rows'], end, run_entries)
         rows = []
         for crow in comp['rows']:

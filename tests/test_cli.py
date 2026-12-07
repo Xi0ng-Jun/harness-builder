@@ -277,6 +277,33 @@ def test_status_plain_text_fresh_baseline_and_problems(host, tmp_path):
     assert code == 1 and ver_out.startswith("PROBLEM materials:")
     assert all(len(line) <= 100 for line in ver_out.splitlines())
 
+    from harness_builder import display
+    sample = {
+        "ledger": {"problems": []},
+        "materials_problems": [],
+        "development": {
+            "sessions": {"count": 1, "seconds": 10},
+            "runs": {"count": 10},
+            "baseline_runs": {"count": 1},
+            "invalid_runs": [
+                {"run": "dev/runs/r0002", "task": "p1", "reason": "no model requests recorded"},
+                {"run": "dev/runs/r0003", "task": "p1", "reason": "no model requests recorded"},
+            ],
+        },
+        "scenario": {"limits": {"dev_seconds": 600, "dev_budget": {"requests": 100}}},
+        "costs": {"development": {"total": {"requests": 5}}},
+        "delivery": {"designations": [], "checks": [], "delivered": None},
+        "exams": [],
+        "exams_refused": [],
+    }
+    st_invalid = display.status_text(sample, in_use=None, versions=2, state_root=tmp_path)
+    assert "10 run(s) (1 baseline), 2 invalid, 2 version(s) saved" in st_invalid
+    assert all(len(line) <= 100 for line in st_invalid.splitlines())
+    sample["development"]["invalid_runs"] = []
+    st_clean = display.status_text(sample, in_use=None, versions=2, state_root=tmp_path)
+    assert "10 run(s) (1 baseline), 2 version(s) saved" in st_clean
+    assert "invalid" not in st_clean
+
 
 def test_plain_text_course_and_json_parity(host, tmp_path):
     notes = tmp_path / "notes"

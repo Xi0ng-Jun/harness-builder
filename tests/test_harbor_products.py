@@ -132,3 +132,12 @@ def test_dsh_takes_no_arguments(tmp_path):
 def test_unknown_product_setting_rejected(adapter):
     with pytest.raises(ValueError, match='unsupported'):
         adapter.launch({'settings': {'typo': 'high'}}, [])
+
+
+def test_dsh_manifest_documents_stdin_only_and_patch_schema():
+    manifest = (Path(dsh.__file__).parent / 'harness' / 'MANIFEST.md').read_text(encoding='utf-8')
+    assert 'stdin' in manifest
+    assert 'no CLI arguments' in manifest
+    assert 'hb-local-' in manifest
+    assert 'cordis.patch.json' in manifest
+    assert 'config' in manifest

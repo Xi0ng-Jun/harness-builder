@@ -350,8 +350,10 @@ def status_text(
     deliv = report_data["delivery"]
     designations = deliv["designations"]
     last_des = designations[-1]["version"] if designations else "none"
+    invalid_n = len(dev.get("invalid_runs") or ())
+    invalid_part = f", {invalid_n} invalid" if invalid_n else ""
     lines.extend(_wrap(
-        f"{dev['runs']['count']} run(s) ({dev['baseline_runs']['count']} baseline), "
+        f"{dev['runs']['count']} run(s) ({dev['baseline_runs']['count']} baseline){invalid_part}, "
         f"{versions} version(s) saved, last designated: {last_des}",
         indent="             ",
         subsequent="             ",

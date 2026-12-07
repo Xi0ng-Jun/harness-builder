@@ -79,8 +79,8 @@ def _run(state: State, runner: Runner, task: str, seconds):
                          if k in rec["invalid"]},
              "score": state.scenario.score_value(runner.run_dir(rec["run"]) / "score"),
              "solver_settings": rec["solver_settings"],
-             "model": {k: usage.get(k) for k in ("requests", "upstream_errors", "refused",
-                                                 "response_models", "request_params")}}
+             "model": {k: usage.get(k) for k in ("requests", "successful_responses", "upstream_errors",
+                                                 "refused", "response_models", "request_params")}}
     ok = (_went_through(rec["run_result"]) and _went_through(rec["score_result"])
           and rec["invalid"]["verdict"] in ("valid", "no_condition")
           and (runner.gateway is None or usage.get("requests", 0) >= 1))
