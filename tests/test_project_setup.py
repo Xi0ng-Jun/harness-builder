@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import tomllib
 
 import pytest
 
@@ -717,3 +718,55 @@ def test_doctor_checks_local_docker_socket_permissions(configured, tmp_path):
         loaded, {**base_env, 'DOCKER_HOST': 'tcp://127.0.0.1:2375'}))
     sock.unlink()
     assert all('docker socket' not in k for k, _ in project.doctor(loaded, base_env))
+
+
+def test_setup_preserves_task_toml_bytes_without_defaults_and_merges_with_defaults(
+        configured, capsys):
+    root, site = configured
+    raw_text = "# header comment\n\nartifacts = ['/out/report']  # inline\n"
+    raw_bytes = raw_text.encode('utf-8')
+    (root / 'tasks/example-practice/task.toml').write_bytes(raw_bytes)
+    assert call(site, 'setup') == 0, capsys.readouterr().err
+    capsys.readouterr()
+    assert (root / 'scenario/tasks/example-practice/task.toml').read_bytes() == raw_bytes
+    assert (root / 'scenario/practice/example-practice/task.toml').read_bytes() == raw_bytes
+
+    defaults = root / 'tasks/defaults.toml'
+    defaults.write_text(
+        'schema_version = 1\n'
+        '[verifier]\n'
+        'environment_mode = "separate"\n'
+        '[environment]\n'
+        'cpus = 8\n'
+        'memory_mb = 4096\n',
+        encoding='utf-8',
+    )
+    (root / 'tasks/example-practice/task.toml').write_text(
+        'schema_version = "1.3"\n'
+        'artifacts = ["/out/report"]\n'
+        '[environment]\n'
+        'cpus = 4\n',
+        encoding='utf-8',
+    )
+    assert call(site, 'setup') == 0, capsys.readouterr().err
+    capsys.readouterr()
+    for path in (root / 'scenario/tasks/example-practice/task.toml',
+                 root / 'scenario/practice/example-practice/task.toml'):
+        parsed = tomllib.loads(path.read_text(encoding='utf-8'))
+        assert parsed['schema_version'] == '1.3'
+        assert parsed['verifier'] == {'environment_mode': 'separate'}
+        assert parsed['environment'] == {'cpus': 4, 'memory_mb': 4096}
+    exam_parsed = tomllib.loads((root / 'scenario/tasks/example-exam/task.toml').read_text('utf-8'))
+    assert 'schema_version' not in exam_parsed
+    assert exam_parsed['environment'] == {'cpus': 8, 'memory_mb': 4096}
+
+
+def test_setup_reports_syntax_error_in_defaults_toml(configured, capsys):
+    root, site = configured
+    defaults = root / 'tasks/defaults.toml'
+    defaults.write_text('a = 1\nb = = 2\n', encoding='utf-8')
+    assert call(site, 'setup') == 1
+    err = capsys.readouterr().err
+    assert str(defaults) in err
+    assert 'TOML syntax error' in err
+    assert 'line 2, column 5' in err

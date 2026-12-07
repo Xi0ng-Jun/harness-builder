@@ -81,6 +81,7 @@ adapter = "/data/hb-products/my-agent"   # 产品描述文件夹
 
 - 把每道题完整复制到 `scenario/tasks/<题号>/`，只给 Harbor 用，不进开发沙盒。
 - 练习题另复制一份到 `scenario/practice/<题号>/`，去掉 `tests/` 和 `solution/`，这是开发 agent 能读到的部分。考试题没有这样的副本。两侧有字节相同的 `instruction.md` 时拒绝。
+- 若题目文件夹的父目录存在 `defaults.toml`，`tasks check` 和 `setup` 会把其中的公共表项合并进每道题的 `task.toml`（不计 `defaults.toml` 自身的 `schema_version`，单题 `task.toml` 已写的键优先）。
 - 打印场景和状态目录、题数、考试要跑多少次（对比对象 × 考试题 × 重复次数）、算上无效重跑最多多少次及按时限算的最长小时数，以及下一步 `hb-host check`。
 
 改了配置（模型名、时限、题目……）就再运行一次 `setup`。它先在旁边的临时文件夹里组装，成功后才替换旧的 `scenario/`；它只替换自己生成过的场景目录（`site.json` 里有标记），别的东西占着 `scenario/` 时会拒绝并说明那是什么。

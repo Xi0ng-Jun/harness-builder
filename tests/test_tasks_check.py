@@ -183,3 +183,30 @@ def test_run_options_need_run(study, capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main(['tasks', 'check', '--dynamic'])
     assert exc.value.code == 2
+
+
+def test_defaults_toml_merged_for_static_checks_and_errors(study, capsys):
+    defaults = Path('tasks/defaults.toml')
+    defaults.write_text(
+        'schema_version = 1\n'
+        '[verifier]\n'
+        'environment_mode = "separate"\n'
+        '[verifier.environment]\n'
+        'docker_image = "verifier:1"\n'
+        'network_mode = "no-network"\n',
+        encoding='utf-8',
+    )
+    (study['p1'] / 'tests/test.sh').unlink()
+    lines, _ = check(capsys, 'p1', code=0)
+    assert lines[0] == 'ok       practice  p1'
+
+    defaults.write_text('[environment]\nnetwork_mode = "public"\n', encoding='utf-8')
+    lines, _ = check(capsys, 'p2', code=1)
+    assert line(lines, 'p2').startswith('PROBLEM  practice  p2  ')
+    assert 'task.toml [environment] network_mode = "public": task containers run without network' in line(
+        lines, 'p2')
+
+    defaults.write_text('a = 1\nb = = 2\n', encoding='utf-8')
+    lines, _ = check(capsys, 'p2', code=1)
+    assert str(defaults.resolve()) in line(lines, 'p2')
+    assert 'line 2, column 5' in line(lines, 'p2')

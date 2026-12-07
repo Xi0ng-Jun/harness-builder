@@ -9,7 +9,7 @@ import shutil
 from tempfile import TemporaryDirectory
 import tomllib
 
-from . import bank, runtime, scenario, split_lock
+from . import bank, runtime, scenario, split_lock, task_toml
 from .harbor.files.artifacts import declared
 from .harbor.files.job import outputs
 from .harness_repo import tree_hash
@@ -95,6 +95,17 @@ def _copy_tasks(project: Project, stage: Path, site_json: dict) -> list[dict]:
                 raise ConfigError(f'{label}: {src / "task.toml"} not found') from None
             except (tomllib.TOMLDecodeError, UnicodeError) as e:
                 raise ConfigError(f'{label}: {src / "task.toml"}: TOML syntax error: {e}') from None
+            try:
+                spec, rendered = task_toml.effective_spec(src, spec)
+            except ConfigError as e:
+                raise ConfigError(f'{label}: {e}') from None
+            if rendered is not None:
+                task_file = dst / 'task.toml'
+                if task_file.is_symlink():
+                    task_file.unlink()
+                else:
+                    task_file.chmod(task_file.stat().st_mode | 0o200)
+                task_file.write_text(rendered, encoding='utf-8')
             try:
                 declared(outputs({} if project.exam_group and side == 'practice' else site_json,
                                  spec)[0])

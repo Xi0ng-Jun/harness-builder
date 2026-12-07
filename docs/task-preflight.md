@@ -29,6 +29,8 @@ PROBLEM  exam      opamp-03  task.toml: no artifacts declared; add artifacts = [
 - 不要求联网或外部服务（`allow_internet`、`allowed_hosts`、`mcp_servers`、`network_mode`）：题目容器一律断网运行；
 - 两侧没有字节相同的 `instruction.md`。
 
+若题目文件夹的父目录存在 `defaults.toml`，`tasks check` 和 `setup` 会先把它里面的公共表项合并进每道题的 `task.toml`（不计 `defaults.toml` 自身的 `schema_version`，单题 `task.toml` 已写的键优先）。
+
 文件照常读取，符号链接没有问题。资源数、环境变量、用户、时限等由 Harbor 自己检查，出错时在 `--run` 里看到 Harbor 的原话。改写过的题面或未声明的亲缘关系仍需人工检查。
 
 ## 在 Harbor 里跑一遍（`--run`）

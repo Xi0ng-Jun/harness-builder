@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import shutil
 import sys
+import tomllib
 
 import pytest
 
@@ -227,3 +228,83 @@ def test_reference_for_a_set_with_solutions(built, capsys, tmp_path):
     root, site = built
     _, err = run(site, capsys, 'good', '--reference', str(tmp_path), '--score', '1', code=1)
     assert 'task good has its own reference solution' in err
+
+
+def test_defaults_toml_end_to_end_check_setup_and_run(configured, tmp_path, capsys):  # noqa: F811
+    root, site = configured
+    shutil.rmtree(root / 'tasks')
+    (root / 'tasks').mkdir()
+    (root / 'tasks/defaults.toml').write_text(
+        'schema_version = 1\n'
+        '[verifier]\n'
+        'environment_mode = "separate"\n'
+        '[environment]\n'
+        'network_mode = "no-network"\n'
+        'build_timeout_sec = 1800.0\n'
+        'cpus = 8\n'
+        'memory_mb = 4096\n'
+        'storage_mb = 10240\n'
+        '[verifier.environment]\n'
+        'network_mode = "no-network"\n'
+        'build_timeout_sec = 1800.0\n'
+        'cpus = 8\n'
+        'memory_mb = 4096\n'
+        'storage_mb = 10240\n'
+        'docker_image = "verifier:1"\n'
+        '[agent]\n'
+        'user = "worker"\n',
+        encoding='utf-8',
+    )
+    good = write_task(
+        root / 'tasks',
+        'good',
+        toml='schema_version = "1.3"\nartifacts = ["/work/answer"]\n[environment]\ncpus = 4\n',
+    )
+    (good / 'tests/test.sh').unlink()
+    write_task(root / 'tasks', 'other')
+    cfg = root / 'project.toml'
+    cfg.write_text(cfg.read_text().replace('["example-practice"]', '["good"]')
+                   .replace('["example-exam"]', '["other"]'))
+    harbor = tmp_path / 'harbor'
+    harbor.write_text(f'#!{sys.executable}\n{HARBOR}')
+    harbor.chmod(0o755)
+    site.write_text(site.read_text().replace('"/usr/bin/true"', f'"{harbor}"'))
+
+    assert call(site, 'tasks', 'check') == 0, capsys.readouterr().out
+    capsys.readouterr()
+    assert call(site, 'setup') == 0, capsys.readouterr().err
+    capsys.readouterr()
+
+    for staged_toml in (root / 'scenario/tasks/good/task.toml',
+                        root / 'scenario/practice/good/task.toml'):
+        parsed = tomllib.loads(staged_toml.read_text(encoding='utf-8'))
+        assert parsed['schema_version'] == '1.3'
+        assert parsed['verifier']['environment_mode'] == 'separate'
+        assert parsed['environment']['cpus'] == 4
+        assert parsed['environment']['memory_mb'] == 4096
+        assert parsed['environment']['network_mode'] == 'no-network'
+        assert parsed['verifier']['environment']['cpus'] == 8
+
+    lines, err = run(site, capsys, 'good', '--out', str(tmp_path / 'out1'), code=0)
+    assert not err
+    assert lines[1] == 'ok       practice  good  reference 0.75  nop 0  replay 0.75  product ok'
+
+    # Modifying defaults.toml after setup causes tasks check --run to refuse.
+    (root / 'tasks/defaults.toml').write_text(
+        (root / 'tasks/defaults.toml').read_text(encoding='utf-8').replace('memory_mb = 4096', 'memory_mb = 8192'),
+        encoding='utf-8',
+    )
+    _, err = run(site, capsys, 'good', '--out', str(tmp_path / 'out2'), code=1)
+    assert 'changed since the last setup; run hb-host setup again' in err
+
+    # Deleting defaults.toml after setup causes tasks check --run to refuse.
+    (root / 'tasks/defaults.toml').unlink()
+    _, err = run(site, capsys, 'other', '--out', str(tmp_path / 'out3'), code=1)
+    assert 'changed since the last setup; run hb-host setup again' in err
+
+
+def test_adding_defaults_toml_after_setup_asks_for_setup(built, capsys):
+    root, site = built
+    (root / 'tasks/defaults.toml').write_text('[environment]\nmemory_mb = 2048\n', encoding='utf-8')
+    _, err = run(site, capsys, 'good', code=1)
+    assert 'changed since the last setup; run hb-host setup again' in err

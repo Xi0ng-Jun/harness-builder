@@ -17,7 +17,7 @@ from pathlib import Path
 import sys
 import tomllib
 
-from . import project, scenario, setup
+from . import project, scenario, setup, task_toml
 from .harbor.files.artifacts import declared
 from .harbor.files.job import HOST_ENV, outputs
 from .project_paths import ConfigError, check_materials
@@ -50,6 +50,10 @@ def read_task(config, side, tid) -> list[str]:
         return problems + [f'task.toml: {e.strerror}']
     except (UnicodeError, tomllib.TOMLDecodeError) as e:
         return problems + [f'task.toml: {e}']
+    try:
+        spec, _ = task_toml.effective_spec(folder, spec)
+    except ConfigError as e:
+        return problems + [str(e)]
     env, verifier = _table(spec, 'environment'), _table(spec, 'verifier')
     if spec.get('steps'):
         problems.append('task.toml has steps; only single-step tasks (instruction.md in the '
@@ -135,6 +139,23 @@ def _same_tree(a: Path, b: Path) -> bool:
             and all(_same_tree(a / sub, b / sub) for sub in d.common_dirs))
 
 
+def _same_task(source: Path, staged: Path) -> bool:
+    if task_toml.defaults_for(source) is None:
+        return _same_tree(source, staged)
+    try:
+        spec = tomllib.loads((source / 'task.toml').read_text(encoding='utf-8'))
+        _, expected = task_toml.effective_spec(source, spec)
+        actual = (staged / 'task.toml').read_text(encoding='utf-8')
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError, ConfigError):
+        return False
+    if expected != actual:
+        return False
+    d = filecmp.dircmp(source, staged, ignore=[])
+    return (not (d.left_only or d.right_only or d.funny_files)
+            and not [name for name in d.diff_files if name != 'task.toml']
+            and all(_same_tree(source / sub, staged / sub) for sub in d.common_dirs))
+
+
 def _prepare(config, site, rows, out, reference, score):
     """Refuse at once what would make the run test something else; make the results folder."""
     scene = config.scenario
@@ -146,7 +167,7 @@ def _prepare(config, site, rows, out, reference, score):
                           'run hb-host setup again')
     for row in rows:
         source = config.task_source(row['side'], row['id'])
-        if not row['problems'] and not _same_tree(source, scene / data['tasks_dir'] / row['id']):
+        if not row['problems'] and not _same_task(source, scene / data['tasks_dir'] / row['id']):
             raise ConfigError(f'task {row["id"]}: {source} changed since the last setup; '
                               'run hb-host setup again')
     saved = [row for row in rows if config.reference_kind(row['side']) == 'saved_artifact']
