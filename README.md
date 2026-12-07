@@ -43,13 +43,19 @@ hb-host doctor              # 检查 docker、harbor、project.toml、密钥与�
 hb-host setup               # 生成场景目录 scenario/，改了配置可重跑；不花额度
 hb-host tasks check         # 只读检查两侧题目能否接入，几秒钟；不花额度
 hb-host tasks check --run   # 在 Harbor 里试跑参考解、空答案、重判和产品启动；不花模型额度
+# 无人值守串联执行（也可逐条手动运行下面的单步命令）：
+hb-host go                  # 依次执行 check -> baseline -> develop（可自动续开）-> deliver -> report；默认停在 exam 前
+hb-host go --until baseline # 或 --until develop / --until deliver；停在指定阶段前/后并写报告
+hb-host go --exam           # 包含一次性最终考试（同一状态目录仅考一次；不可与 --until 同时使用）
+hb-host go --detach         # 后台运行，输出写入 <state>/go.log；可用 status 查看、stop 叫停
+# 或手动单步执行：
 hb-host check               # 试跑 1 道练习题和沙盒探针；花少量做题模型额度
 hb-host baseline            # 用初始原版跑练习题基线（须在 develop 前）；花单独额度，题多时可跑较久
 hb-host develop             # 启动或继续开发会话；花开发预算，可跑数小时
-# 开发进行中，在另一个终端查看或控制：
-hb-host status              # 一屏查看当前持有者、预算、运行、交付和考试结果
+# 运行进行中，在另一个终端查看或控制：
+hb-host status              # 一屏查看 go 与当前持有者、预算、运行、交付和考试结果
 hb-host view                # 生成只读网页快照 hb-view.html
-hb-host stop                # 叫停正在进行的开发会话（在跑的任务先收尾）
+hb-host stop                # 叫停正在进行的 go 或开发会话（在跑的任务先收尾）
 hb-host deliver             # 冻结最后交付版并在新环境试跑 1 道练习题；花 1 次做题额度
 hb-host exam                # 在保留的考试题上对比各对象；花考试额度，可跑数小时
 hb-host report              # 生成并打印 report.md 和 report.json（带账本序号）
@@ -63,7 +69,8 @@ hb-host report              # 生成并打印 report.md 和 report.json（带账
 - `check`：`<state>/check/cNNNN/`（先看输出提示的失败步骤；运行在 `runs/rNNNN/` 下的 `run.stderr`、`score.stderr`、`usage.json`，沙盒探针在 `sandbox/logs/`，判卷私有输出在 `<state>/private-scoring/check/cNNNN/`）。
 - `baseline` 与 `develop`：会话日志在 `<state>/sessions/sNNNN/`；运行记录在 `<state>/dev/runs/rNNNN/`（`out/`、`score/`、`run.stderr`、`score.stderr`、`usage.json`）。
 - `deliver`：试跑记录在 `<state>/dev/trial/runs/rNNNN/`（未通过时看 `deliver` 或 `hb-host status` 给出的原因）。
-- `exam`：`<state>/exam/xNNNN/runs/rNNNN/`（中断后重跑 `hb-host exam` 续考，或 `hb-host exam --close` 按现状结束）。
+- `exam`：`<state>/exam/xNNNN/runs/rNNNN/`（中断后重跑 `hb-host exam` 或 `hb-host go --exam` 续考，或 `hb-host exam --close` 按现状结束）。
+- `go --detach`：`<state>/go.log`（后台运行的标准输出与错误日志；`go.lock` 记录当前 `go` 进程 PID，可由 `hb-host status` 查看或 `hb-host stop` 停止）。
 - 模型请求与总账本：`<state>/model-requests.jsonl` 和 `<state>/ledger/ledger.jsonl`（可用 `hb-host verify` 核对账本、材料与版本哈希）。
 
 ## 其他文档与工具

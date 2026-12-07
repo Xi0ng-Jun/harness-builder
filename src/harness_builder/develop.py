@@ -18,7 +18,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .harness_repo import make_read_only, remove_tree
+from .harness_repo import make_read_only, remove_tree, tree_hash
 from .materials import Materials
 from . import runtime
 from .ops import OpsServer
@@ -120,6 +120,23 @@ class SessionRefused(Exception):
     pass
 
 
+def add_materials(
+    state: State, folders, *, note: str = "given when development was started"
+) -> list[dict]:
+    """Register material folders not already in state; refuse non-directories."""
+    materials = Materials(state.root / "materials", state.ledger)
+    known = {m["hash"] for m in materials.entries()}
+    added = []
+    for folder in folders:
+        if not Path(folder).is_dir():
+            raise SessionRefused(f"{folder}: not a directory")
+        if tree_hash(folder) not in known:
+            entry = materials.add(folder, note=note)
+            known.add(entry["hash"])
+            added.append(entry)
+    return added
+
+
 def copy_practice_tasks(scenario, dst: Path) -> None:
     """Make ``dst`` the read-only view of the practice tasks: one folder per task."""
     remove_tree(dst)
@@ -207,6 +224,18 @@ class DevSession:
     def time_used(self) -> float:
         return sum(e["data"]["seconds"] for e in self.state.ledger.entries("dev_session_finished"))
 
+    def exhausted(self) -> str | None:
+        """Why no further development session may start, or None if time and budget remain."""
+        lim = self.scenario.limits
+        remaining = None if lim["dev_seconds"] is None else lim["dev_seconds"] - self.time_used()
+        if remaining is not None and remaining <= 0:
+            return "development time is used up"
+        self.gateway.set_pool_caps(POOL, lim["dev_budget"])
+        over = self.gateway.pool_exceeded(POOL)
+        if over:
+            return "development budget is used up: " + "; ".join(over)
+        return None
+
     def run(self) -> dict:
         """One session from start to end; SessionRefused or state.Busy if it may not start."""
         with exclusive(self.state.root, "development session"):
@@ -216,15 +245,12 @@ class DevSession:
             return self._run()
 
     def _run(self) -> dict:
+        reason = self.exhausted()
+        if reason is not None:
+            raise SessionRefused(reason)
         lim, ledger = self.scenario.limits, self.state.ledger
         used = self.time_used()
         remaining = None if lim["dev_seconds"] is None else lim["dev_seconds"] - used
-        if remaining is not None and remaining <= 0:
-            raise SessionRefused("development time is used up")
-        self.gateway.set_pool_caps(POOL, lim["dev_budget"])
-        over = self.gateway.pool_exceeded(POOL)
-        if over:
-            raise SessionRefused("development budget is used up: " + "; ".join(over))
         lay = self.prepare()
         sessions = self.state.root / "sessions"
         sessions.mkdir(exist_ok=True)

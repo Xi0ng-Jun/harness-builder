@@ -17,7 +17,7 @@ from .harbor.files.job import outputs
 from .harness_repo import tree_hash
 from .project import Project, Site
 from .project_paths import ConfigError
-from .state import holder
+from .state import GO_NAME, holder
 from .task_catalog import proposal
 
 PACKAGE = Path(__file__).parent
@@ -111,7 +111,7 @@ def _replaceable(dest: Path) -> bool:
 
 def _fits_state(project: Project, built: scenario.Scenario) -> None:
     """Say here what the core would refuse at the next command, before replacing anything."""
-    held = holder(project.state)
+    held = holder(project.state) or holder(project.state, GO_NAME)
     if held:
         raise ConfigError(f'{project.state} is in use by a running {held["what"]} '
                           f'(process {held["pid"]}); stop it or wait for it, then run setup again')

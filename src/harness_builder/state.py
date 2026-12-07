@@ -24,6 +24,7 @@ from .scenario import Scenario
 
 
 BUSY_NAME = "busy.lock"
+GO_NAME = "go.lock"
 
 
 class Busy(Exception):
@@ -31,14 +32,23 @@ class Busy(Exception):
 
 
 @contextmanager
-def exclusive(root: str | Path, what: str):
-    """Hold the state directory for ``what``; raise Busy if something else holds it."""
-    fd = os.open(Path(root) / BUSY_NAME, os.O_RDWR | os.O_CREAT, 0o644)
+def exclusive(root: str | Path, what: str, name: str = BUSY_NAME):
+    """Hold the state directory (or lock file ``name``) for ``what``; raise Busy if held."""
+    if name == BUSY_NAME:
+        go_held = holder(root, GO_NAME)
+        if go_held is not None and go_held.get("pid") != os.getpid():
+            raise Busy(f"the state directory is in use: {json.dumps(go_held)}")
+    fd = os.open(Path(root) / name, os.O_RDWR | os.O_CREAT, 0o644)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise Busy(f"the state directory is in use: {_holder_text(fd) or 'unknown'}") from None
+        if name == BUSY_NAME:
+            go_held = holder(root, GO_NAME)
+            if go_held is not None and go_held.get("pid") != os.getpid():
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                raise Busy(f"the state directory is in use: {json.dumps(go_held)}")
         os.ftruncate(fd, 0)
         os.pwrite(fd, json.dumps({"what": what, "pid": os.getpid()}).encode(), 0)
         try:
@@ -50,10 +60,10 @@ def exclusive(root: str | Path, what: str):
         os.close(fd)
 
 
-def holder(root: str | Path) -> dict | None:
-    """Who holds the state directory right now: {"what", "pid"}, or None."""
+def holder(root: str | Path, name: str = BUSY_NAME) -> dict | None:
+    """Who holds the state directory (or lock file ``name``) right now: {"what", "pid"}, or None."""
     try:
-        fd = os.open(Path(root) / BUSY_NAME, os.O_RDWR)
+        fd = os.open(Path(root) / name, os.O_RDWR)
     except FileNotFoundError:
         return None
     try:

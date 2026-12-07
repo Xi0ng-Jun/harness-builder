@@ -34,12 +34,14 @@ the host side is called ``hb-host`` so the two cannot be confused.
   limits [KEY=JSON]...
                       show the limits, or change them in scenario.json (recorded;
                       a running session keeps the limits it started with)
-  stop                stop the running development session; runs under way finish first
+  stop                stop the running go or development session; runs under way finish first
   status              what is on record so far
   deliver [--task TASK]
                       freeze the delivered version and try it on one practice task
   exam [--close]      hold the final exam or continue an interrupted one;
                       --close ends an interrupted one as it stands
+  go [--until STAGE | --exam] [--sandbox container|local] [--materials DIR]... [--detach]
+                      run check, baseline, develop, deliver (and optionally exam) unattended
   view [--out FILE]   write a read-only HTML snapshot (only --state is needed)
   report              write and print the report
   verify              check the ledger, the materials and the harness versions
@@ -63,11 +65,11 @@ import signal
 import sys
 from pathlib import Path
 
-from . import baseline, check, delivery, display, exam, product_install, project, report, setup
+from . import baseline, check, delivery, display, exam, go, product_install, project, report, setup
 from . import scenario as sc
-from .develop import DevSession, SessionRefused, make_sandbox
+from .develop import DevSession, SessionRefused, add_materials, make_sandbox
 from .gateway import Gateway, GatewayError
-from .harness_repo import HarnessError, tree_hash
+from .harness_repo import HarnessError
 from .ledger import LedgerError
 from .materials import Materials, MaterialsError
 from .project_paths import check_materials
@@ -77,7 +79,7 @@ from .state import Busy, State, holder, open_state
 
 PROG = "hb-host"
 REQUEST_LOG = "model-requests.jsonl"  # the model exit's request log, in the state directory
-NEEDS_CURRENT_SCENARIO = ("check", "baseline", "develop", "deliver", "exam")
+NEEDS_CURRENT_SCENARIO = ("check", "baseline", "develop", "deliver", "exam", "go")
 
 
 class Refused(Exception):
@@ -134,14 +136,7 @@ def _develop(ns) -> int:
     _before_exam(state, "its development cannot continue")
     with _gateway(state) as gateway:
         session = DevSession(state, gateway, make_sandbox(state.scenario, ns.sandbox))
-        known = {m["hash"] for m in session.materials.entries()}
-        for folder in ns.materials:
-            if not Path(folder).is_dir():
-                raise Refused(f"{folder}: not a directory")
-            if tree_hash(folder) not in known:  # the same folder given again adds nothing
-                # refused (MaterialsError) once a session has started: nothing is run then
-                known.add(session.materials.add(
-                    folder, note="given when development was started")["hash"])
+        add_materials(state, ns.materials)
         try:
             previous = signal.signal(signal.SIGTERM, _on_term)
         except ValueError:  # not in the main thread
@@ -226,6 +221,12 @@ def _limits(ns) -> int:
 
 def _stop(ns) -> int:
     state = _open(ns)
+    go_held = holder(state.root, go.GO_LOCK)
+    if go_held and go_held.get("pid"):
+        state.ledger.append("stop_requested", pid=go_held["pid"], what="go")
+        os.kill(go_held["pid"], signal.SIGTERM)
+        print(f"asked go (process {go_held['pid']}) to stop; runs under way finish first")
+        return 0
     held = holder(state.root)
     if not held or held.get("what") != "development session" or not held.get("pid"):
         raise Refused("no development session is running")
@@ -240,7 +241,9 @@ def _status(ns) -> int:
     state = _open(ns)
     r = report.build(state)
     delivered = r["delivery"]["delivered"]
-    payload = {"in_use": holder(state.root), "ledger": r["ledger"],
+    payload = {"in_use": holder(state.root),
+               "go": holder(state.root, go.GO_LOCK),
+               "ledger": r["ledger"],
                "materials_problems": r["materials_problems"],
                "development": r["development"], "costs": r["costs"],
                "delivery": {**r["delivery"], "delivered": delivered and {
@@ -250,8 +253,32 @@ def _status(ns) -> int:
                "exams_refused": r["exams_refused"]}
     _emit(ns, payload, lambda: display.status_text(
         r, in_use=payload["in_use"], versions=len(state.repo.versions()),
-        state_root=state.root))
+        state_root=state.root, go=payload["go"]))
     return 0
+
+
+def _go(ns) -> int:
+    _check_materials(ns, ns.materials, "--materials")
+    all_materials = [*(ns.project.materials if ns.project else ()), *ns.materials]
+    for folder in all_materials:
+        if not Path(folder).is_dir():
+            raise Refused(f"{folder}: not a directory")
+    state = _open(ns)
+    target = "exam" if ns.exam else (ns.until or "deliver")
+    if ns.detach:
+        code, payload = go.detach(state.root, ns._argv, target=target)
+        if payload is not None:
+            _emit(ns, payload, lambda: display.go_detach_text(payload))
+        return code
+    with _gateway(state) as gateway:
+        try:
+            code, result = go.run(state, gateway, target=target, sandbox=ns.sandbox,
+                                  materials=all_materials)
+        except KeyboardInterrupt:
+            print(f"{PROG}: go was stopped", file=sys.stderr)
+            return 1
+    _emit(ns, result, lambda: display.go_text(result, state.root))
+    return code
 
 
 def _deliver(ns) -> int:
@@ -441,13 +468,27 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("--note", default="")
     c = command("limits", _limits, "show or change the limits")
     c.add_argument("changes", nargs="*", metavar="KEY=JSON")
-    command("stop", _stop, "stop the running development session")
+    command("stop", _stop, "stop the running go or development session")
     command("status", _status, "what is on record so far")
     c = command("deliver", _deliver, "freeze the delivered version and try it once")
     c.add_argument("--task", help="the practice task of the trial (default: the first one)")
     c = command("exam", _exam, "hold the final exam")
     c.add_argument("--close", action="store_true",
                    help="end an interrupted exam as it stands instead of continuing it")
+    c = sub.add_parser("go", help="run check, baseline, develop, deliver (and optionally exam) unattended",
+                       allow_abbrev=False)
+    c.set_defaults(func=_go)
+    g = c.add_mutually_exclusive_group()
+    g.add_argument("--until", choices=("baseline", "develop", "deliver"), default=None,
+                   help="stop after this stage (default: deliver)")
+    g.add_argument("--exam", action="store_true",
+                   help="also run the final exam after delivery passes (once only)")
+    c.add_argument("--sandbox", choices=("container", "local"), default="container",
+                   help="'local' gives no isolation and is for tests only")
+    c.add_argument("--materials", action="append", default=[], metavar="DIR",
+                   help="a folder to add to the materials before development")
+    c.add_argument("--detach", action="store_true",
+                   help="run in the background and write output to <state>/go.log")
     c = command("view", _view, "write a read-only HTML snapshot")
     c.add_argument("--out", default="hb-view.html", metavar="FILE", help="output HTML file")
     command("report", _report, "write and print the report")
@@ -458,6 +499,7 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     parser = _parser()
     ns = parser.parse_args(argv)
+    ns._argv = list(sys.argv[1:] if argv is None else argv)
     ns.project = None
     try:
         # Real paths, as inside a project: the scenario's commands refuse what is reached

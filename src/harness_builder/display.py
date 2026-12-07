@@ -306,7 +306,8 @@ def limits_text(payload: dict) -> str:
 
 
 def status_text(
-    report_data: dict, *, in_use: dict | None, versions: int, state_root: Path
+    report_data: dict, *, in_use: dict | None, versions: int, state_root: Path,
+    go: dict | None = None,
 ) -> str:
     """Format `hb-host status` on one screen (problems first and prominent)."""
     del state_root
@@ -323,6 +324,9 @@ def status_text(
         lines.extend(_wrap(f"{in_use.get('what', 'unknown')}{pid}", indent="in use:      ", subsequent="  "))
     else:
         lines.append("in use:      no")
+    if go:
+        pid = f" (pid {go['pid']})" if go.get("pid") is not None else ""
+        lines.append(f"go:          running{pid}")
 
     dev = report_data["development"]
     limits = report_data["scenario"]["limits"]
@@ -468,4 +472,56 @@ def develop_text(record: dict, state_root: Path) -> str:
     if ar.get("error"):
         lines.extend(_wrap(ar["error"], indent="error:   ", subsequent="         "))
     lines.extend(_path_lines("logs", state_root / "sessions" / record["session"]))
+    return "\n".join(lines)
+
+
+def go_text(result: dict, state_root: Path | None = None) -> str:
+    """Format `hb-host go` result."""
+    del state_root
+    status = "done" if result.get("reached") else "FAILED"
+    lines = _wrap(f"go (target={result['target']}): {status}", indent="", subsequent="  ")
+    if result.get("stopped_at"):
+        lines.append(f"stopped at: {result['stopped_at']}")
+    if result.get("reason"):
+        lines.extend(_wrap(result["reason"], indent="reason:     ", subsequent="            "))
+    for step in result.get("steps", []):
+        name = step["step"]
+        res = step.get("result")
+        if step.get("skipped"):
+            summary = "skipped"
+            if name == "exam" and isinstance(res, dict) and res.get("status") == "unfinished":
+                summary = f"skipped ({res.get('exam', 'exam')} unfinished)"
+            elif name == "deliver" and isinstance(res, dict) and res.get("version"):
+                summary = f"skipped (accepted {res['version']})"
+        elif name == "check" and isinstance(res, dict):
+            summary = f"{res.get('check', 'check')}: {'ok' if res.get('ok') else 'FAILED'}"
+        elif name == "baseline" and isinstance(res, dict):
+            runs = len(res.get("runs") or ())
+            miss = len(res.get("without_valid_run") or ())
+            summary = f"{runs} run(s), {miss} without valid"
+        elif name == "develop" and isinstance(res, dict):
+            sess = len(res.get("sessions") or ())
+            des = (res.get("designated") or {}).get("version") or "none"
+            summary = f"{sess} session(s), last designated={des}"
+        elif name == "deliver" and isinstance(res, dict):
+            summary = f"{res.get('version', '?')}: {res.get('outcome', '?')}"
+        elif name == "exam" and isinstance(res, dict):
+            summary = f"{res.get('exam', 'exam')}: finished"
+        else:
+            summary = "ok"
+        lines.extend(_wrap(summary, indent=f"  {name:<10} ", subsequent="             "))
+    rep = result.get("report") or {}
+    if rep.get("text"):
+        lines.extend(_path_lines("report", rep["text"]))
+    return "\n".join(lines)
+
+
+def go_detach_text(result: dict) -> str:
+    """Format `hb-host go --detach` result."""
+    lines = _wrap(
+        f"started in background (pid {result['pid']}, target={result['target']})",
+        indent="go:     ",
+        subsequent="        ",
+    )
+    lines.extend(_path_lines("log", result["log"]))
     return "\n".join(lines)
