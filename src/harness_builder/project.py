@@ -92,6 +92,25 @@ def _read(path):
         raise ConfigError(f'{path}: TOML syntax error: {e}') from None
 
 
+def tasks_root_of(path=PROJECT_NAME) -> Path:
+    """Resolve ``[tasks] path`` from ``project.toml`` without validating non-empty splits."""
+    proj_path = Path(path)
+    if not (proj_path.exists() or proj_path.is_symlink()):
+        raise ConfigError(f'no {PROJECT_NAME} here; run inside a project folder or pass --tasks DIR')
+    resolved, data, _ = _read(proj_path)
+    tasks = data.get('tasks')
+    if not isinstance(tasks, dict):
+        raise ConfigError(f'{PROJECT_NAME} [tasks]: missing or invalid [tasks] table')
+    if 'taskset' in tasks:
+        raise ConfigError(
+            f'{PROJECT_NAME} [tasks] uses taskset {show(tasks["taskset"])}; '
+            'pass --tasks DIR to create a task in a local folder'
+        )
+    if not _is(tasks.get('path'), str):
+        raise ConfigError(f'{PROJECT_NAME} [tasks] path: expected a non-empty folder path')
+    return resolve(resolved.parent, tasks['path'])
+
+
 def find_site(given=None, project_dir=None, *, required=True) -> Path | None:
     """The site file: --site, then $HB_SITE, then the project folder, then the home config."""
     for source, value in (('--site', given), (SITE_ENV, os.environ.get(SITE_ENV))):

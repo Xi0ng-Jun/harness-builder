@@ -19,10 +19,10 @@ import tomllib
 from . import project, scenario, setup, task_toml
 from .harbor.files.artifacts import declared
 from .harbor.files.job import HOST_ENV, outputs
-from .project_paths import ConfigError, check_materials
+from .project_paths import ConfigError, check_materials, overlap
 from .task_catalog import proposal
 
-STEPS = ('reference', 'nop', 'replay', 'product')
+STEPS = ('reference', 'nop', 'replay', 'wrong', 'product')
 NO_NETWORK = ('task containers run without network, so a task that needs network or '
               'external services cannot be used')
 
@@ -131,7 +131,23 @@ def read(config, names=()) -> list[dict]:
     return rows
 
 
-def _prepare(config, site, rows, out, reference, score):
+def _product_dir(given, flag: str) -> Path:
+    product = Path(given).expanduser().resolve()
+    if not (product / 'artifacts').is_dir():
+        raise ConfigError(f'{flag} {product}: no artifacts/ folder in it; give a product '
+                          'folder that holds the handed-in outputs under artifacts/')
+    return product
+
+
+def _declared_outputs(config, side, tid) -> dict[str, str]:
+    folder = config.task_source(side, tid)
+    spec = tomllib.loads((folder / 'task.toml').read_text(encoding='utf-8'))
+    spec, _ = task_toml.effective_spec(folder, spec)
+    entries, _ = outputs({} if config.exam_group and side == 'practice' else config.task_options, spec)
+    return declared(entries)
+
+
+def _prepare(config, site, rows, out, reference, score, wrong=None):
     """Refuse at once what would make the run test something else; make the results folder."""
     setup.require_current(config, site, [row['id'] for row in rows if not row['problems']])
     saved = [row for row in rows if config.reference_kind(row['side']) == 'saved_artifact']
@@ -143,35 +159,56 @@ def _prepare(config, site, rows, out, reference, score):
         if not saved:
             raise ConfigError(f'task {rows[0]["id"]} has its own reference solution '
                               '(solution/solve.sh); leave out --reference and --score')
-        reference = Path(reference).expanduser().resolve()
-        if not (reference / 'artifacts').is_dir():
-            raise ConfigError(f'--reference {reference}: no artifacts/ folder in it; give a product '
-                              'folder that holds the handed-in outputs under artifacts/')
+        reference = _product_dir(reference, '--reference')
         if not math.isfinite(score):
             raise ConfigError(f'--score {score}: give the score this product is known to get')
     else:
         for row in saved:
             row['problems'].append('not run: this task set has no reference solutions; check this '
                                    'task alone with --run --reference DIR --score N')
+    if wrong is not None:
+        if len(rows) != 1:
+            raise ConfigError('--wrong is for one task; name exactly one TASK')
+        wrong = _product_dir(wrong, '--wrong')
+        if not rows[0]['problems']:
+            wanted = _declared_outputs(config, rows[0]['side'], rows[0]['id'])
+            for container_path, rel in wanted.items():
+                candidate = wrong / 'artifacts' / rel
+                if not candidate.exists():
+                    raise ConfigError(
+                        f'--wrong {wrong}: missing declared output {container_path} at '
+                        f'artifacts/{rel}'
+                    )
     if out is None:
         out = config.task_check / datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     out = Path(out).expanduser().resolve()
+    keep_apart = [('the task check results', out)]
+    if wrong is not None:
+        if overlap(wrong, out):
+            raise ConfigError(f'--wrong {wrong} and --out {out} overlap; keep them apart')
+        task_root = config.task_root.resolve()
+        if overlap(wrong, task_root):
+            raise ConfigError(
+                f'--wrong {wrong} overlaps task folder {task_root}; keep wrong samples outside tasks/'
+            )
+        keep_apart.append(('the wrong sample', wrong))
     # It holds the reference outputs of exam tasks (rule 1).
-    check_materials(config.materials, f'{config.path} [materials] paths',
-                    [('the task check results', out)])
+    check_materials(config.materials, f'{config.path} [materials] paths', keep_apart)
     out.mkdir(parents=True, exist_ok=True)
     if any(out.iterdir()):
         raise ConfigError(f'{out} is not empty; give --out a new or empty folder')
-    return out, reference
+    return out, reference, wrong
 
 
-def _run(config, out, row, reference, score):
+def _run(config, out, row, reference, score, wrong=None):
     folder = out / row['id']
     folder.mkdir()
     env = {k: os.environ[k] for k in HOST_ENV if k in os.environ}
     env.update(HB_TASK=row['id'], HB_OUT=str(folder), PYTHONDONTWRITEBYTECODE='1')
     if reference is not None:
         env.update(HB_REFERENCE_PRODUCT=str(reference), HB_REFERENCE_SCORE=repr(score))
+    if wrong is not None:
+        env['HB_WRONG_PRODUCT'] = str(wrong)
     # Each Harbor step inside has the scenario's own time limit.
     result = scenario.call([sys.executable, '-B', 'qualify.py'], cwd=config.scenario, env=env,
                            logs=folder, name='qualify', timeout=None)
@@ -207,22 +244,23 @@ def check(ns) -> int:
     config = project.load_project(site_path=ns.site)
     if config.proposed:
         print(proposal(config.proposed))
-    if not ns.run and (ns.out or ns.reference or ns.score is not None):
-        raise ConfigError('--out, --reference and --score are used with --run')
+    if not ns.run and (ns.out or ns.reference or ns.score is not None or ns.wrong):
+        raise ConfigError('--out, --reference, --score and --wrong are used with --run')
     rows = read(config, ns.task)
     width = max(len(row['id']) for row in rows)
     out = None
     if ns.run:
         site = project.load_site(project.find_site(ns.site, config.root))
-        out, reference = _prepare(config, site, rows, ns.out, ns.reference, ns.score)
+        out, reference, wrong = _prepare(config, site, rows, ns.out, ns.reference, ns.score, ns.wrong)
         print(f'results: {out}', flush=True)
         started = datetime.now(timezone.utc).isoformat(timespec='seconds')
         for done, row in enumerate(rows, 1):
             if not row['problems']:
-                _run(config, out, row, reference, ns.score)
+                _run(config, out, row, reference, ns.score, wrong)
             print(_line(row, width, out), flush=True)
             summary = {'project': str(config.path), 'scenario': str(config.scenario),
                        'started': started, 'reference': reference and str(reference),
+                       'wrong': wrong and str(wrong),
                        'tasks': [dict(r, ok=_ok(r)) for r in rows[:done]]}
             (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     else:

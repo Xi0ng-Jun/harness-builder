@@ -3,9 +3,11 @@
 在花模型额度之前，逐题查一遍：这道题能不能用。在含 `project.toml` 的项目目录运行：
 
 ```sh
+hb-host tasks new opamp-01             # 生成题目骨架（可加 --tasks DIR 另指目录）
 hb-host tasks check                   # 只读题目，不用 Docker，几秒钟
 hb-host tasks check opamp-01 opamp-03 # 只查这几道
 hb-host tasks check --run             # 另外在 Harbor 里把每道题跑一遍，不调用模型
+hb-host tasks check --run opamp-01 --wrong samples/opamp-wrong  # 同上，并校验错误样例得分低于参考分
 ```
 
 不写题号就查练习、考试两侧的全部题目。考试题也照查：这是研究员自己的命令，结果留在主机上，不进开发沙盒。每道题一行，最后一行是总数；全部没有问题时退出码为 0，否则为 1。
@@ -40,14 +42,15 @@ PROBLEM  exam      opamp-03  task.toml: no artifacts declared; add artifacts = [
 1. 参考：用 Harbor 的 `oracle` 执行题目自带的参考解，记下分数；
 2. 用 Harbor 的 `nop`（什么都不做）跑一次，记下分数；
 3. 把参考的交卷交给我们的判卷命令 `score.py`，记下分数；
-4. 在题目镜像里以题目指定的用户启动 `python3` 和产品的查版本命令。
+4. 可选（单题 `--wrong DIR`）：把错误答案文件夹（交卷在 `DIR/artifacts/` 下，须放在 `tasks/`、`materials/` 和 `--out` 之外）交给 `score.py`，要求分数严格低于参考分数；
+5. 在题目镜像里以题目指定的用户启动 `python3` 和产品的查版本命令。
 
-通过的条件：`nop` 有数值分数，参考分数高于 `nop`，第 3 步与参考分数相同，第 4 步成功。每一步的时限取场景自己的时限。一道题失败不影响其余各题照常进行。
+通过的条件：`nop` 有数值分数，参考分数高于 `nop`，第 3 步与参考分数相同，若传 `--wrong` 则第 4 步存在且严格低于参考分数，产品启动那一步成功。每一步的时限取场景自己的时限。一道题失败不影响其余各题照常进行。
 
-结果写进 `task-check/<UTC 时间>/`（在项目文件夹里），可用 `--out DIR` 另指一个新的或空的文件夹。每道题一个子文件夹，里面是 Harbor 的作业文件夹和日志；失败的题另有 `traceback.txt`。整次检查的 `summary.json` 记着每道题的三个分数、产品那一步，以及失败在哪一步、原因和日志位置。屏幕上每道题一行：
+结果写进 `task-check/<UTC 时间>/`（在项目文件夹里），可用 `--out DIR` 另指一个新的或空的文件夹。每道题一个子文件夹，里面是 Harbor 的作业文件夹和日志；失败的题另有 `traceback.txt`。整次检查的 `summary.json` 记着每道题的各步分数、产品那一步，以及失败在哪一步、原因和日志位置。屏幕上每道题一行：
 
 ```
-ok       practice  opamp-01  reference 1  nop 0  replay 1  product ok
+ok       practice  opamp-01  reference 1  nop 0  replay 1  wrong 0  product ok
 PROBLEM  practice  opamp-02  reference 1  nop 1  failed at nop: the reference score 1 is not above the nop score 1 (see opamp-02/nop/harbor.log)
 ```
 

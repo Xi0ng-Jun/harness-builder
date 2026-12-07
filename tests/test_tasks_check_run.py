@@ -40,9 +40,14 @@ if phase in ('oracle', 'nop'):
         score = 0
 elif phase == 'score':
     assert agent['import_path'] == 'score_agent:SubmissionAgent'; name = 'hb-submission'
-    assert (cfg.parent / 'inputs/work/answer').read_text() == 'correct'
-    meta = {'restored': 1}
-    score = 0.5 if case == 'drift' else 0.75
+    sub = json.loads((cfg.parent / 'submission.json').read_bytes())
+    restored = sum(1 for rel in sub.values() if rel is not None and (cfg.parent / 'inputs' / rel).exists())
+    meta = {'restored': restored}
+    answer = (cfg.parent / 'inputs/work/answer').read_text()
+    if answer == 'correct':
+        score = 0.5 if case == 'drift' else 0.75
+    else:
+        score = 0.25
     checks = ('network_none', 'not_privileged', 'required_mounts_readonly', 'only_expected_mounts')
     (cfg.parent / 'isolation.json').write_text(json.dumps(dict.fromkeys(checks, True)))
 else:
@@ -308,3 +313,85 @@ def test_adding_defaults_toml_after_setup_asks_for_setup(built, capsys):
     (root / 'tasks/defaults.toml').write_text('[environment]\nmemory_mb = 2048\n', encoding='utf-8')
     _, err = run(site, capsys, 'good', code=1)
     assert 'changed since the last setup; run hb-host setup again' in err
+
+
+def test_wrong_sample_passes_and_fails(built, capsys, tmp_path):
+    root, site = built
+    wrong = tmp_path / 'samples/wrong'
+    (wrong / 'artifacts/work').mkdir(parents=True)
+    (wrong / 'artifacts/work/answer').write_text('wrong')
+    out_ok = tmp_path / 'out-ok'
+    lines, err = run(site, capsys, 'good', '--wrong', str(wrong), '--out', str(out_ok), code=0)
+    assert not err
+    assert lines == [
+        f'results: {out_ok}',
+        'ok       practice  good  reference 0.75  nop 0  replay 0.75  wrong 0.25  product ok',
+        f'1 tasks, 0 with problems; details in {out_ok}',
+    ]
+    summary = json.loads((out_ok / 'summary.json').read_text())
+    assert summary['wrong'] == str(wrong)
+    task, = summary['tasks']
+    assert task['ok'] and task['passed'] and task['wrong'] == 0.25
+    assert task['wrong_product'] == str(wrong)
+    assert (out_ok / 'good/wrong/score.log').is_file()
+
+    # If the wrong sample achieves >= reference, check fails at step 'wrong'.
+    (wrong / 'artifacts/work/answer').write_text('correct')
+    out_fail = tmp_path / 'out-fail'
+    lines, _ = run(site, capsys, 'good', '--wrong', str(wrong), '--out', str(out_fail), code=1)
+    assert 'failed at wrong: ' in lines[1]
+    assert 'not below the reference score 0.75' in lines[1]
+    assert '(see good/wrong/score.log)' in lines[1]
+    task, = json.loads((out_fail / 'summary.json').read_text())['tasks']
+    assert not task['ok'] and not task['passed'] and task['step'] == 'wrong' and task['wrong'] == 0.75
+
+
+def test_wrong_combined_with_saved_reference(saved, capsys, tmp_path):
+    _, site, product = saved
+    wrong = tmp_path / 'samples/wrong'
+    (wrong / 'artifacts/work').mkdir(parents=True)
+    (wrong / 'artifacts/work/answer').write_text('wrong')
+    lines, err = run(site, capsys, 'good', '--reference', str(product), '--score', '0.75',
+                     '--wrong', str(wrong), code=0)
+    assert not err
+    assert lines[2] == 'ok       practice  good  reference 0.75  nop 0  replay 0.75  wrong 0.25  product ok'
+
+
+def test_wrong_misuse_and_upfront_checks(built, capsys, tmp_path):
+    root, site = built
+    _, err = run(site, capsys, 'good', 'tie', '--wrong', str(tmp_path), code=1)
+    assert '--wrong is for one task; name exactly one TASK' in err
+
+    no_art = tmp_path / 'no-art'
+    no_art.mkdir()
+    _, err = run(site, capsys, 'good', '--wrong', str(no_art), '--out', str(tmp_path / 'o1'), code=1)
+    assert 'no artifacts/ folder' in err
+    assert not (tmp_path / 'o1').exists()
+
+    missing_out = tmp_path / 'missing-out'
+    (missing_out / 'artifacts').mkdir(parents=True)
+    (missing_out / 'artifacts/answer').write_text('wrong')  # typo: missing work/
+    _, err = run(site, capsys, 'good', '--wrong', str(missing_out), '--out', str(tmp_path / 'o2'), code=1)
+    assert 'missing declared output /work/answer at artifacts/work/answer' in err
+    assert not (tmp_path / 'o2').exists()
+
+    wrong = tmp_path / 'samples/wrong'
+    (wrong / 'artifacts/work').mkdir(parents=True)
+    (wrong / 'artifacts/work/answer').write_text('wrong')
+    _, err = run(site, capsys, 'good', '--wrong', str(wrong), '--out', str(wrong / 'sub'), code=1)
+    assert 'overlap' in err
+    assert not (wrong / 'sub').exists()
+
+    in_tasks = root / 'tasks/wrong-in-tasks'
+    (in_tasks / 'artifacts/work').mkdir(parents=True)
+    (in_tasks / 'artifacts/work/answer').write_text('wrong')
+    _, err = run(site, capsys, 'good', '--wrong', str(in_tasks), '--out', str(tmp_path / 'o3'), code=1)
+    assert 'overlaps task folder' in err
+    assert not (tmp_path / 'o3').exists()
+
+    in_materials = root / 'materials/wrong-in-mat'
+    (in_materials / 'artifacts/work').mkdir(parents=True)
+    (in_materials / 'artifacts/work/answer').write_text('wrong')
+    _, err = run(site, capsys, 'good', '--wrong', str(in_materials), '--out', str(tmp_path / 'o4'), code=1)
+    assert 'materials' in err and 'the wrong sample' in err
+    assert not (tmp_path / 'o4').exists()

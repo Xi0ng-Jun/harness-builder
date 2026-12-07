@@ -1,8 +1,9 @@
 """Check one staged task in Harbor without a model; run by hb-host tasks check --run.
 
 Steps: the reference (Harbor's oracle, or a saved product and its known score), Harbor's
-nop, the reference's outputs scored again through score.py, and the product started in
-the task image. Writes result.json into HB_OUT; a failure also leaves traceback.txt.
+nop, the reference's outputs scored again through score.py, optionally a saved wrong-answer
+product scored through score.py, and the product started in the task image. Writes
+result.json into HB_OUT; a failure also leaves traceback.txt.
 """
 import json
 import math
@@ -93,8 +94,8 @@ def harbor_job(site, task, spec, out, phase, extra, timeout, mounts=()):
     return evidence(root, task, 'hb-version' if version else phase)
 
 
-def replay(site, task, product, out, entries, timeout):
-    root = out / 'replay'
+def replay(site, task, product, out, entries, timeout, *, phase='replay'):
+    root = out / phase
     private, public = root / 'private', root / 'score'
     private.mkdir(parents=True)
     public.mkdir()
@@ -143,6 +144,15 @@ def qualify(out, report):
     report['replay'] = replay(site, task, product, out, entries, score)
     require(report['replay'] == reference,
             f'score.py gave {report["replay"]} for the reference outputs, not {reference}')
+    wrong = os.environ.get('HB_WRONG_PRODUCT')
+    if wrong is not None:
+        wrong_product = Path(wrong)
+        report.update(step='wrong', log=str(out / 'wrong/score.log'))
+        report['wrong_product'] = str(wrong_product)
+        report['wrong'] = replay(site, task, wrong_product, out, entries, score, phase='wrong')
+        require(report['wrong'] < reference,
+                f'score.py gave {report["wrong"]} for the wrong outputs, '
+                f'not below the reference score {reference}')
     report.update(step='product', log=str(out / 'version/harbor.log'))
     _, row = harbor_job(site, task, spec, out, 'version', (), run, [(Path(site['product_runtime']), '/opt/hb/product', 'ro')])
     audited(out / 'version')

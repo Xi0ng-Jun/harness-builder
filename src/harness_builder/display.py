@@ -538,3 +538,31 @@ def export_text(result: dict) -> str:
         "next:    set [solver] harness in the next project's project.toml, or see README.md",
     ]
     return "\n".join(lines)
+
+
+_TASK_NEW_NOTES = {
+    "instruction.md": "task prompt (empty: fill before tasks check)",
+    "task.toml": "schema_version, artifacts, workdir",
+    "environment/Dockerfile": "container image & public inputs",
+    "solution/solve.sh": "reference solution (mode 0755)",
+    "tests/test.sh": "verifier writing /logs/verifier/reward.txt (mode 0755)",
+}
+
+
+def tasks_new_text(result: dict) -> str:
+    """Format `hb-host tasks new` result."""
+    tid = result["task"]
+    lines = [*_path_lines(f"task {tid}", result["folder"])]
+    if result.get("defaults"):
+        lines.extend(_path_lines("defaults", f"{result['defaults']} (merged under task.toml)"))
+    lines.append("files:")
+    for rel in result["files"]:
+        note = _TASK_NEW_NOTES.get(rel, "")
+        lines.append(f"  {rel:<24}{note}".rstrip())
+    lines.extend(_wrap(
+        f'add "{tid}" to project.toml [tasks], fill the files, then run hb-host tasks check, '
+        f"hb-host setup, and hb-host tasks check --run {tid} --wrong DIR",
+        indent="next:    ",
+        subsequent="         ",
+    ))
+    return "\n".join(lines)

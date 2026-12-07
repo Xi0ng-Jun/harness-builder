@@ -15,10 +15,13 @@ the host side is called ``hb-host`` so the two cannot be confused.
   product install NAME DEST
                       install a built-in product runtime folder (claude-code or dsh)
   tasks list          the shared exam groups of the site's task bank and how often each was used
-  tasks check [TASK]... [--run [--out DIR] [--reference DIR --score N]]
+  tasks new TASK_ID [--tasks DIR]
+                      create a Harbor task skeleton under tasks/ (or DIR)
+  tasks check [TASK]... [--run [--out DIR] [--reference DIR --score N] [--wrong DIR]]
                       read each task (default: all of both sides) and say whether it can
                       be used; --run also runs it in Harbor without a model: reference,
-                      nop, the reference scored again, the product started in the image
+                      nop, the reference scored again, optionally a wrong-answer sample,
+                      and the product started in the image
   check [--task TASK] [--seconds N] [--sandbox container|none] [--enter-command ARG...]
                       try the scenario's commands and the developer sandbox once and
                       say which steps went through
@@ -374,6 +377,13 @@ def _setup(ns) -> int:
     return 0
 
 
+def _tasks_new(ns) -> int:
+    from . import tasks_new
+    result = tasks_new.create(ns.task, tasks_dir=ns.tasks)
+    _emit(ns, result, lambda: display.tasks_new_text(result))
+    return 0
+
+
 def _tasks_check(ns) -> int:
     from . import tasks_check
     return tasks_check.check(ns)
@@ -435,10 +445,15 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("name", help="built-in product name (claude-code or dsh)")
     c.add_argument("dest", help="destination folder for the installed runtime")
     c.set_defaults(func=_product_install)
-    c = sub.add_parser("tasks", help="inspect the current project's tasks")
+    c = sub.add_parser("tasks", help="manage or inspect the current project's tasks")
     tasks_sub = c.add_subparsers(dest="tasks_cmd", required=True)
     tasks_sub.add_parser("list", help="the shared exam groups and how often each was used"
                          ).set_defaults(func=_tasks_list)
+    c = tasks_sub.add_parser("new", help="create a Harbor task skeleton")
+    c.add_argument("task", metavar="TASK_ID", help="new task id (folder name)")
+    c.add_argument("--tasks", metavar="DIR",
+                   help="tasks folder (default: [tasks] path in ./project.toml)")
+    c.set_defaults(func=_tasks_new)
     c = tasks_sub.add_parser("check", help="say for each task whether it can be used")
     c.add_argument("task", nargs="*", metavar="TASK", help="a task id (default: all tasks of both sides)")
     c.add_argument("--run", action="store_true",
@@ -449,6 +464,9 @@ def _parser() -> argparse.ArgumentParser:
                    help="a saved product folder (outputs under artifacts/) to use as the reference, "
                         "for a task set without reference solutions; one TASK")
     c.add_argument("--score", type=float, metavar="N", help="the known score of --reference")
+    c.add_argument("--wrong", metavar="DIR",
+                   help="a saved wrong-answer product folder (outputs under artifacts/) to score in "
+                        "Harbor and require strictly below reference; requires --run and one TASK")
     c.set_defaults(func=_tasks_check)
     c = command("develop", _develop, "start or continue development")
     c.add_argument("--sandbox", choices=("container", "local"), default="container",

@@ -39,10 +39,11 @@ hb-host product install dsh /data/hb-runtimes/dsh
 hb-host product install claude-code <目录>  # 准备 claude-code 运行包；可按需再装 dsh
 hb-host new my-project      # 建项目并生成 project.toml（无站点文件时也生成 site.toml）；不花额度
 cd my-project               # 填好配置，把题目放进 tasks/<题号>/、参考资料放进 materials/
+hb-host tasks new <题号>    # 可选：生成 Harbor 题目骨架（可加 --tasks DIR）；不花额度
 hb-host doctor              # 检查 docker、harbor、project.toml、密钥与运行包（加 --model 实测模型）；不花额度
 hb-host setup               # 生成场景目录 scenario/，改了配置可重跑；不花额度
 hb-host tasks check         # 只读检查两侧题目能否接入，几秒钟；不花额度
-hb-host tasks check --run   # 在 Harbor 里试跑参考解、空答案、重判和产品启动；不花模型额度
+hb-host tasks check --run   # 在 Harbor 里试跑参考解、空答案、重判和产品启动（单题可加 --wrong DIR 检错样例）；不花模型额度
 # 无人值守串联执行（也可逐条手动运行下面的单步命令）：
 hb-host go                  # 依次执行 check -> baseline -> develop（可自动续开）-> deliver -> report；默认停在 exam 前
 hb-host go --until baseline # 或 --until develop / --until deliver；停在指定阶段前/后并写报告
@@ -82,7 +83,7 @@ hb-host export DIR          # 只读导出通过验收的外挂到 DIR/harness/ 
 | [站点与项目配置](docs/project-setup.md) | 怎么写 `project.toml` 和 `site.toml`，以及 `setup` 做什么 |
 | [题目检查](docs/task-preflight.md) | 怎么静态查题、`--run` 跑什么、怎么用命名题集和 ALW 新旧对分 |
 | [本地题库](docs/task-bank.md) | 怎么把共用考试题组（`exam_group`）和自己的练习题拼成一个项目 |
-| [制题指南](docs/author-a-task.md) | 怎么把自己的案例做成 Harbor 练习题并在本机重放对错交付 |
+| [制题指南](docs/author-a-task.md) | 怎么用 `tasks new` 和 `tasks check --run --wrong` 把案例做成 Harbor 练习题 |
 | [加一个做题产品](docs/add-a-product.md) | 怎么不改工具代码，用 `adapter` 接入新的做题产品 |
 | [服务器验收手册](docs/server-acceptance.md) | 怎么在真实的 Docker + Harbor 服务器上逐步验收（含残留容器与 root 文件排查） |
 | [本地离线演示](tools/offline_demo.py) | 没有服务器时，用从本克隆打出的 wheel 在本地离线走通一次完整流程（本地脚本代替 Docker、Harbor 和模型服务）；运行 `python3 tools/offline_demo.py WHEEL [--output-dir NEW_DIRECTORY]` |

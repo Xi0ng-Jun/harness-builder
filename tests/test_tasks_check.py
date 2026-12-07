@@ -179,7 +179,9 @@ def test_legacy_scenario_check_still_bypasses_project(tmp_path, monkeypatch):
 
 def test_run_options_need_run(study, capsys):
     _, err = check(capsys, '--out', 'x', code=1)
-    assert '--out, --reference and --score are used with --run' in err
+    assert '--out, --reference, --score and --wrong are used with --run' in err
+    _, err = check(capsys, '--wrong', 'x', code=1)
+    assert '--out, --reference, --score and --wrong are used with --run' in err
     with pytest.raises(SystemExit) as exc:
         cli.main(['tasks', 'check', '--dynamic'])
     assert exc.value.code == 2
