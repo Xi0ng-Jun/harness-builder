@@ -5,6 +5,7 @@ Every value is written out in the files; nothing about the experiment is a hidde
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import getpass
 from hashlib import sha256
 import json
 import math
@@ -319,10 +320,22 @@ def load_site(path) -> Site:
     path, data, digest = _read(path)
     label = str(path)
     _table(data, label, {'harbor': str, 'reserve_seconds': NUMBER, 'stop_grace_seconds': NUMBER,
-                         'gateway_wait_share_max': NUMBER, 'models': dict, 'developer': dict,
-                         'products': dict}, {'task_bank': str})
-    models = _table(data['models'], f'{label} [models]',
-                    {'upstream_url': str, 'upstream_key_env': str}, scenario.MODEL_OPTIONAL)
+                         'models': dict, 'developer': dict, 'products': dict},
+           {'task_bank': str, 'gateway_wait_share_max': NUMBER})
+    models = dict(_table(data['models'], f'{label} [models]',
+                         {'upstream_url': str, 'upstream_key_env': str},
+                         {**scenario.MODEL_OPTIONAL, 'auth': str}))
+    if 'auth' in models:
+        if 'upstream_auth_header' in models or 'upstream_auth_prefix' in models:
+            raise ConfigError(f'{label} [models]: cannot combine auth with '
+                              'upstream_auth_header or upstream_auth_prefix')
+        auth = models.pop('auth')
+        if auth == 'bearer':
+            models['upstream_auth_header'] = 'authorization'
+            models['upstream_auth_prefix'] = 'Bearer '
+        elif auth != 'x-api-key':
+            raise ConfigError(f'{label} [models] auth = {show(auth)}: '
+                              'expected "x-api-key" or "bearer"')
     if not ENV_VAR.fullmatch(models['upstream_key_env']):
         raise ConfigError(f'{label} [models] upstream_key_env = {show(models["upstream_key_env"])}: '
                           'write the name of the environment variable that holds the key, '
@@ -330,12 +343,15 @@ def load_site(path) -> Site:
     dev = _table(data['developer'], f'{label} [developer]', {'image': str},
                  {'args': list, 'python': str, 'memory': str, 'cpus': NUMBER, 'pids_limit': int})
     _strings(dev.get('args', []), f'{label} [developer] args')
-    adapter = {k: data[k] for k in ('reserve_seconds', 'stop_grace_seconds', 'gateway_wait_share_max')}
+    adapter = {k: data[k] for k in ('reserve_seconds', 'stop_grace_seconds')}
     _positive(adapter['reserve_seconds'], f'{label} reserve_seconds')
     _positive(adapter['stop_grace_seconds'], f'{label} stop_grace_seconds')
-    if not 0 <= adapter['gateway_wait_share_max'] <= 1:
-        raise ConfigError(f'{label} gateway_wait_share_max = {adapter["gateway_wait_share_max"]}: '
-                          'must be between 0 and 1')
+    if 'gateway_wait_share_max' in data:
+        share = data['gateway_wait_share_max']
+        if not 0 <= share <= 1:
+            raise ConfigError(f'{label} gateway_wait_share_max = {share}: '
+                              'must be between 0 and 1')
+        adapter['gateway_wait_share_max'] = share
     products, descriptions = {}, {}
     for name, item in data['products'].items():
         _table(item, f'{label} [products.{name}]', {'path': str}, {'adapter': str})
@@ -372,8 +388,30 @@ def doctor(site: Site, env=None) -> list[tuple[str, str | None]]:
     search = env.get('PATH', os.defpath)
     key = site.models['upstream_key_env']
     url = _url_problem(site.models['upstream_url'], env)
-    rows = [('docker', None if shutil.which('docker', path=search) else
-             'not found on PATH; install Docker and put docker on PATH'),
+    docker_bin = shutil.which('docker', path=search)
+    rows = [('docker', None if docker_bin else
+             'not found on PATH; install Docker and put docker on PATH')]
+    if docker_bin and not env.get('DOCKER_CONTEXT'):
+        docker_host = env.get('DOCKER_HOST')
+        if not docker_host:
+            sock = Path('/var/run/docker.sock')
+        elif docker_host.startswith('unix:///'):
+            sock = Path(docker_host.removeprefix('unix://'))
+        else:
+            sock = None
+        if sock is not None and sock.exists():
+            user = env.get('USER')
+            if not user:
+                try:
+                    user = getpass.getuser()
+                except (OSError, KeyError):
+                    user = '<user>'
+            sock_problem = None if os.access(sock, os.W_OK) else (
+                'not writable; if already in the docker group, run "newgrp docker" or log in again; '
+                f'otherwise ask an admin to run "sudo usermod -aG docker {user}"'
+            )
+            rows.append((f'docker socket ({sock})', sock_problem))
+    rows += [
             (f'harbor ({site.harbor})', None if shutil.which(site.harbor, path=search) else
              f'not found or not executable; correct harbor in {site.path}'),
             (f'model key ${key}', None if env.get(key) else
@@ -470,8 +508,8 @@ harbor = "harbor"
 reserve_seconds = 20
 # 做题时间用完后再等几秒才强行停止
 stop_grace_seconds = 10
-# 等模型服务的时间超过做题时间的这个比例，这次运行算无效（0 到 1 之间）
-gateway_wait_share_max = 0.9
+# 可选：超时后若等模型服务的时间超过做题时间的这个比例，这次运行算无效（0 到 1 之间）
+# gateway_wait_share_max = 0.9
 # 可选：共用考试题库所在的文件夹，例如 task_bank = "/data/hb-task-bank"
 
 [models]
@@ -479,17 +517,20 @@ gateway_wait_share_max = 0.9
 upstream_url = "<模型服务地址>"
 # 存放上游密钥的环境变量名；这里只写变量名，不写密钥本身
 upstream_key_env = "HB_UPSTREAM_KEY"
-# 可选：OpenAI 式服务加 upstream_auth_header = "authorization" 和 upstream_auth_prefix = "Bearer "
+# 可选：auth = "x-api-key"（默认）或 auth = "bearer"（OpenAI 式服务）
+# 非标准认证头仍可改用 upstream_auth_header / upstream_auth_prefix
 
 [developer]
 # 开发沙盒用的 Docker 镜像，镜像里要有 python3
-image = "<开发沙盒镜像>"
+image = "python:3.12-bookworm"
 # 传给开发 agent 产品的额外参数，例如 ["--effort", "max"]；不需要就写 []
 args = []
 # 可选：python = "/usr/bin/python3"、memory = "16g"、cpus = 4、pids_limit = 1024
 
-# agent 产品的运行包文件夹，只读挂进容器。文件夹里要有产品的程序：
-# dsh 是 {dsh}，claude-code 是 {claude}
+# agent 产品的运行包文件夹，只读挂进容器。可用以下命令准备内置运行包：
+#   hb-host product install dsh <目录>
+#   hb-host product install claude-code <目录>
+# 文件夹里要有产品的程序：dsh 是 {dsh}，claude-code 是 {claude}
 [products.dsh]
 path = "<DSH 运行包文件夹>"
 

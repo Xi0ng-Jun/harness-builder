@@ -24,13 +24,15 @@ def issue(meta, usage, rules, share, no_model):
     requests = usage.get('requests')
     if type(requests) is not int or requests <= 0:
         return 'no model requests recorded'
-    elapsed, wait = meta.get('elapsed_seconds'), usage.get('wait_seconds')
-    if not number(share) or share > 1:
-        raise ValueError('invalid gateway_wait_share_max')
-    if not number(elapsed) or not number(wait):
-        return 'missing or malformed gateway timing evidence'
-    if wait > elapsed * share:
-        return 'model wait exceeded configured share of solver time'
+    if share is not None:
+        if not number(share) or share > 1:
+            raise ValueError('invalid gateway_wait_share_max')
+        if meta.get('timed_out') is True:
+            elapsed, wait = meta.get('elapsed_seconds'), usage.get('wait_seconds')
+            if not number(elapsed) or not number(wait):
+                return 'missing or malformed gateway timing evidence'
+            if wait > elapsed * share:
+                return 'model wait exceeded configured share of solver time'
     expected = {'model': meta['model']}
     for key, value in meta['settings'].items():
         rule = rules[key]
@@ -71,7 +73,7 @@ def main():
         usage = {} if no_model else load(run / 'usage.json')
     except FileNotFoundError:
         usage = {}
-    reason = issue(meta, usage, load(HERE / 'product.json')['settings'], site['gateway_wait_share_max'], no_model)
+    reason = issue(meta, usage, load(HERE / 'product.json')['settings'], site.get('gateway_wait_share_max'), no_model)
     if reason:
         print(reason)
         return 10

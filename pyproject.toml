@@ -24,7 +24,8 @@ where = ["src"]
 harness_builder = ["examples/tiny/README.md", "examples/tiny/tasks/*/*.md", "examples/tiny/tasks/*/*.toml",
                    "examples/tiny/tasks/*/environment/Dockerfile", "examples/tiny/tasks/*/*/*.sh",
                    "tasksets/*.toml", "harbor/files/*.py", "harbor/files/container/*.py",
-                   "products/*/*.py", "products/*/product.json", "products/*/harness/*"]
+                   "products/*/*.py", "products/*/product.json", "products/*/harness/*",
+                   "products/*/install/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

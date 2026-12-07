@@ -29,14 +29,21 @@ hb-host check
 
 `new` 找到了站点文件就不再写模板，并打印项目将用哪一份；`doctor`、`setup`、`tasks list` 都用同一个顺序，找不到时列出找过的位置。推荐管理员把这台机器的文件放在第 4 个位置，各项目共用。
 
-产品运行包是一个文件夹，里面是产品自己的运行环境（DSH 约 1.2 GB），运行时只读挂进题目容器和开发沙盒：
+产品运行包是一个文件夹，里面是产品自己的运行环境（DSH 约 1.2 GB），运行时只读挂进题目容器和开发沙盒。内置产品 `claude-code` 和 `dsh` 可直接用 `hb-host product install` 准备：
+
+```sh
+hb-host product install dsh /data/runtimes/dsh
+hb-host product install claude-code /data/runtimes/claude-code
+```
+
+命令会拉取 `node:24.20.0-bookworm-slim`（如本地已有则直接复用），安全透传代理环境变量（只传变量名，不写入磁盘或命令行），在临时目录组装并做断网去 Node 自检后原子落盘，最后输出可直接粘贴进 `site.toml` 的配置段。对于 `dsh`，若允许开发 agent 修改 DSH 源码，还可把输出的 `<目录>/source` 加进 `project.toml` 的 `[materials] paths`。
 
 ```toml
 [products.dsh]
 path = "/data/runtimes/dsh"
 ```
 
-文件夹里要有产品的程序（DSH 是 `bin/dsh`，Claude Code 是 `bin/claude`）。不用复制、不用填哈希；`setup` 计算一次文件夹的树哈希并写进生成的场景，报告里因此能看出用的是哪个运行包。
+文件夹里要有产品的程序（DSH 是 `bin/dsh`，Claude Code 是 `bin/claude`）。不用复制、不用填哈希；`setup` 计算一次文件夹的树哈希并写进生成的场景，报告里因此能看出用的是哪个运行包。非内置产品则需自行准备运行包并在 `site.toml` 中同时填写 `path` 和 `adapter`。
 
 ### 加一个做题产品：`adapter`
 
@@ -54,9 +61,15 @@ adapter = "/data/hb-products/my-agent"   # 产品描述文件夹
 
 给内置产品写 `adapter`，就用给出的文件夹代替内置的，例如想试一个改过的启动器而不重装软件包。没有 `adapter` 的一节必须是内置产品。开发 agent 一侧只支持内置的 `claude-code`，不受 `adapter` 影响。
 
-开发 agent 在 `[developer]` 里配置：`image` 是开发沙盒的 Docker 镜像，`args` 是传给开发 agent 产品的额外参数（例如 `["--effort", "max"]`，不需要就写 `[]`）；可选 `python`、`memory`、`cpus`、`pids_limit`。
+开发 agent 在 `[developer]` 里配置：`image` 是开发沙盒的 Docker 镜像（示例默认公开镜像为 `"python:3.12-bookworm"`），`args` 是传给开发 agent 产品的额外参数（例如 `["--effort", "max"]`，不需要就写 `[]`）；可选 `python`、`memory`、`cpus`、`pids_limit`。
 
-密钥不写进任何文件：`[models] upstream_key_env` 只写存放密钥的环境变量名。
+密钥不写进任何文件：`[models] upstream_key_env` 只写存放密钥的环境变量名。`[models]` 支持可选 `auth = "x-api-key"`（默认）或 `auth = "bearer"`（对应 OpenAI 式 `Authorization: Bearer ...`，不能与 `upstream_auth_header` / `upstream_auth_prefix` 同时写；非标准认证头仍可直接写那两个底层键）。可选 `gateway_wait_share_max`（0 到 1 之间）仅在运行超时（`timed_out = true`）时检查模型等待时间占比。
+
+### 支持的环境边界
+
+1. **共享 Linux x86_64 服务器**：完整支持，需 Docker（`docker` 组权限生效，`/var/run/docker.sock` 对当前用户可写）及 Harbor 0.24.0。
+2. **个人 x86_64 Linux / WSL2**：安装 Docker 与 Harbor 0.24.0 后完整支持。
+3. **不支持的题目镜像**：不承诺支持镜像内无 `python3` 或非 glibc（如 musl / Alpine）的题目镜像。
 
 ## 路径
 

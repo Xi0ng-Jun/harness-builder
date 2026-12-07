@@ -11,6 +11,8 @@ the host side is called ``hb-host`` so the two cannot be confused.
                       when no site file is found), optionally with two tutorial tasks
   doctor              check the site file and this machine without starting anything
   setup               build (or rebuild) the current project's scenario directory
+  product install NAME DEST
+                      install a built-in product runtime folder (claude-code or dsh)
   tasks list          the shared exam groups of the site's task bank and how often each was used
   tasks check [TASK]... [--run [--out DIR] [--reference DIR --score N]]
                       read each task (default: all of both sides) and say whether it can
@@ -60,7 +62,7 @@ import signal
 import sys
 from pathlib import Path
 
-from . import baseline, check, delivery, display, exam, project, report, setup
+from . import baseline, check, delivery, display, exam, product_install, project, report, setup
 from . import scenario as sc
 from .develop import DevSession, SessionRefused, make_sandbox
 from .gateway import Gateway, GatewayError
@@ -348,6 +350,27 @@ def _tasks_list(ns) -> int:
     return 0
 
 
+def _product_install(ns) -> int:
+    result = product_install.install(ns.name, ns.dest)
+
+    def render() -> str:
+        lines = [
+            f"installed {result['product']} ({result['version']}) to {result['dest']}",
+            "",
+            "Add to site.toml:",
+            result["site_toml"],
+        ]
+        if "source_dir" in result:
+            lines.append(
+                f'Optional (to let the developer agent edit DSH source): add "{result["source_dir"]}" '
+                "to [materials] paths in project.toml."
+            )
+        return "\n".join(lines)
+
+    _emit(ns, result, render)
+    return 0
+
+
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog=PROG, description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -368,6 +391,12 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("--example", choices=("tiny",), help="include two synthetic Harbor tutorial tasks")
     command("doctor", _doctor, "check the site file and this machine")
     command("setup", _setup, "build or rebuild the current project's scenario")
+    c = sub.add_parser("product", help="manage built-in product runtime folders")
+    product_sub = c.add_subparsers(dest="product_cmd", required=True)
+    c = product_sub.add_parser("install", help="install a built-in product runtime folder")
+    c.add_argument("name", help="built-in product name (claude-code or dsh)")
+    c.add_argument("dest", help="destination folder for the installed runtime")
+    c.set_defaults(func=_product_install)
     c = sub.add_parser("tasks", help="inspect the current project's tasks")
     tasks_sub = c.add_subparsers(dest="tasks_cmd", required=True)
     tasks_sub.add_parser("list", help="the shared exam groups and how often each was used"
@@ -432,7 +461,7 @@ def main(argv=None) -> int:
         for key in ("scenario", "state"):
             if getattr(ns, key) is not None:
                 setattr(ns, key, Path(getattr(ns, key)).resolve())
-        if ns.cmd not in ("new", "doctor", "setup", "tasks"):
+        if ns.cmd not in ("new", "doctor", "setup", "tasks", "product"):
             need_scenario = ns.cmd != "view" and ns.scenario is None
             if need_scenario or ns.state is None:
                 if not (Path(project.PROJECT_NAME).exists() or Path(project.PROJECT_NAME).is_symlink()):

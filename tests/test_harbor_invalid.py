@@ -27,9 +27,10 @@ def test_exact_threshold_valid(evidence):
 @pytest.mark.parametrize('bad,reason', [('slow','wait'), ('none','no model'), ('second','effort'),
                                        ('string','max_tokens'), ('count','accounting'), ('overflow','model')])
 def test_bad_evidence(evidence, bad, reason):
-    _, usage, _ = evidence
+    meta, usage, _ = evidence
     group, = usage['request_params']
     if bad == 'slow':
+        meta['timed_out'] = True
         usage['wait_seconds'] += .001
     elif bad == 'none':
         usage['requests'] = 0
@@ -66,3 +67,40 @@ def test_taskset_check_exit_status(tmp_path, evidence, rc):
     proc = subprocess.run([sys.executable, '-B', str(tmp_path / 'invalid.py')], env={'HB_RUN': str(run)},
                           capture_output=True, timeout=5)
     assert proc.returncode == rc and proc.stdout == b'taskset result\n'
+
+
+def test_wait_share_only_checked_when_timed_out_and_configured(evidence):
+    meta, usage, rules = evidence
+    usage['wait_seconds'] = 100
+    assert invalid.issue(meta, usage, rules, .5, False) is None
+    meta['timed_out'] = False
+    assert invalid.issue(meta, usage, rules, .5, False) is None
+    meta['timed_out'] = True
+    assert 'wait' in invalid.issue(meta, usage, rules, .5, False)
+    assert invalid.issue(meta, usage, rules, None, False) is None
+    del meta['elapsed_seconds']
+    assert invalid.issue(meta, usage, rules, None, False) is None
+
+
+@pytest.mark.parametrize('bad_share', [-0.1, 1.1, True, '0.5'])
+def test_invalid_share_still_rejected_when_not_timed_out(evidence, bad_share):
+    meta, usage, rules = evidence
+    meta['timed_out'] = False
+    with pytest.raises(ValueError, match='gateway_wait_share_max'):
+        invalid.issue(meta, usage, rules, bad_share, False)
+
+
+def test_main_accepts_omitted_gateway_wait_share_max(tmp_path, evidence):
+    meta, usage, rules = evidence
+    meta['timed_out'] = True
+    usage['wait_seconds'] = 99
+    shutil.copyfile(invalid.__file__, tmp_path / 'invalid.py')
+    (tmp_path / 'site.json').write_text(json.dumps({}))
+    (tmp_path / 'product.json').write_text(json.dumps(dict(settings=rules)))
+    run = tmp_path / 'run'
+    (run / 'out').mkdir(parents=True)
+    (run / 'out/meta.json').write_text(json.dumps(meta))
+    (run / 'usage.json').write_text(json.dumps(usage))
+    proc = subprocess.run([sys.executable, '-B', str(tmp_path / 'invalid.py')],
+                          env={'HB_RUN': str(run)}, capture_output=True, timeout=5)
+    assert proc.returncode == 0, proc.stderr.decode()

@@ -12,7 +12,7 @@ hb-host tasks check
 
 预期两道题各一行 `ok`，最后一行 `2 tasks, 0 with problems`。它只读题目，不运行题目、不访问模型、不表示判卷已通过。
 
-**在配置好站点的机器上继续：** 如果 `hb-host new` 写了 `site.toml` 模板，把 `<...>` 换成这台机器的实际值，或者删掉它、改用管理员准备的站点文件（`--site 路径`、环境变量 `HB_SITE` 或 `~/.config/harness-builder/site.toml`）。本机需要 Docker、Harbor 0.24.0、题目基础镜像 `python:3.12-bookworm`、开发沙盒镜像以及两个产品运行包文件夹。密钥只通过站点指定的环境变量提供，不要写进配置文件。在 `project.toml` 中把两个 `<...模型名>` 改为站点可用的模型；确认预算和时限适合本次练习。
+**在配置好站点的机器上继续：** 先用 `hb-host product install claude-code <目录>` 与 `hb-host product install dsh <目录>` 准备两个内置运行包。如果 `hb-host new` 写了 `site.toml` 模板，把 `<...>` 换成这台机器的实际值（开发沙盒默认公开镜像 `python:3.12-bookworm`，`[models]` 可用 `auth = "x-api-key"` 或 `"bearer"`），或者删掉它、改用管理员准备的站点文件（`--site 路径`、环境变量 `HB_SITE` 或 `~/.config/harness-builder/site.toml`）。本机需要 x86_64 Linux 或 WSL2 环境、Docker、Harbor 0.24.0、题目基础镜像 `python:3.12-bookworm` 以及两个产品运行包文件夹（不承诺支持无 `python3` 或非 glibc 的题目镜像）。密钥只通过站点指定的环境变量提供，不要写进配置文件。在 `project.toml` 中把两个 `<...模型名>` 改为站点可用的模型；确认预算和时限适合本次练习。
 
 ```sh
 hb-host doctor

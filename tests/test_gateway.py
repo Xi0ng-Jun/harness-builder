@@ -362,3 +362,30 @@ def test_dev_budget_refuses_calls_then_runs(state, make_gateway, make_harness):
     refused = state.ledger.last("run_refused")["data"]
     assert refused["task"] == "p3" and "requests 3 >= 3" in refused["reason"]
     assert len(state.ledger.entries("run_started")) == 2
+
+
+@pytest.mark.parametrize("upstream_url,req_path,expected", [
+    ("http://h:1/v1", "/v1/messages", "/v1/messages"),
+    ("http://h:1/v1/", "/v1/messages?stream=true", "/v1/messages?stream=true"),
+    ("http://h:1/api/v1", "/v1/messages", "/api/v1/messages"),
+    ("http://h:1/api/v1", "/api/v1/chat/completions", "/api/v1/chat/completions"),
+    ("http://h:1", "/v1/messages", "/v1/messages"),
+    ("http://h:1/", "/v1/messages", "/v1/messages"),
+    ("http://h:1/v1", "/v1beta/messages", "/v1/v1beta/messages"),
+    ("http://h:1/v1", "/v1", "/v1"),
+    ("http://h:1/api/v1", "v1/models?limit=5", "/api/v1/models?limit=5"),
+])
+def test_target_deduplicates_overlapping_path_segments(upstream_url, req_path, expected):
+    gw = Gateway(upstream_url=upstream_url, upstream_key="k")
+    assert gw._target(req_path) == expected
+
+
+def test_forwarding_with_v1_base_url_does_not_duplicate_v1(stub_model):
+    gw = Gateway(upstream_url=stub_model.url + "/v1", upstream_key=stub_model.key).start()
+    try:
+        key = gw.issue("run-1", "dev", "stub-solver")
+        status, _ = call(gw, key, path="/v1/messages")
+        assert status == 200
+        assert stub_model.received[-1]["path"] == "/v1/messages"
+    finally:
+        gw.stop()

@@ -230,7 +230,8 @@ def demo(wheel, output):
     fake = root/'bin'; fake.mkdir(); home = root/'home'; home.mkdir()
     script = root/'fixture.py'; shutil.copyfile(__file__, script)
     env = dict(PATH=str(fake), HOME=str(home), LANG='C.UTF-8', PYTHONDONTWRITEBYTECODE='1',
-               PIP_CONFIG_FILE='/dev/null', PIP_NO_INDEX='1', PIP_DISABLE_PIP_VERSION_CHECK='1')
+               PIP_CONFIG_FILE='/dev/null', PIP_NO_INDEX='1', PIP_DISABLE_PIP_VERSION_CHECK='1',
+               DOCKER_HOST=f'unix://{root / "no-docker.sock"}')
     (fake/'python3').symlink_to(sys.executable)
     for cmd in ('true', 'sh', 'dirname', 'mkdir', 'cmp'):
         (fake/cmd).symlink_to(shutil.which(cmd, path=os.defpath))

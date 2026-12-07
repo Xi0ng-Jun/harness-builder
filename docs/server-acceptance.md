@@ -1,116 +1,130 @@
 # 服务器验收
 
-目的：在真实的 Docker 和 Harbor 上确认 `product-design.md` §6 和 `harbor-adapter.md` §6 列出的假设。本机测试用的都是假 Harbor 和假 Docker，这些假设至今一项都没有确认过。
+目的：在普通同事的 Linux x86_64（或 WSL2）+ Docker + Harbor 0.24.0 环境下，使用公开镜像与内置安装命令从零走通 `tiny` 示例项目与真实开发/做题通路。
 
 约定：
 
-- 代码只经 Git 到服务器。用新的代码目录和新的项目目录，不碰 `~/autoalw/harness-builder`、`~/autoalw/hb-dsh-alw` 和 `/localdata/<用户>/hb-alw-dsh-formal-01`。
-- 每段命令不超过 600 字节，由研究员执行并把输出贴回。第 1 步只读；第 5 步的 `check` 和 `baseline` 会调用真实模型，量很小。
-- 不发起考试。某一步不成立就停下来，把输出贴回，不绕过去。
+- 每段命令不超过 600 字节；遇到某一步失败就停下来查看对应日志，不绕过去。
+- 不将任何密钥写入文件，模型服务地址和密钥只通过环境变量（`${ANTHROPIC_BASE_URL}`、`ANTHROPIC_AUTH_TOKEN`）提供。
+- 不发起正式考试（仅走到 `baseline` / `develop` / `view` 验证通路）。
 
-下面用到的服务器事实来自已经在那里跑过的脚本（`experiments/alw-dsh/server-check.sh`、`SERVER.md`）：模型服务地址和密钥在环境变量 `SSAP_GATEWAY`、`SSAP_UPSTREAM_KEY` 里；Harbor 是 0.24.0；数据盘是 `/localdata/<用户>`；镜像 `ssap-alw-agent:2.1.302` 里有 Claude Code 2.1.302；做题模型的部署名在 `experiments/alw-dsh/solver-deployment.txt`。标着“待确认”的地方是还没有核实的。
+## 1. 环境预检与 Docker 权限
 
-## 1. 只读探针
-
-两个产品现在都装在镜像里，主机上没有运行包文件夹。先看清镜像里的布局，才能写第 3 步。
-
-Claude Code：
+确认 Python 3.12+、Docker、Compose 与 Harbor 0.24.0 已就绪，并确保当前用户对本地 Docker socket 有写权限：
 
 ```sh
-docker run --rm --network none --entrypoint sh ssap-alw-agent:2.1.302 -c 'ls -la /opt/claude-code /opt/claude-code/bin; du -sh /opt/claude-code; readlink -f /opt/claude-code/bin/claude; head -c 4 /opt/claude-code/bin/claude | od -c | head -2; find /opt/claude-code -maxdepth 3 -type l | head'
+command -v docker harbor python3
+python3 --version
+harbor --version
+docker --version && docker compose version
 ```
 
-DSH（正式基线用的镜像）：
+若 `docker ps` 报权限不足（`permission denied`）：若管理员尚未将你加入 `docker` 组，请其执行 `sudo usermod -aG docker "$USER"`；若已在组内但当前 shell 未生效，执行：
 
 ```sh
-I=sha256:74c0ef7ebc645070b9e25a46cb715e74b82b958d6eea61ecbab1d18276d4dd03; docker image inspect --format '{{.RepoTags}}' $I; docker run --rm --network none --entrypoint sh $I -c 'ls -la /opt/hb-dsh /opt/hb-dsh/bin; du -sh /opt/hb-dsh; grep -A4 "\"bin\"" /opt/hb-dsh/runtime/package.json; find /opt/hb-dsh -maxdepth 5 -type l -lname "/*" | head'
+newgrp docker
+test -w /var/run/docker.sock && echo "docker socket writable"
 ```
 
-镜像不存在时改贴 `docker images | grep -i dsh`。
-
-主机：
+确认所需公开基础镜像（不存在时提前拉取）：
 
 ```sh
-command -v harbor docker python3; harbor --version; python3 --version; docker --version; docker compose version; df -h /localdata | tail -1; docker image inspect --format '{{.Id}}' python:3.12-bookworm; grep -o '"python": *"[^"]*"' ~/autoalw/harness-builder/scenarios/alw/scenario.json
+docker pull python:3.12-bookworm
+docker pull node:24.20.0-bookworm-slim
 ```
 
-最后两项：教学题的基础镜像在不在本地；旧场景里开发沙盒用的是镜像里的哪个 python。
+## 2. 克隆与安装
 
-## 2. 取代码
-
-待确认：服务器能否访问新仓库 `git@github.com:Xi0ng-Jun/harness-builder.git`。
+通过 HTTPS 克隆仓库并安装 `hb-host`：
 
 ```sh
-cd ~/autoalw && test ! -e hb-product && git clone -b feat/hb-product git@github.com:Xi0ng-Jun/harness-builder.git hb-product && git -C hb-product log -1 --format='%h %s'
+git clone -b feat/hb-product https://github.com/Xi0ng-Jun/harness-builder.git
+cd harness-builder
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install -e .
 ```
 
-之后的命令都用这个函数代替 `hb-host`（不安装；`python3` 须为 3.12 以上，以第 1 步的输出为准）：
+## 3. 准备内置产品运行包
+
+在持久化数据目录（如 `/data/$USER/hb-runtimes` 或 `~/hb-runtimes`，路径中不要含 `:` 或 `$`）安装两个内置产品：
 
 ```sh
-hb() { PYTHONPATH=$HOME/autoalw/hb-product/src PYTHONDONTWRITEBYTECODE=1 python3 -B -m harness_builder "$@"; }
+mkdir -p ~/hb-runtimes
+hb-host product install claude-code ~/hb-runtimes/claude-code
+hb-host product install dsh ~/hb-runtimes/dsh
 ```
 
-## 3. 准备两个运行包文件夹
+两个命令会自动校验 Node `v24.20.0` 与 SHA-512（DSH），并在断网且去掉系统 Node 的容器中执行 `--version` 自检（含 DSH 的 `dsh-from-snapshot --version`），通过后才原子落盘。
 
-**待定稿，等第 1 步的输出。** 做法是把产品从镜像里拷到 `/localdata/<用户>/hb-runtimes/<产品>/`，并补上不依赖固定路径的启动脚本，使文件夹里有 `bin/claude`，以及 `bin/dsh` 和 `bin/dsh-from-snapshot`。
+## 4. 配置站点文件
 
-## 4. 站点文件
-
-每台机器一份，放在 `~/.config/harness-builder/site.toml`。内容待第 1、3 步定稿后给出；已知的部分：
+将全局站点文件写到 `~/.config/harness-builder/site.toml`（按你的模型服务认证方式选 `auth = "x-api-key"` 或 `auth = "bearer"`）：
 
 ```toml
 harbor = "harbor"
-reserve_seconds = 300
-stop_grace_seconds = 60
-gateway_wait_share_max = 0.35
+reserve_seconds = 60
+stop_grace_seconds = 15
 
 [models]
-upstream_url = "${SSAP_GATEWAY}"
-upstream_key_env = "SSAP_UPSTREAM_KEY"
+upstream_url = "${ANTHROPIC_BASE_URL}"
+upstream_key_env = "ANTHROPIC_AUTH_TOKEN"
+auth = "x-api-key"
 
 [developer]
-image = "ssap-alw-agent:2.1.302"
+image = "python:3.12-bookworm"
 args = []
 
 [products.dsh]
-path = "/localdata/<用户>/hb-runtimes/dsh"
+path = "~/hb-runtimes/dsh"
 
 [products.claude-code]
-path = "/localdata/<用户>/hb-runtimes/claude-code"
+path = "~/hb-runtimes/claude-code"
 ```
 
-三个数是这次验收的取值，不是默认值：`gateway_wait_share_max` 沿用 ALW 实验的 0.35，另两个按教学题的规模取。
-
-## 5. 教学题走一遍
+在当前终端导出模型服务环境变量（仅驻留进程环境，不落盘）：
 
 ```sh
-cd /localdata/$(id -un) && test ! -e hb-tiny && hb new hb-tiny --example tiny && cd hb-tiny && M=$(cat ~/autoalw/hb-product/experiments/alw-dsh/solver-deployment.txt) && sed -i "s/<做题模型名>/$M/; s/<开发模型名>/$M/; s/^hours_per_task = .*/hours_per_task = 0.25/" project.toml && grep -n "^model\|^hours" project.toml
+export ANTHROPIC_BASE_URL="https://your-model-gateway.example.com"
+export ANTHROPIC_AUTH_TOKEN="<你的密钥>"
 ```
+
+## 5. 跑通 `tiny` 教学项目
+
+创建 `tiny` 项目，把 `project.toml` 中的 `<做题模型名>` 和 `<开发模型名>` 替换为你的可用模型名：
 
 ```sh
-cd /localdata/$(id -un)/hb-tiny && hb doctor && hb setup && hb tasks check
+hb-host new hb-tiny --example tiny
+cd hb-tiny
+sed -i 's/<做题模型名>/your-solver-model/; s/<开发模型名>/your-dev-model/' project.toml
+hb-host doctor
+hb-host setup
 ```
+
+执行静态检查与无模型 Harbor 试跑：
 
 ```sh
-cd /localdata/$(id -un)/hb-tiny && hb tasks check --run 2>&1 | tail -8
+hb-host tasks check
+hb-host tasks check --run
 ```
 
-这一步不调用模型。它确认：参考解和空答案在 Harbor 里能跑并有分数；我们的判卷命令对同一份交卷给出相同分数；运行包挂进题目镜像后能由题目的用户启动。
+执行单题接入检查（调用一次真实做题模型并运行开发沙盒探针）：
 
 ```sh
-cd /localdata/$(id -un)/hb-tiny && hb --json check --task example-practice --fail-fast > check.json; echo rc=$?; python3 -c 'import json;d=json.load(open("check.json"));print(d["ok"]);[print(s["step"],s["ok"]) for s in d["steps"]]'
+hb-host --json check --task example-practice --fail-fast > check.json
+echo "rc=$?"
 ```
 
-这一步有一次真实的做题运行。它确认：断网容器经 Unix socket 到模型出口的路是通的；隔离核对通过；固定设置出现在请求参数里；开发沙盒的各项探针。
+执行一次基线并生成只读网页快照：
 
 ```sh
-cd /localdata/$(id -un)/hb-tiny && hb --json baseline --task example-practice > baseline.json; echo rc=$?; hb view --out tiny.html && ls -l tiny.html
+hb-host baseline --task example-practice
+hb-host view --out tiny.html
 ```
 
-## 6. 贴回什么
+## 6. 排障与记录位置
 
-每一步的命令、退出码和输出。`tasks check --run` 失败时，另贴那一行给出的日志文件的最后 40 行。`check` 某一步没走通时，另贴 `head -c 3000 check.json`，以及 `state/check/c0001/runs/r0001/` 下 `run.stderr`、`score.stderr` 的最后 40 行和 `usage.json`；判卷出错的完整原因在 `state/private-scoring/check/c0001/` 下的 `error.txt`。再次执行 `check` 时目录是 `c0002`，依此类推。不要贴密钥和 `SSAP_GATEWAY` 的值。
-
-## 7. 之后
-
-教学题全部走通之后，才做 ALW × DSH 一道练习题（新旧判卷对同一份交卷的分数，见 `task-preflight.md`）和 ADB（静态检查、一道题的 `--run`、三道题的基线，统计为 ADB 新写的代码行数，目标是 0）。ADB 的划分和 CC BY-NC 4.0 的用途要在看成绩之前确认。
+- `hb-host doctor` 报 `PROBLEM`：先按提示处理 `docker socket` 权限（`newgrp docker` / `usermod`）、`ANTHROPIC_AUTH_TOKEN` 或运行包路径。
+- `tasks check --run` 失败：查看项目内 `task-check/<UTC时间>/` 下对应题目的 `harbor.log` 和 `traceback.txt`。
+- `check` 失败：先看 `check.json` 失败步骤，再查 `state/check/c0001/runs/r0001/` 下的 `run.stderr`、`score.stderr`、`usage.json` 与 `state/private-scoring/check/c0001/`。
+- `baseline` 失败：查看 `state/dev/runs/r0001/` 下运行日志与 `usage.json`。注意切勿粘贴或上传 `ANTHROPIC_AUTH_TOKEN` 的值。

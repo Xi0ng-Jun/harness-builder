@@ -35,6 +35,11 @@ path = "study/runtimes/claude-code"
 '''
 
 
+@pytest.fixture(autouse=True)
+def _isolate_docker_socket(tmp_path, monkeypatch):
+    monkeypatch.setenv('DOCKER_HOST', f'unix://{tmp_path / "no-docker.sock"}')
+
+
 def make_runtime(folder: Path, name: str) -> Path:
     entry = folder / runtime.executable(runtime.built_in(name))
     entry.parent.mkdir(parents=True)
@@ -94,7 +99,9 @@ def test_tiny_first_use_offline(tmp_path, monkeypatch, capsys):
     blank = (tmp_path / 'blank/project.toml').read_text()
     assert not (tmp_path / 'blank/tasks').exists() and 'example-practice' not in blank
     assert 'practice = []' in blank and 'exam = []' in blank
-    assert '<做题模型名>' in blank and '<开发沙盒镜像>' in (tmp_path / 'blank/site.toml').read_text()
+    site_text = (tmp_path / 'blank/site.toml').read_text()
+    assert '<做题模型名>' in blank and 'image = "python:3.12-bookworm"' in site_text
+    assert 'hb-host product install' in site_text
     assert cli.main(['new', 'tutorial', '--example', 'tiny']) == 0
     assert cli.main(['new', 'tutorial', '--example', 'tiny']) == 1
     assert 'already exists' in capsys.readouterr().err
@@ -171,7 +178,7 @@ def test_project_and_runtime_reached_through_links(tmp_path, monkeypatch, capsys
         (tmp_path / f'{name}-link').symlink_to(real)
     site = (project / 'site.toml').read_text()
     for placeholder, value in [('<模型服务地址>', 'https://example.invalid'),
-                               ('<开发沙盒镜像>', 'example-image'),
+                               ('image = "python:3.12-bookworm"', 'image = "example-image"'),
                                ('<DSH 运行包文件夹>', '../../dsh-link'),
                                ('<Claude Code 运行包文件夹>', str(tmp_path / 'claude-code-link'))]:
         site = site.replace(placeholder, value)
@@ -618,3 +625,95 @@ def test_unknown_product_lists_built_in_and_site_products(my_agent, capsys):
     assert "unknown product 'aider'; built-in products: claude-code, dsh; " \
            'products the site file defines: my-agent' in err
     assert '[products.aider] with path = "<runtime folder>" and adapter = ' in err
+
+
+def test_site_optional_gateway_wait_share_max(configured, capsys):
+    root, site = configured
+    site.write_text(SITE.replace('gateway_wait_share_max = 0.9\n', ''))
+    loaded = project.load_site(site)
+    assert 'gateway_wait_share_max' not in loaded.adapter
+    assert call(site, 'setup') == 0, capsys.readouterr().err
+    site_json = json.loads((root / 'scenario/site.json').read_bytes())
+    assert 'gateway_wait_share_max' not in site_json
+
+    for bad in (-0.1, 1.5):
+        site.write_text(SITE.replace('gateway_wait_share_max = 0.9', f'gateway_wait_share_max = {bad}'))
+        with pytest.raises(project.ConfigError, match='gateway_wait_share_max'):
+            project.load_site(site)
+
+
+def test_site_models_auth_translation_and_conflicts(configured, capsys):
+    root, site = configured
+    site.write_text(SITE.replace(
+        'upstream_key_env = "HB_UPSTREAM_KEY"',
+        'upstream_key_env = "HB_UPSTREAM_KEY"\nauth = "bearer"',
+    ))
+    loaded = project.load_site(site)
+    assert 'auth' not in loaded.models
+    assert loaded.models['upstream_auth_header'] == 'authorization'
+    assert loaded.models['upstream_auth_prefix'] == 'Bearer '
+    assert call(site, 'setup') == 0, capsys.readouterr().err
+    scene = scenario.load(root / 'scenario')
+    assert 'auth' not in scene.models
+    assert scene.models['upstream_auth_header'] == 'authorization'
+    assert scene.models['upstream_auth_prefix'] == 'Bearer '
+
+    site.write_text(SITE.replace(
+        'upstream_key_env = "HB_UPSTREAM_KEY"',
+        'upstream_key_env = "HB_UPSTREAM_KEY"\nauth = "x-api-key"',
+    ))
+    loaded2 = project.load_site(site)
+    assert 'auth' not in loaded2.models
+    assert 'upstream_auth_header' not in loaded2.models
+    assert 'upstream_auth_prefix' not in loaded2.models
+
+    for bad_auth in ('"Bearer"', '"token"', '"   "'):
+        site.write_text(SITE.replace(
+            'upstream_key_env = "HB_UPSTREAM_KEY"',
+            f'upstream_key_env = "HB_UPSTREAM_KEY"\nauth = {bad_auth}',
+        ))
+        with pytest.raises(project.ConfigError, match='auth'):
+            project.load_site(site)
+
+    for conflict in ('upstream_auth_header = "authorization"', 'upstream_auth_prefix = "Bearer "'):
+        site.write_text(SITE.replace(
+            'upstream_key_env = "HB_UPSTREAM_KEY"',
+            f'upstream_key_env = "HB_UPSTREAM_KEY"\nauth = "bearer"\n{conflict}',
+        ))
+        with pytest.raises(project.ConfigError, match='auth'):
+            project.load_site(site)
+
+
+def test_doctor_checks_local_docker_socket_permissions(configured, tmp_path):
+    _, site = configured
+    loaded = project.load_site(site)
+    tools = tmp_path / 'tools'
+    tools.mkdir()
+    for tool in ('docker', 'harbor'):
+        (tools / tool).write_text('#!/bin/sh\nexit 99\n')
+        (tools / tool).chmod(0o755)
+
+    sock = tmp_path / 'docker.sock'
+    sock.write_text('')
+    sock.chmod(0o660)
+    base_env = {'PATH': str(tools), 'HB_UPSTREAM_KEY': 'k', 'USER': 'colleague',
+                'DOCKER_HOST': f'unix://{sock}'}
+
+    rows = dict(project.doctor(loaded, base_env))
+    assert rows[f'docker socket ({sock})'] is None
+
+    if os.geteuid() != 0:
+        sock.chmod(0o444)
+        rows = dict(project.doctor(loaded, base_env))
+        problem = rows[f'docker socket ({sock})']
+        assert problem is not None
+        assert 'newgrp docker' in problem
+        assert 'sudo usermod -aG docker colleague' in problem
+
+    # Skipped when DOCKER_CONTEXT is set, DOCKER_HOST is tcp://, or socket doesn't exist
+    assert all('docker socket' not in k for k, _ in project.doctor(
+        loaded, {**base_env, 'DOCKER_CONTEXT': 'remote'}))
+    assert all('docker socket' not in k for k, _ in project.doctor(
+        loaded, {**base_env, 'DOCKER_HOST': 'tcp://127.0.0.1:2375'}))
+    sock.unlink()
+    assert all('docker socket' not in k for k, _ in project.doctor(loaded, base_env))

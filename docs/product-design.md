@@ -237,9 +237,9 @@ tasksets/alw.toml  tasksets/alw_score.py  tasksets/analog-design-bench.toml
 - **ADB 的题目内容许可是 CC BY-NC 4.0（仅限非商业使用）**。内部研究验收可以用；把它作为对同事开放的内置题库之前要确认用途合规。
 - **ADB 的练习题和考题怎么划分要先定**，而且要在看到任何结果之前定。我会按电路族分组提一个方案交用户确认。
 
-## 10. 修订记录（2026-12-06）
+## 10. 修订记录（2026-12-07）
 
-正文是 12 月 3 日的定稿，保持原样。下面是实施中与正文不同的地方，以这一节为准。命令的现行用法见 `project-setup.md` 和 `task-preflight.md`。
+正文是 12 月 3 日的定稿，保持原样。下面是实施中与正文不同的地方，以这一节为准。命令的现行用法见 `project-setup.md`、`task-preflight.md` 和 `server-acceptance.md`。
 
 **保留一项检查的标准。** 使用者是自己服务器上的同事，题集是他们自己的。要防的只有沙盒里的开发 agent，它会走捷径，但不是攻击者。一项检查只有在保护下面四条之一时才保留：
 
@@ -254,16 +254,17 @@ tasksets/alw.toml  tasksets/alw_score.py  tasksets/analog-design-bench.toml
 
 | 正文 | 现在 | 原因 |
 |---|---|---|
-| §2 `hb-host product install <名字>` 联网准备运行包并校验哈希 | 没有这条命令。`site.toml` 的 `[products.<名字>] path` 直接指向运行包文件夹，`setup` 算一次树哈希记进场景 | 已实现的版本只是本地复制加手抄哈希，没有下载；联网准备等真正需要时再做 |
-| §2 `site.toml` 一台服务器写一次 | 依次找 `--site`、环境变量 `HB_SITE`、项目文件夹、`~/.config/harness-builder/site.toml` | 让“写一次”成立 |
+| §2 `hb-host product install <名字>` 联网准备运行包并校验哈希 | 已实现 `hb-host product install <name> <dest>`（内置 `claude-code`、`dsh`）：基于 `node:24.20.0-bookworm-slim` 容器安装、透传代理 `-e VAR`（不落盘、不进 argv）、校验 DSH SHA-512 与 `source-lock.json`、断网去 Node 自检后原子替换；支持 `--json` | 同事在普通环境无需依赖私有镜像或手工组装运行包 |
+| §2 `site.toml` 一台服务器写一次 | 依次找 `--site`、环境变量 `HB_SITE`、项目文件夹、`~/.config/harness-builder/site.toml`；`[models]` 新增可选 `auth = "x-api-key" \| "bearer"` 简化认证头；`gateway_wait_share_max` 设为可选 | 让“写一次”成立并降低常见网关配置出错率 |
+| §3.1 无效判定：等模型的时间占比过高 | `invalid.py` 仅在 `meta.timed_out is True` 且配置了 `gateway_wait_share_max` 时才判等待占比超时 | 避免正常提前结束的运行因模型耗时比例高被误判为 `invalid` |
 | §3.1 给开发 agent 看的练习题文件（未写明范围） | 练习题的整个文件夹，去掉 `tests/` 和 `solution/` | 开发 agent 本来就能进入练习题的环境，环境定义不必藏 |
 | §3.3 `tasks check` 一条命令做五步 | `tasks check` 只读题目；`tasks check --run` 在 Harbor 里跑参考解、空答案、重判和产品启动 | 读题几秒钟、不要 Docker，值得单独先做 |
 | §3.5 `setup` 按题面内容查重 | 相同：两侧有字节相同的 `instruction.md` 时拒绝 | — |
 | §3.5 题库记录使用情况 | 题库文件夹里一份 `usage.jsonl`，每个项目每个题组一行 | — |
-| §4 `doctor.py` 单独一个模块 | `doctor` 在 `project.py` 里；另有 `runtime.py`（产品描述）、`bank.py`、`task_catalog.py` | 都很短 |
+| §4 `doctor.py` 单独一个模块 | `doctor` 在 `project.py` 里；另有 `product_install.py`（内置运行包安装）、`runtime.py`（产品描述）、`bank.py`、`task_catalog.py`；`doctor` 同时无子进程检查本地 Docker socket 写权限 | 都很短；提前暴露 `docker` 组权限未生效问题 |
 | §4 `setup` 不覆盖已有场景（未写明） | `setup` 可以反复运行，只替换自己生成的场景；划分已锁定而被改动、或状态目录正在使用时当场拒绝 | 改一个模型名不应当新建项目 |
-| §5 第 6、7 步在第 8、9 步之前 | 第 8、9 步已先在本机做完；第 6、7 步（服务器）尚未开始 | 见下 |
-| §5.1 开发派给 DSH 里的 `gpt-6.2-astra` | 12 月 4 日起由 Opus 子代理写代码，主会话写任务书、审查、测试、提交 | 用户指定 |
+| §5 第 6、7 步在第 8、9 步之前 | 第 8、9 步已先在本机做完；第 6 步教学题与部分 ALW 实测已完成（2026-12-07），普通同事路径与产品安装命令已就绪 | 见下 |
+| §5.1 开发派给 DSH 里的 `gpt-6.2-astra` | 12 月 4 日起由子代理写代码，主会话写任务书、审查、测试、提交 | 用户指定 |
 | §9 ADB 的划分要先确认 | 清单标为 `status = "proposed"`，可以使用，`setup` 和 `tasks check` 打印一行提醒 | 确认是人的决定，不用抄哈希来表达 |
 
-**现状。** 第 1–5、8、9 步的代码在本机通过测试，用的是假 Harbor 和假 Docker。§6 列出的只能在服务器上确认的事一项都还没有确认，第 6、7 步没有开始；验收标准（接入 ADB 不写代码）还没有量过。在那之前，不能说这个工具已经可以在真实题集上使用。
+**现状。** 本机全量单进程 pytest 与离线 wheel 演示（`tools/offline_demo.py`）通过；`gateway.py` 已对上游路径做整段 `/v1` 重叠去重；公开开发沙盒镜像示例为 `python:3.12-bookworm`。真实服务器已跑通 `hb-tiny` 断网容器通路与 Harbor 挂载审计，但按新同事路径（`hb-host product install` + `python:3.12-bookworm` + `ADB` 全量验收标准）仍待在真实服务器上完成最终端到端实测。

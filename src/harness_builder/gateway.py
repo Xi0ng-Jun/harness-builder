@@ -353,7 +353,26 @@ class Gateway:
         return cls(self._u.hostname, self._u.port, timeout=self.upstream_timeout)
 
     def _target(self, path: str) -> str:
-        return self._u.path.rstrip("/") + (path if path.startswith("/") else "/" + path)
+        path_only, sep, query = path.partition("?")
+        req = path_only if path_only.startswith("/") else "/" + path_only
+        base = self._u.path.rstrip("/")
+        if not base:
+            return req + sep + query
+        base_segs = [s for s in base.split("/") if s]
+        req_segs = [s for s in req.split("/") if s]
+        overlap = 0
+        for k in range(min(len(base_segs), len(req_segs)), 0, -1):
+            if base_segs[-k:] == req_segs[:k]:
+                overlap = k
+                break
+        if overlap:
+            tail = "/".join(req_segs[overlap:])
+            joined = base + ("/" + tail if tail else "")
+            if tail and req.endswith("/"):
+                joined += "/"
+        else:
+            joined = base + req
+        return joined + sep + query
 
 
 class _UsageReader:

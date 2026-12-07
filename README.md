@@ -7,7 +7,7 @@
 ## 安装与环境
 
 ```sh
-git clone -b feat/hb-product git@github.com:Xi0ng-Jun/harness-builder.git
+git clone -b feat/hb-product https://github.com/Xi0ng-Jun/harness-builder.git
 cd harness-builder
 python3 -m venv .venv
 . .venv/bin/activate
@@ -16,13 +16,27 @@ python3 -m pip install -e .
 
 不安装也能直接运行：把下面的 `hb-host` 换成 `PYTHONPATH=<克隆目录>/src python3 -m harness_builder`。
 
-本机需要 **Python 3.12+**（Linux / WSL）。只读题目检查不依赖容器；真实跑题还需要 **Docker**、**Harbor 0.24.0**、可访问的**模型服务**（密钥只通过环境变量提供，不写进任何文件），以及在 `site.toml` 里配好的开发沙盒镜像与产品运行包文件夹（配置写法见[站点与项目配置](docs/project-setup.md)）。
+本机需要 **Python 3.12+**。适用环境分三档：
+
+1. **共享 Linux x86_64 服务器**：完整支持，需 Docker（用户在 `docker` 组且当前 shell 对 `/var/run/docker.sock` 可写）、**Harbor 0.24.0**、可访问的**模型服务**（密钥只通过环境变量提供，不写进任何文件）。
+2. **个人 x86_64 Linux / WSL2**：按同样步骤配置好 Docker 与 Harbor 后可完整运行；只读题目检查（`tasks check`）不依赖容器。
+3. **不支持的题目镜像**：不承诺支持镜像内缺少 `python3` 或非 glibc（例如 musl / Alpine）的题目镜像。
+
+安装后用内置命令准备做题/开发运行包文件夹（基于公开镜像 `node:24.20.0-bookworm-slim`，并在断网、去掉系统 Node 的环境下自检）：
+
+```sh
+hb-host product install claude-code /data/hb-runtimes/claude-code
+hb-host product install dsh /data/hb-runtimes/dsh
+```
+
+`site.toml` 中默认开发沙盒镜像可用公开镜像 `python:3.12-bookworm`，`[models]` 可用 `auth = "x-api-key"` 或 `"bearer"` 简化认证头配置（详见[站点与项目配置](docs/project-setup.md)）。
 
 ## 完整流程
 
 全局选项 `--site`、`--scenario`、`--state`、`--json` 都放在**子命令前**（例如 `hb-host --site /srv/hb/site.toml setup`）。第一次上手可先用 `hb-host new my-project --example tiny`，跟着项目里的 `README.md` 跑通练习基线。选用命名题集（如 ALW / ADB）见[题目检查](docs/task-preflight.md)，接入自建做题产品见[加一个做题产品](docs/add-a-product.md)。
 
 ```sh
+hb-host product install claude-code <目录>  # 准备 claude-code 运行包；可按需再装 dsh
 hb-host new my-project      # 建项目并生成 project.toml（无站点文件时也生成 site.toml）；不花额度
 cd my-project               # 填好配置，把题目放进 tasks/<题号>/、参考资料放进 materials/
 hb-host doctor              # 检查 docker、harbor、密钥环境变量和产品运行包；不花额度
