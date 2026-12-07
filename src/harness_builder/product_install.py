@@ -185,10 +185,18 @@ test "$(node -v)" = "{NODE_VERSION}" || {{ echo "unexpected node version: $(node
 mkdir -p /tmp/hb-home /tmp/hb-npm-cache
 npm install -g --no-audit --no-fund --prefix /out "{CLAUDE_CODE_PACKAGE}"
 mkdir -p /out/bin
-cp /usr/local/bin/node /out/bin/node
-chmod 0755 /out/bin/node
-target=$(/out/bin/node -e 'const fs=require("node:fs"),p=require("node:path");const r=p.relative("/out",fs.realpathSync("/out/bin/claude"));if(!r||r.startsWith("..")||p.isAbsolute(r))process.exit(1);console.log(r);')
+target_info=$(node -e 'const fs=require("node:fs"),p=require("node:path");const real=fs.realpathSync("/out/bin/claude");const r=p.relative(fs.realpathSync("/out"),real);if(!r||r==="bin/claude"||r.startsWith("..")||p.isAbsolute(r))process.exit(1);const b=Buffer.alloc(4),fd=fs.openSync(real,"r");let n=0;try{{n=fs.readSync(fd,b,0,4,0)}}finally{{fs.closeSync(fd)}}const elf=n===4&&b[0]===0x7f&&b[1]===0x45&&b[2]===0x4c&&b[3]===0x46;console.log((elf?"elf":"other")+":"+r);')
+kind=${{target_info%%:*}}
+target=${{target_info#*:}}
 rm -f /out/bin/claude
+if [ "$kind" = "elf" ]; then
+  chmod 0755 "/out/$target"
+  exec_prefix=""
+else
+  cp /usr/local/bin/node /out/bin/node
+  chmod 0755 /out/bin/node
+  exec_prefix='"$D/bin/node" '
+fi
 cat > /out/bin/claude <<EOF
 #!/bin/sh
 set -eu
@@ -196,7 +204,7 @@ S=\\$(readlink -f -- "\\$0" 2>/dev/null || printf '%s' "\\$0")
 D=\\$(CDPATH= cd -- "\\$(dirname -- "\\$S")/.." && pwd)
 PATH="\\$D/bin:\\$PATH"
 export PATH
-exec "\\$D/bin/node" "\\$D/$target" "\\$@"
+exec ${{exec_prefix}}"\\$D/$target" "\\$@"
 EOF
 chmod 0755 /out/bin/claude
 rm -rf /tmp/hb-home /tmp/hb-npm-cache

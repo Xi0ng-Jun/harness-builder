@@ -3,6 +3,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tomllib
@@ -365,6 +367,7 @@ def test_generated_wrappers_work_via_direct_symlink_without_usr_local_bin(tmp_pa
         [
             "set -eu",
             'target="lib/node_modules/@anthropic-ai/claude-code/cli.js"',
+            'exec_prefix=\'"$D/bin/node" \'',
             'bin_rel="bin/dsh.js"',
             cc_block.replace("/out/", f"{prod}/"),
             dsh_block.replace("/out/", f"{prod}/"),
@@ -407,6 +410,148 @@ def test_generated_wrappers_work_via_direct_symlink_without_usr_local_bin(tmp_pa
         check=True,
     )
     assert rel_proc.stdout.strip() == f"NODE:{prod / 'runtime/bin/dsh.js'}:--version"
+
+    elf_prod = tmp_path / "elf-product"
+    elf_target = elf_prod / "lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
+    elf_target.parent.mkdir(parents=True)
+    (elf_prod / "bin").mkdir()
+    shutil.copyfile("/bin/echo", elf_target)
+    elf_target.chmod(0o755)
+    subprocess.run(
+        [
+            "/bin/sh",
+            "-eu",
+            "-c",
+            "\n".join(
+                [
+                    "set -eu",
+                    'target="lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"',
+                    'exec_prefix=""',
+                    cc_block.replace("/out/", f"{elf_prod}/"),
+                ]
+            ),
+        ],
+        check=True,
+    )
+    elf_wrapper = elf_prod / "bin/claude"
+    elf_wrapper.chmod(0o755)
+    subprocess.run(["/bin/sh", "-n", str(elf_wrapper)], check=True)
+    elf_link = sym_dir / "claude-elf"
+    elf_link.symlink_to(elf_wrapper)
+    elf_proc = subprocess.run(
+        [str(elf_link), "hello", "--version"],
+        env=minimal_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert elf_proc.stdout.strip() == "hello --version"
+
+
+@pytest.mark.parametrize("kind", ["elf", "js"])
+def test_claude_code_script_handles_elf_and_js_targets(tmp_path, kind):
+    real_node = shutil.which("node") or shutil.which("node", path="/usr/bin:/bin")
+    assert real_node is not None, "node binary required for _claude_code_script regression test"
+
+    out_dir = tmp_path / "product-out"
+    out_dir.mkdir()
+    hb_home = tmp_path / "hb-home"
+    hb_cache = tmp_path / "hb-npm-cache"
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+
+    node_shim = fake_bin / "node"
+    node_shim.write_text(
+        "#!/bin/sh\n"
+        'if [ "${1:-}" = "-v" ]; then\n'
+        f'  printf "%s\\n" "{product_install.NODE_VERSION}"\n'
+        "  exit 0\n"
+        "fi\n"
+        f'exec "{real_node}" "$@"\n'
+    )
+    node_shim.chmod(0o755)
+
+    fake_npm = fake_bin / "npm"
+    fake_npm.write_text(
+        f"#!{sys.executable}\n"
+        "import os, shutil, sys\n"
+        "from pathlib import Path\n"
+        "argv = sys.argv[1:]\n"
+        "prefix = Path(argv[argv.index('--prefix') + 1])\n"
+        f"assert argv[-1] == {product_install.CLAUDE_CODE_PACKAGE!r}, argv\n"
+        "pkg_dir = prefix / 'lib/node_modules/@anthropic-ai/claude-code'\n"
+        "(prefix / 'bin').mkdir(parents=True, exist_ok=True)\n"
+        f"if {kind!r} == 'elf':\n"
+        "    target = pkg_dir / 'bin/claude.exe'\n"
+        "    target.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    shutil.copyfile('/bin/echo', target)\n"
+        "    target.chmod(0o644)\n"
+        "    (prefix / 'bin/claude').symlink_to('../lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe')\n"
+        "else:\n"
+        "    target = pkg_dir / 'cli.js'\n"
+        "    target.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    target.write_text('console.log(\"JS_CLI:\" + JSON.stringify(process.argv.slice(2)));\\n')\n"
+        "    target.chmod(0o644)\n"
+        "    (prefix / 'bin/claude').symlink_to('../lib/node_modules/@anthropic-ai/claude-code/cli.js')\n"
+    )
+    fake_npm.chmod(0o755)
+
+    script = product_install._claude_code_script()
+    script = script.replace("/usr/local/bin/node", real_node)
+    script = script.replace("/tmp/hb-home", str(hb_home))
+    script = script.replace("/tmp/hb-npm-cache", str(hb_cache))
+    script = re.sub(r'/out(?=/|"|\'|\s|$)', str(out_dir), script)
+    assert "/out" not in script and "/tmp/hb-" not in script and "/usr/local/bin/node" not in script
+
+    subprocess.run(
+        ["/bin/sh", "-eu", "-c", script],
+        env={
+            "PATH": f"{fake_bin}:{Path(real_node).parent}:/usr/bin:/bin",
+            "HOME": str(hb_home),
+            "npm_config_cache": str(hb_cache),
+        },
+        check=True,
+    )
+
+    assert not hb_home.exists() and not hb_cache.exists()
+    wrapper = out_dir / "bin/claude"
+    assert wrapper.is_file() and not wrapper.is_symlink()
+    assert stat.S_IMODE(wrapper.stat().st_mode) == 0o755
+    subprocess.run(["/bin/sh", "-n", str(wrapper)], check=True)
+    assert runtime.problem(out_dir, runtime.built_in("claude-code")) is None
+
+    wrapper_text = wrapper.read_text()
+    sym = tmp_path / "sym" / "claude"
+    sym.parent.mkdir()
+    sym.symlink_to(wrapper)
+
+    if kind == "elf":
+        target = out_dir / "lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
+        assert not (out_dir / "bin/node").exists()
+        assert stat.S_IMODE(target.stat().st_mode) & 0o111 == 0o111
+        assert "bin/node" not in wrapper_text
+        assert 'exec "$D/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe" "$@"' in wrapper_text
+        proc = subprocess.run(
+            [str(sym), "hello", "arg with spaces"],
+            env={"PATH": "/bin"},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert proc.stdout == "hello arg with spaces\n"
+    else:
+        node_bin = out_dir / "bin/node"
+        assert node_bin.is_file()
+        assert stat.S_IMODE(node_bin.stat().st_mode) == 0o755
+        assert 'exec "$D/bin/node" "$D/lib/node_modules/@anthropic-ai/claude-code/cli.js" "$@"' in wrapper_text
+        proc = subprocess.run(
+            [str(sym), "--version", "arg with spaces"],
+            env={"PATH": "/bin"},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert proc.stdout.strip() == 'JS_CLI:["--version","arg with spaces"]'
 
 
 def test_site_toml_escapes_special_chars_in_dest_path(tmp_path):
