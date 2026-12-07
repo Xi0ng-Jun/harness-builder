@@ -244,12 +244,15 @@ def demo(wheel, output):
     sp.run([envbin/'python', '-Im', 'pip', 'install', '--no-index', '--no-deps', wheel], cwd=root, env=env, check=True)
     project = root/'my-project'
 
-    def host(*args, text=False):
+    def host(*args, text=False, cwd=None, check_rc=True):
         cmd = args if text else ('--json', *args)
-        name = '-'.join(args).strip('-'); print('+ hb-host', *cmd, flush=True)
-        p = sp.run([envbin/'hb-host', *cmd], cwd=project if project.exists() else root,
+        name = '-'.join(args).strip('-').replace('/', '_'); print('+ hb-host', *cmd, flush=True)
+        run_cwd = cwd if cwd is not None else (project if project.exists() else root)
+        p = sp.run([envbin/'hb-host', *cmd], cwd=run_cwd,
                    env=env, capture_output=True, timeout=90)
         (root/(name+'.out')).write_bytes(p.stdout); (root/(name+'.err')).write_bytes(p.stderr)
+        if not check_rc:
+            return p.returncode, p.stdout.decode(), p.stderr.decode()
         if p.returncode:
             raise RuntimeError(f'{name}: exit {p.returncode}\n{p.stdout.decode()}\n{p.stderr.decode()}')
         return p.stdout.decode().strip() if text else json.loads(p.stdout)
@@ -294,13 +297,62 @@ def demo(wheel, output):
         assert not any(host('verify').values())
         markdown = host('report', text=True); report_dir = state/'report'; md = report_dir/'report.md'
         assert markdown == md.read_text().strip()
-        ledger = check_report(state, read(report_dir/'report.json'), delivery, exam)
+        assert markdown.index('## 对比汇总') < markdown.index('## 详细记录')
+        assert all(x in markdown for x in ('相对基线', '耗时', '请求数', 'Token', '+1.0'))
+        rep_json = read(report_dir/'report.json')
+        comp = rep_json['exams'][0]['comparison']
+        assert comp['baseline'] == 'baseline'
+        comp_by_obj = {r['object']: r for r in comp['rows']}
+        assert comp_by_obj['delivered']['delta_text'] == '+1.0'
+        assert comp_by_obj['baseline']['delta_text'] == '—'
+        assert comp_by_obj['delivered-without-model']['delta_text'] == '0'
+        ledger = check_report(state, rep_json, delivery, exam)
         before = ledger.read_bytes(); head = (ledger.parent/'head.json').read_bytes()
         view = Path(host('view',text=True)); html = view.read_text()
-        assert view == project/'hb-view.html' and all(x in html for x in (PRACTICE,EXAM,'baseline',row['run'],'v0','v1'))
+        assert view == project/'hb-view.html' and all(x in html for x in (PRACTICE,EXAM,'baseline',row['run'],'v0','v1','相对基线','耗时','请求数','Token','+1.0'))
         assert ledger.read_bytes() == before and (ledger.parent/'head.json').read_bytes() == head
+
+        # Export accepted v1 harness + README.md; verify permissions, tree_hash, and non-empty refusal.
+        export_dir = root/'round1-export'
+        exp = host('export', str(export_dir))
+        assert exp['version'] == 'v1' and exp['hash'] == delivery['hash']
+        exp_start = export_dir/'harness/start'
+        assert exp_start.is_file() and os.access(exp_start, os.X_OK) and (exp_start.stat().st_mode & 0o200)
+        readme_text = (export_dir/'README.md').read_text(encoding='utf-8')
+        assert all(x in readme_text for x in ('v1', delivery['hash'], '[solver]', 'harness ='))
+        exp_hash = sp.run([envbin/'python', '-c',
+                           f'from harness_builder.harness_repo import tree_hash; print(tree_hash({str(export_dir / "harness")!r}))'],
+                          env=env, capture_output=True, text=True, check=True).stdout.strip()
+        assert exp_hash == delivery['hash']
+        rc, _, err = host('export', str(export_dir), text=True, check_rc=False)
+        assert rc == 1 and '非空' in err
+
+        # Round 2 project reusing exported harness via [solver] harness + hb-host go --until baseline.
+        host('new', 'my-project-r2', '--example', 'tiny', text=True, cwd=root)
+        project2 = root/'my-project-r2'
+        p2_toml = project2/'project.toml'
+        p2_raw = p2_toml.read_text()
+        p2_raw = p2_raw.replace('<做题模型名>', 'offline-solver').replace('<开发模型名>', 'offline-developer')
+        p2_raw = p2_raw.replace('settings = { reasoning_effort = "high" }',
+                                'settings = { reasoning_effort = "high" }\nharness = "../round1-export/harness"')
+        p2_toml.write_text(p2_raw)
+        site_flag = ('--site', str(path))
+        host(*site_flag, 'setup', text=True, cwd=project2)
+        s2_json = read(project2/'scenario/site.json')
+        assert s2_json['initial_harness_source'] == str((export_dir/'harness').resolve())
+        assert s2_json['initial_harness_sha256'] == delivery['hash']
+        go_r2 = host(*site_flag, 'go', '--until', 'baseline', '--sandbox', 'local', cwd=project2)
+        assert go_r2['reached'] is True
+        r2_base_step = next(s for s in go_r2['steps'] if s['step'] == 'baseline')
+        r2_run = r2_base_step['result']['runs'][0]['run']
+        assert read(project2/'state/dev/runs'/r2_run/'score/score.json')['score'] == 1
+        with (export_dir/'harness/MANIFEST.md').open('a', encoding='utf-8') as f:
+            f.write('\nround2 stale edit\n')
+        rc, _, err = host(*site_flag, 'check', '--sandbox', 'none', text=True, cwd=project2, check_rc=False)
+        assert rc == 1 and 'setup' in err
+
         prompts = Counter(req['messages'][0]['content'] for req in srv.calls)
-        assert prompts == {(tasks/PRACTICE/'instruction.md').read_text(): 4, (tasks/EXAM/'instruction.md').read_text(): 2}
+        assert prompts == {(tasks/PRACTICE/'instruction.md').read_text(): 6, (tasks/EXAM/'instruction.md').read_text(): 2}
         assert all(r['model'] == config['solver']['model'] and r['output_config']['effort'] == 'high' for r in srv.calls)
         srv.shutdown()
     assert tree(scene) == staged and tree(tasks) == original and (project/'project.toml').read_bytes() == project_bytes

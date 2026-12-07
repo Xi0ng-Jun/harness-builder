@@ -67,7 +67,7 @@ def test_whole_course_from_the_command_line(host, tmp_path):
     assert code == 1 and "already on record" in err
 
     code, out, err = host("report")
-    assert code == 0 and "- delivered: 1.0 over 6 runs" in out and "report.md" in err
+    assert code == 0 and "## 对比汇总" in out and "- delivered：1.0（共 6 次有效运行" in out and "report.md" in err
     assert (host.state / "report" / "report.json").is_file()
     code, out, _ = host("--json", "verify")
     assert code == 0 and json.loads(out) == {"ledger": [], "materials": [],

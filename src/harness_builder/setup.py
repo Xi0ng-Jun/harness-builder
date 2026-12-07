@@ -14,7 +14,7 @@ import tomllib
 from . import bank, project as project_mod, runtime, scenario, split_lock, task_toml
 from .harbor.files.artifacts import declared
 from .harbor.files.job import outputs
-from .harness_repo import tree_hash
+from .harness_repo import HarnessError, make_user_writable, tree_hash, tree_hash_filtered
 from .project import Project, Site
 from .project_paths import ConfigError
 from .state import GO_NAME, holder
@@ -23,7 +23,12 @@ from .task_catalog import proposal
 PACKAGE = Path(__file__).parent
 MARK = 'generated_by'  # site.json key: this scenario directory was made by setup
 PRIVATE = ('tests', 'solution')  # the parts of a practice task the developer agent does not get
-_ignore = shutil.ignore_patterns('__pycache__', '*.pyc', '*.pyo')
+_ignore = shutil.ignore_patterns('__pycache__', '*.pyc', '*.pyo', '.git')
+
+
+def _harness_tree_hash(source: Path) -> str:
+    return tree_hash_filtered(source, ignore_names={'__pycache__', '.git'},
+                              ignore_suffixes=('.pyc', '.pyo'))
 
 
 def site_data(scene) -> dict:
@@ -84,6 +89,17 @@ def require_current(project: Project, site: Site, ids=None) -> None:
             or data.get('task_manifest_sha256') != project.manifest_sha256):
         raise ConfigError(f'{project.path} or {site.path} changed since the last setup; '
                           'run hb-host setup again')
+    if project.solver_harness is not None or data.get('initial_harness_source', 'product') != 'product':
+        if project.solver_harness is None or not project.solver_harness.is_dir():
+            raise ConfigError(f'{project.path} [solver] harness changed since the last setup; '
+                              'run hb-host setup again')
+        try:
+            current_hash = _harness_tree_hash(project.solver_harness)
+        except (OSError, HarnessError):
+            current_hash = None
+        if current_hash != data.get('initial_harness_sha256'):
+            raise ConfigError(f'{project.path} [solver] harness ({project.solver_harness}) '
+                              'changed since the last setup; run hb-host setup again')
     sides = {tid: side for side in ('practice', 'exam') for tid in project.split[side]}
     tasks_dir = data.get('tasks_dir', 'tasks')
     for tid in (sides if ids is None else ids):
@@ -202,6 +218,7 @@ def setup(project: Project, site: Site) -> tuple[scenario.Scenario, bool]:
     for path in project.materials:
         if not path.exists():
             raise ConfigError(f'project.toml [materials] paths: {path} not found')
+    project_mod.check_solver_harness(project)
     if site.adapter['reserve_seconds'] >= project.limits['run_seconds']:
         raise ConfigError(f'{site.path} reserve_seconds = {site.adapter["reserve_seconds"]}: must be '
                           f'less than project.toml [solver] hours_per_task '
@@ -225,19 +242,27 @@ def setup(project: Project, site: Site) -> tuple[scenario.Scenario, bool]:
             raise ConfigError(f'{label} {path}: contains ":" or "$", which a Docker Compose '
                               'mount cannot express; move or rename it')
     hashes = {name: tree_hash(path) for name, path in runtimes.items()}
+    harness_source = project.solver_harness if project.solver_harness is not None else (product / desc['harness'])
+    initial_harness_source = str(project.solver_harness) if project.solver_harness is not None else 'product'
+    initial_harness_sha256 = _harness_tree_hash(harness_source)
     with TemporaryDirectory(prefix='.hb-setup-', dir=dest.parent) as scratch:
         stage = Path(scratch) / 'scenario'
         shutil.copytree(PACKAGE / 'harbor' / 'files', stage, ignore=_ignore)
         shutil.copyfile(product / 'product.json', stage / 'product.json')
         shutil.copyfile(product / desc['launcher'], stage / 'launch.py')
-        shutil.copytree(product / desc['harness'], stage / 'harness', ignore=_ignore)
+        shutil.copytree(harness_source, stage / 'harness', symlinks=True, ignore=_ignore)
+        make_user_writable(stage / 'harness')
         # Some wheel installers materialize package data without any executable bits.
-        (stage / 'harness' / scenario.START_NAME).chmod(0o755)
+        start_dst = stage / 'harness' / scenario.START_NAME
+        if not start_dst.is_symlink():
+            start_dst.chmod(0o755)
         site_json = {**site.adapter, **project.task_options, 'tasks_dir': 'tasks',
                      'harbor': shutil.which(site.harbor) or site.harbor,
                      'product': solver, 'product_runtime': str(runtimes[solver]),
                      'product_runtime_sha256': hashes[solver],
                      'product_adapter': str(product), 'product_adapter_sha256': tree_hash(product),
+                     'initial_harness_source': initial_harness_source,
+                     'initial_harness_sha256': initial_harness_sha256,
                      'project_sha256': project.sha256, 'site_sha256': site.sha256,
                      MARK: 'hb-host setup'}
         if project.manifest_sha256:
@@ -261,7 +286,13 @@ def setup(project: Project, site: Site) -> tuple[scenario.Scenario, bool]:
         built.compare_folder('baseline')
         _fits_state(project, built)
         if replacing:
-            os.rename(dest, Path(scratch) / 'old')  # deleted with the scratch folder
+            old = Path(scratch) / 'old'
+            os.rename(dest, old)  # deleted with the scratch folder
+            if (old / 'harness').is_dir():
+                try:
+                    make_user_writable(old / 'harness')
+                except OSError:
+                    pass
         os.rename(stage, dest)
     if project.exam_group:
         bank.record_use(project)
@@ -314,6 +345,7 @@ def describe(built: scenario.Scenario, project: Project, replaced: bool) -> str:
         *([proposal(project.proposed)] if project.proposed else []),
         f'scenario: {project.scenario} ({"rebuilt" if replaced else "new"})',
         f'state:    {project.state}',
+        *([f'harness:  {project.solver_harness}'] if project.solver_harness is not None else []),
         f'tasks:    {len(built.practice)} practice, {len(built.exam)} exam',
         f'time:     {solver_time(built, project)}',
         f'exam:     {len(objects)} objects ({", ".join(objects)}) x {len(built.exam)} exam tasks'

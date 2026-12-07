@@ -122,12 +122,14 @@ def test_report_is_written_as_text_and_json(course):
     r = json.loads(json_path.read_text())
     assert r["exams"][0]["results"]["delivered"]["aggregate"] == 1.0
     text = text_path.read_text()
-    for part in ("## Scores", "## Costs", "## Development process", "## Delivered harness",
-                 "- delivered: 1.0 over 6 runs", "- general: 0.0 over 6 runs",
-                 "delivered / e2 / repeat 2 / attempt 1: scored, score 1.0",
-                 r["delivery"]["delivered"]["hash"], "Manifest as delivered:",
+    for part in ("## 对比汇总", "## 详细记录", "### 概览", "### 成绩明细", "### 花费明细",
+                 "### 开发过程", "### 交付外挂", "相对基线", "+1.0",
+                 "- delivered：1.0（共 6 次有效运行", "- general：0.0（共 6 次有效运行",
+                 "delivered / e2 / 第 2 次 / 尝试 1：已得分（scored），分数 1.0",
+                 r["delivery"]["delivered"]["hash"], "交付时的 MANIFEST.md：",
                  "settings.json now says `correct`", '"thinking": "high"'):
         assert part in text, part
+    assert text.index("## 对比汇总") < text.index("## 详细记录")
     report.write(state)  # writing again only replaces the two files
     assert state.ledger.verify() == []
 
@@ -138,7 +140,7 @@ def test_report_before_anything_was_delivered(open_stub_state):
     assert r["exams"] == [] and r["delivery"]["delivered"] is None
     assert r["development"]["runs"] == {"count": 0, "records": []}
     text = report.render(r)
-    assert "No exam has been held." in text and "Nothing was delivered." in text
+    assert "尚未进行考试。" in text and "尚未交付任何版本。" in text
 
 
 def test_report_lists_limit_changes_invalid_runs_and_refused_exams(
@@ -162,8 +164,8 @@ def test_report_lists_limit_changes_invalid_runs_and_refused_exams(
     (refused,) = r["exams_refused"]
     assert "delivery check" in refused["reason"]
     text = report.render(r)
-    assert "run_seconds: 60 -> 30" in text and "Exam refused" in text
-    assert "dev/runs/r0001 (task p2): the model service was unreachable" in text
+    assert "run_seconds: 60 -> 30" in text and "考试被拒绝" in text
+    assert "dev/runs/r0001 (task p2)：the model service was unreachable" in text
 
 
 def test_unfinished_exam_is_reported_without_an_aggregate(open_stub_state, designate,
@@ -184,4 +186,138 @@ def test_unfinished_exam_is_reported_without_an_aggregate(open_stub_state, desig
     (x,) = report.build(state)["exams"]
     assert x["status"] == "unfinished" and x["results"] is None
     text = report.render(report.build(state))
-    assert "Not finished; no aggregate." in text and "not run" in text
+    assert "考试未完成；暂无汇总分数。" in text and "未运行" in text
+
+
+def test_comparison_table_deltas_partial_missing_and_no_baseline():
+    start = {
+        "exam": "x0002",
+        "objects": [
+            {"name": "baseline", "version": "v0", "hash": "h0"},
+            {"name": "delivered", "version": "v1", "hash": "h1"},
+            {"name": "delivered-without-model", "version": "v1", "hash": "h1", "model": False},
+            {"name": "extra", "version": "v2", "hash": "h2"},
+        ],
+        "tasks": ["t1", "t2"],
+        "settings": {"repeats": 1, "aggregate": "mean", "failure_score": 0},
+    }
+    exam_runs = [
+        {"object": "baseline", "task": "t1", "repeat": 1, "attempt": 1, "area": "exam/x0002",
+         "run": "r0001", "outcome": "scored", "score": 0.5},
+        {"object": "baseline", "task": "t2", "repeat": 1, "attempt": 1, "area": "exam/x0002",
+         "run": "r0002", "outcome": "scored", "score": 0.5},
+        {"object": "delivered", "task": "t1", "repeat": 1, "attempt": 1, "area": "exam/x0002",
+         "run": "r0003", "outcome": "scored", "score": 1.0},
+        {"object": "delivered", "task": "t2", "repeat": 1, "attempt": 1, "area": "exam/x0002",
+         "run": "r0004", "outcome": "no_score", "score": None},
+        {"object": "delivered-without-model", "task": "t1", "repeat": 1, "attempt": 1,
+         "area": "exam/x0002", "run": "r0005", "outcome": "scored", "score": 0.5},
+        {"object": "delivered-without-model", "task": "t2", "repeat": 1, "attempt": 1,
+         "area": "exam/x0002", "run": "r0006", "outcome": "scored", "score": 0.5},
+        {"object": "extra", "task": "t1", "repeat": 1, "attempt": 1, "area": "exam/x0002",
+         "run": "r0007", "outcome": "scored", "score": 0.25},
+        {"object": "extra", "task": "t2", "repeat": 1, "attempt": 1, "area": "exam/x0002",
+         "run": "r0008", "outcome": "scored", "score": 0.25},
+    ]
+    end = {
+        "kind": "exam_finished",
+        "data": {
+            "results": {
+                "baseline": {"aggregate": 0.5, "counted": 2, "no_score": 0, "without_valid_run": []},
+                "delivered": {"aggregate": 0.5, "counted": 2, "no_score": 1, "without_valid_run": []},
+                "delivered-without-model": {"aggregate": 0.5, "counted": 2, "no_score": 0, "without_valid_run": []},
+                "extra": {"aggregate": 0.25, "counted": 2, "no_score": 0, "without_valid_run": []},
+            }
+        },
+    }
+    run_entries = {
+        ("exam/x0002", "r0001"): {"data": {"run_result": {"seconds": 10.0}, "usage": None}},
+        ("exam/x0002", "r0002"): {"data": {"run_result": {"seconds": 5.0}, "usage": None}},
+        ("exam/x0002", "r0003"): {"data": {"run_result": {"seconds": 4.0},
+                                           "usage": {"requests": 2, "total_tokens": 100}}},
+        ("exam/x0002", "r0005"): {"data": {"run_result": {"seconds": 2.0},
+                                           "usage": {"requests": 0, "total_tokens": 0}}},
+    }
+    comp = report.build_exam_comparison(start, exam_runs, end, run_entries)
+    assert comp["baseline"] == "baseline"
+    # Preferred order: delivered, baseline, delivered-without-model, extra
+    assert [r["object"] for r in comp["rows"]] == [
+        "delivered", "baseline", "delivered-without-model", "extra"
+    ]
+    by_obj = {r["object"]: r for r in comp["rows"]}
+    # delivered had no_score=1 -> delta 0*
+    assert by_obj["delivered"]["delta_text"] == "0*"
+    assert by_obj["delivered"]["delta_approx"] is True
+    assert by_obj["delivered"]["requests"] == 2 and by_obj["delivered"]["total_tokens"] == 100
+    # baseline had usage=None -> usage_runs == 0 (None -> "—"), finished_runs == 2 (15s)
+    assert by_obj["baseline"]["delta_text"] == "—"
+    assert by_obj["baseline"]["usage_runs"] == 0 and by_obj["baseline"]["seconds"] == 15.0
+    # delivered-without-model had usage dict with requests=0 -> usage_runs == 1 ("0")
+    assert by_obj["delivered-without-model"]["delta_text"] == "0"
+    assert by_obj["delivered-without-model"]["usage_runs"] == 1
+    assert by_obj["delivered-without-model"]["requests"] == 0
+    # extra scored 0.25 vs 0.5 -> -0.25
+    assert by_obj["extra"]["delta_text"] == "-0.25"
+
+    # Without baseline (compare = {}) -> baseline is None, all deltas "—"
+    no_base_start = {**start, "objects": [{"name": "delivered", "version": "v1", "hash": "h1"}]}
+    no_base_end = {"kind": "exam_finished", "data": {"results": {
+        "delivered": {"aggregate": 1.0, "counted": 2, "no_score": 0, "without_valid_run": []}
+    }}}
+    comp_nb = report.build_exam_comparison(no_base_start, exam_runs[:2], no_base_end, run_entries)
+    assert comp_nb["baseline"] is None
+    assert comp_nb["rows"][0]["delta_text"] == "—"
+
+    # Verify render outputs "最新考试：x0002" when 2 exams exist and "本次考试没有基线对象" when no baseline.
+    fake_report = {
+        "generated": "2026-12-07T00:00:00+00:00",
+        "ledger": {"entries": 1, "problems": []},
+        "materials_problems": [],
+        "scenario": {
+            "path": "/sc", "hash": "h", "record": 0, "split_hash": "sh", "split_record": 0,
+            "practice_tasks": ["p1"], "exam_tasks": ["t1", "t2"],
+            "solver_model": "m1", "developer_model": "m2",
+            "solver_settings": {}, "limits": {}, "exam": {},
+        },
+        "exams": [
+            {"exam": "x0001", "record": 1, "status": "finished",
+             "objects": no_base_start["objects"], "tasks": ["t1", "t2"],
+             "settings": start["settings"], "solver_settings": {},
+             "scores": {}, "results": no_base_end["data"]["results"], "results_record": 2,
+             "changed_since_start": [], "costs": {"delivered": {"runs": 0, "seconds": 0}},
+             "request_params": {}, "comparison": comp_nb},
+            {"exam": "x0002", "record": 3, "status": "finished",
+             "objects": no_base_start["objects"], "tasks": ["t1", "t2"],
+             "settings": start["settings"], "solver_settings": {},
+             "scores": {}, "results": no_base_end["data"]["results"], "results_record": 4,
+             "changed_since_start": [], "costs": {"delivered": {"runs": 0, "seconds": 0}},
+             "request_params": {}, "comparison": comp_nb},
+        ],
+        "exams_refused": [],
+        "costs": {
+            "baseline": {"requests": 0, "total_tokens": 0, "records": []},
+            "development": {"developer_agent": {"requests": 0, "total_tokens": 0, "records": []},
+                            "runs": {"requests": 0, "total_tokens": 0, "records": []},
+                            "total": {"requests": 0, "total_tokens": 0}},
+            "delivery_trials": {"requests": 0, "total_tokens": 0, "records": []},
+            "access_checks": {"requests": 0, "total_tokens": 0, "records": []},
+        },
+        "development": {
+            "sessions": {"count": 0, "records": [], "seconds": 0},
+            "baseline_runs": {"count": 0, "records": []},
+            "runs": {"count": 0, "records": []},
+            "runs_refused": {"count": 0, "records": []},
+            "runs_aborted": {"count": 0, "records": []},
+            "scorings": {"count": 0, "records": []},
+            "environment_commands": {"count": 0, "records": []},
+            "materials_added": {"count": 0, "records": []},
+            "stops_requested": {"count": 0, "records": []},
+            "invalid_checks_failed": {"count": 0, "records": []},
+            "scenario_changes": [],
+            "invalid_runs": [],
+        },
+        "delivery": {"designations": [], "checks": [], "delivered": None},
+    }
+    rendered = report.render(fake_report)
+    assert "最新考试：x0002" in rendered
+    assert "本次考试没有基线对象" in rendered

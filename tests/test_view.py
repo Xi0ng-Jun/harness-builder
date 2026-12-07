@@ -135,9 +135,9 @@ def test_view_complete_course(tmp_path):
     assert "单独判卷" in page and any("p1" in r and "0.5" in " ".join(r) for r in rows)
     for term in ("delivered", "general", "x0001", "harbor view", "dev/runs/r0003"):
         assert term in decoded
-    for name, version, score in (("delivered", "v2", 1), ("general", "v0", 0)):
+    for name, version, score, delta in (("delivered", "v2", 1, "+1.0"), ("general", "v0", 0, "—")):
         row = next(r for r in rows if r[:2] == [name, version])
-        assert float(row[-1]) == score and "scored" in " ".join(row)
+        assert float(row[3]) == score and row[4] == delta and "scored" in " ".join(row)
     requests = next(r for r in rows if r[0] == "requests")
     assert requests[1:3] == ["7", "41"]
     seconds = next(r for r in rows if r[0] == "开发时间（秒）")
@@ -220,6 +220,32 @@ def test_existing_command_still_requires_scenario(tmp_path, capsys):
         cli.main(["--state", str(tmp_path / "state"), "status"])
     assert exc.value.code == 2 and "--scenario" in capsys.readouterr().err
     assert not (tmp_path / "state").exists()
+
+
+def test_view_exam_comparison_columns_and_cost_joining(
+    open_stub_state, edit_config, designate, make_harness, make_gateway, tmp_path
+):
+    edit_config(lambda c: c["exam"].update(without_model=True, repeats=1))
+    state = open_stub_state()
+    gw = make_gateway()
+    designate(state, make_harness("correct", model_calls=1, needs_model=True))
+    assert delivery.check(state, gw)["outcome"] == "passed"
+    exam.run(state, gw)
+
+    page = render(state.root, tmp_path / "view.html")
+    rows = TableRows(page).rows
+    header = next(r for r in rows if r and r[0] == "对象")
+    assert header == [
+        "对象", "版本", "模型", "汇总（mean）", "相对基线", "e1", "e2", "e3", "耗时", "请求数", "Token"
+    ]
+
+    by_obj = {r[0]: r for r in rows if r and r[0] in ("delivered", "general", "delivered-without-model")}
+    assert by_obj["delivered"][3:5] == ["1.0", "+1.0"]
+    assert by_obj["delivered"][-2:] == ["3", str(gw.pool_usage("exam")["total_tokens"])]
+    assert by_obj["delivered-without-model"][2:5] == ["禁用", "0.0", "0"]
+    assert by_obj["delivered-without-model"][-2:] == ["0", "0"]
+    assert by_obj["general"][3:5] == ["0.0", "—"]
+    assert by_obj["general"][-2:] == ["0", "0"]
 
 
 if __name__ == "__main__":

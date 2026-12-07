@@ -113,11 +113,11 @@ def test_delivered_harness_also_sits_without_the_model(ready, edit_config):
                                                              "model": "stub-solver"}}]
     assert sent["delivered-without-model"] == [] and sent["general"] == []
     text = report.render(built)
-    assert '- delivered: 6 request(s) with {"max_tokens": 16, "model": "stub-solver"}' in text
-    assert "- delivered-without-model: no request reached the model" in text
-    assert (f"- delivered-without-model: harness {delivered['version']}, hash "
-            f"{delivered['hash']}; every model call refused") in text
-    assert "- delivered-without-model: 0.0 over 6 runs" in text
+    assert '- delivered：6 次请求，参数 {"max_tokens": 16, "model": "stub-solver"}' in text
+    assert "- delivered-without-model：未向模型发出请求" in text
+    assert (f"- delivered-without-model：外挂 {delivered['version']}，哈希 "
+            f"{delivered['hash']}；已禁用模型调用") in text
+    assert "- delivered-without-model：0.0（共 6 次有效运行" in text
 
 
 def test_a_harness_that_needs_no_model_scores_the_same_without_it(ready, edit_config):

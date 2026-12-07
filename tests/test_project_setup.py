@@ -1037,3 +1037,151 @@ def test_doctor_model_probe_and_secret_redaction(configured, tmp_path, monkeypat
         assert 'not tried' in capsys.readouterr().out
         assert not srv.calls
         srv.shutdown()
+
+
+def test_solver_harness_override_setup_doctor_permissions_and_staleness(
+        configured, tmp_path, monkeypatch, capsys):
+    root, site = configured
+    custom = tmp_path / 'custom-harness'
+    (custom / 'sub').mkdir(parents=True)
+    (custom / 'start').write_text('#!/bin/sh\necho custom-v2\n', encoding='utf-8')
+    (custom / 'start').chmod(0o755)
+    (custom / 'sub' / 'helper.py').write_text('X = 1\n', encoding='utf-8')
+    (custom / 'MANIFEST.md').write_text('custom manifest\n', encoding='utf-8')
+    # Add ignored files/dirs that must not be copied or hashed.
+    (custom / '__pycache__').mkdir()
+    (custom / '__pycache__' / 'helper.cpython-312.pyc').write_bytes(b'pyc')
+    (custom / '.git').mkdir()
+    (custom / '.git' / 'HEAD').write_text('ref: refs/heads/main\n')
+    (custom / 'stale.pyc').write_bytes(b'pyc')
+    expected_hash = tree_hash(custom / 'sub').replace(tree_hash(custom / 'sub'), '')
+    del expected_hash
+    # Compute expected hash before making custom read-only.
+    from harness_builder.harness_repo import tree_hash_filtered
+    expected_hash = tree_hash_filtered(custom, ignore_names={'__pycache__', '.git'},
+                                       ignore_suffixes=('.pyc', '.pyo'))
+    # Simulate a read-only source harness (0o555 dirs / 0o444 files).
+    (custom / 'sub' / 'helper.py').chmod(0o444)
+    (custom / 'sub').chmod(0o555)
+
+    cfg = root / 'project.toml'
+    cfg.write_text(cfg.read_text().replace(
+        'settings = { reasoning_effort = "high" }',
+        'settings = { reasoning_effort = "high" }\nharness = "../custom-harness"',
+    ))
+    tools = tmp_path / 'tools'
+    tools.mkdir()
+    (tools / 'docker').write_text('#!/bin/sh\n')
+    (tools / 'docker').chmod(0o755)
+    (tools / 'harbor').write_text('#!/bin/sh\necho 0.24.0\n')
+    (tools / 'harbor').chmod(0o755)
+    monkeypatch.setenv('PATH', f'{tools}:{os.environ["PATH"]}')
+    monkeypatch.setenv('HB_UPSTREAM_KEY', 'k')
+    site.write_text(site.read_text().replace('/usr/bin/true', 'harbor'))
+
+    capsys.readouterr()
+    assert call(site, 'doctor') == 0
+    doc_out = capsys.readouterr().out
+    assert f'ok  solver harness ({custom.resolve()})' in doc_out
+
+    assert call(site, 'setup') == 0
+    setup_out = capsys.readouterr().out
+    assert f'harness:  {custom.resolve()}' in setup_out
+
+    staged = root / 'scenario/harness'
+    assert (staged / 'MANIFEST.md').read_text() == 'custom manifest\n'
+    assert (staged / 'sub/helper.py').read_text() == 'X = 1\n'
+    assert not (staged / '__pycache__').exists()
+    assert not (staged / '.git').exists()
+    assert not (staged / 'stale.pyc').exists()
+    # Staged harness must be user-writable so re-running setup never hits PermissionError.
+    assert (staged / 'sub').stat().st_mode & 0o200
+    assert (staged / 'sub/helper.py').stat().st_mode & 0o200
+    assert os.access(staged / 'start', os.X_OK)
+
+    site_json = json.loads((root / 'scenario/site.json').read_bytes())
+    assert site_json['initial_harness_source'] == str(custom.resolve())
+    assert site_json['initial_harness_sha256'] == expected_hash
+
+    # Re-running setup from the read-only source succeeds cleanly.
+    assert call(site, 'setup') == 0
+
+    # Adding ignored files in custom harness does not invalidate setup.
+    (custom / 'extra.pyo').write_bytes(b'pyo')
+    loaded_proj = project.load_project(cfg, site_path=site)
+    loaded_site = project.load_site(site)
+    setup.require_current(loaded_proj, loaded_site)
+
+    # Editing an actual file in custom harness without editing project.toml triggers refusal.
+    (custom / 'MANIFEST.md').write_text('edited custom manifest\n', encoding='utf-8')
+    with pytest.raises(project.ConfigError, match='run hb-host setup again'):
+        setup.require_current(loaded_proj, loaded_site)
+
+    # Re-running setup accepts the edit; removing custom harness triggers refusal.
+    assert call(site, 'setup') == 0
+    (custom / 'sub').chmod(0o755)
+    shutil.rmtree(custom)
+    with pytest.raises(project.ConfigError, match='run hb-host setup again'):
+        setup.require_current(loaded_proj, loaded_site)
+
+
+def test_solver_harness_validation_errors(configured, tmp_path, monkeypatch, capsys):
+    root, site = configured
+    cfg = root / 'project.toml'
+    orig = cfg.read_text()
+
+    def with_harness(val: str):
+        cfg.write_text(orig.replace(
+            'settings = { reasoning_effort = "high" }',
+            f'settings = {{ reasoning_effort = "high" }}\nharness = {json.dumps(val)}',
+        ))
+
+    # 1. Missing directory: load_project succeeds (tasks check runs), setup & doctor refuse.
+    with_harness('missing-harness')
+    cli.main(['tasks', 'check'])
+    assert capsys.readouterr().out.splitlines()[-1] == '2 tasks, 2 with problems'
+    assert call(site, 'setup') == 1
+    assert 'not found' in capsys.readouterr().err
+    assert call(site, 'doctor') == 1
+    assert 'PROBLEM  solver harness' in capsys.readouterr().out
+
+    # 2. Non-executable start
+    bad = root / 'nonexec-harness'
+    bad.mkdir()
+    (bad / 'start').write_text('#!/bin/sh\n')
+    (bad / 'start').chmod(0o644)
+    with_harness('nonexec-harness')
+    assert call(site, 'setup') == 1
+    assert 'no executable start' in capsys.readouterr().err
+
+    # 3. Overlapping state, scenario, tasks, and task_bank
+    cfg.write_text(orig)
+    assert call(site, 'setup') == 0  # create a setup-generated scenario first
+    for bad_dir, expected_msg in [
+        (root / 'state/v1', 'hb-host export DIR'),
+        (root / 'scenario/sub', 'scenario directory'),
+        (root / 'tasks/sub', '[tasks] path'),
+    ]:
+        bad_dir.mkdir(parents=True, exist_ok=True)
+        (bad_dir / 'start').write_text('#!/bin/sh\n')
+        (bad_dir / 'start').chmod(0o755)
+        with_harness(str(bad_dir))
+        assert call(site, 'setup') == 1
+        assert expected_msg in capsys.readouterr().err
+
+    # 4. Overlapping task_bank
+    bank_dir = tmp_path / 'bank'
+    bank_harness = bank_dir / 'h'
+    bank_harness.mkdir(parents=True)
+    (bank_harness / 'start').write_text('#!/bin/sh\n')
+    (bank_harness / 'start').chmod(0o755)
+    with_harness(str(bank_harness))
+    loaded = project.load_project(cfg, site_path=site)
+    from dataclasses import replace
+    with pytest.raises(project.ConfigError, match='task_bank'):
+        project.check_solver_harness(replace(loaded, task_bank=bank_dir))
+
+    # 5. Blank string in [solver] harness rejected by load_project
+    with_harness('   ')
+    with pytest.raises(project.ConfigError, match='harness'):
+        project.load_project(cfg, site_path=site)

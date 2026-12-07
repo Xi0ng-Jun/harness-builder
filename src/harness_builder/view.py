@@ -13,7 +13,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import report
+from . import display, report
 
 MISSING = "缺失（missing）"
 DASH = "—"
@@ -286,6 +286,7 @@ def _exams(entries):
     out = ['<h2>考试</h2>']
     sittings = {}
     side = []
+    run_entries = {}
     for e in entries:
         kind, d = e['kind'], e['data']
         xid = d.get('exam')
@@ -297,6 +298,8 @@ def _exams(entries):
             sittings[xid]['end'] = e
         elif kind == 'side_run':
             side.append(d)
+        elif kind == 'run_finished' and d.get('area') and d.get('run'):
+            run_entries[(d['area'], d['run'])] = e
     if not sittings:
         out.append('<p>尚未开始考试。</p>')
     for xid, sitting in sittings.items():
@@ -308,14 +311,22 @@ def _exams(entries):
             value = d.get('score')
             cells[d['object'], d['task']].append(f"第 {d['repeat']} 次 / 尝试 {d['attempt']}："
                                                f"{value if value is not None else DASH}（{d['outcome']}）")
+        comp = report.build_exam_comparison(start, sitting['rows'], end, run_entries)
         rows = []
-        for obj in start.get('objects', []):
-            name = obj['name']
+        for crow in comp['rows']:
+            name = crow['object']
             scores = ['\n'.join(cells[name, task]) or '尚无记录' for task in start['tasks']]
-            agg = end['data']['results'].get(name, {}).get('aggregate') if end else None
-            rows.append([name, obj.get('version'), '允许' if obj.get('model', True) else '禁用', *scores, agg])
-        aggregate = start.get('settings', {}).get('aggregate', DASH)
-        out.append(_table(['对象', '版本', '模型', *start['tasks'], f'汇总（{aggregate}）'], rows))
+            dur = (display.duration_text(crow['seconds'], none_text=DASH)
+                   if crow['finished_runs'] > 0 else DASH)
+            reqs = crow['requests'] if crow['usage_runs'] > 0 else DASH
+            toks = crow['total_tokens'] if crow['usage_runs'] > 0 else DASH
+            rows.append([name, crow['version'], '允许' if crow['model'] else '禁用',
+                         crow['aggregate'], crow['delta_text'], *scores, dur, reqs, toks])
+        out.append(_table(report.comparison_headers(start), rows))
+        if comp['baseline'] is None:
+            out.append('<p>本次考试没有基线对象。</p>')
+        if any(crow.get('delta_approx') for crow in comp['rows']):
+            out.append('<p>注：带 * 的差值表示参与对比的一方存在无正式分或无效缺失的运行。</p>')
     if side:
         rows = [(d.get('version'), d.get('task'), d.get('attempt'), d.get('run'),
                  '允许' if d.get('model_allowed', True) else '禁用', d.get('outcome'), d.get('score')) for d in side]

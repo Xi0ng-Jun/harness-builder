@@ -29,17 +29,32 @@ class HarnessError(Exception):
 
 def tree_hash(root: str | Path) -> str:
     """Hash of a directory tree: paths, contents, executable bits, symlink targets."""
+    return tree_hash_filtered(root, ignore_names=IGNORED)
+
+
+def tree_hash_filtered(
+    root: str | Path,
+    *,
+    ignore_names: set[str] | frozenset[str] = IGNORED,
+    ignore_suffixes: tuple[str, ...] = (),
+) -> str:
+    """Hash of a directory tree while skipping named entries and suffixes."""
     h = hashlib.sha256()
-    for line in _tree_lines(Path(root), ""):
+    for line in _tree_lines(Path(root), "", ignore_names, ignore_suffixes):
         h.update(line.encode() + b"\n")
     return h.hexdigest()
 
 
-def _tree_lines(base: Path, rel: str):
+def _tree_lines(
+    base: Path,
+    rel: str,
+    ignore_names: set[str] | frozenset[str] = IGNORED,
+    ignore_suffixes: tuple[str, ...] = (),
+):
     with os.scandir(base / rel if rel else base) as it:
         items = sorted(it, key=lambda d: d.name)
     for d in items:
-        if d.name in IGNORED:
+        if d.name in ignore_names or (ignore_suffixes and d.name.endswith(ignore_suffixes)):
             continue
         r = f"{rel}/{d.name}" if rel else d.name
         st = d.stat(follow_symlinks=False)
@@ -47,7 +62,7 @@ def _tree_lines(base: Path, rel: str):
             yield json.dumps(["l", r, os.readlink(d.path)])
         elif stat.S_ISDIR(st.st_mode):
             yield json.dumps(["d", r])
-            yield from _tree_lines(base, r)
+            yield from _tree_lines(base, r, ignore_names, ignore_suffixes)
         elif stat.S_ISREG(st.st_mode):
             yield json.dumps(["f", r, bool(st.st_mode & 0o111), _file_hash(d.path)])
         else:
@@ -76,6 +91,30 @@ def make_read_only(root: Path) -> None:
             os.chmod(dirpath, stat.S_IMODE(os.lstat(dirpath).st_mode) & ~0o222)
         except OSError:
             pass
+
+
+def make_user_writable(root: Path) -> int:
+    """Restore user-writable permissions under ``root`` while keeping ``0o111`` on files.
+
+    Directories become ``0o755``, executable regular files become ``0o755``,
+    other regular files become ``0o644``, and symlinks are left untouched.
+    Returns the count of exported files and symlinks.
+    """
+    files = 0
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
+        for name in filenames:
+            p = os.path.join(dirpath, name)
+            files += 1
+            st = os.lstat(p)
+            if not stat.S_ISLNK(st.st_mode):
+                os.chmod(p, 0o755 if (st.st_mode & 0o111) else 0o644)
+        for name in dirnames:
+            p = os.path.join(dirpath, name)
+            if os.path.islink(p):
+                files += 1
+        if not os.path.islink(dirpath):
+            os.chmod(dirpath, 0o755)
+    return files
 
 
 class HarnessRepo:

@@ -525,3 +525,14 @@ def go_detach_text(result: dict) -> str:
     )
     lines.extend(_path_lines("log", result["log"]))
     return "\n".join(lines)
+
+
+def export_text(result: dict) -> str:
+    """Format `hb-host export` result."""
+    lines = [
+        f"exported {result['version']} (hash {result['hash'][:12]}, {result['files']} file(s))",
+        *_path_lines("harness", result["harness"]),
+        *_path_lines("readme", result["readme"]),
+        "next:    set [solver] harness in the next project's project.toml, or see README.md",
+    ]
+    return "\n".join(lines)

@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 from . import runtime, scenario
 from .gateway import CAP_KEYS, Gateway, GatewayError, expand_env
-from .project_paths import ConfigError, check_materials, resolve
+from .project_paths import ConfigError, check_materials, overlap, resolve
 
 PROJECT_NAME = 'project.toml'
 SITE_NAME = 'site.toml'
@@ -132,6 +132,7 @@ class Project:
     exam_root: Path | None = None
     sha256: str = ''
     proposed: str | None = None  # the named task set, if its split is only a proposal
+    solver_harness: Path | None = None
 
     def task_source(self, side: str, tid: str) -> Path:
         if tid not in self.split[side]:
@@ -160,6 +161,38 @@ class Project:
         if self.task_bank is not None:
             rows.append(('the shared task bank', self.task_bank))
         return rows
+
+
+def solver_harness_problem(project: Project) -> str | None:
+    """Return a problem description for ``project.solver_harness``, or None if valid/unset."""
+    if project.solver_harness is None:
+        return None
+    h = project.solver_harness
+    if not h.is_dir():
+        return f'{project.path} [solver] harness: folder {h} not found'
+    start = h / scenario.START_NAME
+    if not start.is_file() or not os.access(start, os.X_OK):
+        return f'{project.path} [solver] harness: {h} has no executable {scenario.START_NAME}'
+    apart = [
+        ('project.toml state', project.state),
+        ('scenario directory', project.scenario),
+        ('project.toml [tasks] path', project.task_root),
+    ]
+    if project.task_bank is not None:
+        apart.append(('site.toml task_bank', project.task_bank))
+    for label, other in apart:
+        other_resolved = other.resolve()
+        if overlap(h, other_resolved):
+            hint = '; export it first with hb-host export DIR' if other == project.state else ''
+            return f'{project.path} [solver] harness: {h} overlaps {label} {other_resolved}{hint}'
+    return None
+
+
+def check_solver_harness(project: Project) -> None:
+    """Validate ``project.solver_harness`` when set; raise ConfigError on any problem."""
+    problem = solver_harness_problem(project)
+    if problem is not None:
+        raise ConfigError(problem)
 
 
 @dataclass(frozen=True)
@@ -275,7 +308,9 @@ def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
     split, groups = _split(tasks, tlabel)
     materials = _table(data['materials'], f'{label} [materials]', {'paths': list})['paths']
     solver = _table(data['solver'], f'{label} [solver]',
-                    {'product': str, 'model': str, 'hours_per_task': NUMBER, 'settings': dict})
+                    {'product': str, 'model': str, 'hours_per_task': NUMBER, 'settings': dict},
+                    {'harness': str})
+    solver_harness = resolve(path.parent, solver['harness']) if 'harness' in solver else None
     try:
         described = runtime.descriptor(runtime.folder(solver['product'],
                                                       site.descriptions if site else {}))
@@ -310,7 +345,8 @@ def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
                      {'solver': solver['model'], 'developer': dev['model']},
                      _solver_settings(solver, described['settings'], f'{label} [solver]'), limits,
                      dict(exam, compare={'baseline': 'harness'}),
-                     reference, manifest_sha256, exam_group, bank, exam_root, digest, proposed)
+                     reference, manifest_sha256, exam_group, bank, exam_root, digest, proposed,
+                     solver_harness=solver_harness)
     paths = [resolve(path.parent, m) for m in _strings(materials, f'{label} [materials] paths')]
     keep_apart = [*result.keep_apart(), ('the scenario directory', result.scenario),
                   ('the state directory', result.state)]
@@ -519,6 +555,9 @@ def doctor(site: Site, env=None, *, project_dir: Path | None = None,
             except ConfigError as e:
                 proj_problems.append(str(e))
             rows.append((PROJECT_NAME, '; '.join(proj_problems) if proj_problems else None))
+            if loaded_project is not None and loaded_project.solver_harness is not None:
+                rows.append((f'solver harness ({loaded_project.solver_harness})',
+                             solver_harness_problem(loaded_project)))
     for name, path in site.products.items():
         if used_products is not None and name not in used_products:
             continue
@@ -598,6 +637,8 @@ model = "<做题模型名>"
 hours_per_task = 2
 # 研究员固定的做题设置，harness 改不了；dsh 可写 reasoning_effort = "high" 或 "max"
 settings = {{ reasoning_effort = "high" }}
+# 可选：用已导出的外挂文件夹代替产品自带的初始外挂（相对 project.toml 算起；改过目录内容须重跑 setup）
+# harness = "../round1-export/harness"
 
 [developer]
 # 开发 agent 产品：目前只有 claude-code

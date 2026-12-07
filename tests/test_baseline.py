@@ -116,8 +116,8 @@ def test_developer_is_told_and_the_report_keeps_them_apart(open_stub_state, make
     assert r["development"]["runs"]["count"] == 1
     assert len(r["costs"]["baseline"]["records"]) == 0  # no gateway here: no usage on record
     text = report.render(r)
-    assert "- Baseline runs made before development: 3" in text
-    assert "- Baseline runs before development:" in text
+    assert "- 开发前基线运行次数：3" in text
+    assert "- 开发前基线运行：" in text
 
 
 def test_baseline_from_the_command_line(stub_dir, tmp_path, stub_model, monkeypatch, capsys,

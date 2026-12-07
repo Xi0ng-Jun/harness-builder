@@ -12,11 +12,12 @@ import hashlib
 import json
 from pathlib import Path
 
-from . import baseline, check, delivery, exam
+from . import baseline, check, delivery, display, exam
 from .gateway import TOKEN_COUNTERS
 from .harness_repo import HarnessError, tree_hash
 from .ledger import now
 from .materials import Materials
+from .scenario import DELIVERED, WITHOUT_MODEL
 from .state import State
 
 DEV_AREA = "dev"
@@ -90,6 +91,147 @@ def _delivery(state: State, named: list[dict], checks: list[dict]) -> dict:
     return out
 
 
+def _format_score(v) -> str:
+    if v is None:
+        return "—"
+    if isinstance(v, float):
+        return str(round(v, 6))
+    return str(v)
+
+
+def _format_delta(delta: float | None, *, approx: bool = False) -> str:
+    if delta is None:
+        return "—"
+    val = round(float(delta), 6)
+    if val == 0.0:
+        text = "0"
+    elif val > 0:
+        text = f"+{val}"
+    else:
+        text = f"{val}"
+    return f"{text}*" if approx else text
+
+
+def comparison_headers(exam_data: dict) -> list[str]:
+    agg_name = (exam_data.get("settings") or {}).get("aggregate", "—")
+    tasks = exam_data.get("tasks") or []
+    return ["对象", "版本", "模型", f"汇总（{agg_name}）", "相对基线", *tasks, "耗时", "请求数", "Token"]
+
+
+def build_exam_comparison(
+    start: dict,
+    exam_runs: list[dict],
+    end: dict | None,
+    run_entries: dict[tuple[str, str], dict],
+) -> dict:
+    """Build comparison rows for one exam without opening State, Scenario, or locks."""
+    objects = start.get("objects") or []
+    tasks = start.get("tasks") or []
+    settings = start.get("settings") or {}
+    repeats = settings.get("repeats", 1)
+    agg_name = settings.get("aggregate", "mean")
+    agg_fn = exam.AGGREGATE.get(agg_name)
+    failure_score = settings.get("failure_score", 0)
+    results = (end.get("data") or {}).get("results") if end else None
+
+    preferred = (DELIVERED, "baseline", WITHOUT_MODEL)
+    by_name = {o["name"]: o for o in objects}
+    ordered = [n for n in preferred if n in by_name]
+    ordered.extend(o["name"] for o in objects if o["name"] not in preferred)
+
+    if "baseline" in by_name:
+        baseline_name = "baseline"
+    else:
+        others = [o["name"] for o in objects if o["name"] not in (DELIVERED, WITHOUT_MODEL)]
+        baseline_name = others[0] if len(others) == 1 else None
+
+    attempts: dict[tuple[int, str, str], list[dict]] = {}
+    for d in exam_runs:
+        attempts.setdefault((d["repeat"], d["task"], d["object"]), []).append(d)
+
+    rows = []
+    for name in ordered:
+        obj = by_name[name]
+        seconds_sum = 0.0
+        finished_runs = 0
+        requests_sum = 0
+        tokens_sum = 0
+        usage_runs = 0
+        task_scores: dict[str, float | None] = {}
+        for task in tasks:
+            vals = []
+            for repeat in range(1, repeats + 1):
+                slot_runs = attempts.get((repeat, task, name), [])
+                for d in slot_runs:
+                    finished = run_entries.get((d.get("area"), d.get("run")))
+                    if finished is not None:
+                        fdata = finished.get("data") or {}
+                        sec = (fdata.get("run_result") or {}).get("seconds")
+                        if sec is not None:
+                            seconds_sum += sec
+                            finished_runs += 1
+                        u = fdata.get("usage")
+                        if u is not None:
+                            usage_runs += 1
+                            requests_sum += u.get("requests", 0)
+                            tokens_sum += u.get("total_tokens", 0)
+                if slot_runs:
+                    last = slot_runs[-1]
+                    if last["outcome"] == "scored":
+                        vals.append(last["score"])
+                    elif last["outcome"] == "no_score":
+                        vals.append(failure_score)
+            task_scores[task] = agg_fn(vals) if (vals and agg_fn is not None) else None
+
+        if results is not None and name in results:
+            res = results[name]
+            agg = res.get("aggregate")
+            has_missing = bool(res.get("no_score", 0) or len(res.get("without_valid_run") or ()))
+        else:
+            agg = None
+            has_missing = False
+
+        rows.append({
+            "object": name,
+            "version": obj.get("version"),
+            "model": obj.get("model", True),
+            "aggregate": agg,
+            "delta": None,
+            "delta_approx": False,
+            "delta_text": "—",
+            "tasks": task_scores,
+            "seconds": round(seconds_sum, 3) if finished_runs > 0 else None,
+            "finished_runs": finished_runs,
+            "requests": requests_sum if usage_runs > 0 else None,
+            "total_tokens": tokens_sum if usage_runs > 0 else None,
+            "usage_runs": usage_runs,
+            "_has_missing": has_missing,
+        })
+
+    base_row = next((r for r in rows if r["object"] == baseline_name), None) if baseline_name else None
+    base_agg = base_row["aggregate"] if (results is not None and base_row is not None) else None
+    base_missing = base_row["_has_missing"] if base_row is not None else False
+    for row in rows:
+        has_missing = row.pop("_has_missing")
+        if (
+            results is None
+            or baseline_name is None
+            or row["object"] == baseline_name
+            or row["aggregate"] is None
+            or base_agg is None
+        ):
+            continue
+        delta = round(float(row["aggregate"]) - float(base_agg), 6)
+        if delta == 0.0:
+            delta = 0.0
+        approx = bool(has_missing or base_missing)
+        row["delta"] = delta
+        row["delta_approx"] = approx
+        row["delta_text"] = _format_delta(delta, approx=approx)
+
+    return {"baseline": baseline_name, "rows": rows}
+
+
 def _exam(sitting: dict, run_entries: dict) -> dict:
     start, end = sitting["start"]["data"], sitting["end"]
     failure_score = start["settings"]["failure_score"]
@@ -137,6 +279,9 @@ def _exam(sitting: dict, run_entries: dict) -> dict:
             "results_record": end["seq"] if end else None,
             "changed_since_start": end["data"]["changed_since_start"] if end else None,
             "costs": costs,
+            "comparison": build_exam_comparison(
+                start, [e["data"] for e in sitting["runs"]], end, run_entries
+            ),
             # what the runs of each object asked the model for besides the conversation
             # (params null: further groups counted together by the model exit)
             "request_params": {name: [{"params": json.loads(k), "requests": n}
@@ -209,7 +354,7 @@ def _refs(seqs) -> str:
     seqs = [] if seqs is None else [seqs] if isinstance(seqs, int) else list(seqs)
     if not seqs:
         return ""
-    shown = ", ".join(f"#{n}" for n in seqs[:8]) + (f", ... ({len(seqs)} records)"
+    shown = ", ".join(f"#{n}" for n in seqs[:8]) + (f", ... (共 {len(seqs)} 条)"
                                                     if len(seqs) > 8 else "")
     return f" [{shown}]"
 
@@ -222,140 +367,257 @@ def _usage_text(u: dict) -> str:
     return ", ".join(f"{k} {u.get(k, 0)}" for k in COUNTERS)
 
 
-def render(r: dict) -> str:
-    """The report as plain text. ``[#n]`` names the ledger entry a figure comes from."""
-    sc, dev, costs, deliv = r["scenario"], r["development"], r["costs"], r["delivery"]
-    out = ["# Report", "", f"Generated {r['generated']}. Figures are followed by the ledger "
-           "entries they come from, as [#sequence number].", ""]
-    out += [f"Scenario: {sc['path']} (hash {sc['hash']}){_refs(sc['record'])}",
-            f"Split hash: {sc['split_hash']}{_refs(sc['split_record'])}; practice tasks "
-            f"{len(sc['practice_tasks'])}, exam tasks {len(sc['exam_tasks'])}",
-            f"Solver model: {sc['solver_model']}; developer model: {sc['developer_model']}",
-            f"Solver settings: {json.dumps(sc['solver_settings'], sort_keys=True)}",
-            f"Limits: {json.dumps(sc['limits'], sort_keys=True)}",
-            f"Exam settings: {json.dumps(sc['exam'], sort_keys=True)}",
-            f"Ledger: {r['ledger']['entries']} entries; problems found: "
-            f"{r['ledger']['problems'] or 'none'}",
-            f"Materials: problems found: {r['materials_problems'] or 'none'}", ""]
+def _md_cell(value) -> str:
+    return str(value).replace("\n", " ").replace("|", "\\|")
 
-    out += ["## Scores", ""]
+
+def _md_table(headers: list[str], rows: list[list[str]]) -> list[str]:
+    lines = [
+        "| " + " | ".join(_md_cell(h) for h in headers) + " |",
+        "| " + " | ".join("---" for _ in headers) + " |",
+    ]
+    for row in rows:
+        lines.append("| " + " | ".join(_md_cell(c) for c in row) + " |")
+    return lines
+
+
+_EXAM_STATUS_ZH = {"unfinished": "未完成", "finished": "已完成", "closed": "已按现状关闭"}
+_OUTCOME_ZH = {"scored": "已得分", "no_score": "无正式分", "invalid": "无效"}
+_DELIV_ZH = {"passed": "通过", "failed": "未通过", "invalid": "无效"}
+
+
+def render(r: dict) -> str:
+    """The report in Chinese Markdown. ``[#n]`` names the ledger entry a figure comes from."""
+    sc, dev, costs, deliv = r["scenario"], r["development"], r["costs"], r["delivery"]
+    out = [
+        "# 报告",
+        "",
+        f"生成时间（UTC）：{r['generated']}。各项数字后的 `[#序号]` 表示它在总账本中的记录序号。",
+        "",
+        "## 对比汇总",
+        "",
+    ]
     if not r["exams"]:
-        out += ["No exam has been held.", ""]
+        out += ["尚未进行考试。", ""]
+    else:
+        latest = r["exams"][-1]
+        if len(r["exams"]) > 1:
+            out += [f"最新考试：{latest['exam']}。", ""]
+        if latest["status"] == "unfinished":
+            out += ["考试未完成（暂无最终汇总）。", ""]
+        comp = latest.get("comparison") or build_exam_comparison(
+            {
+                "objects": latest["objects"],
+                "tasks": latest["tasks"],
+                "settings": latest["settings"],
+            },
+            [],
+            {"data": {"results": latest["results"]}} if latest["results"] is not None else None,
+            {},
+        )
+        headers = comparison_headers(latest)
+        table_rows = []
+        for row in comp["rows"]:
+            task_cells = [_format_score(row["tasks"].get(t)) for t in latest.get("tasks", [])]
+            dur_str = (
+                display.duration_text(row["seconds"], none_text="—")
+                if row["finished_runs"] > 0
+                else "—"
+            )
+            req_str = str(row["requests"]) if row["usage_runs"] > 0 else "—"
+            tok_str = str(row["total_tokens"]) if row["usage_runs"] > 0 else "—"
+            table_rows.append([
+                row["object"],
+                row["version"] or "—",
+                "允许" if row["model"] else "禁用",
+                _format_score(row["aggregate"]),
+                row["delta_text"],
+                *task_cells,
+                dur_str,
+                req_str,
+                tok_str,
+            ])
+        out += _md_table(headers, table_rows)
+        out.append("")
+        if comp["baseline"] is None:
+            out += ["本次考试没有基线对象。", ""]
+        if any(row.get("delta_approx") for row in comp["rows"]):
+            out += ["注：带 * 的差值表示参与对比的一方存在无正式分或无效缺失的运行。", ""]
+
+    out += [
+        "## 详细记录",
+        "",
+        "### 概览",
+        "",
+        f"- 场景目录：{sc['path']}（哈希 {sc['hash']}）{_refs(sc['record'])}",
+        f"- 划分哈希：{sc['split_hash']}{_refs(sc['split_record'])}；"
+        f"练习题 {len(sc['practice_tasks'])} 道，考试题 {len(sc['exam_tasks'])} 道",
+        f"- 做题模型：{sc['solver_model']}；开发模型：{sc['developer_model']}",
+        f"- 固定设置：{json.dumps(sc['solver_settings'], sort_keys=True, ensure_ascii=False)}",
+        f"- 限额：{json.dumps(sc['limits'], sort_keys=True, ensure_ascii=False)}",
+        f"- 考试设置：{json.dumps(sc['exam'], sort_keys=True, ensure_ascii=False)}",
+        f"- 总账本：{r['ledger']['entries']} 条记录；发现问题：{r['ledger']['problems'] or '无'}",
+        f"- 参考资料：发现问题：{r['materials_problems'] or '无'}",
+        "",
+        "### 成绩明细",
+        "",
+    ]
+    if not r["exams"]:
+        out += ["尚未进行考试。", ""]
     for x in r["exams"]:
-        out += [f"### Exam {x['exam']} ({x['status']}){_refs(x['record'])}", "",
-                f"Settings: {json.dumps(x['settings'], sort_keys=True)}",
-                f"Solver settings: {json.dumps(x['solver_settings'], sort_keys=True)}", ""]
+        status_zh = _EXAM_STATUS_ZH.get(x["status"], x["status"])
+        out += [
+            f"#### 考试 {x['exam']}（{status_zh}）{_refs(x['record'])}",
+            "",
+            f"考试设置：{json.dumps(x['settings'], sort_keys=True, ensure_ascii=False)}",
+            f"固定设置：{json.dumps(x['solver_settings'], sort_keys=True, ensure_ascii=False)}",
+            "",
+        ]
         for o in x["objects"]:
-            out += [f"- {o['name']}: harness {o['version']}, hash {o['hash']}"
-                    + ("" if o.get("model", True) else "; every model call refused")]
-        out += ["", "Official score of every run (object, task, repeat, attempt):", ""]
+            out += [
+                f"- {o['name']}：外挂 {o['version']}，哈希 {o['hash']}"
+                + ("" if o.get("model", True) else "；已禁用模型调用")
+            ]
+        out += ["", "每次运行的正式分数（对象、题目、轮次、尝试）：", ""]
         for name, tasks in x["scores"].items():
             for task, repeats in tasks.items():
                 for rep in repeats:
                     for a in rep["attempts"]:
-                        out.append(f"- {name} / {task} / repeat {rep['repeat']} / attempt "
-                                   f"{a['attempt']}: {a['outcome']}, score {_number(a['score'])}"
-                                   f", {a['run']}{_refs(a['record'])}")
+                        outcome_zh = _OUTCOME_ZH.get(a["outcome"], a["outcome"])
+                        out.append(
+                            f"- {name} / {task} / 第 {rep['repeat']} 次 / 尝试 {a['attempt']}："
+                            f"{outcome_zh}（{a['outcome']}），分数 {_number(a['score'])}，"
+                            f"{a['run']}{_refs(a['record'])}"
+                        )
                     if not rep["attempts"]:
-                        out.append(f"- {name} / {task} / repeat {rep['repeat']}: not run")
-        out += ["", "Request parameters the runs sent to the model (every field of a "
-                "request except the conversation; requests that were refused are not counted):",
-                ""]
+                        out.append(f"- {name} / {task} / 第 {rep['repeat']} 次：未运行")
+        out += [
+            "",
+            "各对象发往模型的请求参数（除对话内容外的全部字段；被拒绝的请求不计入）：",
+            "",
+        ]
         for name, groups in x.get("request_params", {}).items():
             if not groups:
-                out.append(f"- {name}: no request reached the model")
+                out.append(f"- {name}：未向模型发出请求")
             for g in groups:
-                what = ("other parameters" if g["params"] is None
-                        else json.dumps(g["params"], sort_keys=True))
-                out.append(f"- {name}: {g['requests']} request(s) with {what}")
+                what = ("其他参数" if g["params"] is None
+                        else json.dumps(g["params"], sort_keys=True, ensure_ascii=False))
+                out.append(f"- {name}：{g['requests']} 次请求，参数 {what}")
         out.append("")
         if x["results"] is None:
-            out += ["Not finished; no aggregate.", ""]
+            out += ["考试未完成；暂无汇总分数。", ""]
         else:
-            out += [f"Aggregate ({x['settings']['aggregate']} of the numbers that count; a run "
-                    f"without an official score counts {_number(x['settings']['failure_score'])}"
-                    f"; invalid runs do not count){_refs(x['results_record'])}:", ""]
+            out += [
+                f"汇总（按 {x['settings']['aggregate']} 计算有效分数；"
+                f"无正式分的运行记 {_number(x['settings']['failure_score'])} 分；"
+                f"无效运行不计入）{_refs(x['results_record'])}：",
+                "",
+            ]
             for name, res in x["results"].items():
-                line = (f"- {name}: {_number(res['aggregate'])} over {res['counted']} runs, "
-                        f"of which {res['no_score']} without an official score")
+                line = (
+                    f"- {name}：{_number(res['aggregate'])}（共 {res['counted']} 次有效运行，"
+                    f"其中 {res['no_score']} 次无正式分"
+                )
                 if res["without_valid_run"]:
-                    line += f"; without a valid run: {json.dumps(res['without_valid_run'])}"
+                    line += f"；无有效运行：{json.dumps(res['without_valid_run'], ensure_ascii=False)}"
+                line += "）"
                 out.append(line)
             out.append("")
             if x["changed_since_start"]:
-                out += [f"Harness folders changed during the exam: {x['changed_since_start']}",
-                        ""]
+                out += [f"考试期间发生变化的外挂目录：{x['changed_since_start']}", ""]
     for e in r["exams_refused"]:
-        out.append(f"- Exam refused {e['time']}: {e['reason']}{_refs(e['record'])}")
+        out.append(f"- 考试被拒绝 {e['time']}：{e['reason']}{_refs(e['record'])}")
     if r["exams_refused"]:
         out.append("")
 
     agent, asked = costs["development"]["developer_agent"], costs["development"]["runs"]
-    out += ["## Costs", "",
-            f"- Baseline runs before development: {_usage_text(costs['baseline'])}"
-            f"{_refs(costs['baseline']['records'])}",
-            f"- Development, developer agent: {_usage_text(agent)}{_refs(agent['records'])}",
-            f"- Development, runs it asked for: {_usage_text(asked)}{_refs(asked['records'])}",
-            f"- Development, total: {_usage_text(costs['development']['total'])}",
-            f"- Development time: {dev['sessions']['seconds']} s in {dev['sessions']['count']} "
-            f"session(s){_refs(dev['sessions']['records'])}",
-            f"- Delivery trial runs: {_usage_text(costs['delivery_trials'])}"
-            f"{_refs(costs['delivery_trials']['records'])}",
-            f"- Access check runs: {_usage_text(costs['access_checks'])}"
-            f"{_refs(costs['access_checks']['records'])}"]
+    out += [
+        "### 花费明细",
+        "",
+        f"- 开发前基线运行：{_usage_text(costs['baseline'])}{_refs(costs['baseline']['records'])}",
+        f"- 开发阶段，开发 agent：{_usage_text(agent)}{_refs(agent['records'])}",
+        f"- 开发阶段，发起的运行：{_usage_text(asked)}{_refs(asked['records'])}",
+        f"- 开发阶段总计：{_usage_text(costs['development']['total'])}",
+        f"- 开发耗时：{dev['sessions']['seconds']} 秒，共 {dev['sessions']['count']} 次会话"
+        f"{_refs(dev['sessions']['records'])}",
+        f"- 交付试跑：{_usage_text(costs['delivery_trials'])}"
+        f"{_refs(costs['delivery_trials']['records'])}",
+        f"- 接入检查运行：{_usage_text(costs['access_checks'])}"
+        f"{_refs(costs['access_checks']['records'])}",
+    ]
     for x in r["exams"]:
         for name, tasks in x["scores"].items():
             for task, repeats in tasks.items():
                 for rep in repeats:
                     for a in rep["attempts"]:
-                        out.append(f"- Exam {x['exam']}, {name} / {task} / repeat "
-                                   f"{rep['repeat']} / attempt {a['attempt']}: "
-                                   f"{_number(a['run_seconds'])} s, {_usage_text(a['usage'])}"
-                                   f"{_refs(a['run_record'])}")
+                        out.append(
+                            f"- 考试 {x['exam']}，{name} / {task} / 第 {rep['repeat']} 次 / "
+                            f"尝试 {a['attempt']}：{_number(a['run_seconds'])} 秒，"
+                            f"{_usage_text(a['usage'])}{_refs(a['run_record'])}"
+                        )
             c = x["costs"][name]
-            out.append(f"- Exam {x['exam']}, {name}, all {c['runs']} runs: {c['seconds']} s, "
-                       f"{_usage_text(c)}")
+            out.append(
+                f"- 考试 {x['exam']}，{name}，全部 {c['runs']} 次运行：{c['seconds']} 秒，"
+                f"{_usage_text(c)}"
+            )
     out.append("")
 
-    out += ["## Development process", ""]
-    for label, key in (("Baseline runs made before development", "baseline_runs"),
-                       ("Runs", "runs"), ("Runs refused", "runs_refused"),
-                       ("Runs aborted", "runs_aborted"), ("Scorings", "scorings"),
-                       ("Environment commands", "environment_commands"),
-                       ("Additions to the materials", "materials_added"),
-                       ("Stops requested", "stops_requested"),
-                       ("Runs whose invalid-run check itself failed", "invalid_checks_failed")):
-        out.append(f"- {label}: {dev[key]['count']}{_refs(dev[key]['records'])}")
-    out.append(f"- Changes of the scenario directory: {len(dev['scenario_changes'])}")
+    out += ["### 开发过程", ""]
+    for label, key in (
+        ("开发前基线运行次数", "baseline_runs"),
+        ("开发运行次数", "runs"),
+        ("被拒绝的运行次数", "runs_refused"),
+        ("中止的运行次数", "runs_aborted"),
+        ("单独判卷次数", "scorings"),
+        ("环境命令次数", "environment_commands"),
+        ("添加参考资料次数", "materials_added"),
+        ("请求停止次数", "stops_requested"),
+        ("无效判定本身出错的运行次数", "invalid_checks_failed"),
+    ):
+        out.append(f"- {label}：{dev[key]['count']}{_refs(dev[key]['records'])}")
+    out.append(f"- 场景目录变更次数：{len(dev['scenario_changes'])}")
     for c in dev["scenario_changes"]:
-        what = (f"configuration keys {c['config_keys']}" if c["config_keys"]
-                else "files other than the configuration")
-        limits = "".join(f"; {k}: {_number(v['before'])} -> {_number(v['after'])}"
+        what = (f"配置键 {c['config_keys']}" if c["config_keys"]
+                else "除配置外的其他文件")
+        limits = "".join(f"；{k}: {_number(v['before'])} -> {_number(v['after'])}"
                          for k, v in c["limits"].items())
-        out.append(f"  - {c['time']}: {what}{limits}{_refs(c['record'])}")
-    out.append(f"- Invalid runs: {len(dev['invalid_runs'])}")
+        out.append(f"  - {c['time']}：{what}{limits}{_refs(c['record'])}")
+    out.append(f"- 无效运行次数：{len(dev['invalid_runs'])}")
     for i in dev["invalid_runs"]:
-        out.append(f"  - {i['run']} (task {i['task']}): {i['reason']}{_refs(i['record'])}")
+        out.append(f"  - {i['run']} (task {i['task']})：{i['reason']}{_refs(i['record'])}")
     out.append("")
 
-    out += ["## Delivered harness", ""]
+    out += ["### 交付外挂", ""]
     for d in deliv["designations"]:
-        out.append(f"- Named as delivery {d['time']}: {d['version']}, hash {d['hash']}"
-                   f"{_refs(d['record'])}")
+        out.append(f"- 提名交付 {d['time']}：{d['version']}，哈希 {d['hash']}{_refs(d['record'])}")
     for c in deliv["checks"]:
-        out.append(f"- Delivery check {c['time']}: {c['version']} {c['outcome']}"
-                   + (f" ({'; '.join(c['problems'])})" if c["problems"] else "")
-                   + f"{_refs(c['record'])}")
+        outcome_zh = _DELIV_ZH.get(c["outcome"], c["outcome"])
+        out.append(
+            f"- 交付检查 {c['time']}：{c['version']} {outcome_zh}（{c['outcome']}）"
+            + (f"（{'; '.join(c['problems'])}）" if c["problems"] else "")
+            + f"{_refs(c['record'])}"
+        )
     d = deliv["delivered"]
     if d is None:
-        out += ["", "No delivered version has passed the delivery check."
-                if deliv["designations"] else "Nothing was delivered.", ""]
+        out += [
+            "",
+            "已提名但尚无版本通过交付检查。" if deliv["designations"] else "尚未交付任何版本。",
+            "",
+        ]
     else:
-        out += ["", f"Delivered: {d['version']}, hash {d['hash']}{_refs(d['record'])}",
-                f"Stored folder matches this hash: {_number(d['folder_matches_hash'])}; "
-                f"manifest matches its recorded hash: {_number(d['manifest_matches_hash'])}",
-                "", "Manifest as delivered:", "", "~~~~", (d["manifest"] or "").rstrip("\n"),
-                "~~~~", ""]
+        out += [
+            "",
+            f"已交付：{d['version']}，哈希 {d['hash']}{_refs(d['record'])}",
+            f"存储目录与记录哈希一致：{_number(d['folder_matches_hash'])}；"
+            f"MANIFEST 与记录哈希一致：{_number(d['manifest_matches_hash'])}",
+            "",
+            "交付时的 MANIFEST.md：",
+            "",
+            "~~~~",
+            (d["manifest"] or "").rstrip("\n"),
+            "~~~~",
+            "",
+        ]
     return "\n".join(out)
 
 

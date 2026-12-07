@@ -43,6 +43,7 @@ the host side is called ``hb-host`` so the two cannot be confused.
   go [--until STAGE | --exam] [--sandbox container|local] [--materials DIR]... [--detach]
                       run check, baseline, develop, deliver (and optionally exam) unattended
   view [--out FILE]   write a read-only HTML snapshot (only --state is needed)
+  export DIR          export the delivery-accepted harness and README.md (only --state is needed)
   report              write and print the report
   verify              check the ledger, the materials and the harness versions
 
@@ -316,6 +317,12 @@ def _view(ns) -> int:
     return 0
 
 
+def _export(ns) -> int:
+    payload = delivery.export_accepted(ns.state, ns.dir)
+    _emit(ns, payload, lambda: display.export_text(payload))
+    return 0
+
+
 def _report(ns) -> int:
     json_path, text_path = report.write(_open(ns))
     print(text_path.read_text())
@@ -491,6 +498,8 @@ def _parser() -> argparse.ArgumentParser:
                    help="run in the background and write output to <state>/go.log")
     c = command("view", _view, "write a read-only HTML snapshot")
     c.add_argument("--out", default="hb-view.html", metavar="FILE", help="output HTML file")
+    c = command("export", _export, "export the delivery-accepted harness and README.md")
+    c.add_argument("dir", metavar="DIR", help="destination directory (new or empty)")
     command("report", _report, "write and print the report")
     command("verify", _verify, "check ledger, materials and harness versions")
     return p
@@ -508,7 +517,7 @@ def main(argv=None) -> int:
             if getattr(ns, key) is not None:
                 setattr(ns, key, Path(getattr(ns, key)).resolve())
         if ns.cmd not in ("new", "doctor", "setup", "tasks", "product"):
-            need_scenario = ns.cmd != "view" and ns.scenario is None
+            need_scenario = ns.cmd not in ("view", "export") and ns.scenario is None
             if need_scenario or ns.state is None:
                 if not (Path(project.PROJECT_NAME).exists() or Path(project.PROJECT_NAME).is_symlink()):
                     missing = [opt for opt, needed in (("--scenario", need_scenario),

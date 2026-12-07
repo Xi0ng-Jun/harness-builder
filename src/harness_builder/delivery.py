@@ -20,12 +20,16 @@ records under ``trial/`` of its records folder, and the exam refuses to start.
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
+import json
 import os
 import shutil
 import tempfile
 from pathlib import Path
 
-from .harness_repo import HarnessError, make_read_only, remove_tree
+from .harness_repo import HarnessError, HarnessRepo, make_read_only, make_user_writable, remove_tree, tree_hash
+from .ledger import Ledger, now
+from .project_paths import overlap
 from .runs import Runner
 from .scenario import START_NAME
 from .state import State, exclusive
@@ -39,16 +43,186 @@ class DeliveryError(Exception):
     """There is nothing to check, or the check may not be made now."""
 
 
-def accepted(state: State) -> dict | None:
-    """The passed check of the version delivered last, or None if there is none."""
-    named = state.ledger.last("delivery_designated")
-    checked = state.ledger.last("delivery_checked")
+def accepted_from_ledger(ledger: Ledger) -> dict | None:
+    """The passed check of the version delivered last, read from a Ledger."""
+    named = ledger.last("delivery_designated")
+    checked = ledger.last("delivery_checked")
     if named is None or checked is None or checked["seq"] < named["seq"]:
         return None
     data = checked["data"]
     if data["outcome"] != "passed" or data["version"] != named["data"]["version"]:
         return None
     return {**data, "seq": checked["seq"]}
+
+
+def accepted(state: State) -> dict | None:
+    """The passed check of the version delivered last, or None if there is none."""
+    return accepted_from_ledger(state.ledger)
+
+
+def _package_version() -> str:
+    try:
+        return importlib.metadata.version("harness-builder")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.1.0"
+
+
+def _scenario_solver_info(ledger: Ledger) -> tuple[str | None, str | None]:
+    sc_entry = ledger.last("scenario")
+    if sc_entry is None:
+        return None, None
+    data = sc_entry.get("data") or {}
+    config = data.get("config") or {}
+    solver_model = (config.get("models") or {}).get("solver")
+    solver_product = None
+    sc_path = data.get("path")
+    if sc_path:
+        try:
+            site_json = json.loads((Path(sc_path) / "site.json").read_bytes())
+            if isinstance(site_json, dict) and isinstance(site_json.get("product"), str):
+                solver_product = site_json["product"]
+        except (OSError, ValueError):
+            pass
+    return solver_product, solver_model
+
+
+def _export_readme(
+    *,
+    target: Path,
+    harness_dir: Path,
+    state_dir: Path,
+    passed: dict,
+    exported_at: str,
+    pkg_version: str,
+    solver_product: str | None,
+    solver_model: str | None,
+) -> str:
+    lines = [
+        "# 已导出的交付外挂（Harness）",
+        "",
+        "## 版本与校验信息",
+        "",
+        f"- 外挂版本：`{passed['version']}`",
+        f"- 树哈希（SHA-256）：`{passed['hash']}`",
+        f"- MANIFEST 哈希（SHA-256）：`{passed.get('manifest_sha256') or '—'}`",
+        f"- 交付检查账本序号：`#{passed['seq']}`",
+        f"- 来源状态目录：`{state_dir}`",
+        f"- 导出时间（UTC）：`{exported_at}`",
+        f"- harness-builder 版本：`{pkg_version}`",
+    ]
+    if solver_product:
+        lines.append(f"- 来源做题产品：`{solver_product}`")
+    if solver_model:
+        lines.append(f"- 来源做题模型：`{solver_model}`")
+    lines += [
+        "",
+        "## 作为下一轮实验的初始外挂",
+        "",
+        "在下一轮项目的 `project.toml` 中，在 `[solver]` 下加入 `harness`（也可写相对 `project.toml` 的路径）：",
+        "",
+        "```toml",
+        "[solver]",
+        f'harness = "{harness_dir}"',
+        "```",
+        "",
+        "修改后运行 `hb-host setup`；如果之后手动改过该目录内的文件，须重新运行 `hb-host setup`。",
+        "",
+        "## 单独运行外挂",
+        "",
+        f"- 入口命令：`{harness_dir / START_NAME}`（已恢复可执行与用户可写权限）",
+        f"- 改动说明与接口约定详见：`{harness_dir / MANIFEST_NAME}`",
+        "- `harness/start` 单独运行时读取环境变量：`HB_TASK`（题面目录）、`HB_HARNESS`（外挂目录）、`HB_OUT`（产物输出目录）、"
+        "`HB_MODEL_URL`、`HB_MODEL_KEY`、`HB_MODEL`（以及可选的 `HB_SECONDS` 和 `HB_SETTING_*`）。",
+        "",
+        "## 哈希核验说明",
+        "",
+        f"`tree_hash` 只覆盖 `harness/` 目录内的文件、可执行位与符号链接，不包含本 `README.md`。"
+        f"导出时已自检 `tree_hash({harness_dir}) == {passed['hash']}`。",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def export_accepted(state_root: str | Path, dest: str | Path) -> dict:
+    """Export the delivery-accepted harness and usage README.md to ``dest`` (read-only on state)."""
+    state_dir = Path(state_root).expanduser().resolve()
+    if not state_dir.is_dir() or not (state_dir / "ledger" / "ledger.jsonl").is_file():
+        raise DeliveryError(f"{state_dir}: 状态目录无效或缺少 ledger/ledger.jsonl")
+    ledger = Ledger(state_dir / "ledger")
+    ledger.check()
+
+    passed = accepted_from_ledger(ledger)
+    if passed is None:
+        raise DeliveryError("还没有通过验收的交付，先运行 deliver")
+
+    version = passed["version"]
+    if not (state_dir / "harness" / "versions").is_dir():
+        raise HarnessError(f"{state_dir / 'harness'}: 缺少版本仓库")
+    repo = HarnessRepo(state_dir / "harness", ledger)
+    meta = repo.get(version)
+    if meta.get("hash") != passed["hash"] or not repo.verify(version):
+        raise HarnessError(f"存储的交付版本 {version} 与记录哈希不一致，无法导出")
+
+    raw_target = Path(dest).expanduser()
+    if raw_target.is_symlink():
+        raise DeliveryError(f"{dest}: 导出路径不能是符号链接")
+    target = raw_target.resolve()
+    if target.is_symlink():
+        raise DeliveryError(f"{target}: 导出路径不能是符号链接")
+    if overlap(target, state_dir):
+        raise DeliveryError(f"{target}: 导出目录不能与状态目录 {state_dir} 重叠")
+
+    existed = target.exists()
+    if existed:
+        if not target.is_dir():
+            raise DeliveryError(f"{target}: 导出路径已存在且不是目录")
+        if any(target.iterdir()):
+            raise DeliveryError(f"{target}: 导出目录非空，请指定空目录或新目录")
+    else:
+        target.mkdir(parents=True, exist_ok=True)
+
+    dst_harness = target / "harness"
+    dst_readme = target / "README.md"
+    try:
+        shutil.copytree(repo.path(version), dst_harness, symlinks=True)
+        file_count = make_user_writable(dst_harness)
+        actual_hash = tree_hash(dst_harness)
+        if actual_hash != passed["hash"]:
+            raise HarnessError(
+                f"导出的外挂哈希 {actual_hash} 与交付记录 {passed['hash']} 不一致"
+            )
+        exported_at = now()
+        solver_product, solver_model = _scenario_solver_info(ledger)
+        dst_readme.write_text(
+            _export_readme(
+                target=target,
+                harness_dir=dst_harness,
+                state_dir=state_dir,
+                passed=passed,
+                exported_at=exported_at,
+                pkg_version=_package_version(),
+                solver_product=solver_product,
+                solver_model=solver_model,
+            ),
+            encoding="utf-8",
+        )
+    except BaseException:
+        if dst_harness.exists() or dst_harness.is_symlink():
+            remove_tree(dst_harness)
+        dst_readme.unlink(missing_ok=True)
+        if not existed and target.exists():
+            remove_tree(target)
+        raise
+
+    return {
+        "export": str(target),
+        "harness": str(dst_harness),
+        "readme": str(dst_readme),
+        "version": version,
+        "hash": passed["hash"],
+        "seq": passed["seq"],
+        "files": file_count,
+    }
 
 
 def _folder_problems(state: State, version: str) -> tuple[list[str], str | None]:
