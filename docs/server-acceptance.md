@@ -33,6 +33,13 @@ docker pull python:3.12-bookworm
 docker pull node:24.20.0-bookworm-slim
 ```
 
+在仅 `dockerd` 走代理而 `docker buildx` 无法直连 Docker Hub 的服务器上，若接入声明了 `network_mode = "no-network"` 且使用独立判卷容器（`environment_mode = "separate"`）的题集，会触发 Harbor 0.24.0 构建 `harbor-docker-egress-control-sidecar`；先一次性拉取并标记其基础镜像：
+
+```sh
+docker pull gogost/gost:3.2.7-nightly.20260602@sha256:afc0137758ab4ce399d47a299f9abbacbf522b52a17e59cbb4b4e7a1a66e9196
+docker tag gogost/gost@sha256:afc0137758ab4ce399d47a299f9abbacbf522b52a17e59cbb4b4e7a1a66e9196 gogost/gost:3.2.7-nightly.20260602
+```
+
 ## 2. 克隆与安装
 
 通过 HTTPS 克隆仓库并安装 `hb-host`：
@@ -122,7 +129,65 @@ hb-host baseline --task example-practice
 hb-host view --out tiny.html
 ```
 
-## 6. 排障与记录位置
+## 6. 接入外部公开题集（以 Analog Design Bench 为例）
+
+克隆 `analog-design-bench` 并提前拉取其固定摘要的 SKY130 工具镜像：
+
+```sh
+git clone https://github.com/Arcadia-1/analog-design-bench.git
+docker pull ghcr.io/arcadia-1/analog-arena-sky130-tools@sha256:668783dd8cbcd5ebce5264785803ce73a9466e79dbe4c98cdf4566348a33437a
+```
+
+创建项目目录并初始化配置：
+
+```sh
+hb-host new hb-adb
+cd hb-adb
+```
+
+编辑 `project.toml`，将 `[tasks]` 设为内置题集清单（`path` 按实际克隆位置填写，以下假设与 `hb-adb` 同父目录）：
+
+```toml
+[tasks]
+taskset = "analog-design-bench"
+path = "../analog-design-bench/tasks"
+practice = "practice"
+exam = "exam"
+```
+
+同时更新 `project.toml` 中的 `[solver]`、`[developer]` 与 `[limits]`（保留必需的 `parallel_runs` 与 `run_budget` 键，模型名替换为你的可用模型名）：
+
+```toml
+[solver]
+product = "dsh"
+model = "<做题模型名>"
+hours_per_task = 2.0
+settings = { reasoning_effort = "high" }
+
+[developer]
+product = "claude-code"
+model = "<开发模型名>"
+hours = 1
+requests = 100
+
+[limits]
+score_seconds = 1800
+enter_seconds = 600
+parallel_runs = 1
+run_budget = { requests = 10 }
+```
+
+无需修改上游题集仓库，`hb-host` 会自动合并 `<task_root>/defaults.toml`（继承 `environment_mode = "separate"` 与 `network_mode = "no-network"`）。依次运行全量静态检查、`setup` 与单题 Harbor 动态验收：
+
+```sh
+hb-host tasks check
+hb-host setup
+hb-host tasks check --run sky130-ota-5t-gain40-pm60-noise50uv-pvt
+```
+
+预期：`tasks check` 打印 `status = "proposed"` 提示并汇总 `50 tasks, 0 with problems`；单题 `tasks check --run` 输出 `ok       practice  sky130-ota-5t-gain40-pm60-noise50uv-pvt  reference 1.0  nop 0  replay 1.0  product ok`。
+
+## 7. 排障与记录位置
 
 - `hb-host doctor` 报 `PROBLEM`：先按提示处理 `docker socket` 权限（`newgrp docker` / `usermod`）、`ANTHROPIC_AUTH_TOKEN` 或运行包路径。
 - `tasks check --run` 失败：查看项目内 `task-check/<UTC时间>/` 下对应题目的 `harbor.log` 和 `traceback.txt`。

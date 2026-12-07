@@ -261,10 +261,10 @@ tasksets/alw.toml  tasksets/alw_score.py  tasksets/analog-design-bench.toml
 | §3.3 `tasks check` 一条命令做五步 | `tasks check` 只读题目；`tasks check --run` 在 Harbor 里跑参考解、空答案、重判和产品启动 | 读题几秒钟、不要 Docker，值得单独先做 |
 | §3.5 `setup` 按题面内容查重 | 相同：两侧有字节相同的 `instruction.md` 时拒绝 | — |
 | §3.5 题库记录使用情况 | 题库文件夹里一份 `usage.jsonl`，每个项目每个题组一行 | — |
-| §4 `doctor.py` 单独一个模块 | `doctor` 在 `project.py` 里；另有 `product_install.py`（内置运行包安装）、`runtime.py`（产品描述）、`bank.py`、`task_catalog.py`；`doctor` 同时无子进程检查本地 Docker socket 写权限 | 都很短；提前暴露 `docker` 组权限未生效问题 |
+| §4 `doctor.py` 单独一个模块 | `doctor` 在 `project.py` 里；另有 `product_install.py`（内置运行包安装）、`runtime.py`（产品描述）、`task_toml.py`（父目录 `defaults.toml` 自动合并继承）、`bank.py`、`task_catalog.py`；`doctor` 同时无子进程检查本地 Docker socket 写权限 | 都很短；提前暴露 `docker` 组权限未生效问题 |
 | §4 `setup` 不覆盖已有场景（未写明） | `setup` 可以反复运行，只替换自己生成的场景；划分已锁定而被改动、或状态目录正在使用时当场拒绝 | 改一个模型名不应当新建项目 |
-| §5 第 6、7 步在第 8、9 步之前 | 第 8、9 步已先在本机做完；第 6 步教学题与部分 ALW 实测已完成（2026-12-07），普通同事路径与产品安装命令已就绪 | 见下 |
+| §5 第 6、7 步在第 8、9 步之前 | 第 8、9 步已先在本机做完；第 6 步（`tiny` 与无私有镜像的干净同事路径）与第 7 步（`analog-design-bench` 50 题静态 `tasks check` 与单题 Harbor 动态 `tasks check --run`）真实服务器验收已于 2026-12-07 完成；ALW 等价性复跑与内置 Codex 产品支持延后 | 见下 |
 | §5.1 开发派给 DSH 里的 `gpt-6.2-astra` | 12 月 4 日起由子代理写代码，主会话写任务书、审查、测试、提交 | 用户指定 |
 | §9 ADB 的划分要先确认 | 清单标为 `status = "proposed"`，可以使用，`setup` 和 `tasks check` 打印一行提醒 | 确认是人的决定，不用抄哈希来表达 |
 
-**现状。** 本机全量单进程 pytest 与离线 wheel 演示（`tools/offline_demo.py`）通过；`gateway.py` 已对上游路径做整段 `/v1` 重叠去重；公开开发沙盒镜像示例为 `python:3.12-bookworm`。真实服务器已跑通 `hb-tiny` 断网容器通路与 Harbor 挂载审计，但按新同事路径（`hb-host product install` + `python:3.12-bookworm` + `ADB` 全量验收标准）仍待在真实服务器上完成最终端到端实测。
+**现状（2026-12-07）。** 本机全量单进程 pytest（`560 passed, 3 skipped`）与全新安装 wheel 的 `tools/offline_demo.py`（`PASS`）全部通过。真实评测服务器上，不依赖任何私有 `ssap-alw` 镜像与 `SSAP_*` 环境变量的干净同事路径已端到端走通：（1）`hb-host product install claude-code`（自动识别原生 ELF 二进制）与 `hb-host product install dsh`（SHA-512 SRI 校验与 `source/` 导出）在代理环境下安装成功，并均通过 `--network none` 去 Node 离线自检；（2）`tiny` 教学项目使用 `python:3.12-bookworm` 开发沙盒及 `${ANTHROPIC_BASE_URL}` / `ANTHROPIC_AUTH_TOKEN`（`auth = "x-api-key"`），`doctor`（7/7 `ok`）、`setup` 与 `check --task example-practice --fail-fast`（`enter`、`score_empty`、`run_initial` `score=1 invalid=valid`、`score_again`、`sandbox` 5/5 隔离探针）全部 `ok`；（3）外部公开题集 `analog-design-bench`（50 道 SKY130 模拟电路设计题）通过 `taskset = "analog-design-bench"` 与 `<task_root>/defaults.toml` 自动合并继承（`environment_mode = "separate"`、`network_mode = "no-network"`）实现零代码接入，静态 `tasks check` 50 题全部通过（`50 tasks, 0 with problems`），单题 Harbor 动态校验 `tasks check --run sky130-ota-5t-gain40-pm60-noise50uv-pvt` 通过（`reference 1.0`、`nop 0`、`replay 1.0`、`product ok`）。后续工作为：ALW 等价性复跑、内置 Codex 产品支持，以及在完整题集上运行多小时 `develop` / `exam` 优化。
