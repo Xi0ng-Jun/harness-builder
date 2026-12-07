@@ -9,7 +9,8 @@ the host side is called ``hb-host`` so the two cannot be confused.
   new NAME [--example tiny]
                       create a project folder with project.toml (and a site.toml template
                       when no site file is found), optionally with two tutorial tasks
-  doctor              check the site file and this machine without starting anything
+  doctor [--model [NAME]]
+                      check the site file and this machine; --model sends one tiny request
   setup               build (or rebuild) the current project's scenario directory
   product install NAME DEST
                       install a built-in product runtime folder (claude-code or dsh)
@@ -76,6 +77,7 @@ from .state import Busy, State, holder, open_state
 
 PROG = "hb-host"
 REQUEST_LOG = "model-requests.jsonl"  # the model exit's request log, in the state directory
+NEEDS_CURRENT_SCENARIO = ("check", "baseline", "develop", "deliver", "exam")
 
 
 class Refused(Exception):
@@ -322,7 +324,7 @@ def _new(ns) -> int:
 
 def _doctor(ns) -> int:
     path = project.find_site(ns.site, Path.cwd())
-    rows = project.doctor(project.load_site(path))
+    rows = project.doctor(project.load_site(path), project_dir=Path.cwd(), model=ns.model)
     print(f"site file: {path}")
     for what, problem in rows:
         print(f"{'ok' if problem is None else 'PROBLEM'}  {what}" + (f": {problem}" if problem else ""))
@@ -389,7 +391,9 @@ def _parser() -> argparse.ArgumentParser:
     c = command("new", _new, "create a local project with example configuration")
     c.add_argument("name")
     c.add_argument("--example", choices=("tiny",), help="include two synthetic Harbor tutorial tasks")
-    command("doctor", _doctor, "check the site file and this machine")
+    c = command("doctor", _doctor, "check the site file and this machine")
+    c.add_argument("--model", nargs="?", const="", default=None, metavar="NAME",
+                   help="send one tiny request to test the model (default: project.toml models)")
     command("setup", _setup, "build or rebuild the current project's scenario")
     c = sub.add_parser("product", help="manage built-in product runtime folders")
     product_sub = c.add_subparsers(dest="product_cmd", required=True)
@@ -473,6 +477,16 @@ def main(argv=None) -> int:
                     ns.state = ns.project.state
                 if need_scenario:
                     ns.scenario = ns.project.scenario
+                # What is run must match the configuration and the tasks it was built from.
+                if (ns.cmd in NEEDS_CURRENT_SCENARIO and ns.scenario == ns.project.scenario
+                        and not getattr(ns, "close", False)):
+                    if not setup.is_generated(ns.project.scenario):
+                        raise project.ConfigError(
+                            f"no scenario built by setup at {ns.project.scenario}; "
+                            "run hb-host setup first"
+                        )
+                    setup.require_current(ns.project, project.load_site(
+                        project.find_site(ns.site, ns.project.root)))
         return ns.func(ns)
     except ERRORS + (OSError,) as e:
         print(f"{PROG}: {e}", file=sys.stderr)

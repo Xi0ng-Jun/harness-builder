@@ -1,15 +1,17 @@
 """Assemble the scenario directory from project.toml and site.toml; run again to rebuild it."""
 from __future__ import annotations
 
+import filecmp
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 import tomllib
 
-from . import bank, runtime, scenario, split_lock, task_toml
+from . import bank, project as project_mod, runtime, scenario, split_lock, task_toml
 from .harbor.files.artifacts import declared
 from .harbor.files.job import outputs
 from .harness_repo import tree_hash
@@ -34,6 +36,61 @@ def site_data(scene) -> dict:
 
 def is_generated(scene) -> bool:
     return site_data(scene).get(MARK) == 'hb-host setup'
+
+
+def _same_tree(a: Path, b: Path) -> bool:
+    # Follows links, as the copy made by setup does.
+    try:
+        d = filecmp.dircmp(a, b, ignore=[])
+        same = (not (d.left_only or d.right_only or d.diff_files or d.funny_files)
+                and all(filecmp.cmp(a / name, b / name, shallow=False) for name in d.same_files))
+        subfolders = d.common_dirs
+    except OSError:  # a source folder that is gone or cannot be read counts as changed
+        return False
+    return same and all(_same_tree(a / sub, b / sub) for sub in subfolders)
+
+
+def _same_task(source: Path, staged: Path) -> bool:
+    if task_toml.defaults_for(source) is None:
+        return _same_tree(source, staged)
+    try:
+        spec = tomllib.loads((source / 'task.toml').read_text(encoding='utf-8'))
+        _, expected = task_toml.effective_spec(source, spec)
+        actual = (staged / 'task.toml').read_text(encoding='utf-8')
+        if expected != actual:
+            return False
+        d = filecmp.dircmp(source, staged, ignore=[])
+        if (d.left_only or d.right_only or d.funny_files
+                or [name for name in d.diff_files if name != 'task.toml']
+                or any(not filecmp.cmp(source / name, staged / name, shallow=False)
+                       for name in d.same_files if name != 'task.toml')):
+            return False
+        subfolders = d.common_dirs
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError, ConfigError):
+        return False
+    return all(_same_tree(source / sub, staged / sub) for sub in subfolders)
+
+
+def require_current(project: Project, site: Site, ids=None) -> None:
+    """Refuse a scenario that no longer matches the configuration or the task folders.
+
+    ``ids`` names the tasks to compare; None means all tasks of both sides.
+    """
+    scene = project.scenario
+    data = site_data(scene)
+    if not is_generated(scene):
+        raise ConfigError(f'no scenario built by setup at {scene}; run hb-host setup first')
+    if (data.get('project_sha256') != project.sha256 or data.get('site_sha256') != site.sha256
+            or data.get('task_manifest_sha256') != project.manifest_sha256):
+        raise ConfigError(f'{project.path} or {site.path} changed since the last setup; '
+                          'run hb-host setup again')
+    sides = {tid: side for side in ('practice', 'exam') for tid in project.split[side]}
+    tasks_dir = data.get('tasks_dir', 'tasks')
+    for tid in (sides if ids is None else ids):
+        source = project.task_source(sides[tid], tid)
+        if not _same_task(source, scene / tasks_dir / tid):
+            raise ConfigError(f'task {tid}: {source} changed since the last setup; '
+                              'run hb-host setup again')
 
 
 def _replaceable(dest: Path) -> bool:
@@ -138,6 +195,10 @@ def setup(project: Project, site: Site) -> tuple[scenario.Scenario, bool]:
     replacing = _replaceable(dest)
     if not project.task_root.is_dir():
         raise ConfigError(f'project.toml [tasks] path: folder {project.task_root} not found')
+    for role, model in project.models.items():
+        if project_mod.PLACEHOLDER.search(model):
+            raise ConfigError(f'{project.path} [{role}] model = {project_mod.show(model)}: '
+                              'replace the <...> placeholder with a real model name')
     for path in project.materials:
         if not path.exists():
             raise ConfigError(f'project.toml [materials] paths: {path} not found')
@@ -207,6 +268,39 @@ def setup(project: Project, site: Site) -> tuple[scenario.Scenario, bool]:
     return built, replacing
 
 
+def _task_timeout(path: Path):
+    """The task's own [agent] timeout_sec in the built scenario, or None."""
+    try:
+        spec = tomllib.loads(path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+        return None
+    agent = spec.get('agent')
+    value = agent.get('timeout_sec') if isinstance(agent, dict) else None
+    return value if type(value) in (int, float) and math.isfinite(value) and value > 0 else None
+
+
+def solver_time(built: scenario.Scenario, project: Project) -> str:
+    """What the solver really gets per run: the run limit less the reserve, or less still
+    when a task sets its own shorter [agent] timeout_sec (harbor/files/run.py)."""
+    run = built.limits['run_seconds']
+    reserve = site_data(project.scenario)['reserve_seconds']
+    left = run - reserve
+    shorter = sorted((seconds, tid) for tid, seconds in
+                     ((tid, _task_timeout(project.scenario / 'tasks' / tid / 'task.toml'))
+                      for tid in built.tasks)
+                     if seconds is not None and seconds < left)
+    line = f'each run gives the solver at most {left:g} s ({run:g} s - {reserve:g} s reserve)'
+    if shorter:
+        if len(shorter) <= 5:
+            which = ', '.join(f'{tid} {seconds:g} s' for seconds, tid in shorter)
+        else:
+            which = (f'from {shorter[0][0]:g} s ({shorter[0][1]}) '
+                     f'to {shorter[-1][0]:g} s ({shorter[-1][1]})')
+        line += (f'; {len(shorter)} of {len(built.tasks)} tasks set a shorter limit of their own '
+                 f'(task.toml [agent] timeout_sec): {which}')
+    return line
+
+
 def describe(built: scenario.Scenario, project: Project, replaced: bool) -> str:
     exam, limits = built.exam_settings, built.limits
     objects = [scenario.DELIVERED, *exam['compare']]
@@ -221,6 +315,7 @@ def describe(built: scenario.Scenario, project: Project, replaced: bool) -> str:
         f'scenario: {project.scenario} ({"rebuilt" if replaced else "new"})',
         f'state:    {project.state}',
         f'tasks:    {len(built.practice)} practice, {len(built.exam)} exam',
+        f'time:     {solver_time(built, project)}',
         f'exam:     {len(objects)} objects ({", ".join(objects)}) x {len(built.exam)} exam tasks'
         f' x {exam["repeats"]} repeats = {runs} runs',
         f'          with up to {exam["invalid_reruns"]} reruns of each invalid run: at most {most} runs,',

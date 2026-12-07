@@ -200,18 +200,49 @@ class Gateway:
             self._pools.setdefault(e["pool"], Usage()).add(u)
 
     @classmethod
-    def from_scenario(cls, scenario, *, log_path=None, env=None) -> "Gateway":
-        m = scenario.models
+    def from_models(cls, models: dict, *, log_path=None, env=None,
+                    upstream_timeout: float = 600.0) -> "Gateway":
         env = os.environ if env is None else env
-        key_env = m["upstream_key_env"]
+        key_env = models["upstream_key_env"]
         if not env.get(key_env):
             raise GatewayError(f"environment variable {key_env} (upstream key) is not set")
-        return cls(upstream_url=expand_env(m["upstream_url"], env), upstream_key=env[key_env],
-                   auth_header=m.get("upstream_auth_header", "x-api-key"),
-                   auth_prefix=m.get("upstream_auth_prefix", ""),
-                   listen_host=m.get("listen_host", "127.0.0.1"),
-                   listen_port=m.get("listen_port", 0), url_host=m.get("url_host"),
-                   log_path=log_path)
+        return cls(upstream_url=expand_env(models["upstream_url"], env), upstream_key=env[key_env],
+                   auth_header=models.get("upstream_auth_header", "x-api-key"),
+                   auth_prefix=models.get("upstream_auth_prefix", ""),
+                   listen_host=models.get("listen_host", "127.0.0.1"),
+                   listen_port=models.get("listen_port", 0), url_host=models.get("url_host"),
+                   upstream_timeout=upstream_timeout, log_path=log_path)
+
+    @classmethod
+    def from_scenario(cls, scenario, *, log_path=None, env=None) -> "Gateway":
+        return cls.from_models(scenario.models, log_path=log_path, env=env)
+
+    def _sanitize(self, text: str) -> str:
+        return text.replace(self._key, "***") if self._key else text
+
+    def ask(self, model: str) -> tuple[int, str]:
+        """Send one minimal Anthropic Messages request to check upstream connectivity and auth."""
+        body = json.dumps({
+            "model": model,
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": "hi"}],
+        }).encode("utf-8")
+        headers = {
+            "content-type": "application/json",
+            "anthropic-version": "2023-06-01",
+            "accept-encoding": "identity",
+            self.auth_header: self.auth_prefix + self._key,
+        }
+        conn = self._connect()
+        try:
+            conn.request("POST", self._target("/v1/messages"), body=body, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read()
+            return resp.status, self._sanitize(data.decode("utf-8", errors="replace"))
+        except (OSError, http.client.HTTPException) as e:
+            raise GatewayError(f"upstream request failed: {self._sanitize(str(e))}") from None
+        finally:
+            conn.close()
 
     # -- lifecycle -------------------------------------------------------------------------
     def start(self) -> "Gateway":

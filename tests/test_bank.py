@@ -31,7 +31,9 @@ def study(tmp_path, monkeypatch):
     monkeypatch.chdir(root)
     cfg = root / 'project.toml'
     cfg.write_text(cfg.read_text().replace('practice = []', 'practice = ["example-practice"]')
-                   .replace('exam = []', f'exam_group = "{GROUP}"'))
+                   .replace('exam = []', f'exam_group = "{GROUP}"')
+                   .replace('<做题模型名>', 'solver-model')
+                   .replace('<开发模型名>', 'developer-model'))
     for name in runtime.BUILT_IN:
         entry = tmp_path / 'runtimes' / name / runtime.executable(runtime.built_in(name))
         entry.parent.mkdir(parents=True)

@@ -9,7 +9,6 @@ product started in the task image. Everything stays on the host with the researc
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import filecmp
 import json
 import math
 import os
@@ -132,44 +131,9 @@ def read(config, names=()) -> list[dict]:
     return rows
 
 
-def _same_tree(a: Path, b: Path) -> bool:
-    # Follows links, as the copy made by setup does.
-    d = filecmp.dircmp(a, b, ignore=[])
-    return (not (d.left_only or d.right_only or d.diff_files or d.funny_files)
-            and all(_same_tree(a / sub, b / sub) for sub in d.common_dirs))
-
-
-def _same_task(source: Path, staged: Path) -> bool:
-    if task_toml.defaults_for(source) is None:
-        return _same_tree(source, staged)
-    try:
-        spec = tomllib.loads((source / 'task.toml').read_text(encoding='utf-8'))
-        _, expected = task_toml.effective_spec(source, spec)
-        actual = (staged / 'task.toml').read_text(encoding='utf-8')
-    except (OSError, UnicodeError, tomllib.TOMLDecodeError, ConfigError):
-        return False
-    if expected != actual:
-        return False
-    d = filecmp.dircmp(source, staged, ignore=[])
-    return (not (d.left_only or d.right_only or d.funny_files)
-            and not [name for name in d.diff_files if name != 'task.toml']
-            and all(_same_tree(source / sub, staged / sub) for sub in d.common_dirs))
-
-
 def _prepare(config, site, rows, out, reference, score):
     """Refuse at once what would make the run test something else; make the results folder."""
-    scene = config.scenario
-    data = setup.site_data(scene)
-    if not setup.is_generated(scene):
-        raise ConfigError(f'no scenario built by setup at {scene}; run hb-host setup first')
-    if data.get('project_sha256') != config.sha256 or data.get('site_sha256') != site.sha256:
-        raise ConfigError(f'{config.path} or {site.path} changed since the last setup; '
-                          'run hb-host setup again')
-    for row in rows:
-        source = config.task_source(row['side'], row['id'])
-        if not row['problems'] and not _same_task(source, scene / data['tasks_dir'] / row['id']):
-            raise ConfigError(f'task {row["id"]}: {source} changed since the last setup; '
-                              'run hb-host setup again')
+    setup.require_current(config, site, [row['id'] for row in rows if not row['problems']])
     saved = [row for row in rows if config.reference_kind(row['side']) == 'saved_artifact']
     if reference is not None or score is not None:
         if reference is None or score is None:

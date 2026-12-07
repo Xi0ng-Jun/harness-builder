@@ -2,7 +2,7 @@
 deliver — once as a local process and once in a network-less container.
 
 The container test needs Docker and an image with python3; it uses $HB_TEST_IMAGE
-(default ssap-alw-agent:2.1.302, present on the evaluation server) and is skipped,
+(default python:3.12-bookworm) and is skipped,
 with the reason shown by ``pytest -rs``, when either is missing.
 """
 import json
@@ -17,9 +17,8 @@ from harness_builder.develop import DevSession, SessionRefused
 from harness_builder.sandbox import ContainerSandbox, LocalSandbox
 
 HERE = Path(__file__).parent
-IMAGE = os.environ.get("HB_TEST_IMAGE", "ssap-alw-agent:2.1.302")
-PYTHON_CANDIDATES = ["python3", "/opt/analog-layout/python/bin/python3.12",
-                     "/usr/local/bin/python3", "/usr/bin/python3"]
+IMAGE = os.environ.get("HB_TEST_IMAGE", "python:3.12-bookworm")
+PYTHON_CANDIDATES = ["python3", "/usr/local/bin/python3", "/usr/bin/python3"]
 
 
 def container_python():

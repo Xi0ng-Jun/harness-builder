@@ -13,11 +13,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import tomllib
 from urllib.parse import urlsplit
 
 from . import runtime, scenario
-from .gateway import CAP_KEYS, GatewayError, expand_env
+from .gateway import CAP_KEYS, Gateway, GatewayError, expand_env
 from .project_paths import ConfigError, check_materials, resolve
 
 PROJECT_NAME = 'project.toml'
@@ -27,6 +28,7 @@ HOME_SITE = Path('~/.config/harness-builder') / SITE_NAME
 NUMBER = (int, float)
 IDENTIFIER = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
 ENV_VAR = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+PLACEHOLDER = re.compile(r'<[^<>\n]+>')
 TASK_OPTIONS = {'groups': dict, 'artifacts': list, 'build_args': dict, 'reward_key': str,
                 'public_verifier_files': list}
 KINDS = {str: 'text', int: 'a whole number', NUMBER: 'a number', bool: 'true or false',
@@ -382,8 +384,75 @@ def _url_problem(value, env) -> str | None:
     return None
 
 
-def doctor(site: Site, env=None) -> list[tuple[str, str | None]]:
-    """(what was checked, the problem and what to do, or None). Starts nothing."""
+def _find_placeholders(value, prefix: str = '') -> list[tuple[str, str]]:
+    found = []
+    if isinstance(value, str):
+        if PLACEHOLDER.search(value):
+            found.append((prefix, value))
+    elif isinstance(value, list):
+        for i, item in enumerate(value):
+            found.extend(_find_placeholders(item, f'{prefix}[{i}]'))
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            if not prefix:
+                key = f'[{k}]' if isinstance(v, dict) else k
+            else:
+                key = f'{prefix} {k}'
+            found.extend(_find_placeholders(v, key))
+    return found
+
+
+def _harbor_version(harbor_bin: str, env: dict) -> tuple[str | None, str | None]:
+    try:
+        proc = subprocess.run(
+            [harbor_bin, '--version'],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, f'could not run {harbor_bin} --version ({e})'
+    output = (proc.stdout or '') + '\n' + (proc.stderr or '')
+    if proc.returncode != 0:
+        msg = ' '.join(output.split())[:120]
+        detail = f': {msg}' if msg else ''
+        return None, f'--version exited with {proc.returncode}{detail}'
+    m = re.search(r'\b(\d+\.\d+(?:\.\d+)?)\b', output)
+    if not m:
+        return None, 'could not read version from harbor --version; expected Harbor 0.24.x'
+    ver = m.group(1)
+    if ver.split('.')[:2] != ['0', '24']:
+        return ver, f'found Harbor {ver}, expected 0.24.x'
+    return ver, None
+
+
+def _probe_model(gw: Gateway, model: str, key_env: str, site_path: Path) -> str | None:
+    try:
+        status, body = gw.ask(model)
+    except GatewayError as e:
+        return ' '.join(str(e).split())[:200]
+    if 200 <= status < 300:
+        return None
+    if status in (401, 403):
+        return f'HTTP {status}; check ${key_env} and [models] auth in {site_path}'
+    msg = body
+    try:
+        parsed = json.loads(body)
+        if isinstance(parsed, dict) and isinstance(parsed.get('error'), dict):
+            err_msg = parsed['error'].get('message')
+            if isinstance(err_msg, str):
+                msg = err_msg
+    except ValueError:
+        pass
+    snippet = ' '.join(msg.split())[:200]
+    return f'HTTP {status}: {snippet}' if snippet else f'HTTP {status}'
+
+
+def doctor(site: Site, env=None, *, project_dir: Path | None = None,
+           model: str | None = None) -> list[tuple[str, str | None]]:
+    """(what was checked, the problem and what to do, or None). Starts a tiny request only with --model."""
     env = os.environ if env is None else env
     search = env.get('PATH', os.defpath)
     key = site.models['upstream_key_env']
@@ -411,13 +480,48 @@ def doctor(site: Site, env=None) -> list[tuple[str, str | None]]:
                 f'otherwise ask an admin to run "sudo usermod -aG docker {user}"'
             )
             rows.append((f'docker socket ({sock})', sock_problem))
+    harbor_bin = shutil.which(site.harbor, path=search)
+    if not harbor_bin:
+        rows.append((f'harbor ({site.harbor})',
+                     f'not found or not executable; correct harbor in {site.path}'))
+    else:
+        ver, ver_problem = _harbor_version(harbor_bin, env)
+        harbor_what = f'harbor ({site.harbor}, {ver})' if ver else f'harbor ({site.harbor})'
+        rows.append((harbor_what,
+                     ver_problem and f'{ver_problem}; check harbor in {site.path}'))
+    key_ok = bool(env.get(key))
+    url_ok = url is None
     rows += [
-            (f'harbor ({site.harbor})', None if shutil.which(site.harbor, path=search) else
-             f'not found or not executable; correct harbor in {site.path}'),
-            (f'model key ${key}', None if env.get(key) else
+            (f'model key ${key}', None if key_ok else
              f'not set; export {key}=<the key> in this shell before check, baseline, develop or exam'),
             ('model service address', url and f'{url}; correct [models] in {site.path}')]
+    used_products: set[str] | None = None
+    loaded_project: Project | None = None
+    has_project = False
+    if project_dir is not None:
+        proj_path = project_dir / PROJECT_NAME
+        if proj_path.exists() or proj_path.is_symlink():
+            has_project = True
+            proj_problems: list[str] = []
+            try:
+                _, raw_data, _ = _read(proj_path)
+                placeholders = _find_placeholders(raw_data)
+                if placeholders:
+                    shown = ', '.join(f'{k} = {show(v)}' for k, v in placeholders)
+                    proj_problems.append(f'replace <...> placeholder(s): {shown}')
+                used = [raw_data.get(sec, {}).get('product') for sec in ('solver', 'developer')
+                        if isinstance(raw_data.get(sec), dict)
+                        and isinstance(raw_data.get(sec, {}).get('product'), str)
+                        and raw_data.get(sec, {}).get('product').strip()]
+                if used:
+                    used_products = set(used)
+                loaded_project = load_project(proj_path, site_path=site.path)
+            except ConfigError as e:
+                proj_problems.append(str(e))
+            rows.append((PROJECT_NAME, '; '.join(proj_problems) if proj_problems else None))
     for name, path in site.products.items():
+        if used_products is not None and name not in used_products:
+            continue
         where = site.descriptions[name]
         adapter = '' if where.parent == runtime.PACKAGE_PRODUCTS else f'; adapter {where}'
         what = f'product {name} ({path}{adapter})'
@@ -427,6 +531,38 @@ def doctor(site: Site, env=None) -> list[tuple[str, str | None]]:
         except ConfigError as e:
             problem = f'{e}; fix that folder, or correct [products.{name}] adapter in {site.path}'
         rows.append((what, problem))
+    if model is not None:
+        if model != '':
+            targets = [(f'model {model}', model)]
+        elif not has_project:
+            raise ConfigError('no project.toml here; pass --model NAME to test a model')
+        elif loaded_project is None:
+            targets = []
+            rows.append(('model', 'not tried (fix project.toml first)'))
+        else:
+            sm, dm = loaded_project.models['solver'], loaded_project.models['developer']
+            if sm == dm:
+                targets = [(f'model {sm} (solver, developer)', sm)]
+            else:
+                targets = [(f'model {sm} (solver)', sm), (f'model {dm} (developer)', dm)]
+        if targets:
+            gw: Gateway | None = None
+            gw_err: str | None = None
+            if not key_ok or not url_ok:
+                gw_err = 'not tried (fix model key/address above)'
+            else:
+                try:
+                    gw = Gateway.from_models(site.models, env=env, upstream_timeout=30.0)
+                except GatewayError as e:
+                    gw_err = ' '.join(str(e).split())[:200]
+            for label, target in targets:
+                if PLACEHOLDER.search(target):
+                    rows.append((label, 'not tried (replace <...> placeholder in project.toml first)'))
+                elif gw_err is not None:
+                    rows.append((label, gw_err))
+                else:
+                    assert gw is not None
+                    rows.append((label, _probe_model(gw, target, key, site.path)))
     return rows
 
 
@@ -458,8 +594,8 @@ paths = ["materials"]
 product = "dsh"
 # 做题模型：模型服务里的模型名
 model = "<做题模型名>"
-# 每道题最多做几小时，例如 0.5 是 30 分钟
-hours_per_task = 0.5
+# 每道题的总时限（小时），包含容器启动、首次构建镜像和收卷；hb-host setup 会打印实际留给做题的时间
+hours_per_task = 2
 # 研究员固定的做题设置，harness 改不了；dsh 可写 reasoning_effort = "high" 或 "max"
 settings = {{ reasoning_effort = "high" }}
 
@@ -469,20 +605,22 @@ product = "claude-code"
 # 开发模型：模型服务里的模型名
 model = "<开发模型名>"
 # 整个开发阶段最多几小时
-hours = 1
+hours = 24
 # 整个开发阶段最多几次模型请求（开发 agent 自己的加上它发起的运行）
-requests = 100
+requests = 6000
 
 [limits]
+# 下列秒数均包含容器启动与首次构建 Docker 镜像时间（含题目镜像和独立判卷镜像）。
+# 建议先运行 hb-host tasks check --run 预热镜像，不占后续做题与模型预算。
 # 一次判卷最多几秒
-score_seconds = 60
+score_seconds = 1800
 # 一次进入题目环境执行命令最多几秒
-enter_seconds = 60
+enter_seconds = 600
 # 同时进行几个运行
 parallel_runs = 1
 # 一次做题的模型用量上限，可用 requests、input_tokens、output_tokens、total_tokens 等，
 # 例如 {{ requests = 200, total_tokens = 5000000 }}
-run_budget = {{ requests = 10 }}
+run_budget = {{ requests = 1000 }}
 
 [exam]
 # 每道考试题、每个对比对象做几次

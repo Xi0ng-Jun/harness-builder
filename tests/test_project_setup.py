@@ -1,14 +1,16 @@
 """project.toml and site.toml through new, doctor and setup, to a scenario the core loads."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import shutil
 import sys
+import threading
 import tomllib
 
 import pytest
 
-from harness_builder import cli, project, runtime, scenario
+from harness_builder import cli, project, runtime, scenario, setup
 from harness_builder.develop import copy_practice_tasks, make_sandbox, DevSession
 from harness_builder.harness_repo import tree_hash
 from harness_builder.ledger import Ledger
@@ -63,7 +65,9 @@ def make_task(root: Path, tid: str, prompt: str) -> Path:
 def fill(project_toml: Path, practice='["example-practice"]', exam='["example-exam"]'):
     text = project_toml.read_text()
     project_toml.write_text(text.replace('practice = []', f'practice = {practice}', 1)
-                            .replace('exam = []', f'exam = {exam}', 1))
+                            .replace('exam = []', f'exam = {exam}', 1)
+                            .replace('<做题模型名>', 'solver-model', 1)
+                            .replace('<开发模型名>', 'developer-model', 1))
 
 
 @pytest.fixture
@@ -128,13 +132,13 @@ def test_setup_builds_a_scenario_the_core_loads(configured, capsys, tmp_path, mo
     assert f'scenario: {root / "scenario"} (new)' in out and f'state:    {root / "state"}' in out
     assert 'tasks:    1 practice, 1 exam' in out
     assert '2 objects (delivered, baseline) x 1 exam tasks x 1 repeats = 2 runs' in out
-    assert 'at most 4 runs' in out and 'at most 2.1 hours' in out and 'hb-host check' in out
+    assert 'at most 4 runs' in out and 'at most 12.0 hours' in out and 'hb-host check' in out
     assert not (root / 'state').exists()
     scene = root / 'scenario'
     s = scenario.load(scene)
     assert s.models['url_host'] == 'host.docker.internal' and 'listen_host' not in s.models
     assert s.initial_harness == s.compare_folder('baseline')
-    assert s.exam_settings['repeats'] == 1 and s.limits['dev_budget'] == {'requests': 100}
+    assert s.exam_settings['repeats'] == 1 and s.limits['dev_budget'] == {'requests': 6000}
     assert all((scene / argv[-1]).is_file() for argv in s.commands.values())
     data = json.loads((scene / 'site.json').read_bytes())
     dsh, claude = root / 'runtimes/dsh', root / 'runtimes/claude-code'
@@ -186,9 +190,10 @@ def test_project_and_runtime_reached_through_links(tmp_path, monkeypatch, capsys
     (project / 'site.toml').write_text(site)
     tools = tmp_path / 'tools'
     tools.mkdir()
-    for tool in ('docker', 'harbor'):
-        (tools / tool).write_text('#!/bin/sh\n')
-        (tools / tool).chmod(0o755)
+    (tools / 'docker').write_text('#!/bin/sh\n')
+    (tools / 'docker').chmod(0o755)
+    (tools / 'harbor').write_text('#!/bin/sh\necho 0.24.0\n')
+    (tools / 'harbor').chmod(0o755)
     monkeypatch.setenv('PATH', f'{tools}:{os.environ["PATH"]}')
     monkeypatch.setenv('HB_UPSTREAM_KEY', 'key')
     fill(project / 'project.toml')
@@ -259,14 +264,14 @@ def test_setup_again_after_a_changed_limit(configured, capsys):
     assert call(site, 'setup') == 0
     assert cli.main(['status']) == 0  # opens the state
     config = root / 'project.toml'
-    config.write_text(config.read_text().replace('score_seconds = 60', 'score_seconds = 45'))
+    config.write_text(config.read_text().replace('score_seconds = 1800', 'score_seconds = 45'))
     capsys.readouterr()
     assert call(site, 'setup') == 0
     assert f'scenario: {root / "scenario"} (rebuilt)' in capsys.readouterr().out
     assert not [p for p in root.iterdir() if p.name.startswith('.hb-setup-')]
     assert cli.main(['status']) == 0
     records = Ledger(root / 'state/ledger').entries('scenario')
-    assert [r['data']['config']['limits']['score_seconds'] for r in records] == [60, 45]
+    assert [r['data']['config']['limits']['score_seconds'] for r in records] == [1800, 45]
 
 
 def test_setup_again_after_moving_a_task_is_refused(configured, capsys):
@@ -332,7 +337,8 @@ def test_materials_overlapping_tasks_scenario_or_state(configured, capsys, targe
     assert call(site, 'setup') == 0
     capsys.readouterr()
     path = str((root / target).resolve())
-    for args, where in [(['develop', '--sandbox', 'local', '--materials', path], '--materials'),
+    for args, where in [(['--site', str(site), 'develop', '--sandbox', 'local', '--materials', path],
+                         '--materials'),
                         (['add-material', path], 'add-material')]:
         assert cli.main(args) == 1
         err = capsys.readouterr().err
@@ -368,7 +374,7 @@ def test_messages_name_the_file_the_key_and_the_value(configured, capsys):
     assert "unknown product 'aider'" in err and 'claude-code, dsh' in err
     err = refused(original.replace('repeats = 1', 'repeats = "1"'))
     assert 'project.toml [exam] repeats = "1": expected a whole number' in err
-    err = refused(original.replace('requests = 100\n', ''))
+    err = refused(original.replace('requests = 6000\n', ''))
     assert 'project.toml [developer]: missing requests' in err
     err = refused(original.replace('exam = ["example-exam"]', 'exam = ["example-gone"]'))
     assert 'task example-gone (exam)' in err and str(root / 'tasks/example-gone') in err
@@ -770,3 +776,264 @@ def test_setup_reports_syntax_error_in_defaults_toml(configured, capsys):
     assert str(defaults) in err
     assert 'TOML syntax error' in err
     assert 'line 2, column 5' in err
+
+
+@pytest.mark.parametrize(('cmd_args', 'handler_name'), [
+    (['check'], '_check'),
+    (['baseline'], '_baseline'),
+    (['develop', '--sandbox', 'local'], '_develop'),
+    (['deliver'], '_deliver'),
+    (['exam'], '_exam'),
+])
+def test_commands_refuse_stale_config_or_tasks_until_setup_runs_again(
+        configured, monkeypatch, capsys, cmd_args, handler_name):
+    root, site = configured
+    called = []
+    monkeypatch.setattr(cli, handler_name, lambda ns: called.append(ns.cmd) or 0)
+
+    # Before setup (even without --site, using built-in products), report missing scenario.
+    assert cli.main(cmd_args) == 1
+    assert 'no scenario built by setup' in capsys.readouterr().err
+    assert not called
+
+    assert call(site, 'setup') == 0
+    capsys.readouterr()
+
+    # Editing project.toml triggers refusal until setup is run again.
+    cfg = root / 'project.toml'
+    orig_cfg = cfg.read_text()
+    cfg.write_text(orig_cfg.replace('score_seconds = 1800', 'score_seconds = 900'))
+    assert call(site, *cmd_args) == 1
+    assert 'run hb-host setup again' in capsys.readouterr().err
+    assert not called
+    assert call(site, 'setup') == 0
+
+    # Editing site.toml triggers refusal until setup is run again.
+    site.write_text(site.read_text().replace('stop_grace_seconds = 10', 'stop_grace_seconds = 11'))
+    assert call(site, *cmd_args) == 1
+    assert 'run hb-host setup again' in capsys.readouterr().err
+    assert not called
+    assert call(site, 'setup') == 0
+
+    # Same-length edit to a task file triggers refusal (catches same-tick shallow cmp).
+    instr = root / 'tasks/example-practice/instruction.md'
+    instr.write_text('PRACTICE')
+    assert call(site, *cmd_args) == 1
+    assert 'run hb-host setup again' in capsys.readouterr().err
+    assert not called
+
+    # Editing defaults.toml also triggers refusal.
+    assert call(site, 'setup') == 0
+    (root / 'tasks/defaults.toml').write_text('[environment]\ncpus = 2\n', encoding='utf-8')
+    assert call(site, *cmd_args) == 1
+    assert 'run hb-host setup again' in capsys.readouterr().err
+
+    assert call(site, 'setup') == 0
+    capsys.readouterr()
+    assert call(site, *cmd_args) == 0
+    assert called == [cmd_args[0]]
+
+
+def test_status_exam_close_and_legacy_flags_bypass_setup_freshness_check(
+        configured, monkeypatch, capsys, tmp_path):
+    root, site = configured
+    assert call(site, 'setup') == 0
+    cfg = root / 'project.toml'
+    cfg.write_text(cfg.read_text().replace('score_seconds = 1800', 'score_seconds = 900'))
+
+    assert cli.main(['status']) == 0
+    capsys.readouterr()
+
+    closed = []
+    monkeypatch.setattr(cli, '_exam', lambda ns: closed.append(ns.close) or 0)
+    assert cli.main(['exam', '--close']) == 0
+    assert closed == [True]
+
+    called = []
+    monkeypatch.setattr(cli, '_check', lambda ns: called.append(ns.scenario) or 0)
+    assert cli.main(['--scenario', str(tmp_path / 'manual'),
+                     '--state', str(tmp_path / 'scratch'), 'check']) == 0
+    assert called == [(tmp_path / 'manual').resolve()]
+
+
+def test_setup_prints_solver_time_and_shorter_task_timeouts(configured, capsys):
+    root, site = configured
+    assert call(site, 'setup') == 0
+    out = capsys.readouterr().out
+    assert 'time:     each run gives the solver at most 7180 s (7200 s - 20 s reserve)' in out
+    assert 'shorter limit' not in out
+
+    # Boolean, zero, or >= left timeout_sec are ignored as shorter limits.
+    (root / 'tasks/example-practice/task.toml').write_text(
+        'artifacts = ["/out/report"]\n[agent]\ntimeout_sec = true\n')
+    (root / 'tasks/example-exam/task.toml').write_text(
+        'artifacts = ["/out/report"]\n[agent]\ntimeout_sec = 7200\n')
+    assert call(site, 'setup') == 0
+    assert 'shorter limit' not in capsys.readouterr().out
+
+    # <= 5 shorter tasks, including inheritance from defaults.toml.
+    (root / 'tasks/defaults.toml').write_text('[agent]\ntimeout_sec = 120\n')
+    (root / 'tasks/example-practice/task.toml').write_text('artifacts = ["/out/report"]\n')
+    (root / 'tasks/example-exam/task.toml').write_text(
+        'artifacts = ["/out/report"]\n[agent]\ntimeout_sec = 300\n')
+    assert call(site, 'setup') == 0
+    out = capsys.readouterr().out
+    assert '2 of 2 tasks set a shorter limit of their own (task.toml [agent] timeout_sec): ' \
+           'example-practice 120 s, example-exam 300 s' in out
+
+    # > 5 shorter tasks summarize from shortest to longest.
+    (root / 'tasks/defaults.toml').unlink()
+    shutil.rmtree(root / 'tasks')
+    ids = [f't{i}' for i in range(1, 7)]
+    for i, tid in enumerate(ids, 1):
+        t = make_task(root / 'tasks', tid, f'prompt {tid}')
+        (t / 'task.toml').write_text(f'artifacts = ["/out/report"]\n[agent]\ntimeout_sec = {i * 100}\n')
+    cfg = root / 'project.toml'
+    cfg.write_text(cfg.read_text()
+                   .replace('practice = ["example-practice"]', f'practice = {json.dumps(ids[:3])}')
+                   .replace('exam = ["example-exam"]', f'exam = {json.dumps(ids[3:])}'))
+    assert call(site, 'setup') == 0
+    out = capsys.readouterr().out
+    assert '6 of 6 tasks set a shorter limit of their own (task.toml [agent] timeout_sec): ' \
+           'from 100 s (t1) to 600 s (t6)' in out
+
+
+def test_setup_refuses_placeholder_models_while_load_project_allows_offline_check(
+        tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.delenv('HB_SITE', raising=False)
+    monkeypatch.chdir(tmp_path)
+    site = tmp_path / 'site.toml'
+    site.write_text(SITE)
+    assert cli.main(['--site', str(site), 'new', 'demo', '--example', 'tiny']) == 0
+    monkeypatch.chdir(tmp_path / 'demo')
+    for name in runtime.BUILT_IN:
+        make_runtime(tmp_path / 'demo/runtimes' / name, name)
+    site.write_text(site.read_text().replace('study/runtimes/', 'demo/runtimes/'))
+    capsys.readouterr()
+    assert cli.main(['tasks', 'check']) == 0
+    assert '2 tasks, 0 with problems' in capsys.readouterr().out
+    assert call(site, 'setup') == 1
+    assert 'replace the <...> placeholder' in capsys.readouterr().err
+
+
+def test_doctor_harbor_version_project_placeholders_and_unused_products(
+        configured, tmp_path, monkeypatch, capsys):
+    root, site = configured
+    tools = tmp_path / 'tools'
+    tools.mkdir()
+    (tools / 'docker').write_text('#!/bin/sh\n')
+    (tools / 'docker').chmod(0o755)
+    harbor = tools / 'harbor'
+    harbor.write_text('#!/bin/sh\necho "harbor 0.24.0"\n')
+    harbor.chmod(0o755)
+    monkeypatch.setenv('PATH', f'{tools}:{os.environ["PATH"]}')
+    monkeypatch.setenv('HB_UPSTREAM_KEY', 'k')
+    site.write_text(site.read_text().replace('/usr/bin/true', 'harbor')
+                    + '\n[products.extra]\npath = "<unused product dir>"\nadapter = "adapters/none"\n')
+
+    # Valid project + Harbor 0.24.0 + unused product placeholder in site.toml -> ok!
+    assert call(site, 'doctor') == 0
+    out = capsys.readouterr().out
+    assert 'ok  harbor (harbor, 0.24.0)' in out
+    assert 'ok  project.toml' in out
+    assert 'extra' not in out
+
+    # Wrong Harbor version and non-zero harbor --version -> PROBLEM.
+    harbor.write_text('#!/bin/sh\necho "0.23.5"\n')
+    assert call(site, 'doctor') == 1
+    assert 'found Harbor 0.23.5, expected 0.24.x' in capsys.readouterr().out
+    harbor.write_text('#!/bin/sh\necho boom >&2\nexit 2\n')
+    assert call(site, 'doctor') == 1
+    assert '--version exited with 2: boom' in capsys.readouterr().out
+
+    # Unfilled <...> placeholder in project.toml is flagged while unused product stays ignored.
+    harbor.write_text('#!/bin/sh\necho "0.24.0"\n')
+    cfg = root / 'project.toml'
+    cfg.write_text(cfg.read_text().replace('solver-model', '<做题模型名>'))
+    assert call(site, 'doctor') == 1
+    out = capsys.readouterr().out
+    assert 'PROBLEM  project.toml:' in out and '<做题模型名>' in out
+    assert 'extra' not in out
+
+
+def test_doctor_model_probe_and_secret_redaction(configured, tmp_path, monkeypatch, capsys):
+    root, site = configured
+    tools = tmp_path / 'tools'
+    tools.mkdir()
+    (tools / 'docker').write_text('#!/bin/sh\n')
+    (tools / 'docker').chmod(0o755)
+    (tools / 'harbor').write_text('#!/bin/sh\necho 0.24.0\n')
+    (tools / 'harbor').chmod(0o755)
+    monkeypatch.setenv('PATH', f'{tools}:{os.environ["PATH"]}')
+    secret = 'top-secret-doctor-key-12345'
+    monkeypatch.setenv('HB_UPSTREAM_KEY', secret)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers['content-length'])))
+            self.server.calls.append((self.path, dict(self.headers), req))
+            status, payload = self.server.handler(req)
+            body = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header('content-type', 'application/json')
+            self.send_header('content-length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as srv:
+        srv.calls = []
+        srv.handler = lambda req: (200, {'id': 'm1', 'content': [{'type': 'text', 'text': 'ok'}]})
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        site.write_text(site.read_text()
+                        .replace('/usr/bin/true', 'harbor')
+                        .replace('https://example.invalid', f'http://127.0.0.1:{srv.server_port}'))
+
+        # Bare --model inside project dir probes both solver and developer models.
+        assert call(site, 'doctor', '--model') == 0
+        out = capsys.readouterr().out
+        assert 'ok  model solver-model (solver)' in out
+        assert 'ok  model developer-model (developer)' in out
+        assert [c[2]['model'] for c in srv.calls] == ['solver-model', 'developer-model']
+        assert all(c[0] == '/v1/messages' and c[2]['max_tokens'] == 1 for c in srv.calls)
+
+        # Deduplicates when solver and developer use the same model.
+        srv.calls.clear()
+        cfg = root / 'project.toml'
+        cfg.write_text(cfg.read_text().replace('developer-model', 'solver-model'))
+        assert call(site, 'doctor', '--model') == 0
+        out = capsys.readouterr().out
+        assert 'ok  model solver-model (solver, developer)' in out
+        assert len(srv.calls) == 1
+
+        # Outside a project dir: bare --model is refused; --model NAME works.
+        monkeypatch.chdir(tmp_path)
+        assert call(site, 'doctor', '--model') == 1
+        assert 'pass --model NAME' in capsys.readouterr().err
+        assert call(site, 'doctor', '--model', 'custom-model') == 0
+        assert 'ok  model custom-model' in capsys.readouterr().out
+
+        # 401/403 gives auth hint and never leaks secret even if echoed by upstream.
+        srv.handler = lambda req: (401, {'error': {'message': f'bad key {secret}'}})
+        assert call(site, 'doctor', '--model', 'custom-model') == 1
+        captured = capsys.readouterr()
+        assert 'check $HB_UPSTREAM_KEY and [models] auth' in captured.out
+        assert secret not in captured.out and secret not in captured.err
+
+        # Other 5xx error body sanitizes secret.
+        srv.handler = lambda req: (500, {'error': {'message': f'upstream failed with {secret}'}})
+        assert call(site, 'doctor', '--model', 'custom-model') == 1
+        captured = capsys.readouterr()
+        assert 'HTTP 500: upstream failed with ***' in captured.out
+        assert secret not in captured.out and secret not in captured.err
+
+        # Missing key reports not tried without hitting upstream.
+        srv.calls.clear()
+        monkeypatch.delenv('HB_UPSTREAM_KEY')
+        assert call(site, 'doctor', '--model', 'custom-model') == 1
+        assert 'not tried' in capsys.readouterr().out
+        assert not srv.calls
+        srv.shutdown()

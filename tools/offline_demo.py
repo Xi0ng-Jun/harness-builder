@@ -76,6 +76,9 @@ def score_tiny(task, hb, trial):
 
 
 def harbor(args):
+    if args == ['--version']:
+        print('0.24.0')
+        return
     assert args[:2] == ['run', '--config'] and len(args) == 3
     hb = Path(args[2]).parent
     job = read(Path(args[2])); task = Path(job['tasks'][0]['path'])

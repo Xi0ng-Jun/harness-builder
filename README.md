@@ -39,7 +39,7 @@ hb-host product install dsh /data/hb-runtimes/dsh
 hb-host product install claude-code <目录>  # 准备 claude-code 运行包；可按需再装 dsh
 hb-host new my-project      # 建项目并生成 project.toml（无站点文件时也生成 site.toml）；不花额度
 cd my-project               # 填好配置，把题目放进 tasks/<题号>/、参考资料放进 materials/
-hb-host doctor              # 检查 docker、harbor、密钥环境变量和产品运行包；不花额度
+hb-host doctor              # 检查 docker、harbor、project.toml、密钥与运行包（加 --model 实测模型）；不花额度
 hb-host setup               # 生成场景目录 scenario/，改了配置可重跑；不花额度
 hb-host tasks check         # 只读检查两侧题目能否接入，几秒钟；不花额度
 hb-host tasks check --run   # 在 Harbor 里试跑参考解、空答案、重判和产品启动；不花模型额度
@@ -90,4 +90,4 @@ hb-host report              # 生成并打印 report.md 和 report.json（带账
 | [dev-plan-boundary-onboarding.md](docs/dev-plan-boundary-onboarding.md) | 材料锁定、去问答、无模型对照和接入检查的设计记录 |
 | [handoff.md](docs/handoff.md) | 核心初版工程交接笔记 |
 
-另：`docs/product-design.md` 和 `docs/development-progress-2026-12-05.md` 为早期设计与阶段记录，留作存档。
+另：[product-design.md](docs/product-design.md) 为产品化初始设计（§§1–9 保留原稿，§10 记录各阶段修订与现状）。
