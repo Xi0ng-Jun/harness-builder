@@ -6,7 +6,7 @@ import sys
 if __package__:
     from .launch import PRODUCT, arguments, model_environment
 else:
-    from hb_claude import PRODUCT, arguments, model_environment
+    from launch import PRODUCT, arguments, model_environment
 
 def develop(argv):
     """Run the development agent in its workspace with the fixed brief on stdin."""

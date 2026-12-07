@@ -1,6 +1,6 @@
-# 加一个做题产品
+# 加一个产品
 
-这一页写给要把一个新的做题产品接进 `hb-host` 的人，可以直接交给你的编程 agent。“产品”是做题的那个程序：另一个编程 agent，或你自己写的、会调用模型的 agent 或应用。不用改软件包，准备两个文件夹，在站点文件里写一节：
+这一页写给要把一个新的 agent 产品接进 `hb-host` 的人，可以直接交给你的编程 agent。“产品”是做题或开发的那个程序：另一个编程 agent，或你自己写的、会调用模型的 agent 或应用。不用改软件包，准备两个文件夹，在站点文件里写一节：
 
 ```toml
 [products.my-agent]
@@ -8,7 +8,7 @@ path    = "/data/runtimes/my-agent"      # 运行包文件夹
 adapter = "/data/hb-products/my-agent"   # 产品描述文件夹
 ```
 
-然后在 `project.toml` 里写 `[solver] product = "my-agent"`。名字以站点文件里的为准。开发 agent 一侧目前只能是 `claude-code`。内置的两个产品在软件包的 `src/harness_builder/products/claude_code/` 和 `products/dsh/` 里，是最好的例子。
+然后在 `project.toml` 里写 `[solver] product = "my-agent"`。如果 `product.json` 里还给出了可选的 `developer` 启动器文件名，也可以在 `[developer] product = "my-agent"` 把它选作开发 agent。名字以站点文件里的为准。内置的两个产品在软件包的 `src/harness_builder/products/claude_code/` 和 `products/dsh/` 里，两者都既能做题也能做开发 agent，是最好的例子。
 
 ## 现在的限制
 
@@ -18,7 +18,7 @@ adapter = "/data/hb-products/my-agent"   # 产品描述文件夹
 
 ## 产品描述文件夹（`adapter`）
 
-里面三样东西：
+里面三样东西（若兼作开发 agent，再多一个开发启动器）：
 
 **`product.json`**
 
@@ -26,6 +26,7 @@ adapter = "/data/hb-products/my-agent"   # 产品描述文件夹
 {
   "name": "my-agent",
   "launcher": "launch.py",
+  "developer": "developer.py",
   "harness": "harness",
   "version_command": ["/opt/hb/product/bin/my-agent", "--version"],
   "settings": {
@@ -38,12 +39,15 @@ adapter = "/data/hb-products/my-agent"   # 产品描述文件夹
 | 键 | 含义 |
 |---|---|
 | `name` | 只作说明 |
-| `launcher` | 启动器的文件名，在这个文件夹里 |
+| `launcher` | 做题启动器的文件名，在这个文件夹里 |
+| `developer` | 可选。开发启动器的文件名（只写这一级文件名，在描述文件夹里）。有这一键的产品才可以用作 `[developer] product` |
 | `harness` | 初始外挂的文件夹名，在这个文件夹里 |
 | `version_command` | 在题目容器里查版本的命令；第一项是产品的程序，必须在 `/opt/hb/product` 之下。要能退出码为 0 并输出一点东西 |
 | `settings` | 研究员可以在 `[solver] settings` 里固定的设置。每项给出允许的值 `values`（文本列表）或 `"type": "positive_integer"`，以及这个值在模型请求 JSON 里的位置 `request_path`（用 `.` 分层）。没有就写 `{}` |
 
-**启动器**（`launcher` 指定的文件）：`setup` 把它复制成场景里的 `launch.py`，在题目容器里位于 `/opt/hb/launch.py`，只读。
+**做题启动器**（`launcher` 指定的文件）：`setup` 把它复制成场景里的 `launch.py`，在题目容器里位于 `/opt/hb/launch.py`，只读。
+
+**开发启动器**（`developer` 指定的文件，可选）：`setup` 把描述文件夹顶层的全部文件复制到场景里的 `developer/`；每次开发会话开始前放进沙盒的 `$HB_BIN/developer/`，按 `exec "$HB_PYTHON" -B "$HB_BIN/developer/<developer>" <站点 [developer] args>` 启动，当前目录是 `$HB_WORKSPACE`。因此开发启动器可以导入同一级目录下的同级 `.py` 文件（例如 `from launch import ...`）。
 
 **初始外挂**（`harness` 指定的文件夹）：至少有一个可执行的 `start`，建议再有一个 `MANIFEST.md`，写明外挂里哪些地方以后可以改、启动器怎样读它们。开发 agent 会读它、改外挂。最简单的 `start`：
 
@@ -72,6 +76,23 @@ exec python3 -B /opt/hb/launch.py
 模型出口记下每个请求的参数。一次运行的**每个**请求里，`model` 都必须是这次的模型，每个固定设置都必须在 `request_path` 处、值相同（`positive_integer` 是数，其余是文本）；不然这次运行算无效。所以产品的附带请求（起标题、摘要、子 agent）要么关掉，要么也用同样的模型和设置。
 
 做题时间是 `HB_AGENT_SECONDS` 秒，到时整个进程树被终止。退出码不决定分数，交卷才决定。
+
+## 开发启动器的约定
+
+如果产品也作开发 agent，开发沙盒启动时有以下环境：
+
+- 当前目录：`HB_WORKSPACE`（可写，里面已有 `harness/` 和 `.home/`）；`HOME` 设为 `$HB_WORKSPACE/.home`。
+- 运行包位置：容器沙盒挂在 `/opt/hb/product`（只读）；本地测试沙盒设了 `HB_DEVELOPER_RUNTIME`，启动器可用 `os.environ.get('HB_DEVELOPER_RUNTIME', '/opt/hb/product')` 找到它。
+- 任务书文件：`HB_BRIEF`（只读文件路径）。
+- 模型出口环境变量：`HB_MODEL_URL`、`HB_MODEL_KEY`、`HB_MODEL`（只能通过这三项连模型出口，不得绕过网关或改用其他模型）。
+- 沙盒内其他只读目录和工具：`HB_MATERIALS`、`HB_TASKS`、`HB_RECORDS`、`HB_VERSIONS`、`HB_OPS`、`HB_BIN`，以及在 `PATH` 上的 `hb` 命令。
+
+开发启动器要做的：
+
+1. 从 `$HB_BRIEF` 读入任务书（可重定向到产品标准输入或作为非交互 prompt），不交互地运行到结束（退出即本次开发会话结束）。
+2. 只用 `HB_MODEL_URL`、`HB_MODEL_KEY` 和 `HB_MODEL` 配置产品，关掉会绕过模型或发送额外字段的辅助插件/调用（例如内置 DSH 开发启动器 `products/dsh/developer.py` 禁用 `session-title-llm`、`session-log-deepseek`、`plugin-package-inventory-deepseek`，不带研究员固定做题设置，只接受空参数或 `--effort high|max`）。
+3. 把产品自己的会话与状态文件写到 `$HOME` 下（位于 `$HB_WORKSPACE/.home`），以便中断续跑时不丢，且不污染受只读限制的目录。
+4. 接收或校验站点 `[developer] args` 传来的参数；不支持的参数应直接报错退出。
 
 ## 运行包文件夹（`path`）
 

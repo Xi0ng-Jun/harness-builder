@@ -141,3 +141,123 @@ def test_dsh_manifest_documents_stdin_only_and_patch_schema():
     assert 'hb-local-' in manifest
     assert 'cordis.patch.json' in manifest
     assert 'config' in manifest
+
+
+DEV_STUB = '''
+import json, os, sys
+from pathlib import Path
+out = Path(os.environ['DEV_RECORD'])
+record = {
+    'program': Path(sys.argv[0]).name,
+    'args': sys.argv[1:],
+    'brief': sys.stdin.read(),
+    'home': os.environ['HOME'],
+    'env': {k: v for k, v in os.environ.items()},
+}
+if Path(sys.argv[0]).name == 'dsh':
+    patch = Path(sys.argv[sys.argv.index('--patch') + 1])
+    record['route'] = json.loads(patch.read_text())
+out.write_text(json.dumps(record))
+'''
+
+
+def _run_dev_launcher(tmp_path, product_name, argv=(), *, extra_env=None):
+    staged = tmp_path / 'staged'
+    src = Path(__file__).resolve().parent.parent / 'src/harness_builder/products' / product_name
+    staged.mkdir()
+    for item in src.iterdir():
+        if item.is_file() and not item.name.endswith(('.pyc', '.pyo')):
+            shutil.copyfile(item, staged / item.name)
+    desc = json.loads((staged / 'product.json').read_bytes())
+    assert desc['developer'] == 'developer.py'
+
+    runtime_dir = tmp_path / 'runtime'
+    (runtime_dir / 'bin').mkdir(parents=True)
+    for name in ('claude', 'dsh', 'dsh-from-snapshot'):
+        prog = runtime_dir / 'bin' / name
+        prog.write_text(f'#!{sys.executable}\n' + DEV_STUB)
+        prog.chmod(0o755)
+    brief = tmp_path / 'BRIEF.md'
+    brief.write_text('developer brief text\n')
+    home = tmp_path / 'ws/.home'
+    home.mkdir(parents=True)
+    record = tmp_path / 'dev_record.json'
+    env = {
+        'PATH': os.environ['PATH'],
+        'HOME': str(home),
+        'HB_BRIEF': str(brief),
+        'HB_MODEL_URL': 'http://127.0.0.1:23456',
+        'HB_MODEL_KEY': 'dev-sandbox-key',
+        'HB_MODEL': 'dev-unit-model',
+        'HB_DEVELOPER_RUNTIME': str(runtime_dir),
+        'DEV_RECORD': str(record),
+        **(extra_env or {}),
+    }
+    proc = subprocess.run(
+        [sys.executable, '-B', str(staged / desc['developer']), *argv],
+        cwd=tmp_path / 'ws',
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    return proc, json.loads(record.read_text()) if record.exists() else None
+
+
+def test_claude_code_developer_launcher_contract(tmp_path):
+    proc, rec = _run_dev_launcher(
+        tmp_path, 'claude_code',
+        ['--model', 'bad-model', '--effort', 'low', '--debug'],
+        extra_env={'ANTHROPIC_AUTH_TOKEN': 'leaked', 'ANTHROPIC_MODEL': 'bad'},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert rec['program'] == 'claude'
+    assert rec['brief'] == 'developer brief text\n'
+    assert '--debug' in rec['args']
+    assert rec['args'][-7:] == ['--print', '--verbose', '--output-format', 'stream-json',
+                                '--model', 'dev-unit-model', '--permission-mode', 'bypassPermissions'][-7:]
+    assert 'bad-model' not in rec['args'] and 'low' not in rec['args']
+    assert rec['env']['ANTHROPIC_BASE_URL'] == 'http://127.0.0.1:23456'
+    assert rec['env']['ANTHROPIC_API_KEY'] == 'dev-sandbox-key'
+    assert 'ANTHROPIC_AUTH_TOKEN' not in rec['env']
+    assert rec['env']['ANTHROPIC_MODEL'] == 'dev-unit-model'
+    assert rec['env']['CLAUDE_CONFIG_DIR'] == str(tmp_path / 'ws/.home/.claude')
+
+
+@pytest.mark.parametrize('argv,expected_effort', [([], None), (['--effort', 'max'], 'max')])
+def test_dsh_developer_launcher_contract(tmp_path, argv, expected_effort):
+    harness = tmp_path / 'fake-harness'
+    (harness / 'product').mkdir(parents=True)
+    proc, rec = _run_dev_launcher(
+        tmp_path, 'dsh', argv,
+        extra_env={'HB_HARNESS': str(harness), 'DSH_STALE': 'drop', 'DEEPSEEK_OLD': 'drop'},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert rec['program'] == 'dsh'  # never dsh-from-snapshot
+    assert rec['brief'] == 'developer brief text\n'
+    assert rec['args'][:2] == ['headless', '--patch']
+    assert rec['args'].count('--patch') == 1  # no plugin_args
+    assert rec['args'][3:] == ['--json', '--permission-mode', 'danger-full-access',
+                               '--approval-policy', 'never', '-']
+    assert rec['env']['DSH_HOME'] == str(tmp_path / 'ws/.home/.dsh')
+    assert rec['env']['DSH_TELEMETRY_DISABLED'] == '1'
+    assert rec['env']['DEEPSEEK_BASE_URL'] == 'http://127.0.0.1:23456'
+    assert 'DSH_STALE' not in rec['env'] and 'DEEPSEEK_OLD' not in rec['env']
+    rows = {r['id']: r for r in rec['route']}
+    assert rows['session-title-llm']['disabled'] is True
+    assert rows['session-log-deepseek']['disabled'] is True
+    assert rows['plugin-package-inventory-deepseek']['disabled'] is True
+    assert rows['agent-default-model']['config']['model'] == 'dev-unit-model'
+    expected_provider = {'baseURL': 'http://127.0.0.1:23456', 'apiKeyEnv': 'HB_MODEL_KEY'}
+    if expected_effort is None:
+        assert rows['llm-deepseek']['config'] == expected_provider
+        assert 'reasoningEffort' not in rows['agent-default-model']['config']
+    else:
+        assert rows['llm-deepseek']['config'] == {**expected_provider, 'reasoningEffort': expected_effort}
+        assert rows['agent-default-model']['config']['reasoningEffort'] == expected_effort
+
+
+@pytest.mark.parametrize('bad_argv', [['--model', 'x'], ['--effort', 'low'], ['--effort']])
+def test_dsh_developer_rejects_unsupported_args(tmp_path, bad_argv):
+    proc, rec = _run_dev_launcher(tmp_path, 'dsh', bad_argv)
+    assert proc.returncode != 0 and rec is None

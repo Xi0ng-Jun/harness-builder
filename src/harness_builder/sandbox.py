@@ -24,7 +24,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from .runtime import PRODUCT_MOUNT, built_in
+from .runtime import PRODUCT_MOUNT
 from .scenario import CommandResult, call
 
 PACKAGE = Path(__file__).parent
@@ -66,17 +66,17 @@ class Layout:
     socket_dir: Path | None = None
 
 
-def install_bin(bin_dir: Path, *, developer_product=False) -> None:
+def install_bin(bin_dir: Path, *, developer: Path | None = None) -> None:
     bin_dir.mkdir(parents=True, exist_ok=True)
     for name, text in (("hb", HB_WRAPPER), ("hb-start", HB_START)):
         (bin_dir / name).write_text(text)
         (bin_dir / name).chmod(0o755)
     shutil.copy(PACKAGE / "client.py", bin_dir / "hb_client.py")
     shutil.copy(PACKAGE / "forward.py", bin_dir / "hb_forward.py")
-    if developer_product:
-        adapter = built_in("claude-code")
-        shutil.copy(adapter / "launch.py", bin_dir / "hb_claude.py")
-        shutil.copy(adapter / "developer.py", bin_dir / "hb_developer.py")
+    shutil.rmtree(bin_dir / "developer", ignore_errors=True)
+    if developer is not None:
+        shutil.copytree(developer, bin_dir / "developer",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
 
 
 class LocalSandbox:

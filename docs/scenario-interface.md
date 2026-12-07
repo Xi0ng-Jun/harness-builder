@@ -136,12 +136,15 @@
 | `upstream_key_env` | 是 | 存放上游密钥的环境变量名。密钥不写进任何文件，也不会传给场景的命令 |
 | `upstream_auth_header` | 否 | 上游要求的认证头，默认 `x-api-key`；OpenAI 式服务写 `authorization` |
 | `upstream_auth_prefix` | 否 | 认证头的前缀，默认空；OpenAI 式服务写 `Bearer ` |
+| `developer_upstream_url` | 否 | 开发侧单独的上游地址；未写时回退到 `upstream_url` |
+| `developer_upstream_key_env` | 否 | 开发侧上游密钥环境变量名；未写时回退到 `upstream_key_env`（两项都会从场景命令与沙盒环境中隐藏） |
+| `developer_upstream_auth_header`、`developer_upstream_auth_prefix` | 否 | 开发侧上游认证头与前缀；两者任一出现时按 `(header or "x-api-key", prefix or "")` 解析，否则成对回退到做题侧设置 |
 | `listen_host`、`listen_port` | 否 | 模型出口监听的地址和端口，默认 `127.0.0.1` 和任意空闲端口 |
 | `url_host` | 否 | 交给运行命令的地址里用的主机名，默认与 `listen_host` 相同。题目环境是容器时，写容器里能访问宿主机的名字，并把 `listen_host` 设成容器能连到的地址 |
 
 模型出口的行为：
 
-- 每次运行单独发一个凭据，只能用于 `solver` 模型，运行结束即作废。
+- 每次运行单独发一个凭据，只能用于 `solver` 模型（走做题侧上游），运行结束即作废；开发会话和接入沙盒探针的凭据绑定 `developer` 模型与 `"developer"` 上游角色。
 - 请求必须是 JSON，`model` 字段必须等于凭据绑定的模型，否则拒绝（不转发）。GET 请求不检查模型。
 - 转发时去掉客户端的认证头，换上上游密钥。不重试，不缓存。
 - 从响应里读用量，认 Anthropic Messages 和 OpenAI chat 两种格式，流式和非流式都可以。
@@ -163,6 +166,8 @@
 | 键 | 必填 | 含义 |
 |---|---|---|
 | `command` | 是 | 在沙盒里启动开发 agent 的命令，参数列表。命令退出即本次开发会话结束 |
+| `product` | 否 | 选用的开发产品名 |
+| `adapter` | 否 | 相对场景目录的开发产品适配文件夹（须在场景目录内且含 `product.json`）；设了 `product_runtime` 时须存在 |
 | `image` | 容器沙盒必填 | 沙盒用的 Docker 镜像。镜像里要有 `python3`（`hb` 命令和模型转发用） |
 | `python` | 否 | 镜像里 python3 的路径，默认按 PATH 找 |
 | `memory`、`cpus`、`pids_limit` | 否 | 容器的内存、CPU、进程数上限 |

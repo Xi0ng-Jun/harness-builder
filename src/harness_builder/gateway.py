@@ -1,11 +1,12 @@
 """The model exit (rule 4): every model call of the solver and developer agents goes through here.
 
-A local HTTP pass-through to one upstream model service. Each credential is bound
-to one model and one budget pool and may carry its own caps. A request is refused
-(nothing is forwarded) when its credential is unknown or revoked, when it is not a
-JSON request naming the bound model, or when a cap of the credential or of its
-pool is reached. Requests already under way are not cut off, so a cap can be
-overshot by the requests in flight at that moment.
+A local HTTP pass-through to the configured upstream model service (and optionally a
+separate developer upstream). Each credential is bound to one model, one budget pool and
+one upstream role (``"solver"`` or ``"developer"``), and may carry its own caps. A request
+is refused (nothing is forwarded) when its credential is unknown or revoked, when it is not a
+JSON request naming the bound model, or when a cap of the credential or of its pool is reached.
+Requests already under way are not cut off, so a cap can be overshot by the requests in flight
+at that moment.
 
 Usage is read from responses in the Anthropic Messages and OpenAI chat formats,
 streamed or not. A request is accounted before the client can see the end of its
@@ -38,6 +39,7 @@ from .ledger import now
 
 TOKEN_COUNTERS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
 CAP_KEYS = ("requests", *TOKEN_COUNTERS, "total_tokens")
+ROLES = ("solver", "developer")
 
 # Implementation detail: how long closing a key waits for its requests still in flight.
 CLOSE_WAIT_SECONDS = 30
@@ -138,6 +140,62 @@ class Credential:
     usage: Usage = field(default_factory=Usage)
     open: bool = True
     inflight: int = 0
+    upstream: str = "solver"
+
+
+@dataclass(frozen=True)
+class _Upstream:
+    u: urllib.parse.SplitResult
+    key: str
+    auth_header: str
+    auth_prefix: str
+
+
+def upstream_settings(models: dict, role: str = "solver") -> dict:
+    """Resolve upstream connection settings for ``role`` ('solver' or 'developer')."""
+    if role not in ROLES:
+        raise ValueError(f"unknown upstream role {role!r}; expected one of {ROLES}")
+    auth_header = models.get("upstream_auth_header", "x-api-key")
+    auth_prefix = models.get("upstream_auth_prefix", "")
+    sol = {
+        "url": models["upstream_url"],
+        "key_env": models["upstream_key_env"],
+        "auth_header": auth_header,
+        "auth_prefix": auth_prefix,
+    }
+    if role == "solver":
+        return sol
+    if "developer_upstream_auth_header" in models or "developer_upstream_auth_prefix" in models:
+        dev_header = models.get("developer_upstream_auth_header") or "x-api-key"
+        dev_prefix = models.get("developer_upstream_auth_prefix", "") or ""
+    else:
+        dev_header, dev_prefix = auth_header, auth_prefix
+    return {
+        "url": models.get("developer_upstream_url") or sol["url"],
+        "key_env": models.get("developer_upstream_key_env") or sol["key_env"],
+        "auth_header": dev_header,
+        "auth_prefix": dev_prefix,
+    }
+
+
+def secret_envs(models: dict) -> tuple[str, ...]:
+    """Environment variable names holding upstream keys in ``models``."""
+    envs = [models["upstream_key_env"]]
+    dev = models.get("developer_upstream_key_env")
+    if dev and dev not in envs:
+        envs.append(dev)
+    return tuple(envs)
+
+
+def _parse_upstream(upstream_url: str, upstream_key: str,
+                    auth_header: str = "x-api-key", auth_prefix: str = "",
+                    *, label: str = "upstream_url") -> _Upstream:
+    u = urllib.parse.urlsplit(upstream_url)
+    if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password:
+        raise GatewayError(f"{label} must be an http(s) URL without credentials")
+    if not upstream_key:
+        raise GatewayError("upstream key is empty")
+    return _Upstream(u=u, key=upstream_key, auth_header=auth_header, auth_prefix=auth_prefix)
 
 
 def expand_env(value: str, env=None) -> str:
@@ -157,17 +215,23 @@ def expand_env(value: str, env=None) -> str:
 class Gateway:
     def __init__(self, *, upstream_url: str, upstream_key: str,
                  auth_header: str = "x-api-key", auth_prefix: str = "",
+                 developer: dict | None = None,
                  listen_host: str = "127.0.0.1", listen_port: int = 0,
                  url_host: str | None = None, upstream_timeout: float = 600.0,
                  log_path: str | Path | None = None):
-        u = urllib.parse.urlsplit(upstream_url)
-        if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password:
-            raise GatewayError("upstream_url must be an http(s) URL without credentials")
-        if not upstream_key:
-            raise GatewayError("upstream key is empty")
-        self._u = u
-        self._key = upstream_key
-        self.auth_header, self.auth_prefix = auth_header, auth_prefix
+        sol = _parse_upstream(upstream_url, upstream_key, auth_header, auth_prefix)
+        self._u = sol.u
+        self._key = sol.key
+        self.auth_header, self.auth_prefix = sol.auth_header, sol.auth_prefix
+        self._up: dict[str, _Upstream] = {"solver": sol}
+        if developer is not None:
+            dev = _parse_upstream(
+                developer["upstream_url"], developer["upstream_key"],
+                developer["auth_header"], developer["auth_prefix"],
+                label="developer_upstream_url",
+            )
+            if dev != sol:
+                self._up["developer"] = dev
         self.listen_host, self.listen_port = listen_host, int(listen_port)
         self.url_host = url_host or ("127.0.0.1" if listen_host in ("", "0.0.0.0")
                                      else listen_host)
@@ -207,12 +271,24 @@ class Gateway:
     def from_models(cls, models: dict, *, log_path=None, env=None,
                     upstream_timeout: float = 600.0) -> "Gateway":
         env = os.environ if env is None else env
-        key_env = models["upstream_key_env"]
-        if not env.get(key_env):
-            raise GatewayError(f"environment variable {key_env} (upstream key) is not set")
-        return cls(upstream_url=expand_env(models["upstream_url"], env), upstream_key=env[key_env],
-                   auth_header=models.get("upstream_auth_header", "x-api-key"),
-                   auth_prefix=models.get("upstream_auth_prefix", ""),
+        sol = upstream_settings(models, "solver")
+        dev = upstream_settings(models, "developer")
+        if not env.get(sol["key_env"]):
+            raise GatewayError(f"environment variable {sol['key_env']} (upstream key) is not set")
+        if dev["key_env"] != sol["key_env"] and not env.get(dev["key_env"]):
+            raise GatewayError(
+                f"environment variable {dev['key_env']} (developer upstream key) is not set")
+        developer = None
+        if dev != sol:
+            developer = {
+                "upstream_url": expand_env(dev["url"], env),
+                "upstream_key": env[dev["key_env"]],
+                "auth_header": dev["auth_header"],
+                "auth_prefix": dev["auth_prefix"],
+            }
+        return cls(upstream_url=expand_env(sol["url"], env), upstream_key=env[sol["key_env"]],
+                   auth_header=sol["auth_header"], auth_prefix=sol["auth_prefix"],
+                   developer=developer,
                    listen_host=models.get("listen_host", "127.0.0.1"),
                    listen_port=models.get("listen_port", 0), url_host=models.get("url_host"),
                    upstream_timeout=upstream_timeout, log_path=log_path)
@@ -222,10 +298,15 @@ class Gateway:
         return cls.from_models(scenario.models, log_path=log_path, env=env)
 
     def _sanitize(self, text: str) -> str:
-        return text.replace(self._key, "***") if self._key else text
+        for key in sorted({u.key for u in self._up.values() if u.key}, key=len, reverse=True):
+            text = text.replace(key, "***")
+        return text
 
-    def ask(self, model: str) -> tuple[int, str]:
+    def ask(self, model: str, upstream: str = "solver") -> tuple[int, str]:
         """Send one minimal Anthropic Messages request to check upstream connectivity and auth."""
+        if upstream not in ROLES:
+            raise ValueError(f"unknown upstream role {upstream!r}; expected one of {ROLES}")
+        up = self._up.get(upstream, self._up["solver"])
         body = json.dumps({
             "model": model,
             "max_tokens": 1,
@@ -235,11 +316,11 @@ class Gateway:
             "content-type": "application/json",
             "anthropic-version": "2023-06-01",
             "accept-encoding": "identity",
-            self.auth_header: self.auth_prefix + self._key,
+            up.auth_header: up.auth_prefix + up.key,
         }
-        conn = self._connect()
+        conn = self._connect(up)
         try:
-            conn.request("POST", self._target("/v1/messages"), body=body, headers=headers)
+            conn.request("POST", self._target("/v1/messages", up), body=body, headers=headers)
             resp = conn.getresponse()
             data = resp.read()
             return resp.status, self._sanitize(data.decode("utf-8", errors="replace"))
@@ -305,10 +386,14 @@ class Gateway:
             self._pool_caps[pool] = dict(caps or {})
             self._pools.setdefault(pool, Usage())
 
-    def issue(self, owner: str, pool: str, model: str, caps: dict | None = None) -> str:
+    def issue(self, owner: str, pool: str, model: str, caps: dict | None = None,
+              *, upstream: str = "solver") -> str:
+        if upstream not in ROLES:
+            raise ValueError(f"unknown upstream role {upstream!r}; expected one of {ROLES}")
+        resolved = upstream if upstream in self._up else "solver"
         key = "hb-" + secrets.token_urlsafe(24)
         with self._lock:
-            self._creds[key] = Credential(owner, pool, model, dict(caps or {}))
+            self._creds[key] = Credential(owner, pool, model, dict(caps or {}), upstream=resolved)
             self._pools.setdefault(pool, Usage())
         return key
 
@@ -318,8 +403,11 @@ class Gateway:
             c = self._creds[key]
             c.open = False
             self._idle.wait_for(lambda: c.inflight == 0, timeout=wait)
-            return {"owner": c.owner, "pool": c.pool, "model": c.model, "caps": c.caps,
-                    **c.usage.to_dict(), "in_flight_at_close": c.inflight}
+            out = {"owner": c.owner, "pool": c.pool, "model": c.model, "caps": c.caps,
+                   **c.usage.to_dict(), "in_flight_at_close": c.inflight}
+            if c.upstream == "developer":
+                out["upstream"] = c.upstream
+            return out
 
     def wait_idle(self, timeout: float | None = None) -> bool:
         """Wait until no request is in flight; False on timeout."""
@@ -382,15 +470,17 @@ class Gateway:
                 with open(self.log_path, "a") as f:
                     f.write(json.dumps(entry) + "\n")
 
-    def _connect(self) -> http.client.HTTPConnection:
-        cls = (http.client.HTTPSConnection if self._u.scheme == "https"
+    def _connect(self, up: _Upstream | None = None) -> http.client.HTTPConnection:
+        up = up or self._up["solver"]
+        cls = (http.client.HTTPSConnection if up.u.scheme == "https"
                else http.client.HTTPConnection)
-        return cls(self._u.hostname, self._u.port, timeout=self.upstream_timeout)
+        return cls(up.u.hostname, up.u.port, timeout=self.upstream_timeout)
 
-    def _target(self, path: str) -> str:
+    def _target(self, path: str, up: _Upstream | None = None) -> str:
+        up = up or self._up["solver"]
         path_only, sep, query = path.partition("?")
         req = path_only if path_only.startswith("/") else "/" + path_only
-        base = self._u.path.rstrip("/")
+        base = up.u.path.rstrip("/")
         if not base:
             return req + sep + query
         base_segs = [s for s in base.split("/") if s]
@@ -527,6 +617,8 @@ class _Handler(BaseHTTPRequestHandler):
         c, refusal = gw._admit(self._token(), req, self.command)
         entry = {"time": now(), "owner": c.owner if c else None,
                  "pool": c.pool if c else None, "method": self.command, "path": self.path}
+        if c is not None and c.upstream == "developer":
+            entry["upstream"] = c.upstream
         if params is not None:
             entry["params"] = params
         u = Usage()
@@ -554,27 +646,27 @@ class _Handler(BaseHTTPRequestHandler):
             u.requests = 1
             if params is not None:  # only requests that go upstream are counted here
                 u.request_params = {json.dumps(params, sort_keys=True): 1}
-            self._forward(body, u, settle)
+            self._forward(body, u, settle, gw._up[c.upstream])
         finally:
             settle(0)  # only if something above failed before settling
 
-    def _forward(self, body: bytes, u: Usage, settle) -> None:
+    def _forward(self, body: bytes, u: Usage, settle, up: _Upstream) -> None:
         gw = self.gateway
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_BY_HOP}
-        headers[gw.auth_header] = gw.auth_prefix + gw._key
+        headers[up.auth_header] = up.auth_prefix + up.key
         headers["accept-encoding"] = "identity"
         headers["content-length"] = str(len(body))
-        conn = gw._connect()
+        conn = gw._connect(up)
         t_sent = time.monotonic()
         try:
-            conn.request(self.command, gw._target(self.path), body=body, headers=headers)
+            conn.request(self.command, gw._target(self.path, up), body=body, headers=headers)
             resp = conn.getresponse()
         except (OSError, http.client.HTTPException) as e:
             conn.close()
             u.upstream_errors += 1
             u.wait_seconds = time.monotonic() - t_sent
             settle(502)
-            self._reply(502, "api_error", f"upstream unreachable: {e}")
+            self._reply(502, "api_error", f"upstream unreachable: {gw._sanitize(str(e))}")
             return
         u.wait_seconds = time.monotonic() - t_sent
         if resp.status == 429 or resp.status >= 500:

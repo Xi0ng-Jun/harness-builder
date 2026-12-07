@@ -131,3 +131,66 @@ def test_brief_has_no_unfilled_fields(open_stub_state, make_gateway):
     assert sorted(p.name for p in lay.tasks.iterdir()) == ["p1", "p2", "p3"]
     assert (lay.workspace / "harness" / "start").is_file()
     assert os.access(lay.workspace / "harness" / "settings.json", os.W_OK)
+
+
+def test_dev_session_routes_to_separate_developer_upstream_and_hides_both_secrets(
+        stub_dir, edit_config, open_stub_state, stub_model, tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    from harness_builder.gateway import Gateway
+
+    dev_calls = []
+
+    class DevUpstream(BaseHTTPRequestHandler):
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers["content-length"])))
+            dev_calls.append((dict(self.headers), req))
+            body = json.dumps({
+                "model": req["model"],
+                "content": [{"type": "text", "text": "dev-ok"}],
+                "usage": {"input_tokens": 2, "output_tokens": 1},
+            }).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    dev_srv = ThreadingHTTPServer(("127.0.0.1", 0), DevUpstream)
+    threading.Thread(target=dev_srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("STUB_UPSTREAM_KEY", stub_model.key)
+        monkeypatch.setenv("STUB_DEV_KEY", "dev-only-secret")
+        edit_config(lambda c: c["models"].update(
+            developer_upstream_url=f"http://127.0.0.1:{dev_srv.server_port}",
+            developer_upstream_key_env="STUB_DEV_KEY",
+            developer_upstream_auth_header="authorization",
+            developer_upstream_auth_prefix="Bearer ",
+        ))
+        state = open_stub_state()
+        ws = state.root / "workspace"
+        ws.mkdir(parents=True, exist_ok=True)
+        (ws / "stub_developer.py").write_text(
+            "import json, os, urllib.request\n"
+            "from pathlib import Path\n"
+            "assert 'STUB_UPSTREAM_KEY' not in os.environ and 'STUB_DEV_KEY' not in os.environ\n"
+            "req = urllib.request.Request(\n"
+            "    os.environ['HB_MODEL_URL'] + '/v1/messages',\n"
+            "    data=json.dumps({'model': os.environ['HB_MODEL'], 'messages': [{'role': 'user', 'content': 'hi'}]}).encode(),\n"
+            "    headers={'content-type': 'application/json', 'x-api-key': os.environ['HB_MODEL_KEY']},\n"
+            ")\n"
+            "with urllib.request.urlopen(req) as r:\n"
+            "    Path('dev-reply.json').write_bytes(r.read())\n"
+        )
+        with Gateway.from_scenario(state.scenario, log_path=state.root / "model-requests.jsonl") as gw:
+            record = DevSession(state, gw, LocalSandbox()).run()
+        assert record["agent_result"]["exit_code"] == 0
+        assert json.loads((ws / "dev-reply.json").read_text())["content"][0]["text"] == "dev-ok"
+        assert len(dev_calls) == 1
+        assert dev_calls[0][0]["authorization"] == "Bearer dev-only-secret"
+        assert stub_model.received == []
+    finally:
+        dev_srv.shutdown()

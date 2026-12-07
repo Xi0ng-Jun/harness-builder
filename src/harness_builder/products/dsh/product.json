@@ -1,6 +1,7 @@
 {
   "name": "dsh",
   "launcher": "launch.py",
+  "developer": "developer.py",
   "harness": "harness",
   "version_command": ["/opt/hb/product/bin/dsh", "--version"],
   "settings": {"reasoning_effort": {"values": ["high", "max"], "request_path": "output_config.effort"}}

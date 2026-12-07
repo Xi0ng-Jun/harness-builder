@@ -1,6 +1,7 @@
 {
   "name": "claude-code",
   "launcher": "launch.py",
+  "developer": "developer.py",
   "harness": "harness",
   "version_command": ["/opt/hb/product/bin/claude", "--version"],
   "settings": {

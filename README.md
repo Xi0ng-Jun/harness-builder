@@ -2,7 +2,7 @@
 
 ## 它做什么
 
-输入分成练习和考试两侧的 Harbor 题目、一个做题产品（`dsh`、`claude-code` 或站点接入的产品）、做题与开发模型、参考资料，以及时间和模型请求预算。开发 agent 在断网沙盒里只修改外挂（`harness`），**能看到**练习题（不含 `tests/` 和 `solution/`）、参考资料和练习/基线运行记录。开发 agent **看不到**考试题、参考解和考试记录，也改不了做题模型、研究员固定的设置和判卷程序。开发结束后冻结交付版并在新环境试跑一道练习题，再在保留的考试题上对比交付版、初始原版以及（可选的）不许调用模型的对照。最后输出带对比汇总表的只读网页快照（`view`）、带对比汇总表与账本序号的中文报告（`report`），并可通过 `export` 导出通过验收的外挂供下一轮（`[solver] harness = "..."`）或单独复用。
+输入分成练习和考试两侧的 Harbor 题目、做题与开发产品（`dsh`、`claude-code` 或站点 `adapter` 接入的产品）、做题与开发模型、参考资料，以及时间和模型请求预算。开发 agent 在断网沙盒里只修改外挂（`harness`），**能看到**练习题（不含 `tests/` 和 `solution/`）、参考资料和练习/基线运行记录。开发 agent **看不到**考试题、参考解和考试记录，也改不了做题模型、研究员固定的设置和判卷程序。开发结束后冻结交付版并在新环境试跑一道练习题，再在保留的考试题上对比交付版、初始原版以及（可选的）不许调用模型的对照。最后输出带对比汇总表的只读网页快照（`view`）、带对比汇总表与账本序号的中文报告（`report`），并可通过 `export` 导出通过验收的外挂供下一轮（`[solver] harness = "..."`）或单独复用。
 
 ## 安装与环境
 
@@ -29,7 +29,7 @@ hb-host product install claude-code /data/hb-runtimes/claude-code
 hb-host product install dsh /data/hb-runtimes/dsh
 ```
 
-`site.toml` 中默认开发沙盒镜像可用公开镜像 `python:3.12-bookworm`，`[models]` 可用 `auth = "x-api-key"` 或 `"bearer"` 简化认证头配置（详见[站点与项目配置](docs/project-setup.md)）。
+`site.toml` 中默认开发沙盒镜像可用公开镜像 `python:3.12-bookworm`，`[models]` 可用 `auth = "x-api-key"` 或 `"bearer"` 简化认证头配置，也支持用 `developer_upstream_url` / `developer_upstream_key_env` / `developer_auth` 为开发侧单独配置上游服务（详见[站点与项目配置](docs/project-setup.md)）。
 
 ## 完整流程
 

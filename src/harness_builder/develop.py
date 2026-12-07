@@ -18,6 +18,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from .gateway import secret_envs
 from .harness_repo import make_read_only, remove_tree, tree_hash
 from .materials import Materials
 from . import runtime
@@ -154,11 +155,21 @@ def make_sandbox(scenario, kind: str):
     dev = scenario.developer
     product = dev.get("product_runtime")
     if product is not None:
+        if "adapter" not in dev:
+            raise SessionRefused("this scenario directory was built by an earlier hb-host; "
+                                 "run hb-host setup again")
         product = Path(product)
-        problem = runtime.problem(product, runtime.built_in("claude-code"))
+        desc_path = scenario.root / dev["adapter"] / "product.json"
+        try:
+            desc = json.loads(desc_path.read_bytes())
+            prog = runtime.program(desc)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            raise SessionRefused(f"invalid developer adapter {desc_path}: {e}") from None
+        problem = runtime.runtime_problem(product, prog)
         if problem:
+            name = dev.get("product", "developer")
             raise SessionRefused(f"developer product runtime: {problem}; correct "
-                                 "[products.claude-code] path in the site file and run setup again")
+                                 f"[products.{name}] path in the site file and run setup again")
     if kind == "local":
         return LocalSandbox(python=dev.get("python"), product_runtime=product)
     if kind == "container":
@@ -183,11 +194,9 @@ class DevSession:
         self.state, self.gateway, self.sandbox = state, gateway, sandbox
         self.scenario = state.scenario
         self.materials = Materials(state.root / "materials", state.ledger)
-        self.product = self.scenario.developer.get("product_runtime")
+        adapter = self.scenario.developer.get("adapter")
+        self.adapter = self.scenario.root / adapter if adapter else None
         self.command = list(command or self.scenario.developer["command"])
-        if command is None and self.product is not None:
-            self.command = ["sh", "-c", 'exec "$HB_PYTHON" "$HB_BIN/hb_developer.py" "$@"',
-                            "hb-claude", *self.command[1:]]
 
     def layout(self) -> Layout:
         r = self.state.root
@@ -199,7 +208,7 @@ class DevSession:
 
     def prepare(self) -> Layout:
         lay = self.layout()
-        install_bin(lay.bin, developer_product=self.product is not None)
+        install_bin(lay.bin, developer=self.adapter)
         copy_practice_tasks(self.scenario, lay.tasks)
         for d in (lay.requests, lay.responses, lay.records, lay.workspace):
             d.mkdir(parents=True, exist_ok=True)
@@ -263,7 +272,7 @@ class DevSession:
             self.gateway.start_unix(sock_dir / "model.sock")
             lay.socket_dir = sock_dir
         model = self.scenario.models["developer"]
-        key = self.gateway.issue(f"developer/{sid}", POOL, model)
+        key = self.gateway.issue(f"developer/{sid}", POOL, model, upstream="developer")
         runner = Runner(self.state, "dev", self.scenario.practice, gateway=self.gateway,
                         pool=POOL)
         t0 = time.monotonic()
@@ -286,7 +295,7 @@ class DevSession:
         try:
             out = self.sandbox.run(lay, self.command, {"HB_MODEL_KEY": key, "HB_MODEL": model},
                                    self.gateway.url, logs, remaining,
-                                   hidden_env=(self.scenario.models["upstream_key_env"],))
+                                   hidden_env=secret_envs(self.scenario.models))
         except BaseException as e:
             error = e
             raise

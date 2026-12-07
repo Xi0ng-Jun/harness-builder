@@ -18,7 +18,7 @@ import tomllib
 from urllib.parse import urlsplit
 
 from . import runtime, scenario
-from .gateway import CAP_KEYS, Gateway, GatewayError, expand_env
+from .gateway import CAP_KEYS, ROLES, Gateway, GatewayError, expand_env, upstream_settings
 from .project_paths import ConfigError, check_materials, overlap, resolve
 
 PROJECT_NAME = 'project.toml'
@@ -47,7 +47,7 @@ def _is(value, kind):
     return type(value) is kind
 
 
-def _table(value, label, required, optional=None):
+def _table(value, label, required, optional=None, *, allow_empty=()):
     allowed = {**required, **(optional or {})}
     if not isinstance(value, dict):
         raise ConfigError(f'{label}: expected a table, found {show(value)}')
@@ -59,6 +59,8 @@ def _table(value, label, required, optional=None):
         raise ConfigError(f'{label}: unknown key {", ".join(unknown)}; '
                           f'the keys here are {", ".join(allowed)}')
     for key, entry in value.items():
+        if key in allow_empty and type(entry) is str:
+            continue
         if not _is(entry, allowed[key]):
             raise ConfigError(f'{label} {key} = {show(entry)}: expected {KINDS[allowed[key]]}')
     return value
@@ -320,9 +322,19 @@ def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
                           f'{e}') from None
     dev = _table(data['developer'], f'{label} [developer]',
                  {'product': str, 'model': str, 'hours': NUMBER, 'requests': int})
-    if dev['product'] != 'claude-code':
+    descriptions = site.descriptions if site else {}
+    try:
+        dev_where = runtime.folder(dev['product'], descriptions)
+        dev_desc = runtime.descriptor(dev_where)
+    except ConfigError as e:
+        raise ConfigError(f'{label} [developer] product = {show(dev["product"])}'
+                          f'{f" (site file {site.path})" if site else " (no site file found)"}: '
+                          f'{e}') from None
+    if 'developer' not in dev_desc:
+        dev_products = ', '.join(runtime.developer_products(descriptions)) or 'none'
         raise ConfigError(f'{label} [developer] product = {show(dev["product"])}: '
-                          'only claude-code is supported; developer products: claude-code')
+                          f'this product has no developer launcher in product.json; '
+                          f'developer products: {dev_products}')
     limits = _table(data['limits'], f'{label} [limits]',
                     {'score_seconds': NUMBER, 'enter_seconds': NUMBER, 'parallel_runs': int,
                      'run_budget': dict})
@@ -362,22 +374,30 @@ def load_site(path) -> Site:
            {'task_bank': str, 'gateway_wait_share_max': NUMBER})
     models = dict(_table(data['models'], f'{label} [models]',
                          {'upstream_url': str, 'upstream_key_env': str},
-                         {**scenario.MODEL_OPTIONAL, 'auth': str}))
-    if 'auth' in models:
-        if 'upstream_auth_header' in models or 'upstream_auth_prefix' in models:
-            raise ConfigError(f'{label} [models]: cannot combine auth with '
-                              'upstream_auth_header or upstream_auth_prefix')
-        auth = models.pop('auth')
-        if auth == 'bearer':
-            models['upstream_auth_header'] = 'authorization'
-            models['upstream_auth_prefix'] = 'Bearer '
-        elif auth != 'x-api-key':
-            raise ConfigError(f'{label} [models] auth = {show(auth)}: '
-                              'expected "x-api-key" or "bearer"')
-    if not ENV_VAR.fullmatch(models['upstream_key_env']):
-        raise ConfigError(f'{label} [models] upstream_key_env = {show(models["upstream_key_env"])}: '
-                          'write the name of the environment variable that holds the key, '
-                          'not the key itself')
+                         {**scenario.MODEL_OPTIONAL, 'auth': str, 'developer_auth': str},
+                         allow_empty=('upstream_auth_prefix', 'developer_upstream_auth_prefix')))
+    for prefix, auth_key in (('', 'auth'), ('developer_', 'developer_auth')):
+        h_key, p_key = f'{prefix}upstream_auth_header', f'{prefix}upstream_auth_prefix'
+        if auth_key in models:
+            if h_key in models or p_key in models:
+                raise ConfigError(f'{label} [models]: cannot combine {auth_key} with '
+                                  f'{h_key} or {p_key}')
+            auth = models.pop(auth_key)
+            if auth == 'bearer':
+                models[h_key] = 'authorization'
+                models[p_key] = 'Bearer '
+            elif auth == 'x-api-key':
+                if prefix:
+                    models[h_key] = 'x-api-key'
+                    models[p_key] = ''
+            else:
+                raise ConfigError(f'{label} [models] {auth_key} = {show(auth)}: '
+                                  'expected "x-api-key" or "bearer"')
+    for key_field in ('upstream_key_env', 'developer_upstream_key_env'):
+        if key_field in models and not ENV_VAR.fullmatch(models[key_field]):
+            raise ConfigError(f'{label} [models] {key_field} = {show(models[key_field])}: '
+                              'write the name of the environment variable that holds the key, '
+                              'not the key itself')
     dev = _table(data['developer'], f'{label} [developer]', {'image': str},
                  {'args': list, 'python': str, 'memory': str, 'cpus': NUMBER, 'pids_limit': int})
     _strings(dev.get('args', []), f'{label} [developer] args')
@@ -409,14 +429,14 @@ def load_site(path) -> Site:
     return Site(path, harbor, products, descriptions, models, dev, adapter, bank, digest)
 
 
-def _url_problem(value, env) -> str | None:
+def _url_problem(value, env, *, name='upstream_url') -> str | None:
     try:
         text = expand_env(value, env)
     except GatewayError as e:
         return str(e)
     u = urlsplit(text)
     if u.scheme not in ('http', 'https') or not u.hostname:
-        return f'upstream_url {show(text)} is not an http(s):// address'
+        return f'{name} {show(text)} is not an http(s):// address'
     return None
 
 
@@ -464,15 +484,17 @@ def _harbor_version(harbor_bin: str, env: dict) -> tuple[str | None, str | None]
     return ver, None
 
 
-def _probe_model(gw: Gateway, model: str, key_env: str, site_path: Path) -> str | None:
+def _probe_model(gw: Gateway, model: str, key_env: str, site_path: Path,
+                 role: str = 'solver', separate: bool = False) -> str | None:
     try:
-        status, body = gw.ask(model)
+        status, body = gw.ask(model, upstream=role)
     except GatewayError as e:
         return ' '.join(str(e).split())[:200]
     if 200 <= status < 300:
         return None
     if status in (401, 403):
-        return f'HTTP {status}; check ${key_env} and [models] auth in {site_path}'
+        auth_key = 'developer_auth' if role == 'developer' and separate else 'auth'
+        return f'HTTP {status}; check ${key_env} and [models] {auth_key} in {site_path}'
     msg = body
     try:
         parsed = json.loads(body)
@@ -491,8 +513,10 @@ def doctor(site: Site, env=None, *, project_dir: Path | None = None,
     """(what was checked, the problem and what to do, or None). Starts a tiny request only with --model."""
     env = os.environ if env is None else env
     search = env.get('PATH', os.defpath)
-    key = site.models['upstream_key_env']
-    url = _url_problem(site.models['upstream_url'], env)
+    sol, dev = (upstream_settings(site.models, r) for r in ROLES)
+    separate = dev != sol
+    key = sol['key_env']
+    url = _url_problem(sol['url'], env)
     docker_bin = shutil.which('docker', path=search)
     rows = [('docker', None if docker_bin else
              'not found on PATH; install Docker and put docker on PATH')]
@@ -531,6 +555,18 @@ def doctor(site: Site, env=None, *, project_dir: Path | None = None,
             (f'model key ${key}', None if key_ok else
              f'not set; export {key}=<the key> in this shell before check, baseline, develop or exam'),
             ('model service address', url and f'{url}; correct [models] in {site.path}')]
+    dev_key_ok = True
+    dev_url_ok = True
+    if dev['key_env'] != sol['key_env']:
+        dev_key = dev['key_env']
+        dev_key_ok = bool(env.get(dev_key))
+        rows.append((f'developer model key ${dev_key}', None if dev_key_ok else
+                     f'not set; export {dev_key}=<the key> in this shell before check, develop or exam'))
+    if dev['url'] != sol['url']:
+        dev_url = _url_problem(dev['url'], env, name='developer_upstream_url')
+        dev_url_ok = dev_url is None
+        rows.append(('developer model service address',
+                     dev_url and f'{dev_url}; correct [models] in {site.path}'))
     used_products: set[str] | None = None
     loaded_project: Project | None = None
     has_project = False
@@ -572,7 +608,11 @@ def doctor(site: Site, env=None, *, project_dir: Path | None = None,
         rows.append((what, problem))
     if model is not None:
         if model != '':
-            targets = [(f'model {model}', model)]
+            if separate:
+                targets = [(f'model {model} (solver upstream)', model, 'solver'),
+                           (f'model {model} (developer upstream)', model, 'developer')]
+            else:
+                targets = [(f'model {model}', model, 'solver')]
         elif not has_project:
             raise ConfigError('no project.toml here; pass --model NAME to test a model')
         elif loaded_project is None:
@@ -580,28 +620,31 @@ def doctor(site: Site, env=None, *, project_dir: Path | None = None,
             rows.append(('model', 'not tried (fix project.toml first)'))
         else:
             sm, dm = loaded_project.models['solver'], loaded_project.models['developer']
-            if sm == dm:
-                targets = [(f'model {sm} (solver, developer)', sm)]
+            if sm == dm and not separate:
+                targets = [(f'model {sm} (solver, developer)', sm, 'solver')]
             else:
-                targets = [(f'model {sm} (solver)', sm), (f'model {dm} (developer)', dm)]
+                targets = [(f'model {sm} (solver)', sm, 'solver'),
+                           (f'model {dm} (developer)', dm, 'developer')]
         if targets:
             gw: Gateway | None = None
             gw_err: str | None = None
-            if not key_ok or not url_ok:
+            if not key_ok or not url_ok or not dev_key_ok or not dev_url_ok:
                 gw_err = 'not tried (fix model key/address above)'
             else:
                 try:
                     gw = Gateway.from_models(site.models, env=env, upstream_timeout=30.0)
                 except GatewayError as e:
                     gw_err = ' '.join(str(e).split())[:200]
-            for label, target in targets:
+            for label, target, role in targets:
                 if PLACEHOLDER.search(target):
                     rows.append((label, 'not tried (replace <...> placeholder in project.toml first)'))
                 elif gw_err is not None:
                     rows.append((label, gw_err))
                 else:
                     assert gw is not None
-                    rows.append((label, _probe_model(gw, target, key, site.path)))
+                    target_key = sol['key_env'] if role == 'solver' else dev['key_env']
+                    rows.append((label, _probe_model(gw, target, target_key, site.path,
+                                                     role, separate)))
     return rows
 
 
@@ -641,7 +684,7 @@ settings = {{ reasoning_effort = "high" }}
 # harness = "../round1-export/harness"
 
 [developer]
-# 开发 agent 产品：目前只有 claude-code
+# 开发 agent 产品：claude-code、dsh，或站点文件 [products.<名称>] 里带 developer 的产品
 product = "claude-code"
 # 开发模型：模型服务里的模型名
 model = "<开发模型名>"
@@ -698,6 +741,10 @@ upstream_url = "<模型服务地址>"
 upstream_key_env = "HB_UPSTREAM_KEY"
 # 可选：auth = "x-api-key"（默认）或 auth = "bearer"（OpenAI 式服务）
 # 非标准认证头仍可改用 upstream_auth_header / upstream_auth_prefix
+# 可选：开发 agent 单独用另一套模型服务（不写则与做题共用上面配置）
+# developer_upstream_url = "<开发模型服务地址>"
+# developer_upstream_key_env = "HB_DEV_UPSTREAM_KEY"
+# developer_auth = "x-api-key"  # 或 "bearer"
 
 [developer]
 # 开发沙盒用的 Docker 镜像，镜像里要有 python3

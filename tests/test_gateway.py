@@ -513,3 +513,132 @@ def test_forwarding_with_v1_base_url_does_not_duplicate_v1(stub_model):
         assert stub_model.received[-1]["path"] == "/v1/messages"
     finally:
         gw.stop()
+
+
+def test_upstream_settings_fallback_and_secret_envs():
+    from harness_builder.gateway import secret_envs, upstream_settings
+
+    base = {
+        "upstream_url": "https://sol.example/v1",
+        "upstream_key_env": "SOL_KEY",
+        "upstream_auth_header": "authorization",
+        "upstream_auth_prefix": "Bearer ",
+    }
+    assert upstream_settings(base, "solver") == {
+        "url": "https://sol.example/v1",
+        "key_env": "SOL_KEY",
+        "auth_header": "authorization",
+        "auth_prefix": "Bearer ",
+    }
+    # Without developer overrides, developer inherits solver settings.
+    assert upstream_settings(base, "developer") == upstream_settings(base, "solver")
+    assert secret_envs(base) == ("SOL_KEY",)
+
+    # URL and key_env fall back independently; auth header/prefix fall back as a pair.
+    only_header = {**base, "developer_upstream_auth_header": "x-api-key"}
+    assert upstream_settings(only_header, "developer") == {
+        "url": "https://sol.example/v1",
+        "key_env": "SOL_KEY",
+        "auth_header": "x-api-key",
+        "auth_prefix": "",
+    }
+    only_prefix = {**base, "developer_upstream_auth_prefix": "Token "}
+    assert upstream_settings(only_prefix, "developer") == {
+        "url": "https://sol.example/v1",
+        "key_env": "SOL_KEY",
+        "auth_header": "x-api-key",
+        "auth_prefix": "Token ",
+    }
+    both = {
+        **base,
+        "developer_upstream_url": "https://dev.example/v1",
+        "developer_upstream_key_env": "DEV_KEY",
+    }
+    assert upstream_settings(both, "developer") == {
+        "url": "https://dev.example/v1",
+        "key_env": "DEV_KEY",
+        "auth_header": "authorization",
+        "auth_prefix": "Bearer ",
+    }
+    assert secret_envs(both) == ("SOL_KEY", "DEV_KEY")
+
+
+def test_dual_upstream_routing_by_role_even_with_same_model(tmp_path):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    def make_upstream(name, expected_header, expected_val, fail_with=None):
+        class H(BaseHTTPRequestHandler):
+            def do_POST(self):
+                req = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                self.server.received.append((self.path, {k.lower(): v for k, v in self.headers.items()}, req))
+                if fail_with is not None:
+                    status, payload = fail_with
+                else:
+                    assert self.headers.get(expected_header) == expected_val
+                    status = 200
+                    payload = {
+                        "model": req["model"],
+                        "content": [{"type": "text", "text": name}],
+                        "usage": {"input_tokens": 1, "output_tokens": 1},
+                    }
+                body = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+        s = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        s.received = []
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        return s
+
+    sol_srv = make_upstream("from-solver", "authorization", "Bearer sol-secret")
+    dev_srv = make_upstream("from-developer", "x-api-key", "dev-secret-longer")
+    log_path = tmp_path / "requests.jsonl"
+    models = {
+        "solver": "shared-model",
+        "developer": "shared-model",
+        "upstream_url": f"http://127.0.0.1:{sol_srv.server_port}",
+        "upstream_key_env": "SOL_KEY",
+        "upstream_auth_header": "authorization",
+        "upstream_auth_prefix": "Bearer ",
+        "developer_upstream_url": f"http://127.0.0.1:{dev_srv.server_port}",
+        "developer_upstream_key_env": "DEV_KEY",
+        "developer_upstream_auth_header": "x-api-key",
+        "developer_upstream_auth_prefix": "",
+    }
+    env = {"SOL_KEY": "sol-secret", "DEV_KEY": "dev-secret-longer"}
+    try:
+        gw = Gateway.from_models(models, env=env, log_path=log_path).start()
+        try:
+            sol_key = gw.issue("run-1", "dev", "shared-model")
+            dev_key = gw.issue("developer/s0001", "dev", "shared-model", upstream="developer")
+
+            st_s, data_s = call(gw, sol_key, model="shared-model")
+            st_d, data_d = call(gw, dev_key, model="shared-model")
+            assert st_s == 200 and json.loads(data_s)["content"][0]["text"] == "from-solver"
+            assert st_d == 200 and json.loads(data_d)["content"][0]["text"] == "from-developer"
+            assert len(sol_srv.received) == 1 and len(dev_srv.received) == 1
+
+            assert gw.ask("shared-model", upstream="solver")[0] == 200
+            assert gw.ask("shared-model", upstream="developer")[0] == 200
+            assert len(sol_srv.received) == 2 and len(dev_srv.received) == 2
+
+            assert gw._sanitize("leaked sol-secret and dev-secret-longer") == "leaked *** and ***"
+
+            sol_close = gw.close(sol_key)
+            dev_close = gw.close(dev_key)
+            assert "upstream" not in sol_close
+            assert dev_close["upstream"] == "developer"
+        finally:
+            gw.stop()
+    finally:
+        sol_srv.shutdown()
+        dev_srv.shutdown()
+
+    entries = [json.loads(line) for line in log_path.read_text().splitlines()]
+    assert "upstream" not in entries[0]
+    assert entries[1]["upstream"] == "developer"

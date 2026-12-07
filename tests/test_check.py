@@ -242,3 +242,22 @@ def test_check_reports_zero_successful_responses_on_upstream_500(
     assert first["model"]["requests"] == 1
     assert first["model"]["successful_responses"] == 0
     assert first["model"]["upstream_errors"] == 1
+
+
+def test_check_sandbox_probe_uses_developer_upstream_and_hides_dev_secret(
+        stub_dir, edit_config, general_calls_model, open_stub_state, stub_model, monkeypatch):
+    from harness_builder.gateway import Gateway
+
+    monkeypatch.setenv("STUB_UPSTREAM_KEY", stub_model.key)
+    monkeypatch.setenv("STUB_DEV_KEY", "dev-secret-check")
+    edit_config(lambda c: c["models"].update(
+        developer_upstream_url="http://127.0.0.1:9",
+        developer_upstream_key_env="STUB_DEV_KEY",
+    ))
+    state = open_stub_state()
+    with Gateway.from_scenario(state.scenario, log_path=state.root / "model-requests.jsonl") as gw:
+        r = check.run(state, gw, sandbox=LocalSandbox())
+    probe = by_step(r)["sandbox"]
+    assert probe["other_model"]["status"] == 403
+    assert probe["model_requests_forwarded"] == 0
+    assert by_step(r)["run_initial"]["ok"] is True  # solver run still hit stub_model

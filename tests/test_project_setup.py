@@ -145,7 +145,15 @@ def test_setup_builds_a_scenario_the_core_loads(configured, capsys, tmp_path, mo
     assert data['product_runtime'] == str(dsh) and data['product_runtime_sha256'] == tree_hash(dsh)
     assert s.developer['product_runtime'] == str(claude)
     assert s.developer['product_runtime_sha256'] == tree_hash(claude)
-    assert s.developer['command'] == runtime.descriptor(runtime.built_in('claude-code'))['version_command'][:1]
+    assert s.developer['product'] == 'claude-code'
+    assert s.developer['adapter'] == 'developer'
+    assert (scene / 'developer/product.json').is_file()
+    assert (scene / 'developer/developer.py').is_file()
+    assert s.developer['command'] == [
+        'sh', '-c', 'exec "$HB_PYTHON" -B "$HB_BIN/developer/developer.py" "$@"', 'hb-developer']
+    assert data['developer_product'] == 'claude-code'
+    assert data['developer_adapter'] == str(runtime.built_in('claude-code'))
+    assert data['developer_adapter_sha256'] == tree_hash(runtime.built_in('claude-code'))
     assert s.developer['image'] == 'example-developer-image' and 'args' not in s.developer
     builtin = runtime.built_in('dsh')
     assert data['product'] == 'dsh' and data['product_adapter'] == str(builtin)
@@ -423,7 +431,7 @@ Path('launch.json').write_text(json.dumps({
     assert call(site, 'setup') == 0
     scene = scenario.load(root / 'scenario')
     layout = Layout(*(tmp_path / f'layout{i}' for i in range(9)))
-    install_bin(layout.bin, developer_product=True)
+    install_bin(layout.bin, developer=scene.root / scene.developer['adapter'])
     layout.brief.write_text('development brief')
     layout.workspace.mkdir()
     sandbox = make_sandbox(scene, 'container')
@@ -515,7 +523,15 @@ def test_a_product_added_by_an_adapter_folder(my_agent, capsys):
     assert data['product_adapter'] == str(adapter)
     assert data['product_adapter_sha256'] == tree_hash(adapter)
     # The developer side stays the built-in Claude Code.
-    assert s.developer['command'] == runtime.descriptor(runtime.built_in('claude-code'))['version_command'][:1]
+    assert s.developer['product'] == 'claude-code'
+    assert s.developer['adapter'] == 'developer'
+    assert (scene / 'developer/product.json').is_file()
+    assert (scene / 'developer/developer.py').is_file()
+    assert s.developer['command'] == [
+        'sh', '-c', 'exec "$HB_PYTHON" -B "$HB_BIN/developer/developer.py" "$@"', 'hb-developer']
+    assert data['developer_product'] == 'claude-code'
+    assert data['developer_adapter'] == str(runtime.built_in('claude-code'))
+    assert data['developer_adapter_sha256'] == tree_hash(runtime.built_in('claude-code'))
     config = root / 'project.toml'
     config.write_text(config.read_text().replace('mode = "careful"', 'reasoning_effort = "high"'))
     assert call(site, 'setup') == 1
@@ -527,7 +543,8 @@ def test_a_product_added_by_an_adapter_folder(my_agent, capsys):
     config.write_text(config.read_text().replace('mode = "quick"', 'mode = "careful"')
                       .replace('product = "claude-code"', 'product = "my-agent"'))
     assert call(site, 'setup') == 1
-    assert 'only claude-code is supported; developer products: claude-code' in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert 'no developer launcher in product.json' in err and 'claude-code, dsh' in err
 
 
 def test_a_built_in_product_with_its_own_adapter(configured, capsys):
@@ -1185,3 +1202,273 @@ def test_solver_harness_validation_errors(configured, tmp_path, monkeypatch, cap
     with_harness('   ')
     with pytest.raises(project.ConfigError, match='harness'):
         project.load_project(cfg, site_path=site)
+
+
+def test_runtime_descriptor_optional_developer_validation(tmp_path):
+    adapter = make_adapter(tmp_path / 'dev-agent', {**MY_AGENT, 'developer': 'dev.py'})
+    (adapter / 'dev.py').write_text('# dev\n')
+    desc = runtime.descriptor(adapter)
+    assert desc['developer'] == 'dev.py'
+    assert runtime.program(desc) == Path('bin/my-agent')
+    assert 'dsh' in runtime.developer_products({})
+    assert 'claude-code' in runtime.developer_products({})
+    assert 'dev-agent' in runtime.developer_products({'dev-agent': adapter, 'broken': tmp_path / 'missing'})
+
+    (adapter / 'dev.py').unlink()
+    with pytest.raises(project.ConfigError, match='developer launcher dev.py'):
+        runtime.descriptor(adapter)
+
+    for bad, msg in [
+        (123, 'expected a text'),
+        ('../dev.py', 'file name inside'),
+        ('sub/dev.py', 'file name inside'),
+        ('.hidden', 'file name inside'),
+    ]:
+        (adapter / 'product.json').write_text(json.dumps({**MY_AGENT, 'developer': bad}))
+        with pytest.raises(project.ConfigError, match=msg):
+            runtime.descriptor(adapter)
+
+
+def test_dsh_as_developer_product_and_custom_developer_adapter_e2e(configured, tmp_path, monkeypatch, capsys):
+    root, site = configured
+    # 1. Built-in dsh as developer product (setup + LocalSandbox command check).
+    cfg = root / 'project.toml'
+    orig_cfg = cfg.read_text()
+    cfg.write_text(orig_cfg.replace('[developer]\n# 开发 agent 产品：claude-code、dsh，或站点文件 [products.<名称>] 里带 developer 的产品\nproduct = "claude-code"',
+                                    '[developer]\nproduct = "dsh"'))
+    site.write_text(site.read_text().replace('args = []', 'args = ["--effort", "max"]'))
+    assert call(site, 'setup') == 0, capsys.readouterr().err
+    scene = scenario.load(root / 'scenario')
+    assert scene.developer['product'] == 'dsh'
+    assert scene.developer['adapter'] == 'developer'
+    assert scene.developer['command'][-2:] == ['--effort', 'max']
+    assert (scene.root / 'developer/developer.py').is_file()
+
+    # Legacy scenario with product_runtime but no adapter is refused cleanly.
+    legacy = tmp_path / 'legacy'
+    shutil.copytree(scene.root, legacy)
+    legacy_cfg = json.loads((legacy / 'scenario.json').read_text())
+    legacy_cfg['developer'].pop('adapter')
+    (legacy / 'scenario.json').write_text(json.dumps(legacy_cfg))
+    with pytest.raises(Exception, match='earlier hb-host'):
+        make_sandbox(scenario.load(legacy), 'local')
+
+    # 2. Custom product adapter with developer launcher + sibling helper module end-to-end.
+    custom_desc = {
+        'name': 'custom-dev',
+        'launcher': 'launch.py',
+        'developer': 'custom_dev.py',
+        'harness': 'harness',
+        'version_command': ['/opt/hb/product/bin/custom-dev', '--version'],
+        'settings': {},
+    }
+    adapter = make_adapter(site.parent / 'adapters/custom-dev', custom_desc)
+    (adapter / 'helper.py').write_text('TAG = "from-helper"\n', encoding='utf-8')
+    (adapter / 'custom_dev.py').write_text(
+        f'import json, os, sys\nfrom pathlib import Path\nfrom helper import TAG\n'
+        f'home = Path(os.environ["HOME"]) / ".custom"\nhome.mkdir(exist_ok=True)\n'
+        f'Path("dev_ran.json").write_text(json.dumps({{\n'
+        f'  "tag": TAG, "args": sys.argv[1:], "brief": Path(os.environ["HB_BRIEF"]).read_text(),\n'
+        f'  "url": os.environ["HB_MODEL_URL"], "model": os.environ["HB_MODEL"],\n'
+        f'  "key": os.environ["HB_MODEL_KEY"], "runtime": os.environ["HB_DEVELOPER_RUNTIME"],\n'
+        f'  "home": str(home), "secret": os.environ.get("HB_UPSTREAM_KEY"),\n'
+        f'}}))\n',
+        encoding='utf-8',
+    )
+    rt = root / 'runtimes/custom-dev/bin/custom-dev'
+    rt.parent.mkdir(parents=True)
+    rt.write_text('#!/bin/sh\n')
+    rt.chmod(0o755)
+    site.write_text(
+        SITE.replace('args = []', 'args = ["--mode", "auto"]')
+        + '\n[products.custom-dev]\npath = "study/runtimes/custom-dev"\nadapter = "adapters/custom-dev"\n'
+    )
+    cfg.write_text(orig_cfg.replace('product = "claude-code"', 'product = "custom-dev"'))
+    assert call(site, 'setup') == 0, capsys.readouterr().err
+    scene = scenario.load(root / 'scenario')
+    assert scene.developer['product'] == 'custom-dev'
+    assert 'custom_dev.py' in scene.developer['command'][2]
+    assert (scene.root / 'developer/helper.py').is_file()
+
+    # Check require_current detects edits to developer adapter folder.
+    loaded_proj = project.load_project(cfg, site_path=site)
+    loaded_site = project.load_site(site)
+    setup.require_current(loaded_proj, loaded_site)
+    (adapter / 'helper.py').write_text('TAG = "edited"\n', encoding='utf-8')
+    with pytest.raises(project.ConfigError, match='developer adapter'):
+        setup.require_current(loaded_proj, loaded_site)
+    assert call(site, 'setup') == 0, capsys.readouterr().err
+    scene = scenario.load(root / 'scenario')
+
+    class State:
+        def __init__(self, sc):
+            self.root = tmp_path / 'custom-state'
+            self.ledger = None
+            self.scenario = sc
+
+            class Repo:
+                versions_dir = tmp_path / 'custom-state/versions'
+
+                def path(self, v):
+                    return root / 'scenario/harness'
+
+            self.repo = Repo()
+
+    monkeypatch.setenv('HB_UPSTREAM_KEY', 'host-secret')
+    local = make_sandbox(scene, 'local')
+    session = DevSession(State(scene), None, local)
+    lay = session.prepare()
+    assert (lay.bin / 'developer/helper.py').is_file()
+    out = local.run(lay, session.command, {'HB_MODEL_KEY': 'sandbox-key', 'HB_MODEL': 'dev-m'},
+                    'http://127.0.0.1:9999', tmp_path / 'logs', 5, hidden_env=('HB_UPSTREAM_KEY',))
+    assert out['result'].exit_code == 0, out['result'].stderr.read_text()
+    ran = json.loads((lay.workspace / 'dev_ran.json').read_text())
+    assert ran == {
+        'tag': 'edited',
+        'args': ['--mode', 'auto'],
+        'brief': lay.brief.read_text(),
+        'url': 'http://127.0.0.1:9999',
+        'model': 'dev-m',
+        'key': 'sandbox-key',
+        'runtime': str(root / 'runtimes/custom-dev'),
+        'home': str(lay.workspace / '.home/.custom'),
+        'secret': None,
+    }
+
+
+def test_site_separate_developer_upstream_and_doctor_probe(configured, tmp_path, monkeypatch, capsys):
+    root, site = configured
+    tools = tmp_path / 'tools'
+    tools.mkdir()
+    (tools / 'docker').write_text('#!/bin/sh\n')
+    (tools / 'docker').chmod(0o755)
+    (tools / 'harbor').write_text('#!/bin/sh\necho 0.24.0\n')
+    (tools / 'harbor').chmod(0o755)
+    monkeypatch.setenv('PATH', f'{tools}:{os.environ["PATH"]}')
+
+    # 1. load_site translation & validation for developer_auth / developer_upstream_*.
+    site.write_text(SITE.replace(
+        'upstream_key_env = "HB_UPSTREAM_KEY"',
+        'upstream_key_env = "HB_UPSTREAM_KEY"\nauth = "bearer"\n'
+        'developer_upstream_url = "https://dev.example.invalid"\n'
+        'developer_upstream_key_env = "HB_DEV_KEY"\n'
+        'developer_auth = "x-api-key"',
+    ))
+    loaded = project.load_site(site)
+    assert loaded.models['upstream_auth_header'] == 'authorization'
+    assert loaded.models['upstream_auth_prefix'] == 'Bearer '
+    assert loaded.models['developer_upstream_auth_header'] == 'x-api-key'
+    assert loaded.models['developer_upstream_auth_prefix'] == ''
+    assert 'developer_auth' not in loaded.models
+
+    # Empty developer_upstream_auth_prefix allowed without developer_auth.
+    site.write_text(SITE.replace(
+        'upstream_key_env = "HB_UPSTREAM_KEY"',
+        'upstream_key_env = "HB_UPSTREAM_KEY"\n'
+        'developer_upstream_auth_header = "x-custom"\n'
+        'developer_upstream_auth_prefix = ""',
+    ))
+    assert project.load_site(site).models['developer_upstream_auth_prefix'] == ''
+
+    # Conflicts & invalid values rejected.
+    for extra, match in [
+        ('developer_auth = "bearer"\ndeveloper_upstream_auth_header = "x"', 'developer_auth'),
+        ('developer_auth = "bearer"\ndeveloper_upstream_auth_prefix = "Token "', 'developer_auth'),
+        ('developer_auth = "token"', 'developer_auth'),
+        ('developer_upstream_key_env = "sk-bad"', 'developer_upstream_key_env'),
+    ]:
+        site.write_text(SITE.replace('upstream_key_env = "HB_UPSTREAM_KEY"',
+                                     f'upstream_key_env = "HB_UPSTREAM_KEY"\n{extra}'))
+        with pytest.raises(project.ConfigError, match=match):
+            project.load_site(site)
+
+    # 2. doctor & doctor --model with two live upstream servers.
+    sol_secret = 'solver-top-secret-111'
+    dev_secret = 'developer-top-secret-222'
+    monkeypatch.setenv('HB_UPSTREAM_KEY', sol_secret)
+    monkeypatch.setenv('HB_DEV_KEY', dev_secret)
+
+    def make_srv(status_fn):
+        class H(BaseHTTPRequestHandler):
+            def do_POST(self):
+                req = json.loads(self.rfile.read(int(self.headers['content-length'])))
+                self.server.calls.append((self.path, {k.lower(): v for k, v in self.headers.items()}, req))
+                st, payload = status_fn(self.headers, req)
+                body = json.dumps(payload).encode()
+                self.send_response(st)
+                self.send_header('content-type', 'application/json')
+                self.send_header('content-length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+        s = ThreadingHTTPServer(('127.0.0.1', 0), H)
+        s.calls = []
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        return s
+
+    sol_srv = make_srv(lambda h, r: (200, {'id': 's', 'content': [{'type': 'text', 'text': 'ok'}]}))
+    dev_status = [200]
+    dev_srv = make_srv(lambda h, r: (
+        (dev_status[0], {'error': {'message': f'bad {dev_secret}'}})
+        if dev_status[0] != 200 else
+        (200, {'id': 'd', 'content': [{'type': 'text', 'text': 'ok'}]})
+    ))
+    try:
+        site.write_text(
+            SITE.replace('/usr/bin/true', 'harbor')
+            .replace('https://example.invalid', f'http://127.0.0.1:{sol_srv.server_port}')
+            .replace('upstream_key_env = "HB_UPSTREAM_KEY"',
+                     f'upstream_key_env = "HB_UPSTREAM_KEY"\nauth = "bearer"\n'
+                     f'developer_upstream_url = "http://127.0.0.1:{dev_srv.server_port}"\n'
+                     f'developer_upstream_key_env = "HB_DEV_KEY"\n'
+                     f'developer_auth = "x-api-key"')
+        )
+        # Even when solver and developer use the same model name, separate upstreams probe both.
+        cfg = root / 'project.toml'
+        cfg.write_text(cfg.read_text().replace('developer-model', 'solver-model'))
+        assert call(site, 'doctor', '--model') == 0
+        out = capsys.readouterr().out
+        assert 'ok  developer model key $HB_DEV_KEY' in out
+        assert 'ok  developer model service address' in out
+        assert 'ok  model solver-model (solver)' in out
+        assert 'ok  model solver-model (developer)' in out
+        assert len(sol_srv.calls) == 1 and sol_srv.calls[0][1]['authorization'] == f'Bearer {sol_secret}'
+        assert len(dev_srv.calls) == 1 and dev_srv.calls[0][1]['x-api-key'] == dev_secret
+
+        # --model NAME also probes both upstreams when separate.
+        sol_srv.calls.clear()
+        dev_srv.calls.clear()
+        assert call(site, 'doctor', '--model', 'shared-m') == 0
+        out = capsys.readouterr().out
+        assert 'ok  model shared-m (solver upstream)' in out
+        assert 'ok  model shared-m (developer upstream)' in out
+        assert len(sol_srv.calls) == 1 and len(dev_srv.calls) == 1
+
+        # 401 on developer upstream cites $HB_DEV_KEY and developer_auth, and redacts dev_secret.
+        dev_status[0] = 401
+        assert call(site, 'doctor', '--model') == 1
+        captured = capsys.readouterr()
+        assert 'check $HB_DEV_KEY and [models] developer_auth' in captured.out
+        assert dev_secret not in captured.out and dev_secret not in captured.err
+
+        # 500 on developer upstream redacts dev_secret.
+        dev_status[0] = 500
+        assert call(site, 'doctor', '--model') == 1
+        captured = capsys.readouterr()
+        assert 'HTTP 500: bad ***' in captured.out
+        assert dev_secret not in captured.out
+
+        # Missing developer key marks targets not tried without hitting upstream.
+        sol_srv.calls.clear()
+        dev_srv.calls.clear()
+        monkeypatch.delenv('HB_DEV_KEY')
+        assert call(site, 'doctor', '--model') == 1
+        out = capsys.readouterr().out
+        assert 'PROBLEM  developer model key $HB_DEV_KEY: not set' in out
+        assert 'not tried (fix model key/address above)' in out
+        assert not sol_srv.calls and not dev_srv.calls
+    finally:
+        sol_srv.shutdown()
+        dev_srv.shutdown()

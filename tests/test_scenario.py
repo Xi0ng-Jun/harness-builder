@@ -306,3 +306,34 @@ def test_score_value_plain_number_and_nested_key(stub_dir, edit_config, tmp_path
     assert sc.load(stub_dir).score_value(d) == 1.0
     edit_config(lambda c: c.update(score={"file": "out.json", "key": "a.b"}))
     assert sc.load(stub_dir).score_value(d) == 0.25
+
+
+def test_developer_optional_adapter_and_dual_upstream_secrets(stub_dir, edit_config, tmp_path, monkeypatch):
+    # Separate developer secret is stripped from scenario commands.
+    monkeypatch.setenv("STUB_UPSTREAM_KEY", "sol-secret")
+    monkeypatch.setenv("STUB_DEV_KEY", "dev-secret")
+    edit_config(lambda c: c["models"].update(
+        developer_upstream_url="http://127.0.0.1:99",
+        developer_upstream_key_env="STUB_DEV_KEY",
+        developer_upstream_auth_header="x-api-key",
+        developer_upstream_auth_prefix="",
+    ))
+    s = sc.load(stub_dir)
+    r = s.enter("p1", ["sh", "-c", 'echo "${STUB_UPSTREAM_KEY:-unset}:${STUB_DEV_KEY:-unset}"'],
+                tmp_path / "w", tmp_path / "logs")
+    assert r.stdout.read_text().strip() == "unset:unset"
+
+    # Valid developer product & adapter inside scenario dir.
+    (stub_dir / "developer").mkdir()
+    (stub_dir / "developer" / "product.json").write_text('{"name": "stub"}')
+    edit_config(lambda c: c["developer"].update(product="stub", adapter="developer"))
+    assert sc.load(stub_dir).developer["adapter"] == "developer"
+
+    # Bad adapter (missing product.json or outside scenario dir) is rejected.
+    edit_config(lambda c: c["developer"].update(adapter="../outside"))
+    with pytest.raises(sc.ScenarioError, match="adapter"):
+        sc.load(stub_dir)
+    (stub_dir / "developer" / "product.json").unlink()
+    edit_config(lambda c: c["developer"].update(adapter="developer"))
+    with pytest.raises(sc.ScenarioError, match="product.json"):
+        sc.load(stub_dir)

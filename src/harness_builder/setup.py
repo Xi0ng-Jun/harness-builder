@@ -100,6 +100,21 @@ def require_current(project: Project, site: Site, ids=None) -> None:
         if current_hash != data.get('initial_harness_sha256'):
             raise ConfigError(f'{project.path} [solver] harness ({project.solver_harness}) '
                               'changed since the last setup; run hb-host setup again')
+    for role_label, prod_name, key_prefix in (
+        ('solver', project.solver_product, 'product'),
+        ('developer', project.developer_product, 'developer'),
+    ):
+        sha_key = f'{key_prefix}_adapter_sha256'
+        path_key = f'{key_prefix}_adapter'
+        if sha_key in data:
+            where = site.descriptions.get(prod_name)
+            try:
+                current_adapter = tree_hash(where) if where is not None and where.is_dir() else None
+            except (OSError, HarnessError):
+                current_adapter = None
+            if current_adapter != data.get(sha_key) or (where and str(where) != data.get(path_key)):
+                raise ConfigError(f'{prod_name} {role_label} adapter ({where}) changed since the '
+                                  'last setup; run hb-host setup again')
     sides = {tid: side for side in ('practice', 'exam') for tid in project.split[side]}
     tasks_dir = data.get('tasks_dir', 'tasks')
     for tid in (sides if ids is None else ids):
@@ -230,8 +245,12 @@ def setup(project: Project, site: Site) -> tuple[scenario.Scenario, bool]:
                               f'path = "<runtime folder of {name}>"')
     product = site.descriptions[solver]  # load_project has read it
     desc = runtime.descriptor(product)
-    # The developer side is always the built-in Claude Code.
-    for name, where in ((solver, product), (developer, runtime.built_in(developer))):
+    dev_where = site.descriptions[developer]
+    dev_desc = runtime.descriptor(dev_where)
+    if 'developer' not in dev_desc:
+        raise ConfigError(f'{project.path} [developer] product = {project_mod.show(developer)}: '
+                          'this product has no developer launcher in product.json')
+    for name, where in ((solver, product), (developer, dev_where)):
         problem = runtime.problem(site.products[name], where)
         if problem:
             raise ConfigError(f'{site.path} [products.{name}] path: {problem}')
@@ -250,6 +269,11 @@ def setup(project: Project, site: Site) -> tuple[scenario.Scenario, bool]:
         shutil.copytree(PACKAGE / 'harbor' / 'files', stage, ignore=_ignore)
         shutil.copyfile(product / 'product.json', stage / 'product.json')
         shutil.copyfile(product / desc['launcher'], stage / 'launch.py')
+        dev_stage = stage / 'developer'
+        dev_stage.mkdir()
+        for item in dev_where.iterdir():
+            if item.is_file() and not item.name.endswith(('.pyc', '.pyo')):
+                shutil.copyfile(item, dev_stage / item.name)
         shutil.copytree(harness_source, stage / 'harness', symlinks=True, ignore=_ignore)
         make_user_writable(stage / 'harness')
         # Some wheel installers materialize package data without any executable bits.
@@ -261,6 +285,9 @@ def setup(project: Project, site: Site) -> tuple[scenario.Scenario, bool]:
                      'product': solver, 'product_runtime': str(runtimes[solver]),
                      'product_runtime_sha256': hashes[solver],
                      'product_adapter': str(product), 'product_adapter_sha256': tree_hash(product),
+                     'developer_product': developer,
+                     'developer_adapter': str(dev_where),
+                     'developer_adapter_sha256': tree_hash(dev_where),
                      'initial_harness_source': initial_harness_source,
                      'initial_harness_sha256': initial_harness_sha256,
                      'project_sha256': project.sha256, 'site_sha256': site.sha256,
@@ -269,10 +296,18 @@ def setup(project: Project, site: Site) -> tuple[scenario.Scenario, bool]:
             site_json['task_manifest_sha256'] = project.manifest_sha256
         tasks = _copy_tasks(project, stage, site_json)
         dev = {k: v for k, v in site.developer.items() if k != 'args'}
-        dev.update(command=[runtime.descriptor(runtime.built_in(developer))['version_command'][0],
-                            *site.developer.get('args', [])],
-                   product_runtime=str(runtimes[developer]),
-                   product_runtime_sha256=hashes[developer])
+        dev.update(
+            command=[
+                'sh', '-c',
+                f'exec "$HB_PYTHON" -B "$HB_BIN/developer/{dev_desc["developer"]}" "$@"',
+                'hb-developer',
+                *site.developer.get('args', []),
+            ],
+            product=developer,
+            adapter='developer',
+            product_runtime=str(runtimes[developer]),
+            product_runtime_sha256=hashes[developer],
+        )
         cfg = {'tasks': tasks, 'split': project.split,
                'commands': {cmd: ['python3', '-B', f'{cmd}.py']
                             for cmd in (*scenario.COMMANDS, *scenario.OPTIONAL_COMMANDS)},

@@ -49,20 +49,9 @@ def plugin_args(harness):
     return ['--patch', str(patch)]
 
 
-def launch(fixed, argv):
-    if argv:
-        raise ValueError('the DSH launcher takes the task on stdin and no arguments')
-    settings = fixed['settings']
-    if settings.keys() - {'reasoning_effort'}:
-        raise ValueError('unsupported DSH solver setting')
-    effort = settings.get('reasoning_effort')
-    if effort is not None and effort not in ('high', 'max'):
-        raise ValueError('unsupported DSH reasoning effort')
-    base = os.environ['HB_MODEL_URL']
-    harness = Path(os.environ['HB_HARNESS']).resolve(strict=True)
-    home = Path(os.environ.get('HB_LOGS', '/logs/agent/hb')) / 'dsh-home'
-    home.mkdir(parents=True, exist_ok=True)
-    model = {'provider': 'deepseek-official', 'model': fixed['model']}
+def route(home: Path, base: str, model_name: str, effort: str | None = None) -> Path:
+    """Write ``home/route.yml`` directing DSH to ``base`` and ``model_name`` with auxiliary plugins off."""
+    model = {'provider': 'deepseek-official', 'model': model_name}
     provider = {'baseURL': base, 'apiKeyEnv': 'HB_MODEL_KEY'}  # the key's name, never the key
     if effort:
         model['reasoningEffort'] = provider['reasoningEffort'] = effort
@@ -76,12 +65,35 @@ def launch(fixed, argv):
         {'id': 'agent-default-model', 'config': model},
         {'id': 'llm-deepseek', 'config': provider},
     ]))
+    return overlay
+
+
+def environment(home: Path, base: str) -> dict[str, str]:
+    """Environment for DSH with inherited DSH_/DEEPSEEK_ stripped and ``DSH_HOME`` set."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(('DSH_', 'DEEPSEEK_'))}
     env.update(DSH_HOME=str(home), DSH_TELEMETRY_DISABLED='1', DEEPSEEK_BASE_URL=base)
+    return env
+
+
+def launch(fixed, argv):
+    if argv:
+        raise ValueError('the DSH launcher takes the task on stdin and no arguments')
+    settings = fixed['settings']
+    if settings.keys() - {'reasoning_effort'}:
+        raise ValueError('unsupported DSH solver setting')
+    effort = settings.get('reasoning_effort')
+    if effort is not None and effort not in ('high', 'max'):
+        raise ValueError('unsupported DSH reasoning effort')
+    base = os.environ['HB_MODEL_URL']
+    harness = Path(os.environ['HB_HARNESS']).resolve(strict=True)
+    home = Path(os.environ.get('HB_LOGS', '/logs/agent/hb')) / 'dsh-home'
+    home.mkdir(parents=True, exist_ok=True)
+    overlay = route(home, base, fixed['model'], effort)
     # With edited source in the harness, the runtime's loader reads it from $HB_HARNESS/product.
     binary = PRODUCT + '/bin/' + ('dsh-from-snapshot' if (harness / 'product').is_dir() else 'dsh')
     os.execve(binary, [binary, 'headless', *plugin_args(harness), '--patch', str(overlay), '--json',
-                       '--permission-mode', 'danger-full-access', '--approval-policy', 'never', '-'], env)
+                       '--permission-mode', 'danger-full-access', '--approval-policy', 'never', '-'],
+              environment(home, base))
 
 
 if __name__ == '__main__':

@@ -12,8 +12,9 @@
 <场景目录>/
   scenario.json                  外部程序读的配置
   site.json                      这台机器和这个题集的事实（第 2 节）
-  product.json                   所选产品的描述（第 4 节）
-  launch.py                      所选产品的启动器，从产品描述文件夹复制（product.json 的 launcher）
+  product.json                   所选做题产品的描述（第 4 节）
+  launch.py                      所选做题产品的启动器，从产品描述文件夹复制（product.json 的 launcher）
+  developer/                     所选开发产品描述文件夹顶层文件（product.json、developer 启动器及同级模块）
   run.py score.py enter.py invalid.py
   job.py bridge.py artifacts.py submission.py outcome.py isolation.py
   hb_agents.py score_agent.py enter_agent.py
@@ -25,7 +26,7 @@
 
 完整的题目目录只给 Harbor 用，不进开发沙盒。给开发 agent 看的是 `practice/` 里的副本：练习题的整个目录（题面、`task.toml`、`environment/` 等），只去掉 `tests/` 和 `solution/`，由 `scenario.json` 里各题的 `files` 指定。考试题没有 `files`。
 
-`scenario.json` 的 `developer.command` 由 `setup` 写成开发 agent 产品的程序（产品描述里 `version_command` 的第一项）加上站点 `[developer] args`；`developer.product_runtime` 和 `product_runtime_sha256` 是开发产品运行包的路径和树哈希。
+`scenario.json` 的 `developer.command` 由 `setup` 写成在沙盒内执行 `$HB_BIN/developer/<developer>` 的命令（带上站点 `[developer] args`），`developer.product` 为产品名、`developer.adapter` 为 `"developer"`、`developer.product_runtime` 和 `product_runtime_sha256` 是开发产品运行包的路径和树哈希。
 
 ## 2. site.json
 
@@ -36,7 +37,8 @@
 | `product_runtime` | 做题必需 | 主机上产品运行包的绝对路径（站点 `[products.<名称>] path` 解析后的真实路径），只读挂到容器的 `/opt/hb/product` |
 | `product_runtime_sha256` | 记录 | `setup` 时算出的运行包树哈希，报告据此说明用的是哪个运行包；之后不再校验 |
 | `product` | 记录 | 做题产品的名字，即站点文件 `[products.<名称>]` 里的名称 |
-| `product_adapter`、`product_adapter_sha256` | 记录 | 用到的产品描述文件夹（站点的 `adapter`，或包里的内置文件夹）的路径和树哈希 |
+| `product_adapter`、`product_adapter_sha256` | 记录 | 用到的做题产品描述文件夹（站点的 `adapter`，或包里的内置文件夹）的路径和树哈希 |
+| `developer_product`、`developer_adapter`、`developer_adapter_sha256` | 记录 | 用到的开发产品名称、描述文件夹路径和树哈希 |
 | `reserve_seconds` | 做题必需 | 从一次运行的时限里留给起环境和收卷的秒数 |
 | `stop_grace_seconds` | 做题必需 | 做题时间用完之后，Harbor 再等多少秒才算超时 |
 | `gateway_wait_share_max` | 无效判定必需 | 等模型服务的时间占做题时间的比例超过它，这次运行算无效 |
@@ -73,7 +75,8 @@ Harbor 自己把下载的文件放在哪里（`destination`）与此无关；做
 | 键 | 含义 |
 |---|---|
 | `name` | 产品名，只作说明；消息和记录用站点文件里的名称 |
-| `launcher` | 启动器文件名；`setup` 把它复制成场景里的 `launch.py` |
+| `launcher` | 做题启动器文件名；`setup` 把它复制成场景里的 `launch.py` |
+| `developer` | 可选。开发启动器文件名；有这一键才可用作开发 agent 产品 |
 | `harness` | 初始外挂的目录名 |
 | `version_command` | 在容器里查产品版本的命令，题目检查用它确认产品能在题目镜像里启动；第一项是产品的程序，必须在 `/opt/hb/product` 之下 |
 | `settings` | 这个产品接受的固定设置。每项给出允许的值（`values`）或类型（`type: positive_integer`），以及它应当出现在模型请求的哪个字段（`request_path`）。无效判定据此核对模型出口记录到的请求 |

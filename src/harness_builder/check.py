@@ -27,6 +27,7 @@ import tempfile
 from pathlib import Path
 
 from .develop import DevSession, copy_practice_tasks
+from .gateway import secret_envs
 from .harness_repo import remove_tree
 from .runs import Runner, RunRefused
 from .sandbox import install_bin
@@ -109,11 +110,11 @@ def sandbox_probe(state: State, gateway, sandbox, root: Path) -> tuple[bool, dic
         sock_dir = Path(tempfile.mkdtemp(prefix="hb-sock-"))
         gateway.start_unix(sock_dir / "model.sock")
         lay.socket_dir = sock_dir
-    key = gateway.issue(f"{AREA}/{root.name}/sandbox", POOL, model)
+    key = gateway.issue(f"{AREA}/{root.name}/sandbox", POOL, model, upstream="developer")
     try:
         out = sandbox.run(lay, ["sh", "-c", f'exec "$HB_PYTHON" "$HB_BIN/{PROBE_NAME}"'],
                           {"HB_MODEL_KEY": key, "HB_MODEL": model}, gateway.url, box / "logs",
-                          PROBE_SECONDS, hidden_env=(scenario.models["upstream_key_env"],))
+                          PROBE_SECONDS, hidden_env=secret_envs(scenario.models))
     finally:
         usage = gateway.close(key)
         if sock_dir is not None:

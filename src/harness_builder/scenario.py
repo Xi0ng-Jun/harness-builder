@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .gateway import CAP_KEYS
+from .gateway import CAP_KEYS, secret_envs
 
 CONFIG_NAME = "scenario.json"
 COMMANDS = ("run", "score", "enter")
@@ -31,9 +31,12 @@ OPTIONAL_TOP_LEVEL_KEYS = {"solver_settings"}
 LIMIT_KEYS = ("run_seconds", "score_seconds", "enter_seconds", "run_budget", "dev_budget",
               "dev_seconds", "parallel_runs")
 DEVELOPER_OPTIONAL = {"image": str, "python": str, "memory": str, "cpus": (int, float),
-                      "pids_limit": int, "product_runtime": str, "product_runtime_sha256": str}
+                      "pids_limit": int, "product": str, "adapter": str,
+                      "product_runtime": str, "product_runtime_sha256": str}
 MODEL_KEYS = {"solver": str, "developer": str, "upstream_url": str, "upstream_key_env": str}
 MODEL_OPTIONAL = {"upstream_auth_header": str, "upstream_auth_prefix": str,
+                  "developer_upstream_url": str, "developer_upstream_key_env": str,
+                  "developer_upstream_auth_header": str, "developer_upstream_auth_prefix": str,
                   "listen_host": str, "listen_port": int, "url_host": str}
 
 EXAM_KEYS = ("compare", "repeats", "aggregate", "failure_score", "invalid_reruns", "uses")
@@ -187,8 +190,8 @@ class Scenario:
 
     def _call(self, name: str, extra_argv: list[str], logs: Path, timeout: float | None,
               hb_env: dict[str, str]) -> CommandResult:
-        secret = self.models["upstream_key_env"]
-        env = {k: v for k, v in os.environ.items() if not k.startswith("HB_") and k != secret}
+        secrets = set(secret_envs(self.models))
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HB_") and k not in secrets}
         env.update(hb_env)
         env["HB_SCENARIO"] = str(self.root)
         argv = (*self.commands[name], *extra_argv)
@@ -259,7 +262,8 @@ def load(root: str | Path) -> Scenario:
     return Scenario(root=root, config=config, tasks=tasks, practice=practice, exam=exam,
                     commands=_commands(config["commands"]), initial_harness=_harness(
                         config["initial_harness"], root), limits=_limits(config["limits"]),
-                    models=_models(config["models"]), developer=_developer(config["developer"]),
+                    models=_models(config["models"]),
+                    developer=_developer(config["developer"], root),
                     exam_settings=_exam(config["exam"], root),
                     solver_settings=_solver_settings(config.get("solver_settings")))
 
@@ -400,12 +404,12 @@ def _models(models) -> dict:
     for k, v in models.items():
         t = MODEL_KEYS.get(k) or MODEL_OPTIONAL[k]
         if not isinstance(v, t) or isinstance(v, bool) or (t is str and not v and k not in (
-                "upstream_auth_prefix",)):
+                "upstream_auth_prefix", "developer_upstream_auth_prefix")):
             raise ScenarioError(f"models: {k} must be a {t.__name__}")
     return dict(models)
 
 
-def _developer(dev) -> dict:
+def _developer(dev, root: Path) -> dict:
     if not isinstance(dev, dict) or set(dev) - {"command", *DEVELOPER_OPTIONAL}:
         raise ScenarioError(f"developer: must have 'command' and optionally "
                             f"{sorted(DEVELOPER_OPTIONAL)}")
@@ -415,6 +419,17 @@ def _developer(dev) -> dict:
     for k, t in DEVELOPER_OPTIONAL.items():
         if k in dev and (isinstance(dev[k], bool) or not isinstance(dev[k], t)):
             raise ScenarioError(f"developer: {k} has the wrong type")
+    if "product" in dev and not dev["product"]:
+        raise ScenarioError("developer: product must be a non-empty string")
+    if "adapter" in dev:
+        rel = dev["adapter"]
+        if not rel:
+            raise ScenarioError("developer: adapter must be a non-empty path")
+        adapter = (root / rel).resolve()
+        if root not in adapter.parents or not adapter.is_dir() or not (adapter / "product.json").is_file():
+            raise ScenarioError(
+                f"developer: adapter {rel!r} must be a folder with product.json inside the scenario directory"
+            )
     return dict(dev)
 
 

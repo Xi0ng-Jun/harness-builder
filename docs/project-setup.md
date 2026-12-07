@@ -59,11 +59,11 @@ adapter = "/data/hb-products/my-agent"   # 产品描述文件夹
 
 `adapter` 文件夹在用到时才读；有问题时消息会说出是哪个文件夹、缺了哪一样。`setup` 把用到的描述文件夹路径和树哈希写进 `site.json`（`product_adapter`、`product_adapter_sha256`），与运行包的路径和哈希放在一起；内置产品也这样记下包里那个文件夹的哈希。
 
-给内置产品写 `adapter`，就用给出的文件夹代替内置的，例如想试一个改过的启动器而不重装软件包。没有 `adapter` 的一节必须是内置产品。开发 agent 一侧只支持内置的 `claude-code`，不受 `adapter` 影响。
+给内置产品写 `adapter`，就用给出的文件夹代替内置的，例如想试一个改过的启动器而不重装软件包。没有 `adapter` 的一节必须是内置产品。开发 agent 一侧也受 `adapter` 影响：内置的 `claude-code` 和 `dsh` 都已支持作为开发 agent；站点用 `adapter` 接入的产品，只要其 `product.json` 里声明了 `"developer"` 启动器，也可以在 `[developer] product` 中选用。
 
-开发 agent 在 `[developer]` 里配置：`image` 是开发沙盒的 Docker 镜像（示例默认公开镜像为 `"python:3.12-bookworm"`），`args` 是传给开发 agent 产品的额外参数（例如 `["--effort", "max"]`，不需要就写 `[]`）；可选 `python`、`memory`、`cpus`、`pids_limit`。
+开发 agent 在 `[developer]` 里配置：`image` 是开发沙盒的 Docker 镜像（示例默认公开镜像为 `"python:3.12-bookworm"`），`args` 是传给开发 agent 产品的额外参数（例如 `claude-code` 可传 `["--effort", "max"]`，`dsh` 只接受 `[]` 或 `["--effort", "high"|"max"]`，不需要就写 `[]`）；可选 `python`、`memory`、`cpus`、`pids_limit`。
 
-密钥不写进任何文件：`[models] upstream_key_env` 只写存放密钥的环境变量名。`[models]` 支持可选 `auth = "x-api-key"`（默认）或 `auth = "bearer"`（对应 OpenAI 式 `Authorization: Bearer ...`，不能与 `upstream_auth_header` / `upstream_auth_prefix` 同时写；非标准认证头仍可直接写那两个底层键）。可选 `gateway_wait_share_max`（0 到 1 之间）仅在运行超时（`timed_out = true`）时检查模型等待时间占比。
+密钥不写进任何文件：`[models] upstream_key_env` 只写存放密钥的环境变量名。`[models]` 支持可选 `auth = "x-api-key"`（默认）或 `auth = "bearer"`（对应 OpenAI 式 `Authorization: Bearer ...`，不能与 `upstream_auth_header` / `upstream_auth_prefix` 同时写；非标准认证头仍可直接写那两个底层键）。如果开发 agent 要单独使用另一套上游服务或认证方式，可在 `[models]` 中增设可选的 `developer_upstream_url`、`developer_upstream_key_env`、`developer_auth = "x-api-key" | "bearer"`（或成对的 `developer_upstream_auth_header` / `developer_upstream_auth_prefix`）；未写时 `url` 与 `key_env` 各自回退到做题侧，`auth_header`/`auth_prefix` 成对回退（显式写 `developer_auth = "x-api-key"` 会覆盖做题侧的 `bearer`）。模型出口按凭据角色分别转发并在所有子命令/沙盒中隐藏两侧密钥环境变量；配置独立上游时，`hb-host doctor --model` 也会分别探测做题与开发上游。可选 `gateway_wait_share_max`（0 到 1 之间）仅在运行超时（`timed_out = true`）时检查模型等待时间占比。
 
 ### 支持的环境边界
 

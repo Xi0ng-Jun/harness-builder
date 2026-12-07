@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 
 from .project_paths import ConfigError
 
@@ -17,6 +18,8 @@ BUILT_IN = {'claude-code': 'claude_code', 'dsh': 'dsh'}
 PACKAGE_PRODUCTS = Path(__file__).parent / 'products'
 KEYS = {'launcher': (str, 'a text'), 'harness': (str, 'a text'), 'version_command': (list, 'a list'),
         'settings': (dict, 'an object')}
+OPTIONAL = {'developer': (str, 'a text')}
+FILE_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]*')
 
 
 def built_in(name: str) -> Path:
@@ -78,19 +81,55 @@ def descriptor(where: Path) -> dict:
             raise ConfigError(f'{path} settings {key} = {json.dumps(spec)}: expected '
                               '{"values": ["...", ...], "request_path": "..."} or '
                               '{"type": "positive_integer", "request_path": "..."}')
+    for key, (kind, what) in OPTIONAL.items():
+        if key not in desc:
+            continue
+        name = desc[key]
+        if type(name) is not kind:
+            raise ConfigError(f'{path} {key} = {json.dumps(name)}: expected {what}')
+        if not FILE_NAME.fullmatch(name):
+            raise ConfigError(f'{path} {key} = {json.dumps(name)}: '
+                              'expected a file name inside the product folder')
+        if not (where / name).is_file():
+            raise ConfigError(f'{where}: the developer launcher {name} named in product.json is missing')
     return desc
+
+
+def program(desc: dict) -> Path:
+    """The product's program from a validated descriptor, relative to its runtime folder."""
+    return Path(desc['version_command'][0]).relative_to(PRODUCT_MOUNT)
 
 
 def executable(where: Path) -> Path:
     """The product's program, relative to its runtime folder."""
-    return Path(descriptor(where)['version_command'][0]).relative_to(PRODUCT_MOUNT)
+    return program(descriptor(where))
+
+
+def runtime_problem(path: Path, prog: Path) -> str | None:
+    """What is wrong with ``path`` as the runtime folder containing ``prog``."""
+    if not path.is_dir():
+        return f'folder {path} not found'
+    entry = path / prog
+    if not entry.is_file() or not os.access(entry, os.X_OK):
+        return f'{entry} is missing or not executable'
+    return None
 
 
 def problem(path: Path, where: Path) -> str | None:
     """What is wrong with ``path`` as the runtime folder of the product described in ``where``."""
-    if not path.is_dir():
-        return f'folder {path} not found'
-    entry = path / executable(where)
-    if not entry.is_file() or not os.access(entry, os.X_OK):
-        return f'{entry} is missing or not executable'
-    return None
+    return runtime_problem(path, executable(where))
+
+
+def developer_products(descriptions: dict[str, Path]) -> list[str]:
+    """Products whose description includes a valid ``developer`` launcher, skipping unreadable folders."""
+    candidates = {name: built_in(name) for name in BUILT_IN}
+    candidates.update(descriptions)
+    names = []
+    for name in sorted(candidates):
+        try:
+            desc = descriptor(candidates[name])
+        except ConfigError:
+            continue
+        if 'developer' in desc:
+            names.append(name)
+    return names

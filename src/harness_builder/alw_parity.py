@@ -11,6 +11,7 @@ import sys
 import tomllib
 
 from . import scenario
+from .gateway import secret_envs
 from .harbor.files.artifacts import declared
 from .harbor.files.job import HOST_ENV, outputs
 from .project_paths import ConfigError, disjoint, resolve
@@ -43,7 +44,8 @@ def _result(side, scene, task, product, root):
     out, logs, private = (root / k for k in ('out', 'logs', 'private'))
     for p in (out, private):
         p.mkdir(mode=0o700)
-    env = {k: os.environ[k] for k in HOST_ENV if k in os.environ and k != scene.models['upstream_key_env']}
+    secrets = set(secret_envs(scene.models))
+    env = {k: os.environ[k] for k in HOST_ENV if k in os.environ and k not in secrets}
     env.update(HB_SCENARIO=str(scene.root), HB_TASK=task, HB_PRODUCT=str(product), HB_OUT=str(out),
                HB_PRIVATE_SCORE=str(private), PYTHONDONTWRITEBYTECODE='1')
     result = scenario.call(scene.commands['score'], cwd=scene.root, env=env, logs=logs,
