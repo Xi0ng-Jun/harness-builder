@@ -2,7 +2,7 @@
 
 ## 它做什么
 
-输入分成练习和考试两侧的 Harbor 题目、做题与开发产品（`dsh`、`claude-code` 或站点 `adapter` 接入的产品）、做题与开发模型、参考资料，以及时间和模型请求预算。开发 agent 在断网沙盒里只修改外挂（`harness`），**能看到**练习题（不含 `tests/` 和 `solution/`）、参考资料和练习/基线运行记录。开发 agent **看不到**考试题、参考解和考试记录，也改不了做题模型、研究员固定的设置和判卷程序。开发结束后冻结交付版并在新环境试跑一道练习题，再在保留的考试题上对比交付版、初始原版以及（可选的）不许调用模型的对照。最后输出带对比汇总表的只读网页快照（`view`）、带对比汇总表与账本序号的中文报告（`report`），并可通过 `export` 导出通过验收的外挂供下一轮（`[solver] harness = "..."`）或单独复用。
+输入分成练习和考试两侧的 Harbor 题目、做题与开发产品（`dsh`、`claude-code`、`codex` 或站点 `adapter` 接入的产品）、做题与开发模型、参考资料，以及时间和模型请求预算。开发 agent 在断网沙盒里只修改外挂（`harness`），**能看到**练习题（不含 `tests/` 和 `solution/`）、参考资料和练习/基线运行记录。开发 agent **看不到**考试题、参考解和考试记录，也改不了做题模型、研究员固定的设置和判卷程序。开发结束后冻结交付版并在新环境试跑一道练习题，再在保留的考试题上对比交付版、初始原版以及（可选的）不许调用模型的对照。最后输出带对比汇总表的只读网页快照（`view`）、带对比汇总表与账本序号的中文报告（`report`），并可通过 `export` 导出通过验收的外挂供下一轮（`[solver] harness = "..."`）或单独复用。
 
 ## 安装与环境
 
@@ -27,16 +27,17 @@ python3 -m pip install -e .
 ```sh
 hb-host product install claude-code /data/hb-runtimes/claude-code
 hb-host product install dsh /data/hb-runtimes/dsh
+hb-host product install codex /data/hb-runtimes/codex
 ```
 
-`site.toml` 中默认开发沙盒镜像可用公开镜像 `python:3.12-bookworm`，`[models]` 可用 `auth = "x-api-key"` 或 `"bearer"` 简化认证头配置，也支持用 `developer_upstream_url` / `developer_upstream_key_env` / `developer_auth` 为开发侧单独配置上游服务（详见[站点与项目配置](docs/project-setup.md)）。
+`site.toml` 中默认开发沙盒镜像可用公开镜像 `python:3.12-bookworm`，`[models]` 可用 `auth = "x-api-key"` 或 `"bearer"`（OpenAI Responses / Codex 常用 `"bearer"`）简化认证头配置，也支持用 `developer_upstream_url` / `developer_upstream_key_env` / `developer_auth` 为开发侧单独配置上游服务（详见[站点与项目配置](docs/project-setup.md)）。
 
 ## 完整流程
 
 全局选项 `--site`、`--scenario`、`--state`、`--json` 都放在**子命令前**（例如 `hb-host --site /srv/hb/site.toml setup`）。第一次上手可先用 `hb-host new my-project --example tiny`，跟着项目里的 `README.md` 跑通练习基线。选用命名题集（如 ALW / ADB）见[题目检查](docs/task-preflight.md)，接入自建做题产品见[加一个做题产品](docs/add-a-product.md)。
 
 ```sh
-hb-host product install claude-code <目录>  # 准备 claude-code 运行包；可按需再装 dsh
+hb-host product install claude-code <目录>  # 准备 claude-code 运行包；可按需再装 dsh 或 codex
 hb-host new my-project      # 建项目并生成 project.toml（无站点文件时也生成 site.toml）；不花额度
 cd my-project               # 填好配置，把题目放进 tasks/<题号>/、参考资料放进 materials/
 hb-host tasks new <题号>    # 可选：生成 Harbor 题目骨架（可加 --tasks DIR）；不花额度

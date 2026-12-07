@@ -1,4 +1,4 @@
-"""Install built-in agent product runtimes (claude-code, dsh) via Docker."""
+"""Install built-in agent product runtimes (claude-code, dsh, codex) via Docker."""
 from __future__ import annotations
 
 import json
@@ -19,6 +19,7 @@ NODE_IMAGE = "node:24.20.0-bookworm-slim"
 NODE_VERSION = "v24.20.0"
 
 CLAUDE_CODE_PACKAGE = "@anthropic-ai/claude-code@2.1.302"
+CODEX_PACKAGE = "@openai/codex@0.169.0"
 DSH_PACKAGE = "@deepseek-ai/dsh@0.2.2-rc.3"
 DSH_TGZ = "deepseek-ai-dsh-0.2.2-rc.3.tgz"
 DSH_SRI = (
@@ -212,6 +213,36 @@ chmod -R a+rX /out
 """
 
 
+def _codex_script() -> str:
+    return f"""\
+set -eu
+test "$(node -v)" = "{NODE_VERSION}" || {{ echo "unexpected node version: $(node -v) (expected {NODE_VERSION})" >&2; exit 1; }}
+mkdir -p /tmp/hb-home /tmp/hb-npm-cache /tmp/hb-npm
+npm install --global --prefix /tmp/hb-npm --no-audit --no-fund "{CODEX_PACKAGE}"
+pkg=/tmp/hb-npm/lib/node_modules/@openai/codex
+scope=/tmp/hb-npm/lib/node_modules/@openai
+case "$(uname -m)" in
+  x86_64|amd64) triple=x86_64-unknown-linux-musl ;;
+  aarch64|arm64) triple=aarch64-unknown-linux-musl ;;
+  *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+found=$(find "$scope" -type f \\( -path "*/vendor/$triple/bin/codex" -o -path "*/vendor/$triple/codex/codex" \\))
+test -n "$found" || {{ echo "codex binary not found for $triple" >&2; exit 1; }}
+count=$(printf '%s\\n' "$found" | wc -l)
+test "$count" -eq 1 || {{ echo "expected 1 codex binary for $triple, found $count" >&2; exit 1; }}
+mkdir -p /out/bin
+cp "$found" /out/bin/codex
+rg=$(find "$scope" -type f \\( -path "*/vendor/$triple/codex-path/rg" -o -path "*/vendor/$triple/path/rg" \\) | head -n 1 || true)
+if [ -n "$rg" ]; then
+  cp "$rg" /out/bin/rg
+fi
+cp "$pkg/package.json" /out/package.json
+chmod 0755 /out/bin/*
+rm -rf /tmp/hb-home /tmp/hb-npm-cache /tmp/hb-npm
+chmod -R a+rX /out
+"""
+
+
 def _dsh_script() -> str:
     return f"""\
 set -eu
@@ -334,6 +365,9 @@ def install(
             argv += ["-v", f"{where / 'install'}:/install:ro"]
             script = _dsh_script()
             package_spec = DSH_PACKAGE
+        elif name == "codex":
+            script = _codex_script()
+            package_spec = CODEX_PACKAGE
         else:
             script = _claude_code_script()
             package_spec = CLAUDE_CODE_PACKAGE

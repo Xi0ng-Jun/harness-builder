@@ -8,7 +8,7 @@ JSON request naming the bound model, or when a cap of the credential or of its p
 Requests already under way are not cut off, so a cap can be overshot by the requests in flight
 at that moment.
 
-Usage is read from responses in the Anthropic Messages and OpenAI chat formats,
+Usage is read from responses in the Anthropic Messages, OpenAI chat, and OpenAI Responses formats,
 streamed or not. A request is accounted before the client can see the end of its
 response (non-streamed bodies are received in full first; streams are accounted
 before their final terminator), so a client that waits for each reply never gets
@@ -46,7 +46,11 @@ CLOSE_WAIT_SECONDS = 30
 
 # The parameters of a request are every top-level field of its JSON body except the
 # conversation itself, plus the anthropic-beta header. They are recorded, never changed.
-PARAM_SKIP = ("messages", "system", "tools")
+PARAM_SKIP = (
+    "messages", "system", "tools",
+    "input", "instructions", "previous_response_id", "conversation",
+    "prompt_cache_key", "client_metadata",
+)
 BETA_HEADER = "anthropic-beta"
 # Implementation details: a longer value is recorded by its length only; one credential
 # keeps at most this many distinct groups of parameters, further ones are counted together.
@@ -302,25 +306,37 @@ class Gateway:
             text = text.replace(key, "***")
         return text
 
-    def ask(self, model: str, upstream: str = "solver") -> tuple[int, str]:
-        """Send one minimal Anthropic Messages request to check upstream connectivity and auth."""
+    def ask(self, model: str, upstream: str = "solver", api: str = "messages") -> tuple[int, str]:
+        """Send one minimal request to check upstream connectivity, auth, and API wire format."""
         if upstream not in ROLES:
             raise ValueError(f"unknown upstream role {upstream!r}; expected one of {ROLES}")
+        if api not in ("messages", "responses"):
+            raise ValueError(f"unknown API format {api!r}; expected 'messages' or 'responses'")
         up = self._up.get(upstream, self._up["solver"])
-        body = json.dumps({
-            "model": model,
-            "max_tokens": 1,
-            "messages": [{"role": "user", "content": "hi"}],
-        }).encode("utf-8")
         headers = {
             "content-type": "application/json",
-            "anthropic-version": "2023-06-01",
             "accept-encoding": "identity",
             up.auth_header: up.auth_prefix + up.key,
         }
+        if api == "responses":
+            target = self._target("/v1/responses", up)
+            body = json.dumps({
+                "model": model,
+                "input": "hi",
+                "max_output_tokens": 16,
+                "store": False,
+            }).encode("utf-8")
+        else:
+            target = self._target("/v1/messages", up)
+            headers["anthropic-version"] = "2023-06-01"
+            body = json.dumps({
+                "model": model,
+                "max_tokens": 1,
+                "messages": [{"role": "user", "content": "hi"}],
+            }).encode("utf-8")
         conn = self._connect(up)
         try:
-            conn.request("POST", self._target("/v1/messages", up), body=body, headers=headers)
+            conn.request("POST", target, body=body, headers=headers)
             resp = conn.getresponse()
             data = resp.read()
             return resp.status, self._sanitize(data.decode("utf-8", errors="replace"))
@@ -501,7 +517,7 @@ class Gateway:
 
 
 class _UsageReader:
-    """Reads usage and model from Anthropic or OpenAI responses, JSON or SSE."""
+    """Reads usage and model from Anthropic Messages, OpenAI chat, or OpenAI Responses, JSON or SSE."""
 
     def __init__(self, sse: bool):
         self.sse, self.buf = sse, b""
@@ -533,23 +549,34 @@ class _UsageReader:
     def _object(self, obj) -> None:
         if not isinstance(obj, dict):
             return
-        if obj.get("type") == "message_start" and isinstance(obj.get("message"), dict):
+        kind = obj.get("type")
+        responses = obj.get("object") == "response"
+        if kind == "message_start" and isinstance(obj.get("message"), dict):
             obj = obj["message"]
+        elif (isinstance(kind, str) and kind.startswith("response.")
+              and isinstance(obj.get("response"), dict)):
+            obj, responses = obj["response"], True
         if isinstance(obj.get("model"), str):
             self.model = obj["model"]
         u = obj.get("usage")
         if isinstance(u, dict):
-            self._usage(u)
+            self._usage(u, responses)
 
-    def _usage(self, u: dict) -> None:
+    def _usage(self, u: dict, responses: bool = False) -> None:
         def num(v):
             return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
-        if "prompt_tokens" in u or "completion_tokens" in u:  # OpenAI: prompt includes cached
+        if "prompt_tokens" in u or "completion_tokens" in u:  # OpenAI chat: prompt includes cached
             details = u.get("prompt_tokens_details")
             cached = num(details.get("cached_tokens")) if isinstance(details, dict) else 0
             seen = {"input_tokens": max(num(u.get("prompt_tokens")) - cached, 0),
                     "cache_read_tokens": cached,
                     "output_tokens": num(u.get("completion_tokens"))}
+        elif responses or "input_tokens_details" in u or "output_tokens_details" in u:  # OpenAI Responses
+            details = u.get("input_tokens_details")
+            cached = num(details.get("cached_tokens")) if isinstance(details, dict) else 0
+            seen = {"input_tokens": max(num(u.get("input_tokens")) - cached, 0),
+                    "cache_read_tokens": cached,
+                    "output_tokens": num(u.get("output_tokens"))}
         else:                                                 # Anthropic
             seen = {"input_tokens": num(u.get("input_tokens")),
                     "output_tokens": num(u.get("output_tokens")),

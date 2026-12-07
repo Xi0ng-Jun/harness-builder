@@ -82,31 +82,40 @@ if entrypoint == "sh" and rest[:1] == ["-ec"] and "/out" in mounts:
         raise SystemExit(1)
     print("installing via " + os.environ.get("https_proxy", "direct"))
     (out_dir / "bin").mkdir(parents=True, exist_ok=True)
-    node = out_dir / "bin/node"
-    node.write_text("#!/bin/sh\\necho v24.20.0\\n")
-    node.chmod(0o755)
-    if "@anthropic-ai/claude-code@" in script:
-        entry = out_dir / "bin/claude"
-        entry.write_text("#!/bin/sh\\nD=$(CDPATH= cd -- \\"$(dirname -- \\"$0\\")/..\\" && pwd)\\n"
-                         "PATH=\\"$D/bin:$PATH\\"\\nexport PATH\\n"
-                         "echo \\"claude 2.1.302\\"\\n")
-        entry.chmod(0o755)
-    elif "@deepseek-ai/dsh@" in script:
-        assert "/install" in mounts and mounts["/install"][1] == "ro"
-        install_src = mounts["/install"][0]
-        for fname in ("layout.mjs", "run.mjs", "prepare.mjs", "source-lock.json"):
-            assert (install_src / fname).is_file(), fname
-            (out_dir / fname).write_bytes((install_src / fname).read_bytes())
-        (out_dir / "runtime").mkdir()
-        (out_dir / "runtime/package.json").write_text('{{"name":"@deepseek-ai/dsh","version":"0.2.2-rc.3"}}')
-        (out_dir / "source").mkdir()
-        (out_dir / "source/LICENSE").write_text("Apache-2.0")
-        dsh = out_dir / "bin/dsh"
-        dsh.write_text("#!/bin/sh\\necho 0.2.2-rc.3\\n")
-        dsh.chmod(0o755)
-        snap = out_dir / "bin/dsh-from-snapshot"
-        snap.write_text("#!/bin/sh\\necho 0.2.2-rc.3\\n")
-        snap.chmod(0o755)
+    if "@openai/codex@" in script:
+        codex = out_dir / "bin/codex"
+        codex.write_text("#!/bin/sh\\necho \\"codex-cli 0.169.0\\"\\n")
+        codex.chmod(0o755)
+        rg = out_dir / "bin/rg"
+        rg.write_text("#!/bin/sh\\necho ripgrep\\n")
+        rg.chmod(0o755)
+        (out_dir / "package.json").write_text('{{"name":"@openai/codex","version":"0.169.0"}}')
+    else:
+        node = out_dir / "bin/node"
+        node.write_text("#!/bin/sh\\necho v24.20.0\\n")
+        node.chmod(0o755)
+        if "@anthropic-ai/claude-code@" in script:
+            entry = out_dir / "bin/claude"
+            entry.write_text("#!/bin/sh\\nD=$(CDPATH= cd -- \\"$(dirname -- \\"$0\\")/..\\" && pwd)\\n"
+                             "PATH=\\"$D/bin:$PATH\\"\\nexport PATH\\n"
+                             "echo \\"claude 2.1.302\\"\\n")
+            entry.chmod(0o755)
+        elif "@deepseek-ai/dsh@" in script:
+            assert "/install" in mounts and mounts["/install"][1] == "ro"
+            install_src = mounts["/install"][0]
+            for fname in ("layout.mjs", "run.mjs", "prepare.mjs", "source-lock.json"):
+                assert (install_src / fname).is_file(), fname
+                (out_dir / fname).write_bytes((install_src / fname).read_bytes())
+            (out_dir / "runtime").mkdir()
+            (out_dir / "runtime/package.json").write_text('{{"name":"@deepseek-ai/dsh","version":"0.2.2-rc.3"}}')
+            (out_dir / "source").mkdir()
+            (out_dir / "source/LICENSE").write_text("Apache-2.0")
+            dsh = out_dir / "bin/dsh"
+            dsh.write_text("#!/bin/sh\\necho 0.2.2-rc.3\\n")
+            dsh.chmod(0o755)
+            snap = out_dir / "bin/dsh-from-snapshot"
+            snap.write_text("#!/bin/sh\\necho 0.2.2-rc.3\\n")
+            snap.chmod(0o755)
     raise SystemExit(0)
 
 # Offline self-check container
@@ -128,6 +137,8 @@ if os.environ.get("FAKE_SELFCHECK_EMPTY") == "1":
 
 if entrypoint.endswith("/claude"):
     print("2.1.302 (Claude Code)")
+elif entrypoint.endswith("/codex"):
+    print("codex-cli 0.169.0")
 else:
     print("0.2.2-rc.3")
 """
@@ -153,7 +164,7 @@ def test_install_rejects_unknown_product(tmp_path):
     with pytest.raises(ConfigError) as exc:
         product_install.install("aider", tmp_path / "aider")
     msg = str(exc.value)
-    assert "claude-code" in msg and "dsh" in msg
+    assert "claude-code" in msg and "dsh" in msg and "codex" in msg
     assert "path" in msg and "adapter" in msg and "site.toml" in msg
 
 
@@ -560,3 +571,117 @@ def test_site_toml_escapes_special_chars_in_dest_path(tmp_path):
     res = product_install.install("claude-code", dest, env=env)
     parsed = tomllib.loads(res["site_toml"])
     assert parsed["products"]["claude-code"]["path"] == str(dest)
+
+
+def test_codex_install_no_node_and_offline_self_check(tmp_path, monkeypatch, capsys):
+    state, env = _setup_fake_docker(tmp_path)
+    dest = tmp_path / "runtimes" / "codex"
+    res = product_install.install("codex", dest, env=env)
+    assert res["product"] == "codex"
+    assert res["package"] == product_install.CODEX_PACKAGE
+    assert res["version"] == "codex-cli 0.169.0"
+    assert '[products.codex]\npath = "' in res["site_toml"]
+    assert (dest / "bin/codex").is_file()
+    assert (dest / "bin/rg").is_file()
+    assert (dest / "package.json").is_file()
+    assert not (dest / "bin/node").exists()
+    assert runtime.problem(dest, runtime.built_in("codex")) is None
+
+    calls = [json.loads(line) for line in (state / "calls.jsonl").read_text().splitlines()]
+    install_call, check_call = calls[1], calls[2]
+    assert product_install.CODEX_PACKAGE in (state / "install_script.sh").read_text()
+    assert "cp /usr/local/bin/node" not in (state / "install_script.sh").read_text()
+    c_argv = check_call["argv"]
+    assert "--network" in c_argv and c_argv[c_argv.index("--network") + 1] == "none"
+    assert c_argv[c_argv.index("--entrypoint") + 1] == "/opt/hb/product/bin/codex"
+    assert c_argv[-1] == "--version"
+    assert "PATH=/usr/bin:/bin" in c_argv
+
+    # Also test CLI dispatch for `hb-host product install codex`
+    monkeypatch.setenv("PATH", env["PATH"])
+    monkeypatch.setenv("FAKE_DOCKER_STATE", env["FAKE_DOCKER_STATE"])
+    monkeypatch.chdir(tmp_path)
+    dest2 = tmp_path / "codex-cli"
+    assert cli.main(["--json", "product", "install", "codex", str(dest2)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["product"] == "codex" and payload["version"] == "codex-cli 0.169.0"
+
+
+@pytest.mark.parametrize("layout", ["modern", "legacy"])
+def test_codex_script_extracts_binary_and_rg_without_node(tmp_path, layout):
+    arch = os.uname().machine
+    if arch in ("x86_64", "amd64"):
+        triple = "x86_64-unknown-linux-musl"
+    elif arch in ("aarch64", "arm64"):
+        triple = "aarch64-unknown-linux-musl"
+    else:
+        pytest.skip(f"unsupported arch {arch}")
+
+    out_dir = tmp_path / "product-out"
+    out_dir.mkdir()
+    hb_home = tmp_path / "hb-home"
+    hb_cache = tmp_path / "hb-npm-cache"
+    hb_npm = tmp_path / "hb-npm"
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+
+    node_shim = fake_bin / "node"
+    node_shim.write_text(
+        "#!/bin/sh\n"
+        'if [ "${1:-}" = "-v" ]; then\n'
+        f'  printf "%s\\n" "{product_install.NODE_VERSION}"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 1\n"
+    )
+    node_shim.chmod(0o755)
+
+    fake_npm = fake_bin / "npm"
+    fake_npm.write_text(
+        f"#!{sys.executable}\n"
+        "import shutil, sys\n"
+        "from pathlib import Path\n"
+        "argv = sys.argv[1:]\n"
+        "prefix = Path(argv[argv.index('--prefix') + 1])\n"
+        f"assert argv[-1] == {product_install.CODEX_PACKAGE!r}, argv\n"
+        "pkg_dir = prefix / 'lib/node_modules/@openai/codex'\n"
+        "pkg_dir.mkdir(parents=True, exist_ok=True)\n"
+        "(pkg_dir / 'package.json').write_text('{\"name\":\"@openai/codex\",\"version\":\"0.169.0\"}')\n"
+        f"vendor = pkg_dir / 'node_modules/@openai/codex-linux-x64/vendor/{triple}'\n"
+        f"if {layout!r} == 'modern':\n"
+        "    codex_bin = vendor / 'bin/codex'\n"
+        "    rg_bin = vendor / 'codex-path/rg'\n"
+        "else:\n"
+        "    codex_bin = vendor / 'codex/codex'\n"
+        "    rg_bin = vendor / 'path/rg'\n"
+        "codex_bin.parent.mkdir(parents=True, exist_ok=True)\n"
+        "rg_bin.parent.mkdir(parents=True, exist_ok=True)\n"
+        "shutil.copyfile('/bin/echo', codex_bin)\n"
+        "shutil.copyfile('/bin/echo', rg_bin)\n"
+    )
+    fake_npm.chmod(0o755)
+
+    script = product_install._codex_script()
+    script = script.replace("/tmp/hb-home", str(hb_home))
+    script = script.replace("/tmp/hb-npm-cache", str(hb_cache))
+    script = script.replace("/tmp/hb-npm", str(hb_npm))
+    script = re.sub(r'/out(?=/|"|\'|\s|$)', str(out_dir), script)
+    assert "/out" not in script and "/tmp/hb-" not in script
+
+    subprocess.run(
+        ["/bin/sh", "-eu", "-c", script],
+        env={
+            "PATH": f"{fake_bin}:/usr/bin:/bin",
+            "HOME": str(hb_home),
+            "npm_config_cache": str(hb_cache),
+        },
+        check=True,
+    )
+
+    assert not hb_home.exists() and not hb_cache.exists() and not hb_npm.exists()
+    assert not (out_dir / "bin/node").exists()
+    assert (out_dir / "package.json").is_file()
+    for name in ("codex", "rg"):
+        p = out_dir / "bin" / name
+        assert p.is_file() and stat.S_IMODE(p.stat().st_mode) == 0o755
+    assert runtime.problem(out_dir, runtime.built_in("codex")) is None

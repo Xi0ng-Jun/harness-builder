@@ -8,11 +8,11 @@ path    = "/data/runtimes/my-agent"      # 运行包文件夹
 adapter = "/data/hb-products/my-agent"   # 产品描述文件夹
 ```
 
-然后在 `project.toml` 里写 `[solver] product = "my-agent"`。如果 `product.json` 里还给出了可选的 `developer` 启动器文件名，也可以在 `[developer] product = "my-agent"` 把它选作开发 agent。名字以站点文件里的为准。内置的两个产品在软件包的 `src/harness_builder/products/claude_code/` 和 `products/dsh/` 里，两者都既能做题也能做开发 agent，是最好的例子。
+然后在 `project.toml` 里写 `[solver] product = "my-agent"`。如果 `product.json` 里还给出了可选的 `developer` 启动器文件名，也可以在 `[developer] product = "my-agent"` 把它选作开发 agent。名字以站点文件里的为准。内置的三个产品在软件包的 `src/harness_builder/products/claude_code/`、`products/dsh/` 和 `products/codex/` 里，三者都既能做题也能做开发 agent，是最好的例子。
 
 ## 现在的限制
 
-- 所有模型请求都发到 `HB_MODEL_URL` 这一个地址，只能用这次运行的那一个模型，请求格式是 Anthropic Messages 或 OpenAI chat（取决于站点的模型服务）。不能换模型，不能连别的服务。
+- 所有模型请求都发到 `HB_MODEL_URL` 这一个地址，只能用这次运行的那一个模型，请求格式是 Anthropic Messages（`/v1/messages`）、OpenAI chat（`/v1/chat/completions`）或 OpenAI Responses（`/v1/responses`）（取决于站点的模型服务）。不能换模型，不能连别的服务。
 - 题目容器断网。产品运行需要的一切都要在运行包里，或已在题目镜像里。
 - 题面以文本从标准输入给出；答案是写到题目声明的交卷路径（题目 `task.toml` 的 `artifacts`）上的文件，别的输出不判分。
 
@@ -28,6 +28,7 @@ adapter = "/data/hb-products/my-agent"   # 产品描述文件夹
   "launcher": "launch.py",
   "developer": "developer.py",
   "harness": "harness",
+  "api": "messages",
   "version_command": ["/opt/hb/product/bin/my-agent", "--version"],
   "settings": {
     "reasoning_effort": {"values": ["high", "max"], "request_path": "reasoning_effort"},
@@ -42,6 +43,7 @@ adapter = "/data/hb-products/my-agent"   # 产品描述文件夹
 | `launcher` | 做题启动器的文件名，在这个文件夹里 |
 | `developer` | 可选。开发启动器的文件名（只写这一级文件名，在描述文件夹里）。有这一键的产品才可以用作 `[developer] product` |
 | `harness` | 初始外挂的文件夹名，在这个文件夹里 |
+| `api` | 可选，默认 `"messages"`；填 `"messages"` 或 `"responses"`，供 `hb-host doctor --model` 按对应线格式探测上游 |
 | `version_command` | 在题目容器里查版本的命令；第一项是产品的程序，必须在 `/opt/hb/product` 之下。要能退出码为 0 并输出一点东西 |
 | `settings` | 研究员可以在 `[solver] settings` 里固定的设置。每项给出允许的值 `values`（文本列表）或 `"type": "positive_integer"`，以及这个值在模型请求 JSON 里的位置 `request_path`（用 `.` 分层）。没有就写 `{}` |
 
@@ -90,7 +92,7 @@ exec python3 -B /opt/hb/launch.py
 开发启动器要做的：
 
 1. 从 `$HB_BRIEF` 读入任务书（可重定向到产品标准输入或作为非交互 prompt），不交互地运行到结束（退出即本次开发会话结束）。
-2. 只用 `HB_MODEL_URL`、`HB_MODEL_KEY` 和 `HB_MODEL` 配置产品，关掉会绕过模型或发送额外字段的辅助插件/调用（例如内置 DSH 开发启动器 `products/dsh/developer.py` 禁用 `session-title-llm`、`session-log-deepseek`、`plugin-package-inventory-deepseek`，不带研究员固定做题设置，只接受空参数或 `--effort high|max`）。
+2. 只用 `HB_MODEL_URL`、`HB_MODEL_KEY` 和 `HB_MODEL` 配置产品，关掉会绕过模型或发送额外字段的辅助插件/调用（例如内置 DSH 开发启动器 `products/dsh/developer.py` 禁用 `session-title-llm`、`session-log-deepseek`、`plugin-package-inventory-deepseek`，不带研究员固定做题设置，只接受空参数或 `--effort high|max`；内置 Codex 开发启动器 `products/codex/developer.py` 使用自定义 `hb` Responses provider、关闭 `web_search`/`analytics.enabled`/`otel.exporter`，不写 `auth.json`，只接受空参数或 `--effort low|medium|high|xhigh`）。
 3. 把产品自己的会话与状态文件写到 `$HOME` 下（位于 `$HB_WORKSPACE/.home`），以便中断续跑时不丢，且不污染受只读限制的目录。
 4. 接收或校验站点 `[developer] args` 传来的参数；不支持的参数应直接报错退出。
 

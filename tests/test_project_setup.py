@@ -544,7 +544,7 @@ def test_a_product_added_by_an_adapter_folder(my_agent, capsys):
                       .replace('product = "claude-code"', 'product = "my-agent"'))
     assert call(site, 'setup') == 1
     err = capsys.readouterr().err
-    assert 'no developer launcher in product.json' in err and 'claude-code, dsh' in err
+    assert 'no developer launcher in product.json' in err and 'claude-code, codex, dsh' in err
 
 
 def test_a_built_in_product_with_its_own_adapter(configured, capsys):
@@ -646,7 +646,7 @@ def test_unknown_product_lists_built_in_and_site_products(my_agent, capsys):
     config.write_text(config.read_text().replace('product = "my-agent"', 'product = "aider"'))
     assert call(site, 'setup') == 1
     err = capsys.readouterr().err
-    assert "unknown product 'aider'; built-in products: claude-code, dsh; " \
+    assert "unknown product 'aider'; built-in products: claude-code, dsh, codex; " \
            'products the site file defines: my-agent' in err
     assert '[products.aider] with path = "<runtime folder>" and adapter = ' in err
 
@@ -1234,8 +1234,9 @@ def test_dsh_as_developer_product_and_custom_developer_adapter_e2e(configured, t
     # 1. Built-in dsh as developer product (setup + LocalSandbox command check).
     cfg = root / 'project.toml'
     orig_cfg = cfg.read_text()
-    cfg.write_text(orig_cfg.replace('[developer]\n# 开发 agent 产品：claude-code、dsh，或站点文件 [products.<名称>] 里带 developer 的产品\nproduct = "claude-code"',
-                                    '[developer]\nproduct = "dsh"'))
+    cfg.write_text(orig_cfg.replace(
+        '# 开发 agent 产品：claude-code、dsh、codex，或站点文件 [products.<名称>] 里带 developer 的产品\nproduct = "claude-code"',
+        'product = "dsh"'))
     site.write_text(site.read_text().replace('args = []', 'args = ["--effort", "max"]'))
     assert call(site, 'setup') == 0, capsys.readouterr().err
     scene = scenario.load(root / 'scenario')
@@ -1472,3 +1473,98 @@ def test_site_separate_developer_upstream_and_doctor_probe(configured, tmp_path,
     finally:
         sol_srv.shutdown()
         dev_srv.shutdown()
+
+
+def test_runtime_descriptor_optional_api_and_codex_built_in(tmp_path):
+    assert 'codex' in runtime.BUILT_IN
+    assert 'codex' in runtime.developer_products({})
+
+    codex_desc = runtime.descriptor(runtime.built_in('codex'))
+    assert runtime.api_format(codex_desc) == 'responses'
+    assert runtime.api_format(runtime.descriptor(runtime.built_in('dsh'))) == 'messages'
+
+    adapter = make_adapter(tmp_path / 'resp-agent', {**MY_AGENT, 'api': 'responses'})
+    assert runtime.api_format(runtime.descriptor(adapter)) == 'responses'
+
+    for bad, msg in [(123, 'expected a text'), ('chat', 'expected "messages" or "responses"')]:
+        (adapter / 'product.json').write_text(json.dumps({**MY_AGENT, 'api': bad}))
+        with pytest.raises(project.ConfigError, match=msg):
+            runtime.descriptor(adapter)
+
+
+def test_doctor_model_probe_uses_product_api_and_skips_dedup_on_mismatch(
+        configured, tmp_path, monkeypatch, capsys):
+    root, site = configured
+    tools = tmp_path / 'tools'
+    tools.mkdir()
+    (tools / 'docker').write_text('#!/bin/sh\n')
+    (tools / 'docker').chmod(0o755)
+    (tools / 'harbor').write_text('#!/bin/sh\necho 0.24.0\n')
+    (tools / 'harbor').chmod(0o755)
+    monkeypatch.setenv('PATH', f'{tools}:{os.environ["PATH"]}')
+    monkeypatch.setenv('HB_UPSTREAM_KEY', 'probe-secret')
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers['content-length'])))
+            self.server.calls.append((self.path, {k.lower(): v for k, v in self.headers.items()}, req))
+            body = json.dumps({'id': 'ok', 'object': 'response'}).encode()
+            self.send_response(200)
+            self.send_header('content-type', 'application/json')
+            self.send_header('content-length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as srv:
+        srv.calls = []
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        site.write_text(
+            site.read_text()
+            .replace('/usr/bin/true', 'harbor')
+            .replace('https://example.invalid', f'http://127.0.0.1:{srv.server_port}')
+            + '\n[products.codex]\npath = "study/runtimes/codex"\n'
+        )
+        cfg = root / 'project.toml'
+        # Same model and same upstream, but solver=codex (responses) and developer=claude-code (messages)
+        # must NOT collapse into one probe.
+        cfg.write_text(
+            cfg.read_text()
+            .replace('product = "dsh"', 'product = "codex"', 1)
+            .replace('settings = { reasoning_effort = "high" }',
+                     'settings = { reasoning_effort = "xhigh" }', 1)
+            .replace('developer-model', 'solver-model')
+        )
+        assert call(site, 'doctor', '--model') == 0
+        out = capsys.readouterr().out
+        assert 'ok  model solver-model (solver)' in out
+        assert 'ok  model solver-model (developer)' in out
+        assert len(srv.calls) == 2
+        sol_call, dev_call = srv.calls
+        assert sol_call[0] == '/v1/responses'
+        assert 'anthropic-version' not in sol_call[1]
+        assert sol_call[2] == {'model': 'solver-model', 'input': 'hi',
+                               'max_output_tokens': 16, 'store': False}
+        assert dev_call[0] == '/v1/messages'
+        assert dev_call[1]['anthropic-version'] == '2023-06-01'
+
+        # When both solver and developer use codex and share model/upstream, collapse into 1 responses probe.
+        srv.calls.clear()
+        cfg.write_text(cfg.read_text().replace('product = "claude-code"', 'product = "codex"'))
+        assert call(site, 'doctor', '--model') == 0
+        out = capsys.readouterr().out
+        assert 'ok  model solver-model (solver, developer)' in out
+        assert len(srv.calls) == 1
+        assert srv.calls[0][0] == '/v1/responses'
+        srv.shutdown()
+
+    # Setup with codex for both solver and developer succeeds and stages codex files.
+    assert call(site, 'setup') == 0
+    scene = root / 'scenario'
+    s = scenario.load(scene)
+    assert s.solver_settings == {'reasoning_effort': 'xhigh'}
+    assert s.developer['product'] == 'codex'
+    assert (scene / 'developer/developer.py').is_file()
+    assert json.loads((scene / 'product.json').read_bytes())['api'] == 'responses'

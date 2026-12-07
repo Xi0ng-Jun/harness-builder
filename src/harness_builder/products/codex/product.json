@@ -1,0 +1,14 @@
+{
+  "name": "codex",
+  "launcher": "launch.py",
+  "developer": "developer.py",
+  "harness": "harness",
+  "api": "responses",
+  "version_command": ["/opt/hb/product/bin/codex", "--version"],
+  "settings": {
+    "reasoning_effort": {
+      "values": ["low", "medium", "high", "xhigh"],
+      "request_path": "reasoning.effort"
+    }
+  }
+}

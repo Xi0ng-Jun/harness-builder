@@ -7,10 +7,10 @@ import time
 import urllib.parse
 
 import pytest
-from stub_model import ANTHROPIC_COUNTED, OPENAI_COUNTED
+from stub_model import ANTHROPIC_COUNTED, OPENAI_COUNTED, RESPONSES_COUNTED
 
 from harness_builder import scenario as sc
-from harness_builder.gateway import Gateway, GatewayError, Usage, expand_env
+from harness_builder.gateway import TOKEN_COUNTERS, Gateway, GatewayError, Usage, _UsageReader, expand_env
 from harness_builder.runs import Runner, RunRefused
 
 TOKENS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
@@ -59,7 +59,9 @@ def test_forwards_with_the_upstream_key_only(make_gateway, stub_model):
     ("/v1/messages", True, ANTHROPIC_COUNTED),
     ("/v1/chat/completions", False, OPENAI_COUNTED),
     ("/v1/chat/completions", True, OPENAI_COUNTED),
-], ids=["anthropic", "anthropic-sse", "openai", "openai-sse"])
+    ("/v1/responses", False, RESPONSES_COUNTED),
+    ("/v1/responses", True, RESPONSES_COUNTED),
+], ids=["anthropic", "anthropic-sse", "openai", "openai-sse", "responses", "responses-sse"])
 def test_usage_is_counted_per_credential(make_gateway, path, stream, counted):
     gw = make_gateway()
     key = gw.issue("run-1", "dev", "stub-solver")
@@ -498,6 +500,8 @@ def test_dev_budget_refuses_calls_then_runs(state, make_gateway, make_harness):
     ("http://h:1/v1", "/v1beta/messages", "/v1/v1beta/messages"),
     ("http://h:1/v1", "/v1", "/v1"),
     ("http://h:1/api/v1", "v1/models?limit=5", "/api/v1/models?limit=5"),
+    ("http://h:1/v1", "/v1/responses", "/v1/responses"),
+    ("http://h:1/api/v1", "/v1/responses", "/api/v1/responses"),
 ])
 def test_target_deduplicates_overlapping_path_segments(upstream_url, req_path, expected):
     gw = Gateway(upstream_url=upstream_url, upstream_key="k")
@@ -642,3 +646,108 @@ def test_dual_upstream_routing_by_role_even_with_same_model(tmp_path):
     entries = [json.loads(line) for line in log_path.read_text().splitlines()]
     assert "upstream" not in entries[0]
     assert entries[1]["upstream"] == "developer"
+
+
+def test_usage_reader_responses_edge_cases():
+    assert "reasoning_tokens" not in TOKEN_COUNTERS
+
+    # response.incomplete SSE event with cached_tokens and reasoning_tokens (not double-counted)
+    sse = _UsageReader(sse=True)
+    sse.feed(
+        b'data: {"type":"response.created","response":{"model":"gpt-5-codex","usage":null}}\n\n'
+        b'data: {"type":"response.incomplete","response":{"model":"gpt-5-codex","usage":'
+        b'{"input_tokens":20,"input_tokens_details":{"cached_tokens":7},'
+        b'"output_tokens":11,"output_tokens_details":{"reasoning_tokens":6}}}}\n\n'
+        b'data: [DONE]\n\n'
+    )
+    sse.close()
+    assert sse.model == "gpt-5-codex"
+    assert sse.counts == {"input_tokens": 13, "output_tokens": 11,
+                          "cache_read_tokens": 7, "cache_write_tokens": 0}
+
+    # response.failed SSE event + clamped cached_tokens > input_tokens
+    failed = _UsageReader(sse=True)
+    failed.feed(
+        b'data: {"type":"response.failed","response":{"model":"gpt-5-codex","usage":'
+        b'{"input_tokens":3,"input_tokens_details":{"cached_tokens":9},"output_tokens":2}}}\n\n'
+    )
+    failed.close()
+    assert failed.counts == {"input_tokens": 0, "output_tokens": 2,
+                             "cache_read_tokens": 9, "cache_write_tokens": 0}
+
+    # Non-streamed Responses envelope without details dicts still detected via object="response"
+    whole = _UsageReader(sse=False)
+    whole.feed(json.dumps({
+        "object": "response", "model": "gpt-5-codex",
+        "usage": {"input_tokens": 12, "output_tokens": 4},
+    }).encode())
+    whole.close()
+    assert whole.counts == {"input_tokens": 12, "output_tokens": 4,
+                            "cache_read_tokens": 0, "cache_write_tokens": 0}
+
+    # Anthropic usage without details stays untouched
+    anth = _UsageReader(sse=False)
+    anth.feed(json.dumps({
+        "type": "message", "model": "claude-x",
+        "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 3},
+    }).encode())
+    anth.close()
+    assert anth.counts == {"input_tokens": 10, "output_tokens": 5,
+                           "cache_read_tokens": 3, "cache_write_tokens": 0}
+
+
+def test_responses_varying_input_and_client_metadata_collapse_into_one_param_group(make_gateway):
+    gw = make_gateway()
+    key = gw.issue("run-1", "dev", "stub-solver")
+    for n in range(40):
+        body = {
+            "model": "stub-solver",
+            "input": [{"role": "user", "content": f"turn {n}"}],
+            "instructions": f"inst {n}",
+            "previous_response_id": f"resp_{n}",
+            "conversation": f"conv_{n}",
+            "prompt_cache_key": f"cache-{n}",
+            "client_metadata": {
+                "turn_id": f"turn-{n}",
+                "x-codex-turn-metadata": json.dumps({
+                    "turn_id": f"turn-{n}", "window_number": n, "pad": "z" * (420 + n),
+                }),
+            },
+            "reasoning": {"effort": "high", "summary": "auto"},
+            "store": False,
+            "stream": False,
+            "include": ["reasoning.encrypted_content"],
+        }
+        status, _ = call(gw, key, path="/v1/responses", raw_body=json.dumps(body))
+        assert status == 200
+    groups = usage_of(gw, key)["request_params"]
+    assert len(groups) == 1
+    assert groups[0] == {
+        "requests": 40,
+        "params": {
+            "include": ["reasoning.encrypted_content"],
+            "model": "stub-solver",
+            "reasoning": {"effort": "high", "summary": "auto"},
+            "store": False,
+            "stream": False,
+        },
+    }
+
+
+def test_gateway_ask_supports_messages_and_responses(make_gateway, stub_model):
+    gw = make_gateway()
+    st1, _ = gw.ask("stub-solver", api="messages")
+    st2, _ = gw.ask("stub-solver", api="responses")
+    assert st1 == 200 and st2 == 200
+    msg_req, resp_req = stub_model.received[-2:]
+    assert msg_req["path"] == "/v1/messages"
+    assert msg_req["headers"]["anthropic-version"] == "2023-06-01"
+    assert msg_req["body"] == {"model": "stub-solver", "max_tokens": 1,
+                               "messages": [{"role": "user", "content": "hi"}]}
+    assert resp_req["path"] == "/v1/responses"
+    assert "anthropic-version" not in resp_req["headers"]
+    assert resp_req["headers"]["x-api-key"] == stub_model.key
+    assert resp_req["body"] == {"model": "stub-solver", "input": "hi",
+                                "max_output_tokens": 16, "store": False}
+    with pytest.raises(ValueError, match="unknown API format"):
+        gw.ask("stub-solver", api="chat")

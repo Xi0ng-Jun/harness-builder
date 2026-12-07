@@ -13,7 +13,7 @@ the host side is called ``hb-host`` so the two cannot be confused.
                       check the site file and this machine; --model sends one tiny request
   setup               build (or rebuild) the current project's scenario directory
   product install NAME DEST
-                      install a built-in product runtime folder (claude-code or dsh)
+                      install a built-in product runtime folder (claude-code, dsh, or codex)
   tasks list          the shared exam groups of the site's task bank and how often each was used
   tasks new TASK_ID [--tasks DIR]
                       create a Harbor task skeleton under tasks/ (or DIR)
@@ -69,7 +69,7 @@ import signal
 import sys
 from pathlib import Path
 
-from . import baseline, check, delivery, display, exam, go, product_install, project, report, setup
+from . import baseline, check, delivery, display, exam, go, product_install, project, report, runtime, setup
 from . import scenario as sc
 from .develop import DevSession, SessionRefused, add_materials, make_sandbox
 from .gateway import Gateway, GatewayError
@@ -442,7 +442,8 @@ def _parser() -> argparse.ArgumentParser:
     c = sub.add_parser("product", help="manage built-in product runtime folders")
     product_sub = c.add_subparsers(dest="product_cmd", required=True)
     c = product_sub.add_parser("install", help="install a built-in product runtime folder")
-    c.add_argument("name", help="built-in product name (claude-code or dsh)")
+    c.add_argument("name", choices=tuple(runtime.BUILT_IN),
+                   help=f"built-in product name ({', '.join(runtime.BUILT_IN)})")
     c.add_argument("dest", help="destination folder for the installed runtime")
     c.set_defaults(func=_product_install)
     c = sub.add_parser("tasks", help="manage or inspect the current project's tasks")

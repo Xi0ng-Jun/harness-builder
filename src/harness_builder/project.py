@@ -504,9 +504,9 @@ def _harbor_version(harbor_bin: str, env: dict) -> tuple[str | None, str | None]
 
 
 def _probe_model(gw: Gateway, model: str, key_env: str, site_path: Path,
-                 role: str = 'solver', separate: bool = False) -> str | None:
+                 role: str = 'solver', separate: bool = False, api: str = 'messages') -> str | None:
     try:
-        status, body = gw.ask(model, upstream=role)
+        status, body = gw.ask(model, upstream=role, api=api)
     except GatewayError as e:
         return ' '.join(str(e).split())[:200]
     if 200 <= status < 300:
@@ -626,12 +626,19 @@ def doctor(site: Site, env=None, *, project_dir: Path | None = None,
             problem = f'{e}; fix that folder, or correct [products.{name}] adapter in {site.path}'
         rows.append((what, problem))
     if model is not None:
+        solver_api = 'messages'
+        developer_api = 'messages'
+        if loaded_project is not None:
+            solver_api = runtime.api_format(runtime.descriptor(
+                runtime.folder(loaded_project.solver_product, site.descriptions)))
+            developer_api = runtime.api_format(runtime.descriptor(
+                runtime.folder(loaded_project.developer_product, site.descriptions)))
         if model != '':
             if separate:
-                targets = [(f'model {model} (solver upstream)', model, 'solver'),
-                           (f'model {model} (developer upstream)', model, 'developer')]
+                targets = [(f'model {model} (solver upstream)', model, 'solver', solver_api),
+                           (f'model {model} (developer upstream)', model, 'developer', developer_api)]
             else:
-                targets = [(f'model {model}', model, 'solver')]
+                targets = [(f'model {model}', model, 'solver', solver_api)]
         elif not has_project:
             raise ConfigError('no project.toml here; pass --model NAME to test a model')
         elif loaded_project is None:
@@ -639,11 +646,11 @@ def doctor(site: Site, env=None, *, project_dir: Path | None = None,
             rows.append(('model', 'not tried (fix project.toml first)'))
         else:
             sm, dm = loaded_project.models['solver'], loaded_project.models['developer']
-            if sm == dm and not separate:
-                targets = [(f'model {sm} (solver, developer)', sm, 'solver')]
+            if sm == dm and not separate and solver_api == developer_api:
+                targets = [(f'model {sm} (solver, developer)', sm, 'solver', solver_api)]
             else:
-                targets = [(f'model {sm} (solver)', sm, 'solver'),
-                           (f'model {dm} (developer)', dm, 'developer')]
+                targets = [(f'model {sm} (solver)', sm, 'solver', solver_api),
+                           (f'model {dm} (developer)', dm, 'developer', developer_api)]
         if targets:
             gw: Gateway | None = None
             gw_err: str | None = None
@@ -654,7 +661,7 @@ def doctor(site: Site, env=None, *, project_dir: Path | None = None,
                     gw = Gateway.from_models(site.models, env=env, upstream_timeout=30.0)
                 except GatewayError as e:
                     gw_err = ' '.join(str(e).split())[:200]
-            for label, target, role in targets:
+            for label, target, role, api in targets:
                 if PLACEHOLDER.search(target):
                     rows.append((label, 'not tried (replace <...> placeholder in project.toml first)'))
                 elif gw_err is not None:
@@ -663,7 +670,7 @@ def doctor(site: Site, env=None, *, project_dir: Path | None = None,
                     assert gw is not None
                     target_key = sol['key_env'] if role == 'solver' else dev['key_env']
                     rows.append((label, _probe_model(gw, target, target_key, site.path,
-                                                     role, separate)))
+                                                     role, separate, api=api)))
     return rows
 
 
@@ -691,19 +698,20 @@ exam = {exam}
 paths = ["materials"]
 
 [solver]
-# 做题的 agent 产品：dsh、claude-code，或站点文件 [products.<名称>] 里加的产品
+# 做题的 agent 产品：dsh、claude-code、codex，或站点文件 [products.<名称>] 里加的产品
 product = "dsh"
 # 做题模型：模型服务里的模型名
 model = "<做题模型名>"
 # 每道题的总时限（小时），包含容器启动、首次构建镜像和收卷；hb-host setup 会打印实际留给做题的时间
 hours_per_task = 2
-# 研究员固定的做题设置，harness 改不了；dsh 可写 reasoning_effort = "high" 或 "max"
+# 研究员固定的做题设置，harness 改不了；dsh 可写 reasoning_effort = "high" 或 "max"，
+# codex 可写 "low"、"medium"、"high" 或 "xhigh"
 settings = {{ reasoning_effort = "high" }}
 # 可选：用已导出的外挂文件夹代替产品自带的初始外挂（相对 project.toml 算起；改过目录内容须重跑 setup）
 # harness = "../round1-export/harness"
 
 [developer]
-# 开发 agent 产品：claude-code、dsh，或站点文件 [products.<名称>] 里带 developer 的产品
+# 开发 agent 产品：claude-code、dsh、codex，或站点文件 [products.<名称>] 里带 developer 的产品
 product = "claude-code"
 # 开发模型：模型服务里的模型名
 model = "<开发模型名>"
@@ -775,12 +783,17 @@ args = []
 # agent 产品的运行包文件夹，只读挂进容器。可用以下命令准备内置运行包：
 #   hb-host product install dsh <目录>
 #   hb-host product install claude-code <目录>
-# 文件夹里要有产品的程序：dsh 是 {dsh}，claude-code 是 {claude}
+#   hb-host product install codex <目录>
+# 文件夹里要有产品的程序：dsh 是 {dsh}，claude-code 是 {claude}，codex 是 {codex}
 [products.dsh]
 path = "<DSH 运行包文件夹>"
 
 [products.claude-code]
 path = "<Claude Code 运行包文件夹>"
+
+# 若使用 Codex（OpenAI Responses 接口 /v1/responses，通常配 [models] auth = "bearer"）：
+# [products.codex]
+# path = "<Codex 运行包文件夹>"
 
 # 其他产品：再写一节，加上 adapter（产品描述文件夹，见 docs/add-a-product.md），例如
 # [products.my-agent]
@@ -805,7 +818,8 @@ def new(name: str, *, example: str | None = None, site=None) -> tuple[Path, Path
     if found is None:
         (root / SITE_NAME).write_text(SITE_EXAMPLE.format(
             dsh=runtime.executable(runtime.built_in('dsh')),
-            claude=runtime.executable(runtime.built_in('claude-code'))), encoding='utf-8')
+            claude=runtime.executable(runtime.built_in('claude-code')),
+            codex=runtime.executable(runtime.built_in('codex'))), encoding='utf-8')
     (root / 'materials').mkdir()
     if example == 'tiny':
         source = Path(__file__).parent / 'examples' / 'tiny'

@@ -54,15 +54,16 @@ python3 -m pip install -e .
 
 ## 3. 准备内置产品运行包
 
-在持久化数据目录（如 `/data/$USER/hb-runtimes` 或 `~/hb-runtimes`，路径中不要含 `:` 或 `$`）安装两个内置产品：
+在持久化数据目录（如 `/data/$USER/hb-runtimes` 或 `~/hb-runtimes`，路径中不要含 `:` 或 `$`）安装内置产品（若需使用 Codex，可一并安装 `codex`）：
 
 ```sh
 mkdir -p ~/hb-runtimes
 hb-host product install claude-code ~/hb-runtimes/claude-code
 hb-host product install dsh ~/hb-runtimes/dsh
+# 可选：hb-host product install codex ~/hb-runtimes/codex
 ```
 
-两个命令会自动校验 Node `v24.20.0` 与 SHA-512（DSH），并在断网且去掉系统 Node 的容器中执行 `--version` 自检（含 DSH 的 `dsh-from-snapshot --version`），通过后才原子落盘。
+命令会自动校验 Node `v24.20.0` 与 SHA-512（DSH），并在断网且去掉系统 Node 的容器中执行 `--version` 自检（含 DSH 的 `dsh-from-snapshot --version`；`codex` 仅复制静态 ELF 与 `rg`，不含 Node），通过后才原子落盘。
 
 ## 4. 配置站点文件
 

@@ -1,10 +1,11 @@
 """Stand-in for the upstream model service: fixed replies with fixed usage, no model.
 
-Speaks just enough of two formats:
+Speaks just enough of three formats:
   POST /v1/messages          Anthropic Messages, JSON or SSE (body "stream": true)
   POST /v1/chat/completions  OpenAI chat, JSON or SSE
+  POST /v1/responses         OpenAI Responses, JSON or SSE
   GET  /v1/models            a model list
-Every reply reports the same usage (ANTHROPIC_USAGE / OPENAI_USAGE). Requests are
+Every reply reports the same usage (ANTHROPIC_USAGE / OPENAI_USAGE / RESPONSES_USAGE). Requests are
 kept in ``received``. Set ``fail_status`` to answer every request with that status,
 ``delay`` to wait that many seconds before answering a POST.
 """
@@ -17,11 +18,16 @@ ANTHROPIC_USAGE = {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tok
                    "cache_creation_input_tokens": 2}
 OPENAI_USAGE = {"prompt_tokens": 15, "completion_tokens": 4,
                 "prompt_tokens_details": {"cached_tokens": 6}}
+RESPONSES_USAGE = {"input_tokens": 14, "input_tokens_details": {"cached_tokens": 5},
+                   "output_tokens": 8, "output_tokens_details": {"reasoning_tokens": 3},
+                   "total_tokens": 22}
 # What the gateway should count for one call of each format.
 ANTHROPIC_COUNTED = {"input_tokens": 10, "output_tokens": 5, "cache_read_tokens": 3,
                      "cache_write_tokens": 2}
 OPENAI_COUNTED = {"input_tokens": 9, "output_tokens": 4, "cache_read_tokens": 6,
                   "cache_write_tokens": 0}
+RESPONSES_COUNTED = {"input_tokens": 9, "output_tokens": 8, "cache_read_tokens": 5,
+                     "cache_write_tokens": 0}
 
 
 class StubModel:
@@ -112,6 +118,28 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, sse_events=[
                 {"model": model, "choices": [{"index": 0, "delta": {"content": "ok"}}]},
                 {"model": model, "choices": [], "usage": OPENAI_USAGE}])
+        elif self.path == "/v1/responses":
+            resp_obj = {
+                "id": "resp_stub",
+                "object": "response",
+                "status": "completed",
+                "model": model,
+                "output": [{"type": "message", "role": "assistant",
+                            "content": [{"type": "output_text", "text": "ok"}]}],
+            }
+            if not stream:
+                self._send(200, dict(resp_obj, usage=RESPONSES_USAGE))
+                return
+            self._send(200, sse_events=[
+                {"type": "response.created", "response": {
+                    "id": "resp_stub", "object": "response", "status": "in_progress",
+                    "model": model, "usage": None}},
+                {"type": "response.in_progress", "response": {
+                    "id": "resp_stub", "object": "response", "status": "in_progress",
+                    "model": model, "usage": None}},
+                {"type": "response.output_text.delta", "delta": "ok"},
+                {"type": "response.completed", "response": dict(resp_obj, usage=RESPONSES_USAGE)},
+            ])
         else:
             self._send(404, {"error": {"message": "no such path"}})
 

@@ -68,7 +68,7 @@ Harbor 自己把下载的文件放在哪里（`destination`）与此无关；做
 
 ## 4. 产品适配
 
-一个产品由一个产品描述文件夹里的三样东西描述。内置的两个在软件包的 `products/<产品>/` 下；站点可以用 `[products.<名称>] adapter` 指定别的文件夹，加一个新产品或代替内置的（见 `project-setup.md`）。怎样写一个新产品见 `add-a-product.md`。
+一个产品由一个产品描述文件夹里的三样东西描述。内置的三个在软件包的 `products/<产品>/` 下；站点可以用 `[products.<名称>] adapter` 指定别的文件夹，加一个新产品或代替内置的（见 `project-setup.md`）。怎样写一个新产品见 `add-a-product.md`。
 
 **`product.json`**
 
@@ -78,6 +78,7 @@ Harbor 自己把下载的文件放在哪里（`destination`）与此无关；做
 | `launcher` | 做题启动器文件名；`setup` 把它复制成场景里的 `launch.py` |
 | `developer` | 可选。开发启动器文件名；有这一键才可用作开发 agent 产品 |
 | `harness` | 初始外挂的目录名 |
+| `api` | 可选，默认 `"messages"`；`"messages"` 或 `"responses"`，供 `hb-host doctor --model` 按对应协议探测 |
 | `version_command` | 在容器里查产品版本的命令，题目检查用它确认产品能在题目镜像里启动；第一项是产品的程序，必须在 `/opt/hb/product` 之下 |
 | `settings` | 这个产品接受的固定设置。每项给出允许的值（`values`）或类型（`type: positive_integer`），以及它应当出现在模型请求的哪个字段（`request_path`）。无效判定据此核对模型出口记录到的请求 |
 
@@ -85,15 +86,15 @@ Harbor 自己把下载的文件放在哪里（`destination`）与此无关；做
 
 **初始外挂 `harness/`**：`start` 和 `MANIFEST.md`。`start` 做外挂自己的事，然后调用启动器。
 
-内置的两个产品：
+内置的三个产品：
 
-| | Claude Code | DSH |
-|---|---|---|
-| 运行包里要有 | `bin/claude` | `bin/dsh`；要支持改源码，还要有 `bin/dsh-from-snapshot` |
-| 固定设置 | `reasoning_effort`、`max_output_tokens` | `reasoning_effort` |
-| 外挂能改什么 | `CLAUDE.md`、`settings.json`、`bin/`，以及 `start` 传给启动器的其他参数 | `plugins/cordis.patch.json`（只能添加本地插件）、`product/`（改过的源码） |
-| 启动器不让改的 | 模型、权限模式、输出格式、固定设置；各处模型名都指向这次运行的模型 | 模型、模型服务地址、固定设置 |
-| 留下的记录 | 事件流在 `product.stdout`，会话文件在 `claude-config/` | 事件流在 `product.stdout`，DSH 自己的目录在 `dsh-home/` |
+| | Claude Code | DSH | Codex |
+|---|---|---|---|
+| 运行包里要有 | `bin/claude` | `bin/dsh`；要支持改源码，还要有 `bin/dsh-from-snapshot` | `bin/codex`（及可选 `bin/rg`） |
+| 固定设置 | `reasoning_effort`、`max_output_tokens` | `reasoning_effort` | `reasoning_effort`（`low`/`medium`/`high`/`xhigh`） |
+| 外挂能改什么 | `CLAUDE.md`、`settings.json`、`bin/`，以及 `start` 传给启动器的其他参数 | `plugins/cordis.patch.json`（只能添加本地插件）、`product/`（改过的源码） | `codex-home/`（不含 `auth.json`）、`bin/` |
+| 启动器不让改的 | 模型、权限模式、输出格式、固定设置；各处模型名都指向这次运行的模型 | 模型、模型服务地址、固定设置 | 模型、provider 配置（`HB_MODEL_URL`/`HB_MODEL_KEY`）、`web_search`、固定推理强度（`-c` 覆盖） |
+| 留下的记录 | 事件流在 `product.stdout`，会话文件在 `claude-config/` | 事件流在 `product.stdout`，DSH 自己的目录在 `dsh-home/` | JSONL 事件流在 `product.stdout`，Codex 目录在 `codex-home/` |
 
 ## 5. 一次做题留下什么
 

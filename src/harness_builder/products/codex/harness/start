@@ -1,0 +1,10 @@
+#!/bin/sh
+# Starting point: Codex as it is. The places below are absent.
+#   codex-home/   copied into Codex's home before it starts (AGENTS.md, config.toml, skills/...)
+#   bin/          programs on the agent's PATH
+# stdin is the task instruction; $HB_AGENT_SECONDS is the time this script has.
+# /opt/hb/launch.py takes no arguments; it sets the model, the model service and the
+# researcher's fixed settings, and they cannot be changed from here.
+D=$(cd "$(dirname "$0")" && pwd)
+PATH="$D/bin:$PATH"; export PATH
+exec python3 -B /opt/hb/launch.py

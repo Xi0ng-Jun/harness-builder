@@ -14,11 +14,12 @@ import re
 from .project_paths import ConfigError
 
 PRODUCT_MOUNT = '/opt/hb/product'
-BUILT_IN = {'claude-code': 'claude_code', 'dsh': 'dsh'}
+BUILT_IN = {'claude-code': 'claude_code', 'dsh': 'dsh', 'codex': 'codex'}
 PACKAGE_PRODUCTS = Path(__file__).parent / 'products'
 KEYS = {'launcher': (str, 'a text'), 'harness': (str, 'a text'), 'version_command': (list, 'a list'),
         'settings': (dict, 'an object')}
-OPTIONAL = {'developer': (str, 'a text')}
+API_FORMATS = ('messages', 'responses')
+OPTIONAL = {'developer': (str, 'a text'), 'api': (str, 'a text')}
 FILE_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]*')
 
 
@@ -84,15 +85,23 @@ def descriptor(where: Path) -> dict:
     for key, (kind, what) in OPTIONAL.items():
         if key not in desc:
             continue
-        name = desc[key]
-        if type(name) is not kind:
-            raise ConfigError(f'{path} {key} = {json.dumps(name)}: expected {what}')
-        if not FILE_NAME.fullmatch(name):
-            raise ConfigError(f'{path} {key} = {json.dumps(name)}: '
-                              'expected a file name inside the product folder')
-        if not (where / name).is_file():
-            raise ConfigError(f'{where}: the developer launcher {name} named in product.json is missing')
+        value = desc[key]
+        if type(value) is not kind:
+            raise ConfigError(f'{path} {key} = {json.dumps(value)}: expected {what}')
+        if key == 'developer':
+            if not FILE_NAME.fullmatch(value):
+                raise ConfigError(f'{path} {key} = {json.dumps(value)}: '
+                                  'expected a file name inside the product folder')
+            if not (where / value).is_file():
+                raise ConfigError(f'{where}: the developer launcher {value} named in product.json is missing')
+        elif key == 'api' and value not in API_FORMATS:
+            raise ConfigError(f'{path} api = {json.dumps(value)}: expected "messages" or "responses"')
     return desc
+
+
+def api_format(desc: dict) -> str:
+    """The model wire format declared by a validated product descriptor (default 'messages')."""
+    return desc.get('api', 'messages')
 
 
 def program(desc: dict) -> Path:

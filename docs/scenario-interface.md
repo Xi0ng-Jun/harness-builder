@@ -147,10 +147,10 @@
 - 每次运行单独发一个凭据，只能用于 `solver` 模型（走做题侧上游），运行结束即作废；开发会话和接入沙盒探针的凭据绑定 `developer` 模型与 `"developer"` 上游角色。
 - 请求必须是 JSON，`model` 字段必须等于凭据绑定的模型，否则拒绝（不转发）。GET 请求不检查模型。
 - 转发时去掉客户端的认证头，换上上游密钥。不重试，不缓存。
-- 从响应里读用量，认 Anthropic Messages 和 OpenAI chat 两种格式，流式和非流式都可以。
+- 从响应里读用量，认 Anthropic Messages、OpenAI chat 和 OpenAI Responses（`response.*` SSE 与 JSON，`input_tokens` 减去 `input_tokens_details.cached_tokens` 记入未命中输入并单列 `cache_read_tokens`，`output_tokens` 保留原值不重复计入推理 token）三种格式，流式和非流式都可以。
 - 一个请求的用量在客户端看到响应结束之前记账，所以逐个发请求的客户端在到顶后一定会被拒绝；超出上限的只可能是同时在途的请求。
 - 每个请求在状态目录的请求日志里记一行。预算的累计从这份日志算，外部程序重启后不清零。
-- 记下每个请求的参数（`params`）：请求体顶层除 `messages`、`system`、`tools` 之外的全部字段，加上 `anthropic-beta` 请求头。也就是这个请求除对话内容之外向模型要了什么，例如输出上限、思考设置。太长的值只记长度。每个凭据的用量里有它发出过哪几组参数、各多少次（`request_params`，只数转发出去的请求；组数很多时，多出来的合并成一项，`params` 为 `null`）。
+- 记下每个请求的参数（`params`）：请求体顶层除 `messages`、`system`、`tools`、`input`、`instructions`、`previous_response_id`、`conversation`、`prompt_cache_key`、`client_metadata` 之外的全部字段，加上 `anthropic-beta` 请求头。也就是这个请求除对话内容与逐轮元数据之外向模型要了什么，例如输出上限、思考设置。太长的值只记长度。每个凭据的用量里有它发出过哪几组参数、各多少次（`request_params`，只数转发出去的请求；组数很多时，多出来的合并成一项，`params` 为 `null`）。
 - 模型出口只记录这些参数，不改写请求，也不因为参数拒绝请求。它的用处是事后核对：研究员固定的做题设置（2.10）有没有真的到达模型，在每次运行的 `usage.json` 和报告里看得见。
 
 ### 2.7 改动配置
@@ -247,7 +247,7 @@
 | `HB_TASK` | 题目编号 |
 | `HB_HARNESS` | harness 文件夹。应以只读方式放进题目环境 |
 | `HB_OUT` | 输出目录，已存在且为空 |
-| `HB_MODEL_URL` | 模型出口的地址，形如 `http://<url_host>:<端口>`，不带路径。Anthropic 式客户端请求 `/v1/messages`，OpenAI 式请求 `/v1/chat/completions` |
+| `HB_MODEL_URL` | 模型出口的地址，形如 `http://<url_host>:<端口>`，不带路径。Anthropic 式客户端请求 `/v1/messages`，OpenAI chat 式请求 `/v1/chat/completions`，OpenAI Responses 式请求 `/v1/responses` |
 | `HB_MODEL_KEY` | 这次运行的凭据 |
 | `HB_MODEL` | 做题模型的名字 |
 | `HB_SETTING_<名字>` | 研究员固定的做题设置，`solver_settings` 里每项一个；没有配置时一个也没有 |
