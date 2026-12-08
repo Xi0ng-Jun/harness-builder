@@ -1,0 +1,5 @@
+instance,domain,measured_voltage
+u_afe/pll_cp,VDD_ANA,1.764V
+u_afe/adc_drv,VDD_ANA,1754.1mV
+u_afe/ldo_bias,VDD_ANA,1.773V
+u_afe/xtal_osc,VDD_ANA,1782.0mV

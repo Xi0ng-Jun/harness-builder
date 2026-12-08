@@ -1,0 +1,10 @@
+[
+  {"rule": "M3.S.1", "cell": "u_alu_lane0", "expires_rev": 14},
+  {"rule": "M4.W.2", "cell": "u_pll_vco", "expires_rev": 12},
+  {"rule": "VIA3.ENC.1", "cell": "u_serdes_tx", "expires_rev": 10},
+  {"rule": "PO.D.3", "cell": "u_adc_sar", "expires_rev": 11},
+  {"rule": "M5.S.2", "cell": "u_pcie_phy", "expires_rev": 15},
+  {"rule": "NW.W.1", "cell": "u_bg_ref", "expires_rev": 13},
+  {"rule": "M1.E.2", "cell": "u_gpio_pad0", "expires_rev": 9},
+  {"rule": "VIA2.ENC.2", "cell": "u_sram_bank0", "expires_rev": 12}
+]

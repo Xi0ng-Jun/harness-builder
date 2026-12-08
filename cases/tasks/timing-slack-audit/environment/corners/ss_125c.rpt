@@ -1,0 +1,7 @@
+# Corner: ss_125c (Slow-Slow, 125C)
+# ENDPOINT           TYPE    SLACK
+u_core/reg_alu_q     setup   -0.024ns
+u_core/reg_mac_q     setup   8.4ps
+u_dma/fifo_wr_ptr    setup   0.045ns
+u_core/reg_alu_q     hold    65.2ps
+u_pcie/rx_sync_ff    hold    0.032ns

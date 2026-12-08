@@ -1,0 +1,5 @@
+schema_version = "1.4"
+artifacts = ["/work/signoff.json"]
+
+[environment]
+workdir = "/work"

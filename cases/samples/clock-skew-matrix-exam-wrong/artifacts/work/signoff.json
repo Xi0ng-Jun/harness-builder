@@ -1,0 +1,12 @@
+{
+  "worst_skew_ps": {
+    "func": 41.8,
+    "scan": 51.5
+  },
+  "violating_paths": [
+    "func:CLK_P02",
+    "func:CLK_P04"
+  ],
+  "checked_paths": 10,
+  "status": "FAIL"
+}

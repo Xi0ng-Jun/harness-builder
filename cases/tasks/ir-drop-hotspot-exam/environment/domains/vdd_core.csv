@@ -1,0 +1,5 @@
+instance,domain,measured_voltage
+u_dsp/mac_lane2,VDD_CORE,0.754V
+u_dsp/fft_bfly0,VDD_CORE,764.8mV
+u_core/alu_mul1,VDD_CORE,0.770V
+u_core/regfile_rd,VDD_CORE,779.2mV

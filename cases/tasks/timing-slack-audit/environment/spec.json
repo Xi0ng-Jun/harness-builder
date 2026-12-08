@@ -1,0 +1,4 @@
+{
+  "min_setup_slack_ps": 10.0,
+  "min_hold_slack_ps": 15.0
+}

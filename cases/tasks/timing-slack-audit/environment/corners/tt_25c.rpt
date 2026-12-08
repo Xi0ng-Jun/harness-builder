@@ -1,0 +1,7 @@
+# Corner: tt_25c (Typical-Typical, 25C)
+# ENDPOINT           TYPE    SLACK
+u_core/reg_mac_q     setup   0.031ns
+u_dma/fifo_wr_ptr    hold    28.0ps
+u_spi/sclk_div_ff    setup   0.010ns
+u_core/pipe_st2_q    hold    0.015ns
+u_uart/tx_shift_q    setup   42.7ps

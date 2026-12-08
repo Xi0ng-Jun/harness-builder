@@ -1,0 +1,11 @@
+{
+  "rail_totals_mw": {
+    "VDD_ANA": 3.41,
+    "VDD_CORE": 11.97,
+    "VDD_IO": 4.61
+  },
+  "total_power_mw": 19.99,
+  "peak_block": "mac_array",
+  "over_budget_rails": [],
+  "status": "PASS"
+}

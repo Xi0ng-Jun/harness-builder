@@ -1,0 +1,16 @@
+{
+  "name": "signoff-bot",
+  "launcher": "launch.py",
+  "harness": "harness",
+  "api": "messages",
+  "version_command": [
+    "/opt/hb/product/bin/signoff-bot",
+    "--version"
+  ],
+  "settings": {
+    "max_output_tokens": {
+      "type": "positive_integer",
+      "request_path": "max_tokens"
+    }
+  }
+}

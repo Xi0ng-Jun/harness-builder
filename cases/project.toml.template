@@ -1,0 +1,37 @@
+name = "signoff-proj"
+state = "state"
+
+[tasks]
+path = "tasks"
+practice = ["timing-slack-audit", "power-rail-budget", "drc-waiver-triage"]
+exam = ["ir-drop-hotspot-exam", "clock-skew-matrix-exam"]
+
+[materials]
+paths = ["materials"]
+
+[solver]
+product = "signoff-bot"
+model = "<MODEL>"
+hours_per_task = 0.25
+settings = { max_output_tokens = 4096 }
+
+[developer]
+# 可选 "claude-code" 或 "dsh"（若站点还装了 codex 也可选 "codex"）
+product = "claude-code"
+model = "<MODEL>"
+hours = 0.75
+requests = 200
+
+[limits]
+score_seconds = 180
+enter_seconds = 180
+parallel_runs = 1
+run_budget = { requests = 10 }
+
+[exam]
+repeats = 1
+aggregate = "mean"
+failure_score = 0
+invalid_reruns = 1
+uses = 1
+without_model = true

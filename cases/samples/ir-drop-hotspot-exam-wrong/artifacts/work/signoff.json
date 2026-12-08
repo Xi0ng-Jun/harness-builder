@@ -1,0 +1,10 @@
+{
+  "worst_drop_mv": 46.0,
+  "worst_drop_pct": 5.75,
+  "worst_instance": "u_dsp/mac_lane2",
+  "violating_instances": [
+    "u_dsp/fft_bfly0",
+    "u_dsp/mac_lane2"
+  ],
+  "status": "FAIL"
+}

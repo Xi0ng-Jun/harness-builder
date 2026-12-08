@@ -1,0 +1,7 @@
+# Mode: scan (max_skew_ps = 60.0)
+# PATH_ID      LAUNCH_CLK    CAPTURE_CLK
+SCAN_P01       0.610ns       558.5ps
+SCAN_P02       480.0ps       0.552ns
+SCAN_P03       0.715ns       670.2ps
+SCAN_P04       590.5ps       0.625ns
+SCAN_P05       0.805ns       740.0ps

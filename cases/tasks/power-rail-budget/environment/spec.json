@@ -1,0 +1,8 @@
+{
+  "leakage_temp_derate": 1.25,
+  "rail_budgets_mw": {
+    "VDD_ANA": 3.5,
+    "VDD_CORE": 12.0,
+    "VDD_IO": 5.0
+  }
+}

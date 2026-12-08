@@ -1,0 +1,14 @@
+# DRC signoff run - rev12 pre-tapeout
+# VID|RULE|CELL|DETAIL
+DRC-001|M3.S.1|u_alu_lane0|spacing 0.042um < 0.050um
+DRC-002|M4.W.2|u_pll_vco|min width 0.038um < 0.045um
+DRC-003|VIA3.ENC.1|u_serdes_tx|enclosure 0.008um < 0.012um
+DRC-004|M2.A.4|u_sram_bank1|antenna ratio 480 > 400
+DRC-005|M3.S.1|u_dma_ctrl|spacing 0.044um < 0.050um
+DRC-006|PO.D.3|u_adc_sar|poly density 14.2% < 15.0%
+DRC-007|M5.S.2|u_pcie_phy|wide metal spacing 0.110um < 0.140um
+DRC-008|VIA4.S.1|u_pll_vco|via spacing 0.060um < 0.075um
+DRC-009|NW.W.1|u_bg_ref|nwell width 0.280um < 0.320um
+DRC-010|M1.E.2|u_gpio_pad0|end-of-line space 0.030um < 0.040um
+DRC-011|M6.D.1|u_mac_array|metal6 density 71.5% > 70.0%
+DRC-012|VIA2.ENC.2|u_sram_bank0|enclosure 0.009um < 0.014um

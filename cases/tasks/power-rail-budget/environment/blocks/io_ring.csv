@@ -1,0 +1,4 @@
+block,rail,dynamic,leakage
+gpio_bank0,VDD_IO,1.65mW,240uW
+serdes_tx,VDD_IO,1.90mW,0.40mW
+jtag_pad,VDD_IO,310uW,40uW

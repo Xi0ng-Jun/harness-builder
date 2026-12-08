@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+from pathlib import Path
+import sys
+
+sys.dont_write_bytecode = True
+LIB_DIR = str(Path(__file__).resolve().parent.parent / "lib")
+if LIB_DIR not in sys.path:
+    sys.path.insert(0, LIB_DIR)
+
+from signoff_bot import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())

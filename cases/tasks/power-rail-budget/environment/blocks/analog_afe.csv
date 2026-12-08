@@ -1,0 +1,4 @@
+block,rail,dynamic,leakage
+pll_core,VDD_ANA,1.42mW,320uW
+adc_sar,VDD_ANA,980uW,160uW
+bg_ref,VDD_ANA,0.45mW,80uW

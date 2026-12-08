@@ -1,0 +1,12 @@
+{
+  "domains": {
+    "VDD_CORE": {
+      "nominal_v": 0.80,
+      "max_drop_pct": 4.0
+    },
+    "VDD_ANA": {
+      "nominal_v": 1.80,
+      "max_drop_pct": 2.5
+    }
+  }
+}

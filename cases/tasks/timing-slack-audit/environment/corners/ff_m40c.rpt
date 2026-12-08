@@ -1,0 +1,7 @@
+# Corner: ff_m40c (Fast-Fast, -40C)
+# ENDPOINT           TYPE    SLACK
+u_core/reg_alu_q     setup   0.112ns
+u_pcie/rx_sync_ff    hold    -8.6ps
+u_dma/fifo_rd_ptr    hold    0.011ns
+u_spi/sclk_div_ff    hold    19.5ps
+u_core/pipe_st2_q    setup   15.2ps

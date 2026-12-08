@@ -1,0 +1,4 @@
+block,rail,dynamic,leakage
+mac_array,VDD_CORE,5.60mW,1.20mW
+fft_engine,VDD_CORE,3.45mW,840uW
+ctrl_fsm,VDD_CORE,720uW,160uW

@@ -1,0 +1,7 @@
+# Mode: func (max_skew_ps = 35.0)
+# PATH_ID      LAUNCH_CLK    CAPTURE_CLK
+CLK_P01        0.412ns       385.5ps
+CLK_P02        318.2ps       0.360ns
+CLK_P03        0.520ns       548.0ps
+CLK_P04        450.0ps       0.411ns
+CLK_P05        0.295ns       310.4ps
