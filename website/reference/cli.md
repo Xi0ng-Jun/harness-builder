@@ -1,102 +1,183 @@
-# CLI 与配置全集速查
+# 命令和配置
 
-本页汇总 `hb-host` 全部命令行参数、`site.toml` 机器级配置字典以及 `project.toml` 项目级配置字典。
+查阅用。按步骤学习请看[教程](/tutorials/quickstart)。
 
-## 全局选项与退出码
+## 通用约定
 
-::: warning 全局选项必须放在子命令之前
-`hb-host` 采用前置全局参数解析：`--site`、`--scenario`、`--state`、`--json` **必须写在子命令名称前面**（例如 `hb-host --site ./site.toml status`）。写在子命令后面会报错 `unrecognized arguments`。
-:::
+所有命令都在项目文件夹里运行（`hb-host new`、`product install` 和项目外的 `doctor` 除外）。
 
-| 全局选项 | 说明 | 查找优先级 / 默认值 |
+四个全局选项要写在子命令**前面**，例如 `hb-host --json status`：
+
+| 选项 | 作用 | 默认 |
 |---|---|---|
-| `--site PATH` | 指定机器级 `site.toml` | `--site` > 环境变量 `HB_SITE` > `./site.toml` > `~/.config/harness-builder/site.toml` |
-| `--scenario DIR` | 指定场景目录 | 默认当前项目 `./scenario` |
-| `--state DIR` | 指定状态目录 | 默认读取 `project.toml` 的 `state` |
-| `--json` | 以原始 JSON 格式输出 | 适合自动化脚本解析（无此参数时输出人类可读格式） |
+| `--site <文件>` | 指定站点文件 | 依次找环境变量 `HB_SITE`、`./site.toml`、`~/.config/harness-builder/site.toml` |
+| `--scenario <文件夹>` | 指定场景文件夹 | `./scenario` |
+| `--state <文件夹>` | 指定状态文件夹 | `project.toml` 里的 `state` |
+| `--json` | 输出 JSON，给脚本用 | 输出给人看的文字 |
 
-**进程退出码约定**：`0` 表示完成；`1` 表示业务拒绝、校验不通过或运行失败；`2` 表示命令行用法错误。
+退出码：`0` 成功；`1` 被拒绝、检查不通过或运行失败；`2` 命令写法错误。
 
-## 全部 `hb-host` 子命令速查表
+## 命令
 
-按日常使用阶段分组：
+### 准备
 
-### 初始化、制题与自检
-
-| 命令与参数 | 作用与关键说明 |
+| 命令 | 作用 |
 |---|---|
-| `hb-host new NAME [--example tiny]` | 创建项目骨架；加 `--example tiny` 生成带 2 道内置示例题的入门项目。仅当机器找不到 `site.toml` 时才生成本地 `site.toml` 模板。 |
-| `hb-host product install {claude-code,dsh,codex} DEST` | 单机一次预装内置产品离线运行包到空目录 `DEST`（支持透传代理 env，生成后自动断网自检 `--version`）。 |
-| `hb-host doctor [--model [NAME]]` | 检查 Docker、`/var/run/docker.sock`、Harbor `0.24.x`、密钥环境变量、`project.toml` 与产品目录；加 `--model` 发送最小真请求测通上游。 |
-| `hb-host tasks list` | 读取 `site.toml` 的 `task_bank`，列出站点共享考题组（如 `alw/reserve`）的题目数与被项目使用次数。 |
-| `hb-host tasks new TASK_ID [--tasks DIR]` | 在 `[tasks] path`（或 `--tasks DIR`）下生成五文件制题骨架（`instruction.md` 留空防误用）。 |
-| `hb-host tasks check [TASK]... [--run [--out DIR] [--reference DIR --score N] [--wrong DIR]]` | 不带 `--run` 做秒级离线静态查题；加 `--run`（须先 `setup`）跑无模型真容器 5 步检查（`reference` / `nop` / `replay` / `wrong` / `product`）。 |
-| `hb-host setup` | 锁定练习/考题划分、合并 `defaults.toml`、生成隔离 `scenario/` 并输出时间与最坏考试耗时估算。 |
+| `hb-host new <名字> [--example tiny]` | 新建项目文件夹。`--example tiny` 带两道示例题。找不到站点文件时，在项目里另写一份模板 |
+| `hb-host product install <dsh\|claude-code\|codex> <文件夹>` | 把内置产品的运行包装到一个空文件夹，并打印要贴进站点文件的配置 |
+| `hb-host doctor [--model [模型名]]` | 检查 Docker、Harbor、密钥环境变量、产品运行包；在项目里还检查 `project.toml`。`--model` 向模型服务发一次真实请求，不写模型名时用项目里的 |
+| `hb-host setup` | 把配置和题目组装成 `scenario/`，打印时限和考试规模。改了配置或题目后要重新运行 |
 
-### 阶段运行与无人值守控制
+### 题目
 
-以下命令在启动前都会自动执行场景校验，若改过 `project.toml`、`site.toml`、题目、`adapter` 或 `[solver] harness`，必须先重跑 `hb-host setup`：
-
-| 命令与参数 | 作用与关键说明 |
+| 命令 | 作用 |
 |---|---|
-| `hb-host check [--task TASK] [--seconds N] [--sandbox container\|none] [--fail-fast] [--enter-command ARG...]` | 在隔离条件与本地网关下做一次完整端到端联调检查（做题入口 + 判卷 + 开发沙盒探测）。 |
-| `hb-host add-material PATH [--note TEXT]` | 将专家经验目录按树哈希去重只读导入 `state/materials/`（**仅限首次 `dev_session_started` 之前**）。 |
-| `hb-host baseline [--task TASK]... [--repeats N]` | 在练习题上运行初始外挂 `v0` 建立基线跑分（写入 `state/dev/runs/`）。 |
-| `hb-host develop [--sandbox container\|local] [--materials DIR]...` | 启动一次开发教练会话，让教练在断网沙盒里读练习日志迭代 `harness/`。 |
-| `hb-host limits [KEY=JSON]...` | 查看或在线修改后续运行的配额（合法键：`run_seconds`、`score_seconds`、`enter_seconds`、`run_budget`、`dev_budget`、`dev_seconds`、`parallel_runs`）。 |
-| `hb-host status` | 查看当前锁状态、后台 `go` 进程 PID、开发耗时/请求消耗、交付记录与考试统计。 |
-| `hb-host stop` | 向运行中的后台 `go` 或会话发送 `SIGTERM` 优雅停机。 |
-| `hb-host deliver [--task TASK]` | 对当前指定（或最近指定）的外挂版本执行干净交付试跑并冻结记录。 |
-| `hb-host exam [--close]` | 在隔离考题上对交付版、基线及对比对象执行盲测；加 `--close` 显式关闭本状态目录的考试入口。 |
-| `hb-host go [--until {baseline,develop,deliver} \| --exam] [--sandbox container\|local] [--materials DIR]... [--detach]` | 自动串联 `check → baseline → develop ↔ deliver`（加 `--exam` 后自动 `exam → report`）；支持账本断点续跑与 `--detach` 写 `state/go.log` 后台运行。 |
+| `hb-host tasks new <题号> [--tasks <文件夹>]` | 生成一道题的骨架（五个文件） |
+| `hb-host tasks check [题号...]` | 只读检查题目的结构和划分，不需要 Docker |
+| `hb-host tasks check --run [题号...]` | 在容器里验证每道题：参考解、空交卷、重判、产品启动。不调用模型，需要先 `setup` |
+| `... --run <题号> --wrong <文件夹>` | 再判一份错误答案，要求分数低于参考解。只能用于单题 |
+| `... --run <题号> --reference <文件夹> --score <分数>` | 题目没有参考解时，用一份已知分数的交卷代替 |
+| `... --run --out <文件夹>` | 指定结果文件夹，默认 `task-check/<时间>/` |
+| `hb-host tasks list` | 列出共享题库里的考试题组，以及各被多少个项目用过 |
 
-### 成果查看、审计与导出（只读，不要求 `scenario/`）
+### 运行
 
-| 命令与参数 | 作用与关键说明 |
+下面的命令启动前会核对配置和题目是否在上次 `setup` 之后改过，改过就拒绝。
+
+| 命令 | 作用 |
 |---|---|
-| `hb-host report` | 生成中文对比汇总报告到终端，并写出 `state/report/report.md` 与 `state/report/report.json`。 |
-| `hb-host view [--out FILE]` | 不加锁生成只读交互式单文件网页快照（默认 `hb-view.html`，须在 `state/` 之外）。 |
-| `hb-host export DIR` | 校验账本链与交付版本树哈希后，导出可读写成品外挂 `<DIR>/harness/` 及 `<DIR>/README.md`。 |
-| `hb-host verify` | 校验 `ledger.jsonl` 哈希链、`state/materials/` 与 `state/harness/versions/` 树哈希完整性。 |
+| `hb-host go [--until baseline\|develop\|deliver] [--exam] [--detach]` | 依次做接入检查、基线、开发、交付检查；加 `--exam` 再做考试和报告。`--detach` 在后台运行，输出写到 `state/go.log`。重跑同一条命令会从断点继续 |
+| `hb-host check [--task <题号>] [--fail-fast]` | 接入检查：在一道练习题上真跑一次并判卷，再检查开发沙盒的隔离 |
+| `hb-host baseline [--task <题号>]... [--repeats N]` | 用原始外挂做练习题 |
+| `hb-host add-material <文件夹> [--note <说明>]` | 加入一份参考材料。只能在第一次开发开始之前 |
+| `hb-host develop [--materials <文件夹>]...` | 开一次开发会话，前台运行到会话结束 |
+| `hb-host deliver [--task <题号>]` | 对最后提名的版本做交付检查 |
+| `hb-host exam [--close]` | 考试。`--close` 按现状结束一场没考完的考试 |
+| `hb-host status` | 当前在做什么、开发用量、交付和考试的结果 |
+| `hb-host stop` | 让正在进行的操作收尾并停止 |
+| `hb-host limits [键=值]...` | 不带参数时列出限额；带参数时修改，值是 JSON。键：`run_seconds`、`score_seconds`、`enter_seconds`、`run_budget`、`dev_budget`、`dev_seconds`、`parallel_runs` |
 
-<TerminalBlock
-  title="全局选项写法示例"
-  badge="CLI 规范"
-  command="hb-host --site ~/.config/harness-builder/site.toml --state ./state --json status"
-  output='{"in_use": null, "development": {...}}'
-/>
+`go` 和 `develop` 还接受 `--sandbox container|local`（默认 `container`；`local` 不用容器，只用于本机测试，没有隔离）和 `--materials <文件夹>`。
 
-## `site.toml` 字段全字典（机器级共享配置）
+### 结果
 
-| 位置与字段 | 必填 | 类型与说明 |
+这几个命令只读状态文件夹，不需要 `scenario/`，运行过程中也可以用。
+
+| 命令 | 作用 |
+|---|---|
+| `hb-host report` | 打印报告，并写出 `state/report/report.md` 和 `report.json` |
+| `hb-host view [--out <文件>]` | 生成网页，默认 `./hb-view.html`。输出不能在状态文件夹里 |
+| `hb-host export <文件夹>` | 导出通过交付检查的外挂和一份说明。目标文件夹必须不存在或为空 |
+| `hb-host verify` | 核对账本、材料和外挂版本是否与记录一致 |
+
+## site.toml
+
+描述这台机器，一台机器写一次。相对路径从这个文件所在的文件夹算起。
+
+```toml
+harbor = "harbor"
+reserve_seconds = 20
+stop_grace_seconds = 10
+
+[models]
+upstream_url = "https://llm.example.com"
+upstream_key_env = "HB_UPSTREAM_KEY"
+auth = "x-api-key"
+
+[developer]
+image = "python:3.12-bookworm"
+args = []
+
+[products.claude-code]
+path = "/data/hb-products/claude-code"
+```
+
+| 字段 | 必填 | 含义 |
 |---|---|---|
-| 顶层 `harbor` | 必填 | 字符串，Harbor CLI 命令名或可执行路径（如 `"harbor"`）。 |
-| 顶层 `reserve_seconds` | 必填 | 正数，每轮做题预留给容器收尾/保存的缓冲秒数（如 `20`）。 |
-| 顶层 `stop_grace_seconds` | 必填 | 正数，超时强停前的优雅等待秒数（如 `5`）。 |
-| 顶层 `task_bank` | 可选 | 字符串，站点共享盲测题库目录路径（`hb-host tasks list` 读取此路径）。 |
-| 顶层 `gateway_wait_share_max` | 可选 | `0~1` 浮点数，网关等待占比上限保护阈值。 |
-| `[models] upstream_url` | 必填 | 上游大模型服务地址，支持 `${VAR}` / `${VAR:-default}` 展开。 |
-| `[models] upstream_key_env` | 必填 | 存放 API Key 的**环境变量名**（如 `"HB_UPSTREAM_KEY"`），禁止写明文密钥。 |
-| `[models] auth` | 可选 | `"x-api-key"` 或 `"bearer"`（简写鉴权方案）；也可用成对底层键 `upstream_auth_header` / `upstream_auth_prefix`。 |
-| `[models] developer_*` | 可选 | 开发侧独立上游：`developer_upstream_url`、`developer_upstream_key_env`、`developer_auth`（或成对 `developer_upstream_auth_header` / `developer_upstream_auth_prefix`，不可与 `developer_auth` 混用）。未填时自动回退到做题侧配置。 |
-| `[models] listen_host` / `listen_port` / `url_host` | 可选 | 自定义宿主机本地计量网关监听地址、端口及容器访问网关的主机名。 |
-| `[developer] image` | 必填 | 开发沙盒容器镜像名（默认推荐 `"python:3.12-bookworm"`）。 |
-| `[developer] args` / `python` / `memory` / `cpus` / `pids_limit` | 可选 | 传给开发产品的参数列表（默认 `[]`）、沙盒内 Python 路径及 Docker 资源上限。 |
-| `[products.<name>] path` | 必填 | 该产品的只读运行包目录路径。 |
-| `[products.<name>] adapter` | 条件必填 | 自研产品必填 `adapter` 目录路径；内置产品填写则会覆盖内置启动器与初始外挂。 |
+| `harbor` | 是 | Harbor 的命令名或完整路径 |
+| `reserve_seconds` | 是 | 每次做题的时限里留给准备环境和收卷的秒数 |
+| `stop_grace_seconds` | 是 | 做题时间用完后再等几秒才强行停止 |
+| `task_bank` | 否 | 共享考试题库的文件夹 |
+| `gateway_wait_share_max` | 否 | 0 到 1 之间。一次运行超时了，且等模型服务的时间超过做题时间的这个比例时，这次运行判为无效 |
+| `[models] upstream_url` | 是 | 模型服务地址。可以写 `${变量名}` 或 `${变量名:-默认值}` 从环境变量取 |
+| `[models] upstream_key_env` | 是 | 存放密钥的环境变量名。不要写密钥本身 |
+| `[models] auth` | 否 | `"x-api-key"`（默认）或 `"bearer"`。认证头不是这两种时，改写成对的 `upstream_auth_header` 和 `upstream_auth_prefix` |
+| `[models] developer_upstream_url`、`developer_upstream_key_env`、`developer_auth` | 否 | 开发 agent 用另一套模型服务时填。没填的项沿用做题一侧 |
+| `[models] listen_host`、`listen_port`、`url_host` | 否 | 本机模型出口的监听地址、端口，以及容器访问它用的主机名 |
+| `[developer] image` | 是 | 开发沙盒的 Docker 镜像，里面要有 `python3` |
+| `[developer] args` | 否 | 传给开发 agent 的参数，例如 `["--effort", "max"]` |
+| `[developer] python`、`memory`、`cpus`、`pids_limit` | 否 | 沙盒里 Python 的路径和资源上限 |
+| `[products.<名字>] path` | 是 | 这个产品的运行包文件夹 |
+| `[products.<名字>] adapter` | 自己的产品必填 | 接入文件夹。给内置产品写这一项，会用它代替内置的启动器和初始外挂 |
 
-## `project.toml` 字段全字典（项目级配置）
+## project.toml
 
-| 位置与字段 | 必填 | 类型与说明 |
-|---|---|---|
-| 顶层 `name` | 必填 | 项目标识符（仅允许 `[A-Za-z0-9][A-Za-z0-9._-]*`）。 |
-| 顶层 `state` | 必填 | 状态目录路径（不可含 `:` / `$`，也不能放在 `scenario/` 内）。 |
-| `[tasks]`（模式 1：本地自定） | 三选一 | `path`、`practice`（题号列表）、`exam`（题号列表）；可选 `groups`、`artifacts`、`build_args`、`reward_key`、`public_verifier_files`。 |
-| `[tasks]`（模式 2：命名题集） | 三选一 | `taskset`（`"alw"` \| `"analog-design-bench"`）、`path`、`practice`（`"practice"` \| 题号列表）、`exam`（`"exam"` \| 题号列表）。 |
-| `[tasks]`（模式 3：共享考题） | 三选一 | `path`、`practice`（题号列表）、`exam_group`（如 `"alw/reserve"`）；可选 `groups`（仅限给 `practice` 题写分组）。 |
-| `[materials] paths` | 必填 | 只读专家经验目录路径列表（可为空数组 `[]`）。 |
-| `[solver] product` / `model` / `hours_per_task` / `settings` | 必填 | 做题产品名、模型名、单题最大小时数（正数）、产品固定参数字典（如 `{ reasoning_effort = "high" }`）。 |
-| `[solver] harness` | 可选 | 接力优化的初始外挂目录路径（由 `hb-host export` 导出的 `harness/` 目录）。 |
-| `[developer] product` / `model` / `hours` / `requests` | 必填 | 开发教练产品名、模型名、开发总小时数（正数）、开发池总请求上限（正整数）。 |
-| `[limits] score_seconds` / `enter_seconds` / `parallel_runs` / `run_budget` | 必填 | 判卷超时秒数、进入检查超时秒数、最大并发容器数、单次做题预算字典（支持 `requests`、`input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、`total_tokens`）。 |
-| `[exam] repeats` / `aggregate` / `failure_score` / `invalid_reruns` / `uses` / `without_model` | 必填 | 考试重复次数（正整数）、聚合方式（`mean`\|`median`\|`min`\|`max`\|`sum`）、无分占位值、`invalid` 最大重跑次数（`>= 0`）、允许开考次数（默认 `1`）、是否加跑禁用模型对照（布尔值）。 |
+描述一次实验。`hb-host new` 生成的模板里每一项上面都有说明。
+
+```toml
+name = "my-project"
+state = "state"
+
+[tasks]
+path = "tasks"
+practice = ["case-01", "case-02"]
+exam = ["case-03"]
+
+[materials]
+paths = ["materials"]
+
+[solver]
+product = "dsh"
+model = "你的做题模型"
+hours_per_task = 2
+settings = { reasoning_effort = "high" }
+
+[developer]
+product = "claude-code"
+model = "你的开发模型"
+hours = 24
+requests = 6000
+
+[limits]
+score_seconds = 1800
+enter_seconds = 600
+parallel_runs = 1
+run_budget = { requests = 1000 }
+
+[exam]
+repeats = 1
+aggregate = "mean"
+failure_score = 0
+invalid_reruns = 1
+uses = 1
+without_model = false
+```
+
+| 字段 | 含义 |
+|---|---|
+| `name` | 项目名，只能用字母、数字、`.`、`_`、`-` |
+| `state` | 状态文件夹。路径里不能有 `:` 和 `$` |
+| `[tasks] path` | 题目所在的文件夹，每道题一个子文件夹 |
+| `[tasks] practice`、`exam` | 练习题和考试题的题号列表，都不能为空 |
+| `[tasks] groups` | 可选。相关的题写同一个组名，同组的题必须在同一侧 |
+| `[tasks] taskset` | 可选。用内置题集的清单：`"alw"` 或 `"analog-design-bench"`。这时 `practice`、`exam` 可以写 `"practice"`、`"exam"` 表示清单里的全部 |
+| `[tasks] exam_group` | 可选，代替 `exam`。用共享题库里的一组考试题，例如 `"alw/reserve"` |
+| `[materials] paths` | 给开发 agent 的参考材料，可以是 `[]` |
+| `[solver] product` | 做题产品，站点文件里登记的名字 |
+| `[solver] model` | 做题模型 |
+| `[solver] hours_per_task` | 一次做题的总时限（小时），包含容器启动、首次构建镜像和收卷 |
+| `[solver] settings` | 固定的做题设置，外挂改不了。可用的项取决于产品，没有就写 `{}` |
+| `[solver] harness` | 可选。用一个已有的外挂文件夹作为起点，代替产品自带的初始外挂 |
+| `[developer] product`、`model` | 开发 agent 和它用的模型 |
+| `[developer] hours` | 整个开发阶段最多几小时 |
+| `[developer] requests` | 整个开发阶段最多几次模型请求，开发 agent 自己的加上它发起的试跑的 |
+| `[limits] score_seconds` | 一次判卷最多几秒 |
+| `[limits] enter_seconds` | 开发 agent 进题目环境执行一条命令最多几秒 |
+| `[limits] parallel_runs` | 同时进行几个运行 |
+| `[limits] run_budget` | 一次做题的模型用量上限。可用 `requests`、`input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、`total_tokens` |
+| `[exam] repeats` | 每道考试题、每个对比对象做几次 |
+| `[exam] aggregate` | 多个分数怎么合成一个：`mean`、`median`、`min`、`max`、`sum` |
+| `[exam] failure_score` | 一次运行没得到分数时记几分 |
+| `[exam] invalid_reruns` | 无效的运行最多重做几次 |
+| `[exam] uses` | 这批考试题最多考几次 |
+| `[exam] without_model` | 是否加一组“交付的外挂、但不许调用模型”的对照 |

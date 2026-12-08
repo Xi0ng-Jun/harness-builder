@@ -1,57 +1,59 @@
-# 实战三：芯片签核多轮工具实战（自研程序 + 自制业务题）
+# 教程 3：完整案例 signoff-bot
 
-::: tip 第一次接入自研脚本？可以先看更轻量的实战二
-如果你只想先用 **1 个 ~35 行的 Python 脚本 + 内置 `tiny` 题** 5 步跑通自研程序接入与 `0 分 → 1 分` 自动优化，推荐先看[实战二：5 步接入最简自研脚本（helloworld）](./hello-world)，再回到本篇学习多轮工具与自制业务题。
-:::
+[教程 2](/tutorials/hello-world) 里的程序只有一轮对话，题目也是借来的。这一篇走一个更接近真实工作的例子：一个带工具扩展口的自研程序 `signoff-bot`，加上 5 道自己出的芯片签核题。程序和题目都已经写好放在仓库的一个分支上，你只需要拉下来照着做。
 
-很多团队并不只是调 `claude-code` 或 `dsh` 这类通用编程 Agent，而是手头已经有一套**自研大模型业务脚本**。本篇以一个真实的芯片签核（IC Signoff）自研脚本 `signoff-bot` 为例，带你从零走完：
+- **前提**：已完成[安装和配置](/guide/installation)，装了 `claude-code` 运行包，当前终端里有模型密钥的环境变量。模型服务要支持 Anthropic 的 `/v1/messages` 接口。
+- **时间**：动手约 15 分钟；后台优化的上限在配置里设的是 45 分钟。
+- **读完能做什么**：照这个样子把自己的程序和自己的题接进来。
 
-1. 理解自研程序为什么初始版 `v0` 只拿 0 分；
-2. 用 3 个小文件（`product.json`、`launch.py`、`harness/`）写好适配器并注册到 `site.toml`；
-3. 用 `hb-host tasks new` 与 `tasks check --run --wrong` 制作并校验 5 道签核业务题；
-4. 用 `hb-host go --exam --detach` 自动把 `harness/` 进化提分、查看盲测对比并导出投产。
+## 这个例子里有什么
 
-## 场景介绍：560 行纯标准库 `signoff-bot` 为何初版拿 0 分
+`signoff-bot` 是一个约 560 行的纯 Python 命令行程序：从标准输入读任务，调用模型，把回答里 `<write_file>` 标记的内容写成文件。它通过 `--config-dir` 加载一个外挂文件夹，里面可以有：
 
-`signoff-bot` 是一个轻量级纯 Python 3.12 标准库命令行程序（13 行入口脚本 `bin/signoff-bot` + 566 行核心模块 `lib/signoff_bot.py`，零第三方依赖）。它的工作方式贴近真实工程脚本：
+| 文件 | 作用 |
+|---|---|
+| `system_prompt.txt` | 系统提示词 |
+| `config.json` | 是否递归扫描工作目录、每个文件读多少字符、最多几轮 |
+| `plugin.py`（可选） | 三个钩子：`build_context` 自定义怎么把输入文件拼进提示词；`get_tools` 给模型提供工具；`post_check` 在写完文件后检查结果，不合格就让模型重做 |
 
-- 从标准输入读取任务描述，调用 Anthropic `/v1/messages` 接口（内建绕过环境变量代理的 `urllib` 请求与 SSE 流式解析）；
-- 解析模型输出中的 `<write_file path="...">...</write_file>` 代码块并安全写入 `--workdir`（禁止绝对路径与 `..` 逃逸）；
-- 支持通过 `--config-dir` 加载外挂目录，包含 `system_prompt.txt`、`config.json` 以及可选扩展插件 `plugin.py`（提供 `build_context`、`get_tools`、`post_check` 三个钩子）。
+5 道题都是“读 `/work` 下的报表，按规则算出结论，写成 `/work/signoff.json`”：
 
-然而直接拿初版外挂 `v0` 去跑芯片签核任务，**得分是 0 分**。从源码可以定位到两个致命短板：
+| 划分 | 题号 | 内容 |
+|---|---|---|
+| 练习 | `timing-slack-audit` | 三个工艺角的时序报告，`ns` 和 `ps` 混用，找出违例路径 |
+| 练习 | `power-rail-budget` | 各模块功耗表，`mW` 和 `uW` 混用，带温度折算 |
+| 练习 | `drc-waiver-triage` | DRC 违例日志对照豁免清单，区分已豁免、过期和未豁免 |
+| 考试 | `ir-drop-hotspot-exam` | 多个电源域的压降，`V` 和 `mV` 混用 |
+| 考试 | `clock-skew-matrix-exam` | 多个模式下的时钟偏斜 |
 
-1. **`scan_recursive = false` 看不到子目录报表**
-   `v0` 的 `config.json` 里写着 `"scan_recursive": false`。当工作目录按芯片工程规范组织时，顶层只有 `spec.json` 或 `release.json`，真正的时序、功耗和 DRC 数据全在子目录里（如 `corners/*.rpt`、`blocks/*.csv`、`reports/drc_raw.log`）。`scan_workspace_files()` 在未开启递归时只扫顶层普通文件，模型甚至不知道这些报表存在。
-2. **缺少 `plugin.py` 导致退化为单轮盲猜**
-   虽然 `v0` 的 `config.json` 写着 `"max_turns": 8`，但 `signoff_bot.py` 的轮次控制逻辑是：
-   `effective_max_turns = int(config["max_turns"]) if (has_tools or has_post_check) else 1`。
-   由于 `v0` 没有提供 `plugin.py`，既没有 `run_python` 等工具来做精确的单位换算（`ns`↔`ps`、`uW`↔`mW`、`V`↔`mV`）和温漂折算，也没有 `post_check` 在落盘后校验 JSON Schema、字段类型和枚举值触发自修复，整个流程被折叠成 **1 轮硬写**，必然算错或格式不合要求。
+初始外挂在这些题上做不好，原因有两个，而且都在外挂里，不用改程序本身：
 
-好消息是：这两个短板**全都在外挂层（`config.json` 和 `plugin.py`）**，根本不需要修改产品主程序 `signoff_bot.py` 的一行代码！
+- `config.json` 里 `scan_recursive` 是 `false`，程序只看工作目录顶层的文件，而报表都在子文件夹里（`corners/`、`blocks/`、`reports/`），模型根本看不到数据。
+- 没有 `plugin.py`。程序只在外挂提供了工具或 `post_check` 时才进行多轮对话，否则只有一轮；模型既没有工具做单位换算，写错了也没有机会改。
 
-## Step 1：用 3 样东西写好 `adapter` 并注册进 `site.toml`
+这正是开发 agent 应该发现并改掉的东西。
 
-把自研程序打包成一个只读运行时目录 `signoff-bot-runtime/`，再新建一个轻量的适配器目录 `signoff-bot-adapter/`：
+## 1. 拉取材料
 
-```text
-signoff-bot-runtime/          # 自研程序运行包（挂载到容器 /opt/hb/product）
-├── bin/signoff-bot           # 0755 可执行入口
-└── lib/signoff_bot.py        # ~560 行纯标准库实现
-
-signoff-bot-adapter/          # 3 个核心适配项
-├── product.json              # 产品契约（入口、API 协议、固定参数）
-├── launch.py                 # 启动包装器（强执 /opt/hb/fixed.json 固定参数）
-└── harness/                  # 初始外挂 v0
-    ├── start                 # 0755 可执行入口：exec python3 -B /opt/hb/launch.py
-    ├── MANIFEST.md           # 给开发教练看的外挂说明书（钩子与可改文件）
-    ├── config.json           # {"scan_recursive": false, "max_file_chars": 1500, "max_turns": 8}
-    └── system_prompt.txt     # 初始提示词
+```sh
+mkdir -p ~/hb-signoff-demo && cd ~/hb-signoff-demo
+git clone --depth 1 -b demo/signoff-dogfood https://github.com/Xi0ng-Jun/harness-builder.git kit
+ls kit
 ```
 
-### 1. `product.json`：声明接口协议与固定参数
+```text
+WALKTHROUGH.md  cases  signoff-bot-adapter  signoff-bot-runtime
+```
 
-`signoff-bot` 仅作为**做题选手（Solver）**使用，不提供 `developer` 字段（开发教练直接复用内置的 `claude-code`、`dsh` 或 `codex`）：
+| 文件夹 | 内容 |
+|---|---|
+| `signoff-bot-runtime/` | 程序本身：`bin/signoff-bot` 和 `lib/signoff_bot.py` |
+| `signoff-bot-adapter/` | 接入文件夹：`product.json`、`launch.py`、初始外挂 `harness/` |
+| `cases/tasks/` | 5 道题 |
+| `cases/samples/` | 每道题一份“格式对、内容错”的答案，用来检验判卷 |
+| `cases/project.toml.template` | 项目配置模板 |
+
+接入文件夹的结构和教程 2 相同。值得看一眼的差别在 `product.json`：它声明了一个可以在 `project.toml` 里固定的设置。
 
 ```json
 {
@@ -69,162 +71,153 @@ signoff-bot-adapter/          # 3 个核心适配项
 }
 ```
 
-### 2. `launch.py`：防篡改的启动桥接器
+`request_path` 的意思是：这个设置对应模型请求里的 `max_tokens` 字段。`hb-host` 会检查每次请求里这个字段是不是你在 `project.toml` 里定的值，外挂偷偷改了的运行会被判无效。
 
-`hb-host setup` 会把 `launch.py` 以只读方式挂载到容器 `/opt/hb/launch.py`。它必须严格从 `/opt/hb/fixed.json` 读取 `model` 与 `settings`，忽略任何来自 `harness/start` 的 CLI 参数，并从环境变量 `HB_MODEL_URL` / `HB_MODEL_KEY` 读取本地网关凭据，最后用 `os.execve` 拉起 `/opt/hb/product/bin/signoff-bot`：
+## 2. 登记产品
 
-```python
-fixed = json.loads(Path("/opt/hb/fixed.json").read_bytes())
-model = fixed["model"]
-max_tokens = validate_settings(fixed.get("settings", {}))  # 默认 4096，严格校验正整数
-base_url = os.environ["HB_MODEL_URL"].strip()
-api_key = os.environ["HB_MODEL_KEY"].strip()
-harness = Path(os.environ.get("HB_HARNESS", "/opt/hb-harness")).resolve(strict=True)
-log_dir = Path(os.environ.get("HB_LOGS", "/logs/agent/hb")) / "signoff-bot"
-log_dir.mkdir(parents=True, exist_ok=True)
-os.execve("/opt/hb/product/bin/signoff-bot", [
-    "/opt/hb/product/bin/signoff-bot",
-    "--model", model, "--base-url", base_url, "--api-key", api_key,
-    "--max-tokens", str(max_tokens), "--config-dir", str(harness),
-    "--workdir", os.getcwd(), "--log-dir", str(log_dir),
-], dict(os.environ))
-```
-
-### 3. `harness/start` 与 `MANIFEST.md`
-
-`harness/start`（`chmod +x`）只需两行，而 `MANIFEST.md` 用纯文本向开发教练交代清 `config.json`、`system_prompt.txt` 以及可选 `plugin.py`（`build_context`、`get_tools`、`post_check`）的精确签名与不可篡改契约：
-
-```sh
-#!/bin/sh
-exec python3 -B /opt/hb/launch.py
-```
-
-最后在 `~/.config/harness-builder/site.toml` 中注册这个自研产品：
+在 `~/.config/harness-builder/site.toml` 末尾加一节，路径换成你的实际位置：
 
 ```toml
 [products.signoff-bot]
-path    = "/path/to/signoff-bot-runtime"
-adapter = "/path/to/signoff-bot-adapter"
+path    = "/home/you/hb-signoff-demo/kit/signoff-bot-runtime"
+adapter = "/home/you/hb-signoff-demo/kit/signoff-bot-adapter"
 ```
 
-## Step 2：用 `hb-host tasks new` 与 `--wrong` 制作并校验签核题目
+```sh
+hb-host doctor
+```
 
-在业务项目目录 `~/hb-signoff-demo` 下准备 `project.toml`，把 5 道芯片签核任务拆成 3 道公开练习题 + 2 道隔离盲测考题（同时开启 `without_model = true`，检验脱离模型仅靠外挂硬脚本能拿几分）：
+输出里应该有 `ok  product signoff-bot (...)`。
+
+## 3. 建项目，放进题目
+
+```sh
+cd ~/hb-signoff-demo
+hb-host new signoff-proj && cd signoff-proj
+rm -rf tasks && cp -r ../kit/cases/tasks ./tasks
+cp -r ../kit/cases/samples ./samples
+cp ../kit/cases/project.toml.template ./project.toml
+sed -i 's/<MODEL>/你的模型名/g' project.toml
+```
+
+现在的 `project.toml` 里，和教程 1、2 不同的地方是这些：
 
 ```toml
-name = "signoff-proj"
-state = "state"
-
 [tasks]
 path = "tasks"
 practice = ["timing-slack-audit", "power-rail-budget", "drc-waiver-triage"]
 exam = ["ir-drop-hotspot-exam", "clock-skew-matrix-exam"]
 
-[materials]
-paths = ["materials"]
-
 [solver]
 product = "signoff-bot"
-model = "<你的模型名>"
-hours_per_task = 0.25
-settings = { max_output_tokens = 4096 }
+hours_per_task = 0.25                      # 每道题最多 15 分钟
+settings = { max_output_tokens = 4096 }    # 对应 product.json 里声明的设置
 
 [developer]
-product = "claude-code"
-model = "<你的模型名>"
-hours = 0.75
+hours = 0.75                               # 开发最多 45 分钟
 requests = 200
 
 [limits]
-score_seconds = 180
-enter_seconds = 180
-parallel_runs = 1
-run_budget = { requests = 10 }
+run_budget = { requests = 10 }             # 每次做题最多 10 次模型请求
 
 [exam]
-repeats = 1
-aggregate = "mean"
-failure_score = 0
-invalid_reruns = 1
-uses = 1
-without_model = true
+without_model = true                       # 加一组不许调用模型的对照
 ```
 
-先用 `hb-host tasks new` 生成题型骨架（这里先演示一个未写完的草稿题目 `scratch-case`），并按命令最后一行 `next:` 的提示把 `"scratch-case"` 临时加入 `project.toml` 的 `[tasks] practice` 列表，运行 `hb-host tasks check scratch-case` 可以看到它会第一时间揪出空的 `instruction.md`（演示后记得从 `practice` 和 `tasks/` 中清理掉这个草稿目录）：
+注意 `samples/` 放在项目根目录，不在 `tasks/` 里，也不在 `materials/` 里。`materials/` 里的东西开发 agent 都能看到，错误答案放进去等于提示了答案的结构。
 
-<TerminalBlock
-  title="hb-host tasks new"
-  badge="Step 2 · 脚手架"
-  command="hb-host tasks new scratch-case"
-  output='task scratch-case: /path/to/hb-signoff-demo/tasks/scratch-case\nfiles:\n  instruction.md          task prompt (empty: fill before tasks check)\n  task.toml               schema_version, artifacts, workdir\n  environment/Dockerfile  container image & public inputs\n  solution/solve.sh       reference solution (mode 0755)\n  tests/test.sh           verifier writing /logs/verifier/reward.txt (mode 0755)\nnext:    add "scratch-case" to project.toml [tasks], fill the files, then run hb-host tasks check,\n         hb-host setup, and hb-host tasks check --run scratch-case --wrong DIR'
-/>
+## 4. 检查题目
 
-<TerminalBlock
-  title="hb-host tasks check scratch-case（临时加入 practice 后）"
-  badge="Step 2 · 静态拦错"
-  command="hb-host tasks check scratch-case"
-  output="PROBLEM  practice  scratch-case  instruction.md is empty\n1 tasks, 1 with problems"
-/>
+```sh
+hb-host doctor --model
+hb-host tasks check
+```
 
-填好 5 道正式签核任务（每道题均将输入放在 `/work` 子目录、要求输出合法 `/work/signoff.json`）：
+```text
+ok       practice  timing-slack-audit
+ok       practice  power-rail-budget
+ok       practice  drc-waiver-triage
+ok       exam      ir-drop-hotspot-exam
+ok       exam      clock-skew-matrix-exam
+5 tasks, 0 with problems
+```
 
-| 划分 | 题目 ID | 核心考察内容与数据目录 |
+然后组装，并在容器里把一道题真跑一遍。这一步不调用模型：
+
+```sh
+hb-host setup
+hb-host tasks check --run timing-slack-audit --wrong samples/timing-slack-audit-wrong
+```
+
+```text
+ok       practice  timing-slack-audit  reference 1  nop 0  replay 1  wrong 0  product ok
+1 tasks, 0 with problems; details in /home/you/hb-signoff-demo/signoff-proj/task-check/<时间>
+```
+
+五项的意思：
+
+| 项 | 做了什么 | 这里的结果说明 |
 |---|---|---|
-| 练习题 | `timing-slack-audit` | `/work/spec.json` + `/work/corners/{ff_m40c,ss_125c,tt_25c}.rpt`（`ns`/`ps` 混排，15 条路径） |
-| 练习题 | `power-rail-budget` | `/work/spec.json`（含 `leakage_temp_derate = 1.25`）+ `/work/blocks/*.csv`（`mW`/`uW` 单位换算） |
-| 练习题 | `drc-waiver-triage` | `/work/release.json` + `/work/reports/drc_raw.log` + `/work/waivers/approved.json`（豁免过期分拣） |
-| 隔离考题 🔒 | `ir-drop-hotspot-exam` | `/work/spec.json` + `/work/domains/{vdd_ana,vdd_core}.csv`（`V`/`mV` 压降百分比审计） |
-| 隔离考题 🔒 | `clock-skew-matrix-exam` | `/work/spec.json` + `/work/modes/{func,scan}.rpt`（多模式时钟偏斜检查） |
+| `reference 1` | 运行出题人的参考解并判卷 | 参考解能得满分，题目是可解的 |
+| `nop 0` | 什么都不做就判卷 | 空交卷得 0 分，判卷不会白给分 |
+| `replay 1` | 把参考解的交卷文件放进全新容器重判 | 分数不变，判卷只依赖交卷文件 |
+| `wrong 0` | 判 `samples/` 里那份错误答案 | 格式对但内容错的答案得 0 分，判卷确实在检查内容 |
+| `product ok` | 在题目容器里执行 `signoff-bot --version` | 程序能在这道题的环境里启动 |
 
-写完题目并准备好一份典型算错的对照产物 `samples/timing-slack-audit-wrong/artifacts/work/signoff.json`（例如只读了 1 个 corner、把负裕量算成正值），先后运行 `hb-host doctor --model`、`hb-host setup` 锁定场景，再运行五步真容器校验 `hb-host tasks check --run`：
+不带题号运行 `hb-host tasks check --run` 会把 5 道题都跑一遍（没有 `wrong` 那一项）。自己出题时，这几项各自失败意味着什么，见[准备题目](/modules/tasks#check-failed)。
 
-<TerminalBlock
-  title="hb-host tasks check --run --wrong"
-  badge="Step 2 · 五步验题"
-  command="hb-host tasks check --run timing-slack-audit --wrong samples/timing-slack-audit-wrong"
-  output="results: /path/to/hb-signoff-demo/task-check/20261208T035500Z\nok       practice  timing-slack-audit  reference 1  nop 0  replay 1  wrong 0  product ok\n1 tasks, 0 with problems; details in /path/to/hb-signoff-demo/task-check/20261208T035500Z"
-/>
+## 5. 运行
 
-看到 `reference 1  nop 0  replay 1  wrong 0  product ok`，就能百分之百确定：标准答案满分、空跑零分、仅靠产物重判也能得满分、错解被精准拦成零分，且容器里 `signoff-bot --version` 正常运行。
+```sh
+hb-host go --exam --detach
+hb-host status
+```
 
-## Step 3：无人值守打磨 `v0 → vN`、查看盲测对比与导出复用
+按设计，开发 agent 读了 `MANIFEST.md` 和原始外挂在三道练习题上的失败日志之后，会做这样几件事：把 `scan_recursive` 改成 `true`；写一个 `plugin.py`，提供一个执行 Python 的工具用来做单位换算和解析报表，并用 `post_check` 检查 `signoff.json` 的字段；在练习题上试跑确认后交付。它具体怎么改，取决于你用的模型。
 
-> **说明**：前面 `signoff-bot` 源码机制、5 道签核题目及 `tasks check --run --wrong` 校验均对应真实套件与实测通过的本地校验；下方 `go` / `status` / `report` / `export` 终端回显为基于 `hb-host` 格式的**预期示例输出（Illustrative Example）**，展示联网跑真实大模型时的完整反馈形态。
+结束后（`hb-host status` 第一行是 `in use: no`）：
 
-启动后台闭环：
+```sh
+hb-host report
+hb-host view --out signoff-view.html
+```
 
-<TerminalBlock
-  title="hb-host go --exam --detach"
-  badge="预期示例输出"
-  command="hb-host go --exam --detach"
-  output="go:     started in background (pid 24108, target=exam)\nlog:    /path/to/hb-signoff-demo/state/go.log"
-/>
+报告开头的对比表形如下面这样，数字是示意：
 
-在断网开发沙盒里，`claude-code` 会读取 `MANIFEST.md` 和 `v0` 在 3 道练习题上的失败日志，很快发现两个根因并自己动手迭代外挂：
-- 把 `config.json` 的 `"scan_recursive"` 改为 `true`；
-- 编写 `plugin.py` 注册 `run_python` 工具做精确单位换算与 CSV/日志解析，同时实现 `post_check` 在落盘后校验 `/work/signoff.json` 字段与类型，不合格就打回让模型原地修正；
-- 通过 `hb run` / `hb score` 在练习题上试跑确认稳定满分后，调用 `hb deliver` 冻结版本（如 `v3`）。
+```text
+| 对象 | 版本 | 模型 | 汇总（mean） | 相对基线 | ir-drop-hotspot-exam | clock-skew-matrix-exam | 耗时 | 请求数 | Token |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| delivered | v3 | 允许 | 1.0 | +1.0 | 1.0 | 1.0 | 26.2s | 6 | 14820 |
+| baseline | v0 | 允许 | 0.0 | — | 0.0 | 0.0 | 7.4s | 2 | 3190 |
+| delivered-without-model | v3 | 禁用 | 0.0 | 0 | 0.0 | 0.0 | 2.1s | 0 | 0 |
+```
 
-随后 `hb-host` 自动在两道从未见过的隔离考题（`ir-drop-hotspot-exam`、`clock-skew-matrix-exam`）上同条件运行基线 `v0`、交付版 `v3` 以及无模型对照 `delivered-without-model`：
+读这张表时看三件事：
 
-<TerminalBlock
-  title="hb-host report"
-  badge="预期示例输出"
-  command="hb-host report"
-  output="# 报告\n\n生成时间（UTC）：2026-12-08T04:10:00+00:00。各项数字后的 `[#序号]` 表示它在总账本中的记录序号。\n\n## 对比汇总\n\n| 对象 | 版本 | 模型 | 汇总（mean） | 相对基线 | ir-drop-hotspot-exam | clock-skew-matrix-exam | 耗时 | 请求数 | Token |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| delivered | v3 | 允许 | 1.0 | +1.0 | 1.0 | 1.0 | 26.2s | 6 | 14820 |\n| baseline | v0 | 允许 | 0 | — | 0 | 0 | 7.4s | 2 | 3190 |\n| delivered-without-model | v3 | 禁用 | 0 | 0 | 0 | 0 | 2.1s | 0 | 0 |\n\nhb-host: written to /path/to/hb-signoff-demo/state/report/report.md and /path/to/hb-signoff-demo/state/report/report.json"
-/>
+- `delivered` 比 `baseline` 高多少。这是在开发 agent 没见过的两道题上的差距。
+- `delivered-without-model` 是不是接近 0。如果它也很高，说明外挂是靠写死的脚本得分，而不是让模型做得更好。
+- 交付版多花了多少请求和 token。分数提高通常伴随着花费增加，是否划算由你判断。
 
-注意第三行 `delivered-without-model` 为 `0` 分——这证明提分不是因为外挂把考题答案硬编码进脚本，而是模型结合外挂提供的递归扫描、Python 计算工具和自检闭环真正学会了解决新签核任务！
+## 6. 把外挂用回自己的程序
 
-最后导出成品外挂并带回生产环境：
+```sh
+hb-host export ./exported-signoff-harness
+```
 
-<TerminalBlock
-  title="hb-host export"
-  badge="预期示例输出"
-  command="hb-host export ./exported-signoff-harness"
-  output="exported v3 (hash 8c4e19b02f11, 5 file(s))\nharness: /path/to/hb-signoff-demo/exported-signoff-harness/harness\nreadme:  /path/to/hb-signoff-demo/exported-signoff-harness/README.md\nnext:    set [solver] harness in the next project's project.toml, or see README.md"
-/>
+`exported-signoff-harness/harness/` 里是改好的 `config.json`、`system_prompt.txt` 和新增的 `plugin.py`。在生产环境里，把 `signoff-bot` 的 `--config-dir` 指向这个文件夹即可，不用改调用方式。
 
-::: tip 如何把导出的外挂接回生产脚本？
-你不需要改动生产调用入口，只需在生产环境把 `signoff-bot` 的 `--config-dir` 参数指向导出的 `./exported-signoff-harness/harness`（或在后续优化项目的 `project.toml` 中设置 `[solver] harness = "../exported-signoff-harness/harness"`），即可立即享受经过隔离盲测验证的进化版外挂。
-:::
+想在这个结果上再优化一轮（换模型、加材料、加新题），新建一个项目，在它的 `project.toml` 里写：
+
+```toml
+[solver]
+harness = "../signoff-proj/exported-signoff-harness/harness"
+```
+
+## 照这个例子接入你自己的程序
+
+1. 确认程序满足教程 2 里的三点：题面从标准输入读、请求模型不走代理、支持 `--version`。
+2. 想清楚哪些东西应该放进外挂。只有外挂里的东西开发 agent 才能改：提示词、配置、可插拔的工具和检查脚本适合放进去；程序主体不适合。
+3. 在 `MANIFEST.md` 里写清楚每个文件的作用和可改范围，尤其是扩展口的函数签名。开发 agent 对你的程序的全部了解都来自这份文件和运行日志。
+4. 出题时，每道题准备一份错误答案，用 `--wrong` 检验判卷。
+
+相关细节：[接入产品](/modules/products)、[准备题目](/modules/tasks)。

@@ -1,150 +1,211 @@
-# 实战一：10 分钟跑通内置 Agent
+# 教程 1：跑通示例项目
 
-本教程带你完全**零代码**走通一次完整闭环：用内置的 `tiny` 示例项目，体验如何创建项目、体检模型连通性、启动后台自动打磨、在独立考题上盲测对比，并导出成品外挂。
+用自带的两道示例题把整个流程走一遍：建项目、检查、后台自动优化、考试、看报告、导出外挂。不需要写代码。
 
-## 前置准备
+- **前提**：已完成[安装和配置](/guide/installation)，`hb-host doctor --model <模型名>` 全部是 `ok`，装了 `dsh` 和 `claude-code` 两个运行包，当前终端里有模型密钥的环境变量。
+- **时间**：你动手的部分约 10 分钟。后台优化在我们的服务器实测里跑了约 1 小时，这段时间不用人管。
+- **花费**：那次实测一共约 250 次模型请求、2000 万 token，几乎都花在开发 agent 上。
 
-开始前，请先完成[安装与单机初始化](/guide/installation)，确认以下四件事已就绪：
+两道示例题只是为了走通流程：练习题是“17 加 8，结果写进 `/work/answer`”，考试题是“三个单词按字母排序”。分数高低不说明外挂好坏。
 
-- 本机已安装 `hb-host`，且运行在配备 Docker（当前用户可读写 `/var/run/docker.sock`）和 Harbor `0.24.x` 的 Linux / WSL2 环境。
-- 至少预装了 `dsh` 和 `claude-code`（示例默认由 `dsh` 做题、`claude-code` 做开发教练）。
-- 全局 `~/.config/harness-builder/site.toml` 已配置好上游服务地址和产品路径。
-- 当前终端已导出模型密钥，例如 `export HB_UPSTREAM_KEY="sk-your-key-here"`。
+## 1. 建项目
 
-## Step 1：创建示例项目
+```sh
+hb-host new demo --example tiny
+cd demo
+```
 
-运行 `hb-host new demo --example tiny` 创建一个自包含的入门工作区：
+```text
+project: /home/you/demo
+site:    /home/you/.config/harness-builder/site.toml (found; the project uses it)
+next:    cd demo; fill in project.toml, then run hb-host doctor and hb-host setup
+```
 
-<TerminalBlock
-  title="hb-host new"
-  badge="Step 1"
-  command="hb-host new demo --example tiny"
-  output="project: /path/to/demo\nsite:    ~/.config/harness-builder/site.toml (found; the project uses it)\nnext:    cd demo; fill in project.toml, then run hb-host doctor and hb-host setup"
-/>
-
-命令会在当前目录下生成干净的 `demo/` 目录（如果机器上尚未配置全局 `site.toml`，命令还会贴心额外生成一份 `demo/site.toml` 模板）：
+得到的文件夹：
 
 ```text
 demo/
-├── project.toml               # 项目配置（预设 tiny 示例划分与默认预算）
-├── materials/                 # 专家经验材料空目录
-├── README.md                  # tiny 示例说明
+├── project.toml        这次实验的全部选择
+├── materials/          给开发 agent 的参考资料，现在是空的
+├── README.md
 └── tasks/
-    ├── example-practice/      # 公开练习题：把 17 和 8 相加并写入 /work/answer
-    └── example-exam/          # 隔离考题：将 cherry, apple, banana 按字母排序写入 /work/answer
+    ├── example-practice/   练习题
+    └── example-exam/       考试题
 ```
 
-## Step 2：填写 `project.toml` 中的模型名
+如果第二行写的是 `(a template: fill it in; ...)`，说明没找到站点文件，命令在项目里另写了一份模板。回到[安装和配置](/guide/installation)第 4 步把站点文件放好，再删掉项目里这份。
 
-进入 `demo/` 目录打开 `project.toml`。除了两个带 `<...>` 尖括号的占位符外，其余字段都已配好可直接沿用（`hb-host doctor` 与 `hb-host setup` 会拦截未替换的 `<...>` 占位符）：
+## 2. 填模型名，调小预算
+
+打开 `project.toml`，改四行。前两行必须改，后两行是把开发阶段的上限从模板默认的 24 小时、6000 次请求调到适合试跑的大小。
 
 ```toml
 [solver]
-product = "dsh"
-model = "claude-sonnet-4-5"    # 把默认占位符替换为你的做题模型名
-hours_per_task = 2
-settings = { reasoning_effort = "high" }
+model = "<做题模型名>"     # 改成你的模型名
 
 [developer]
-product = "claude-code"
-model = "claude-sonnet-4-5"    # 替换为你的开发教练模型名（可与做题模型相同或不同）
-hours = 24
-requests = 6000
+model = "<开发模型名>"     # 改成你的模型名，可以和上面相同
+hours = 1                  # 模板里是 24
+requests = 300             # 模板里是 6000
 ```
 
-::: tip 关于单题时限的小细节
-示例自带两道小练习题的 `task.toml` 里都写了 `[agent] timeout_sec = 120`。虽然项目配置写了 `hours_per_task = 2`（7200 秒），实际单次做题时限会取 `min(task_timeout, run_seconds - reserve_seconds)`，即每道题最多跑 120 秒，因此 `setup` 时会主动打印提醒，不用担心真等两小时。
+其余的值先不动。想用命令改的话：
+
+```sh
+sed -i -e 's/<做题模型名>/你的模型名/' -e 's/<开发模型名>/你的模型名/' project.toml
+sed -i -e 's/^hours = 24/hours = 1/' -e 's/^requests = 6000/requests = 300/' project.toml
+```
+
+## 3. 检查和组装
+
+三条命令，每条几秒到十几秒。
+
+```sh
+hb-host tasks check
+```
+
+```text
+ok       practice  example-practice
+ok       exam      example-exam
+2 tasks, 0 with problems
+```
+
+这一步只读题目文件，检查格式和划分，不启动容器。
+
+```sh
+hb-host doctor --model
+```
+
+在项目文件夹里运行时，它除了检查机器，还会检查 `project.toml` 和用到的两个产品，并用项目里写的模型名发一次真实请求。每一行都应该是 `ok`；有 `PROBLEM` 的话，冒号后面是原因，对照[安装和配置](/guide/installation#doctor)里的表处理。
+
+```sh
+hb-host setup
+```
+
+```text
+site:     /home/you/.config/harness-builder/site.toml
+scenario: /home/you/demo/scenario (new)
+state:    /home/you/demo/state
+tasks:    1 practice, 1 exam
+time:     each run gives the solver at most 7180 s (7200 s - 20 s reserve); 2 of 2 tasks set a
+          shorter limit of their own (task.toml [agent] timeout_sec): example-exam 120 s,
+          example-practice 120 s
+exam:     2 objects (delivered, baseline) x 1 exam tasks x 1 repeats = 2 runs
+          with up to 1 reruns of each invalid run: at most 4 runs,
+          ...
+next:     hb-host check
+```
+
+`setup` 把配置和题目组装成 `scenario/`，并告诉你两件值得看一眼的事：
+
+- `time` 一行：每次做题最多给多长时间。这里两道示例题自己把时限定成了 120 秒，所以不会真的等两小时。
+- `exam` 一行：考试一共要跑几次。这里是交付版和原版各做一道题，共 2 次。
+
+之后只要改了 `project.toml`、`site.toml` 或题目，就再运行一次 `hb-host setup`。忘了的话，后面的命令会直接拒绝并提示你。
+
+## 4. 后台运行
+
+```sh
+hb-host go --exam --detach
+```
+
+```text
+go:     started in background (pid 31042, target=exam)
+log:    /home/you/demo/state/go.log
+```
+
+这条命令在后台依次做下面的事，可以关掉终端：
+
+| 阶段 | 做什么 | 大致耗时 |
+|---|---|---|
+| 接入检查 | 在练习题上真跑一次，确认做题、判卷和隔离正常 | 几分钟（第一次要构建题目镜像） |
+| 基线 | 原始外挂 `v0` 做一遍练习题 | 一两分钟 |
+| 开发 | 开发 agent 读日志、改外挂、试跑，直到交付 | 实测 58 分钟（上限设的是 1 小时） |
+| 交付检查 | 交付的版本在干净环境里试跑一次 | 一两分钟 |
+| 考试 | 交付版和原版各做一遍考试题 | 一两分钟 |
+| 报告 | 写出报告文件 | 几秒 |
+
+随时可以看进度：
+
+```sh
+hb-host status
+tail -n 20 state/go.log
+```
+
+`status` 第一行 `in use:` 是当前正在做什么；变成 `no` 就是全部结束了。下面是那次实测结束后的输出（那次多开了一组“不许调用模型”的对照，这里略去它那一行）：
+
+```text
+in use:      no
+development: 1 session(s), time 58m / 1h 0m, requests 250 / 300
+             10 run(s) (1 baseline), 4 invalid, 13 version(s) saved, last designated: v12
+delivery:    1 check(s)
+  v12: passed
+  accepted: v12 (bbdf8918cef5)
+exam x0001 (finished):
+  delivered: agg=0, counted=1, no_score=0, empty=0
+  baseline: agg=0, counted=1, no_score=0, empty=0
+```
+
+怎么读：
+
+- `development`：开了 1 次开发会话，用了 58 分钟和 250 次请求。开发 agent 试跑了 10 次，存下 13 个外挂版本（`v0` 到 `v12`），最后提名交付的是 `v12`。`4 invalid` 是 4 次被判为无效的试跑，无效的运行不计分。
+- `delivery`：`v12` 通过了交付检查，成为正式交付的版本。
+- `exam`：每个对象一行，`agg` 是汇总分。这次交付版和原版在考试题上都是 0 分。只有一道考试题、用的又是一个小模型，这个结果不说明什么；你用自己的模型跑出来的数字会不同。
+
+**如果中途停了**（机器重启、`go.log` 末尾有报错、`in use: no` 但没有 `exam` 那几行）：看 `state/go.log` 最后几行的原因，处理后重新运行同一条 `hb-host go --exam --detach`，已经完成的阶段会跳过。想主动停下来用 `hb-host stop`。
+
+::: warning 考试只能考一次
+默认情况下，一个状态文件夹里考试只能进行一次，考过之后不能再继续开发。想先看看开发结果再决定考不考，就去掉 `--exam`：`hb-host go --detach` 会停在交付检查之后，之后再运行 `hb-host go --exam`。
 :::
 
-## Step 3：离线查题、真请求体检与组装场景
+## 5. 看结果
 
-先用秒级离线检查确认两道示例题本身没有格式问题，再跑一次带 `--model` 的真实连通体检（会发一次极小探测请求校验上游和密钥）：
+```sh
+hb-host report
+```
 
-<TerminalBlock
-  title="hb-host tasks check"
-  badge="Step 3 · 离线查题"
-  command="cd demo && hb-host tasks check"
-  output="ok       practice  example-practice\nok       exam      example-exam\n2 tasks, 0 with problems"
-/>
+报告开头是一张对比表，后面是逐条明细。同样的内容也写在 `state/report/report.md` 和 `report.json` 里。
 
-<TerminalBlock
-  title="hb-host doctor --model"
-  badge="Step 3 · 连通体检"
-  command="hb-host doctor --model"
-  output="site file: ~/.config/harness-builder/site.toml\nok  docker\nok  docker socket (/var/run/docker.sock)\nok  harbor (harbor, 0.24.0)\nok  model key $HB_UPSTREAM_KEY\nok  model service address\nok  project.toml\nok  product dsh (~/.local/share/hb-products/dsh)\nok  product claude-code (~/.local/share/hb-products/claude-code)\nok  model claude-sonnet-4-5 (solver, developer)"
-/>
+```text
+## 对比汇总
 
-接着执行 `hb-host setup`，锁定练习题与考题划分、把 `tasks/` 组装进隔离目录 `scenario/` 并输出时间预算估算：
+| 对象 | 版本 | 模型 | 汇总（mean） | 相对基线 | example-exam | 耗时 | 请求数 | Token |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| delivered | v12 | 允许 | 0.0 | 0 | 0.0 | 23.9s | 3 | 38765 |
+| baseline | v0 | 允许 | 0.0 | — | 0.0 | 22s | 2 | 17724 |
+```
 
-<TerminalBlock
-  title="hb-host setup"
-  badge="Step 3 · 组装场景"
-  command="hb-host setup"
-  output="site:     ~/.config/harness-builder/site.toml\nscenario: /path/to/demo/scenario (new)\nstate:    /path/to/demo/state\ntasks:    1 practice, 1 exam\ntime:     each run gives the solver at most 7180 s (7200 s - 20 s reserve); 2 of 2 tasks set a shorter limit of their own (task.toml [agent] timeout_sec): example-exam 120 s, example-practice 120 s\nexam:     2 objects (delivered, baseline) x 1 exam tasks x 1 repeats = 2 runs\n          with up to 1 reruns of each invalid run: at most 4 runs,\n          at most 12.0 hours by the time limits one run at a time (7200 s run + 1800 s score + 1800 s invalid check each;\n          parallel_runs = 1); the exam may be held 1 time(s)\nnext:     hb-host check"
-/>
+- `delivered` 是交付的版本，`baseline` 是原始外挂。
+- “相对基线”是交付版汇总分减去原版汇总分，正数表示提高了。
+- 后三列是这个对象做完全部考试题的总耗时、模型请求数和 token 数。
 
-## Step 4：一条命令后台跑通闭环并监控进度
+想看每个版本改了什么、每次试跑的分数，生成网页：
 
-不需要依次手动敲 `check`、`baseline`、`develop`、`deliver`、`exam`、`report`。直接用 `hb-host go --exam --detach` 在后台拉起全流程调度器（`--exam` 表示交付通过后自动进行一次隔离盲测考试；`--detach` 表示脱离终端后台运行）：
+```sh
+hb-host view
+```
 
-<TerminalBlock
-  title="hb-host go --exam --detach"
-  badge="Step 4 · 后台运行"
-  command="hb-host go --exam --detach"
-  output="go:     started in background (pid 12345, target=exam)\nlog:    /path/to/demo/state/go.log"
-/>
+它在当前文件夹写出 `hb-view.html`，是一个不依赖网络的单文件。在服务器上生成的话，拷到自己电脑上用浏览器打开，例如 `scp 服务器:~/demo/hb-view.html .`。这个命令只读状态文件夹，后台还在运行时也可以随时生成。
 
-你可以随时用 `tail -f state/go.log` 看实时日志，或用 `hb-host status` 查看当前阶段、时间和请求消耗。以下为运行中与运行结束后的典型输出格式：
+## 6. 导出外挂
 
-<TerminalBlock
-  title="hb-host status（运行中示例）"
-  badge="实时监控"
-  command="hb-host status"
-  output="in use:      development session (pid 12346)\ngo:          running (pid 12345)\ndevelopment: 1 session(s), time 2m / 24h 0m, requests 18 / 6000\n             2 run(s) (1 baseline), 2 version(s) saved, last designated: none\ndelivery:    none\nexams:       none"
-/>
+```sh
+hb-host export ./out
+```
 
-当 `go --exam` 完成全部阶段后，`hb-host status` 的 `in use` 会变为 `no`，并展示交付版本与最终考试统计：
+输出形如（文件数因外挂而异）：
 
-<TerminalBlock
-  title="hb-host status（完成态示例）"
-  badge="闭环完成"
-  command="hb-host status"
-  output="in use:      no\ndevelopment: 1 session(s), time 4m / 24h 0m, requests 24 / 6000\n             3 run(s) (1 baseline), 2 version(s) saved, last designated: v1\ndelivery:    1 check(s)\n  v1: passed\n  accepted: v1 (a1b2c3d4e5f6)\nexam x0001 (finished):\n  delivered: agg=1, counted=1, no_score=0, empty=0\n  baseline: agg=1, counted=1, no_score=0, empty=0"
-/>
+```text
+exported v12 (hash bbdf8918cef5, 4 file(s))
+harness: /home/you/demo/out/harness
+readme:  /home/you/demo/out/README.md
+next:    set [solver] harness in the next project's project.toml, or see README.md
+```
 
-## Step 5：查看中文对比汇总表与网页快照
+`out/harness/` 就是交付的外挂，一个可以随意复制的普通文件夹。`out/README.md` 写着它的版本、哈希、来自哪个产品和模型，以及怎么单独运行它。
 
-运行 `hb-host report` 生成并打印中文盲测报告（同时写入 `state/report/report.md` 和 `state/report/report.json`）。报告下方 `## 详细记录` 各小节中数字后的 `[#序号]` 都对应总账本 `state/ledger/ledger.jsonl` 中的可追溯记录（顶部的 `## 对比汇总` 表格本身保持简洁数字，不带 `[#序号]`）：
+## 接下来
 
-<TerminalBlock
-  title="hb-host report（示例输出）"
-  badge="Step 5 · 盲测对比"
-  command="hb-host report"
-  output="# 报告\n\n生成时间（UTC）：2026-12-08T03:20:00+00:00。各项数字后的 `[#序号]` 表示它在总账本中的记录序号。\n\n## 对比汇总\n\n| 对象 | 版本 | 模型 | 汇总（mean） | 相对基线 | example-exam | 耗时 | 请求数 | Token |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| delivered | v1 | 允许 | 1.0 | 0 | 1.0 | 18.4s | 2 | 3420 |\n| baseline | v0 | 允许 | 1.0 | — | 1.0 | 21.6s | 3 | 4180 |\n\nhb-host: written to /path/to/demo/state/report/report.md and /path/to/demo/state/report/report.json"
-/>
-
-如果你想更直观地翻看每版外挂改了哪些文件（带相邻版本 Diff 对比）、查看开发教练每轮做了什么，运行 `hb-host view` 生成单文件交互网页快照（只读操作，运行过程中也能随时生成）：
-
-<TerminalBlock
-  title="hb-host view"
-  badge="网页快照"
-  command="hb-host view"
-  output="/path/to/demo/hb-view.html"
-/>
-
-在浏览器里打开 `hb-view.html`，可以一站式浏览 **现在**、**版本**（含 `MANIFEST.md` 与版本 Diff）、**练习题**、**考试**、**花费** 和 **去哪里看** 六大板块。
-
-## Step 6：导出成品外挂用于生产或下一轮接力
-
-最后用 `hb-host export` 校验账本哈希链并把通过验收的外挂复制到一个全新可写目录：
-
-<TerminalBlock
-  title="hb-host export"
-  badge="Step 6 · 导出投产"
-  command="hb-host export ./exported-harness"
-  output="exported v1 (hash a1b2c3d4e5f6, 3 file(s))\nharness: /path/to/demo/exported-harness/harness\nreadme:  /path/to/demo/exported-harness/README.md\nnext:    set [solver] harness in the next project's project.toml, or see README.md"
-/>
-
-导出的 `./exported-harness/README.md` 会完整记录版本哈希、来源模型/产品以及单跑测试所需的环境变量说明；如果想继续优化，只需在下一个新项目的 `project.toml` 里添上 `[solver] harness = "../demo/exported-harness/harness"` 即可接力起跑。
-
-恭喜！你已经完整跑通了 `harness-builder`。接下来可以继续看[实战二：5 步接入最简自研脚本（helloworld）](/tutorials/hello-world)，用 35 行 Python 脚本快速上手自研程序接入；需要多轮工具扩展和自制业务题时，再进阶阅读[实战三：芯片签核多轮工具实战](/tutorials/custom-app)。
+- 把自己的程序接进来优化：[教程 2：接入自己的程序](/tutorials/hello-world)。
+- 换成自己的题：[准备题目](/modules/tasks)。
+- 想一步步手动执行、调预算、加参考资料：[运行优化](/modules/optimization)。

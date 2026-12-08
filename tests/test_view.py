@@ -110,21 +110,41 @@ class TableRows(HTMLParser):
             self.cell = None
 
 
+def version_cards(page):
+    """Version name -> the text of its card, markup removed and entities decoded."""
+    cards = {}
+    for chunk in page.split('<details class="ver')[1:]:
+        name = re.search(r'id="ver-(v[0-9]+)"', chunk)[1]
+        cards[name] = html.unescape(re.sub(r"<[^>]+>", " ", chunk.split("</details>")[0]))
+    return cards
+
+
 def test_view_complete_course(tmp_path):
     state = make_course(tmp_path)
     assert (state.root / "busy.lock").exists()  # include even this metadata in the snapshot
     page = render(state.root, tmp_path / "page.html")
     for title in ("现在", "版本", "练习题", "考试", "花费", "去哪里看"):
         assert title in page
+    for anchor in ("overview", "versions", "practice", "exam", "costs", "runs"):
+        assert f'href="#{anchor}"' in page and f'<section id="{anchor}">' in page
     # All three attacker-controlled sources are shown as text, not markup.
     assert PAYLOAD not in page
     decoded = html.unescape(page)
     for prefix in ("Review note: ", "Manifest example: ", "File example: "):
         assert prefix + PAYLOAD in decoded
     assert "+Check all answer fields" in decoded and "-First draft" in decoded
+    assert '<span class="da">' in page and '<span class="dd">' in page  # the diff is coloured by line
     rows = TableRows(page).rows
-    for version, nomination in (("v0", "未提名"), ("v1", "曾提名"), ("v2", "最后提名")):
-        assert any(version in cells and nomination in " ".join(cells) for cells in rows)
+    cards = version_cards(page)
+    assert list(cards) == ["v0", "v1", "v2"]
+    for version, nomination in (("v0", None), ("v1", "曾提名"), ("v2", "最后提名")):
+        assert [n for n in ("曾提名", "最后提名") if n in cards[version]] == [n for n in (nomination,) if n]
+    assert "交付检查：passed" in cards["v2"] and "交付版本" in cards["v2"] and "交付版本" not in cards["v1"]
+    assert "initial harness" in cards["v0"] and "First attempt" in cards["v1"]
+    # The summary tiles answer the first questions without reading a table.
+    tiles = html.unescape(re.sub(r"<[^>]+>", " ", page.split('<div class="tiles">')[1].split("<h2>")[0]))
+    for text in ("考试结果", "+1.0 相对基线", "交付版本", "交付检查通过", "开发用量", "保存的版本"):
+        assert text in tiles
     # Each practice score belongs in the right version's column. The partial product
     # has no harness version; 0.5 must never be presented as a run score.
     matrix_row = next(c for c in rows if c and c[0] == "p1" and any("基线" in v for v in c))
@@ -145,6 +165,7 @@ def test_view_complete_course(tmp_path):
     costs = next(r for r in rows if r[0] == "开发 agent")
     assert costs[1] == "7" and costs[-1] == "252"
     assert not re.search(r'(?:src|href)\s*=\s*["\'](?:https?:)?//', page, re.I)
+    assert "@import" not in page and "url(" not in page  # nothing is fetched, fonts included
 
 
 def test_view_live_partial_ledger(open_stub_state, tmp_path, monkeypatch):
@@ -175,6 +196,37 @@ def test_view_live_partial_ledger(open_stub_state, tmp_path, monkeypatch):
     assert any("pending-probe" in r and "p2" in r for r in rows)
     assert any("dev/r0042" in r and "p2" in r and "v0" in r for r in rows)
     assert any(r[:2] == ["requests", "2"] for r in rows)
+
+
+def _save(state, tmp_path, name, files):
+    folder = tmp_path / "drafts" / name
+    folder.mkdir(parents=True)
+    for rel, text in files.items():
+        (folder / rel).write_text(text)
+    return state.repo.save(folder)["version"]
+
+
+def test_version_is_compared_with_the_closest_earlier_version(open_stub_state, tmp_path, monkeypatch):
+    """Numbers are the order of saving. A version taken up again from an older one is not
+    shown as a rewrite of the version saved just before it."""
+    state = open_stub_state()
+    notes = "".join(f"rule {i}\n" for i in range(30))
+    line = _save(state, tmp_path, "a", {"start": "run\n", "notes.md": notes})
+    other = _save(state, tmp_path, "b", {"start": "something else\n", "tool.py": "x = 1\n", "more.txt": "y\n"})
+    again = _save(state, tmp_path, "c", {"start": "run\n", "notes.md": notes + "rule 30\n"})
+    assert (line, other, again) == ("v1", "v2", "v3")
+    page = render(state.root, tmp_path / "branch.html")
+    card = version_cards(page)["v3"]
+    assert "v1 → v3" in card and "v2 → v3" not in card
+    assert "最接近 v1（不是上一编号）" in card and "1 个文件不同" in card
+    assert "系统不记录版本之间的派生关系" in card
+    assert "+rule 30" in card and "tool.py" not in card
+
+    # When the folders cannot be inventoried the page says so and falls back to the number.
+    from harness_builder import view
+    monkeypatch.setattr(view, "_VERSION_TREE_ENTRIES", 1)
+    card = version_cards(render(state.root, tmp_path / "large.html"))["v3"]
+    assert "v2 → v3" in card and "退回与上一编号 v2" in card and "目录过大，未比较" in card
 
 
 def test_missing_and_unreadable_scores_are_not_zero(open_stub_state, tmp_path):

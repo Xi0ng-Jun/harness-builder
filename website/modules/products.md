@@ -1,75 +1,184 @@
-# 模块 2：做题与开发产品接入
+# 接入产品
 
-在 `harness-builder` 中，“产品（Product）”分为**做题选手（Solver）**和**开发教练（Developer）**两条线。你可以直接组合内置的三个通用编码 Agent，也可以用标准适配器接进自己的垂直领域大模型程序。
+“产品”指参与运行的两个程序：**做题产品**（被优化的对象）和**开发 agent**（修改外挂的那个）。两者在 `project.toml` 里分别指定：
 
-## 三款内置产品横向对比
+```toml
+[solver]
+product = "dsh"            # 做题产品
+model = "你的做题模型"
 
-通过 `hb-host product install {dsh,claude-code,codex} <dest>` 即可在单机准备好下面三款内置产品的离线运行包：
+[developer]
+product = "claude-code"    # 开发 agent
+model = "你的开发模型"
+```
 
-| 对比维度 | `dsh` | `claude-code` | `codex` |
+产品名来自站点文件里的 `[products.<名字>]`。这一页讲内置的三个产品、怎么接入自己的程序、怎么让开发 agent 用另一套模型服务。
+
+## 内置的三个产品
+
+三个都既能做题也能做开发 agent。用之前先装运行包并登记到站点文件，见[安装和配置](/guide/installation)第 3、4 步。
+
+| | `dsh` | `claude-code` | `codex` |
 |---|---|---|---|
-| **请求协议（`api`）** | `messages`（`/v1/messages`） | `messages`（`/v1/messages`） | `responses`（`/v1/responses`，通常 `auth = "bearer"`） |
-| **运行包结构要求** | `bin/dsh`；改源码还需 `bin/dsh-from-snapshot` 与 `source/` | `bin/claude` | `bin/codex`（纯静态 ELF，无需 Node）及可选 `bin/rg` |
-| **`[solver] settings` 固定参数** | `reasoning_effort`（`"high"` / `"max"`，映射 `output_config.effort`） | `reasoning_effort`（`"low"` / `"medium"` / `"high"` / `"max"` → `output_config.effort`）、`max_output_tokens`（正整数 → `max_tokens`） | `reasoning_effort`（`"low"` / `"medium"` / `"high"` / `"xhigh"` → `reasoning.effort`） |
-| **外挂允许修改的部位** | `plugins/cordis.patch.json`（仅允许 `insert` `hb-local-*` 插件 `./*.mjs`，禁符号链接）、`product/`（复制完整 `source/` 全量加载 8 个包） | `CLAUDE.md`、`settings.json`、`bin/`，以及 `start` 传给 `launch.py` 的其余 CLI 参数 | `codex-home/`（复制到 `$CODEX_HOME`，可含 `AGENTS.md`、`config.toml`、`skills/`、`prompts/`，禁符号链接与 `auth.json`）与 `bin/` |
-| **可否作为开发教练** | 支持（`args` 仅支持 `[]` 或 `["--effort", "high"\|"max"]`） | 支持（支持如 `["--effort", "max"]`） | 支持（`args` 仅支持 `[]` 或 `["--effort", "low"\|"medium"\|"high"\|"xhigh"]`） |
+| 模型接口 | Anthropic Messages（`/v1/messages`） | Anthropic Messages（`/v1/messages`） | OpenAI Responses（`/v1/responses`），站点文件通常要写 `auth = "bearer"` |
+| 可固定的做题设置 | `reasoning_effort`：`"high"`、`"max"` | `reasoning_effort`：`"low"`、`"medium"`、`"high"`、`"max"`；`max_output_tokens`：正整数 | `reasoning_effort`：`"low"`、`"medium"`、`"high"`、`"xhigh"` |
+| 外挂里能改什么 | 插件（`plugins/`）；要改 DSH 源码的话还有整份 `product/` | `CLAUDE.md`、`settings.json`、`bin/` 下的脚本、启动参数 | `codex-home/` 下的 `AGENTS.md`、`config.toml`、`skills/`、`prompts/`；`bin/` 下的脚本 |
+| 作开发 agent 时可传的参数 | `[]` 或 `["--effort", "high"]`、`"max"` | 例如 `["--effort", "max"]` | `[]` 或 `["--effort", "low"]` 到 `"xhigh"` |
 
-::: tip 固定参数为什么不可从外挂修改？
-无论用内置产品还是自研适配器，做题启动器都会自动剥离或忽略外挂传入的 `--model`、`--effort`、`--permission-mode` 等敏感参数，强制以 `/opt/hb/fixed.json` 覆盖，并由本地网关核验请求体是否真正带有这些固定参数。这能保证提分只来自外挂本身，而不是外挂暗中把小模型换成了大模型。
+**固定设置**写在 `project.toml` 的 `[solver] settings` 里：
+
+```toml
+[solver]
+product = "claude-code"
+settings = { reasoning_effort = "high", max_output_tokens = 16000 }
+```
+
+这些值由你决定，外挂改不了：启动器只从一个只读文件里读它们，模型出口还会核对每个请求里是否带着同样的值，不一致的运行判为无效。这样可以确定分数的变化来自外挂，而不是外挂悄悄调高了推理强度。
+
+**开发 agent 的参数**写在站点文件里：
+
+```toml
+[developer]
+image = "python:3.12-bookworm"
+args = ["--effort", "max"]
+```
+
+::: tip 让开发 agent 改 DSH 的源码
+`hb-host product install dsh <目录>` 会同时导出一份源码到 `<目录>/source`。把这个路径加进 `project.toml` 的 `[materials] paths`，开发 agent 就能读到 DSH 的内部结构。
 :::
 
-## 自研 `adapter` 目录完整规范
+## 接入自己的程序
 
-任何通过标准输入读题目、通过本地 HTTP 接口调模型的程序，都可以写一个轻量的 `adapter` 目录接入 `hb-host`（也可为内置产品提供 `adapter` 覆盖内置启动器或初始外挂）。
-
-::: tip 上手示例推荐
-- 想先看最小可运行模板：前往[实战二：5 步接入最简自研脚本（helloworld）](/tutorials/hello-world)（35 行 `hello.py` + 3 样 `adapter` 文件 + 6 条避坑清单）。
-- 想看带 `plugin.py` 多轮工具与 `post_check` 自修复的完整工程：前往[实战三：芯片签核多轮工具实战](/tutorials/custom-app)。
-:::
-
-### 1. 在 `site.toml` 注册
+任何从标准输入读任务、通过 HTTP 调用模型的程序都可以接入，不用改 `hb-host`。准备两个文件夹，在站点文件里登记：
 
 ```toml
 [products.my-agent]
-path    = "/path/to/my-agent-runtime"   # 只读挂载到做题容器 /opt/hb/product
-adapter = "/path/to/my-agent-adapter"   # 包含下面 3~4 个文件
+path    = "/data/runtimes/my-agent"      # 运行包：程序本身和它需要的一切
+adapter = "/data/hb-products/my-agent"   # 接入文件夹：下面三样东西
 ```
 
-### 2. `adapter` 目录必需结构
+从零开始的完整例子见[教程 2](/tutorials/hello-world)（35 行脚本）和[教程 3](/tutorials/custom-app)（带工具扩展的程序）。下面是约定的完整说明。
 
-| 文件 | 是否必需 | 核心契约与注意点 |
-|---|---|---|
-| **`product.json`** | **必需** | 必须声明 `launcher`、`harness`、`version_command`（首项必须位于 `/opt/hb/product/...` 之下，如 `["/opt/hb/product/bin/my-agent", "--version"]`）和 `settings`（可为空对象 `{}`，或枚举/正整数约束映射 `request_path`）。可选 `name`、`api`（默认 `"messages"`，可选 `"responses"`）以及 `developer`（开发启动器文件名）。 |
-| **`launch.py`** | **必需**（由 `launcher` 指定） | `setup` 会以只读方式复制到 `/opt/hb/launch.py`。必须从 `/opt/hb/fixed.json` 读取 `model` 与 `settings`（**不得信任来自 `harness/start` 的 CLI 参数或环境变量**），从 `HB_MODEL_URL` 和 `HB_MODEL_KEY` 读取网关地址和密钥，透传 `stdin` 题目内容并拉起 `/opt/hb/product/...`，日志写入 `$HB_LOGS` 或 `$TMPDIR`。 |
-| **`harness/`** | **必需**（由 `harness` 指定） | 初始外挂 `v0`。必须包含可执行文件 `start`（`chmod +x`，通常只需 `exec python3 -B /opt/hb/launch.py`），强烈建议附带 `MANIFEST.md` 写明目录内各文件的作用、可调整参数和不可触碰的契约。 |
-| **`developer.py`** | **可选**（由 `developer` 指定） | 仅当希望这个自研产品也能担任 `[developer]` 开发教练时才需要。`setup` 会把 `adapter` 顶层文件复制到 `scenario/developer/`，进沙盒 `$HB_BIN/developer/` 后执行 `exec "$HB_PYTHON" -B "$HB_BIN/developer/<developer>" <site [developer] args>`；开发期间从 `$HB_BRIEF` 读任务，仅走 `HB_MODEL_URL`/`HB_MODEL_KEY`/`HB_MODEL`，运行状态写 `$HOME`（即 `$HB_WORKSPACE/.home`）。 |
+### 程序要满足的条件
 
-<TerminalBlock
-  title="校验自定义 adapter 与产品连通性"
-  badge="产品体检"
-  command="hb-host doctor --model"
-  output="site file: ~/.config/harness-builder/site.toml\n...\nok  project.toml\nok  product my-agent (/path/to/my-agent-runtime; adapter /path/to/my-agent-adapter)\nok  product claude-code (~/.local/share/hb-products/claude-code)\nok  model claude-sonnet-4-5 (solver, developer)"
-/>
+- 任务文本从标准输入读；结果写到题目规定的文件路径，别的输出不计分。
+- 模型请求只发到 `hb-host` 给的那一个地址，只用那一个模型，接口是 Anthropic Messages、OpenAI Chat 或 OpenAI Responses 之一。
+- 题目容器不能联网，程序需要的东西都要在运行包里，或已经在题目镜像里。
+- 请求模型时不走环境里的代理。模型地址是本机的出口。
 
-## 开发侧可选 Agent 与独立模型服务配置
+### 运行包文件夹（`path`）
 
-在很多业务里，你希望**做题选手用目标业务模型**（如轻量低延迟模型或特定私有部署），而**开发教练用推理能力更强的模型**（如另一套 API 服务或不同鉴权协议）。
+运行时只读挂到容器的 `/opt/hb/product`。里面的文件要让题目容器里的用户（通常不是 root）能读、能执行：`chmod -R a+rX <文件夹>`。
 
-`site.toml` 的 `[models]` 提供了完整的开发侧独立上游配置，未填写的字段会自动回退到做题侧配置：
+### 接入文件夹（`adapter`）
+
+```text
+my-agent-adapter/
+├── product.json     产品说明
+├── launch.py        做题启动器
+└── harness/         初始外挂，至少有可执行的 start
+    ├── start
+    └── MANIFEST.md
+```
+
+**`product.json`**
+
+```json
+{
+  "name": "my-agent",
+  "launcher": "launch.py",
+  "harness": "harness",
+  "api": "messages",
+  "version_command": ["/opt/hb/product/bin/my-agent", "--version"],
+  "settings": {
+    "reasoning_effort": {"values": ["high", "max"], "request_path": "reasoning_effort"},
+    "max_output_tokens": {"type": "positive_integer", "request_path": "max_tokens"}
+  }
+}
+```
+
+| 键 | 含义 |
+|---|---|
+| `launcher` | 做题启动器的文件名 |
+| `harness` | 初始外挂的文件夹名 |
+| `version_command` | 在题目容器里查版本的命令。第一项必须是 `/opt/hb/product/` 下的程序本身，要能以退出码 0 结束并有输出 |
+| `settings` | 允许在 `[solver] settings` 里固定的设置。每项写允许的值（`values`）或 `"type": "positive_integer"`，再写它在模型请求 JSON 里的位置（`request_path`，多层用 `.` 分隔）。没有就写 `{}` |
+| `api` | 可选，`"messages"`（默认）或 `"responses"`。`doctor --model` 按它决定用哪种格式试探模型服务 |
+| `developer` | 可选，开发启动器的文件名。有这一项的产品才能用作 `[developer] product` |
+| `name` | 只作说明；实际用的名字是站点文件里的 |
+
+**做题启动器**
+
+一次做题时，容器里的情况：
+
+| 位置 | 内容 |
+|---|---|
+| `/opt/hb/product` | 运行包，只读 |
+| `/opt/hb-harness`（环境变量 `HB_HARNESS`） | 这次用的外挂，只读。它的 `start` 被执行，题面在标准输入 |
+| `/opt/hb/launch.py` | 你的启动器，只读 |
+| `/opt/hb/fixed.json` | 只读。这次运行固定的东西：`model`、`settings`、`agent_seconds`、`workdir` |
+| 环境变量 `HB_MODEL_URL`、`HB_MODEL_KEY` | 模型地址和这次运行专用的密钥 |
+| 环境变量 `HB_LOGS`、`TMPDIR` | 可以写日志和临时文件的地方 |
+
+启动器要做四件事：
+
+1. 从 `/opt/hb/fixed.json` 读模型名和固定设置，不从环境变量读。外挂的 `start` 先于启动器运行，能改环境变量，改不了这个文件。
+2. 把模型地址、密钥、模型名和固定设置交给你的程序（参数、配置文件或环境变量都行），然后启动它，标准输入原样传下去。
+3. 外挂通过 `start` 传来的参数里如果有会改变模型或固定设置的，丢掉。
+4. 程序自己的日志写到 `$HB_LOGS` 下，才会随这次运行保留下来。
+
+一个要注意的地方：一次运行里的**每个**模型请求都要用同一个模型、带同样的固定设置。程序如果有附带的请求（起标题、做摘要、子 agent），要么关掉，要么让它们也用同样的模型和设置，否则这次运行会被判无效。
+
+**初始外挂**
+
+至少有一个可执行的 `start`，通常就两行：
+
+```sh
+#!/bin/sh
+exec python3 -B /opt/hb/launch.py
+```
+
+再写一份 `MANIFEST.md`，说明外挂里每个文件的作用、哪些可以改、启动器怎么读它们。开发 agent 对你的程序的了解主要来自这份文件；交付时这份文件也必须存在。
+
+### 逐级检查
+
+按这个顺序，每一步通过再做下一步：
+
+| 命令 | 检查什么 |
+|---|---|
+| `hb-host doctor` | 接入文件夹是否完整、`product.json` 是否正确、`start` 是否可执行、运行包里有没有那个程序 |
+| `hb-host setup` | `[solver] settings` 是否符合 `product.json` 的声明 |
+| `hb-host tasks check --run` | 在每道题的镜像里、以题目的用户执行 `version_command`，不调用模型 |
+| `hb-host check` | 在一道练习题上真跑一次并判卷，并核对模型请求里的模型和固定设置 |
+
+`check` 失败时，看 `state/check/cNNNN/runs/rNNNN/` 下的 `run.stdout`、`run.stderr`。
+
+### 让自己的程序也能当开发 agent
+
+多数情况不需要：用内置的 `claude-code` 当开发 agent 就行。确实需要时，在 `product.json` 里加 `"developer": "developer.py"`，并提供这个文件。开发启动器的约定：
+
+- 从环境变量 `HB_BRIEF` 指向的文件读任务书，不交互地运行到结束。
+- 只通过 `HB_MODEL_URL`、`HB_MODEL_KEY`、`HB_MODEL` 访问模型。
+- 当前目录是工作区（`HB_WORKSPACE`），`HOME` 在工作区里；会话和状态文件写在 `HOME` 下，中断后才能接着做。
+- 站点文件 `[developer] args` 里的参数会原样传来，不认识的应该报错退出。
+
+内置三个产品的开发启动器在软件包的 `products/<名字>/developer.py`，可以参考。
+
+## 开发 agent 用另一套模型服务
+
+常见的需求是：做题用要部署的那个模型，开发用一个更强的模型，两者不在同一个服务上。在站点文件的 `[models]` 里给开发一侧单独写：
 
 ```toml
 [models]
-# 做题选手侧默认上游
-upstream_url = "https://api.anthropic.com"
+upstream_url = "https://llm-a.example.com"
 upstream_key_env = "HB_SOLVER_KEY"
 auth = "x-api-key"
 
-# 开发教练侧独立上游（可选）
-developer_upstream_url = "https://api.openai.com"
+developer_upstream_url = "https://llm-b.example.com"
 developer_upstream_key_env = "HB_DEV_KEY"
 developer_auth = "bearer"
 ```
 
-需要注意两条校验规则：
-- 支持使用简写 `developer_auth`（`"x-api-key"` 或 `"bearer"`），或成对使用底层头键 `developer_upstream_auth_header` 与 `developer_upstream_auth_prefix`，但**不能把 `developer_auth` 和底层头键混写**。
-- 当你在 `site.toml` 显式配置了 `developer_upstream_url` 时，`hb-host doctor --model` 会分别向做题侧上游和开发侧上游各发一次最小探测请求，确保两边同时畅通。
+没写的 `developer_*` 项沿用做题一侧的值。配置之后，`hb-host doctor --model` 会对两边各发一次试探请求。
+
+认证头不是标准的两种时，改用成对的 `upstream_auth_header` 和 `upstream_auth_prefix`（开发一侧是 `developer_upstream_auth_header` 和 `developer_upstream_auth_prefix`），不能和 `auth` 同时写。

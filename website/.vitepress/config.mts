@@ -3,7 +3,7 @@ import { defineConfig } from 'vitepress'
 export default defineConfig({
   lang: 'zh-CN',
   title: 'harness-builder',
-  description: '自动打磨与盲测验证大模型 Agent 外挂的工程化工具',
+  description: '让 agent 自己改进外挂，再用没见过的题验证',
   base: process.env.VITEPRESS_BASE || '/harness-builder/',
   head: [
     ['meta', { name: 'theme-color', content: '#00b48a' }]
@@ -11,46 +11,46 @@ export default defineConfig({
   themeConfig: {
     siteTitle: 'harness-builder',
     nav: [
-      { text: '总览', link: '/guide/overview', activeMatch: '^/guide/' },
-      { text: '实战教程', link: '/tutorials/quickstart', activeMatch: '^/tutorials/' },
-      { text: '核心模块', link: '/modules/tasks', activeMatch: '^/modules/' },
-      { text: '命令参考', link: '/reference/cli', activeMatch: '^/reference/' }
+      { text: '开始', link: '/guide/overview', activeMatch: '^/guide/' },
+      { text: '教程', link: '/tutorials/quickstart', activeMatch: '^/tutorials/' },
+      { text: '使用指南', link: '/modules/tasks', activeMatch: '^/modules/' },
+      { text: '参考', link: '/reference/cli', activeMatch: '^/reference/' }
     ],
     sidebar: [
       {
-        text: '快速开始',
+        text: '开始',
         collapsed: false,
         items: [
-          { text: '核心概念与总览', link: '/guide/overview' },
-          { text: '安装与单机初始化', link: '/guide/installation' }
+          { text: '它是什么、怎么工作', link: '/guide/overview' },
+          { text: '安装和配置', link: '/guide/installation' }
         ]
       },
       {
-        text: '实战教程',
+        text: '教程',
         collapsed: false,
         items: [
-          { text: '实战一：10 分钟跑通内置 Agent', link: '/tutorials/quickstart' },
-          { text: '实战二：5 步接入最简自研脚本', link: '/tutorials/hello-world' },
-          { text: '实战三：芯片签核多轮工具实战', link: '/tutorials/custom-app' }
+          { text: '教程 1：跑通示例项目', link: '/tutorials/quickstart' },
+          { text: '教程 2：接入自己的程序', link: '/tutorials/hello-world' },
+          { text: '教程 3：完整案例 signoff-bot', link: '/tutorials/custom-app' }
         ]
       },
       {
-        text: '核心模块',
+        text: '使用指南',
         collapsed: false,
         items: [
-          { text: '模块 1：题目准备与无代码制题', link: '/modules/tasks' },
-          { text: '模块 2：做题与开发产品接入', link: '/modules/products' },
-          { text: '模块 3：无人值守优化与专家经验', link: '/modules/optimization' },
-          { text: '模块 4：对比报告、网页快照与导出', link: '/modules/results' }
+          { text: '准备题目', link: '/modules/tasks' },
+          { text: '接入产品', link: '/modules/products' },
+          { text: '运行优化', link: '/modules/optimization' },
+          { text: '看结果和导出', link: '/modules/results' }
         ]
       },
       {
-        text: '命令与原理',
+        text: '参考',
         collapsed: false,
         items: [
-          { text: 'CLI 与配置全集速查', link: '/reference/cli' },
-          { text: '常见报错与排障手册', link: '/reference/troubleshooting' },
-          { text: '安全沙盒与六条核心规则', link: '/reference/architecture' }
+          { text: '命令和配置', link: '/reference/cli' },
+          { text: '排障', link: '/reference/troubleshooting' },
+          { text: '规则和隔离', link: '/reference/architecture' }
         ]
       }
     ],
@@ -106,8 +106,8 @@ export default defineConfig({
       { icon: 'github', link: 'https://github.com/Xi0ng-Jun/harness-builder' }
     ],
     footer: {
-      message: '基于本地沙盒与隔离盲测构建可复现的大模型外挂优化闭环',
-      copyright: 'harness-builder Documentation'
+      message: 'harness-builder 文档',
+      copyright: 'Python 3.12+ 标准库，无第三方依赖'
     }
   }
 })

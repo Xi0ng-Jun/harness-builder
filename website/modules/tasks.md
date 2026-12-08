@@ -1,131 +1,222 @@
-# 模块 1：题目准备与无代码制题
+# 准备题目
 
-在 `harness-builder` 中，所有评测对象都以 **Harbor 格式**组织。不管你是把团队自有的业务案例做成题目、直接接入现成的开源 Harbor 题集，还是结合站点管理员托管的共享盲测题库，都可以用 `hb-host tasks` 系列命令完成脚手架生成、静态检查、无模型真容器验题与防泄题锁定。
+题目决定了优化的方向和结论的可信度。这一页讲三件事：怎么把一个真实案例做成题、怎么划分练习题和考试题、怎么接入现成的题集。
 
-## 一、先搞懂：在 `hb-host` 里“一套题”长什么样、怎么划分？
+题目用 Harbor 的格式，每道题是一个文件夹。来源有三种：
 
-### 1. 项目目录与 `project.toml` 中的 `[tasks]`
+| 来源 | 什么时候用 | 看哪一节 |
+|---|---|---|
+| 自己出题 | 把团队的业务案例做成题，最常见 | [出一道题](#author) |
+| 现成的 Harbor 题集 | 已有 `alw` 或 `analog-design-bench` | [用现成的题集](#taskset) |
+| 自己的练习题加共享考试题 | 考试题由管理员统一保管 | [共享考试题库](#task-bank) |
 
-一个自建题目项目在磁盘上通常长这样：
+## 一道题长什么样
 
 ```text
-my-project/
-├── project.toml                 # 声明练习题与考试题的划分（[tasks]）
-├── materials/                   # 只读专家经验材料（开发教练可见，绝不能放考题或答案）
-├── samples/                     # 验题用的反例目录（必须放在 tasks/ 和 materials/ 之外）
-│   └── my-case-01-wrong/
-│       └── artifacts/
-│           └── work/
-│               └── result.json
-└── tasks/                       # 题目总目录（每个子目录是一道题）
-    ├── defaults.toml            # 可选：所有题目共用的默认 task.toml 字段
-    ├── my-case-01/              # 练习题目录
-    ├── my-case-02/              # 练习题目录
-    └── my-exam-01/              # 保留考试题目录
+tasks/stock-count/
+├── instruction.md           题面
+├── task.toml                交卷路径、工作目录、时限
+├── environment/
+│   ├── Dockerfile           做题的容器环境
+│   └── counts.txt           公开给做题者的输入
+├── solution/
+│   └── solve.sh             出题人的参考解
+└── tests/
+    └── test.sh              判卷脚本
 ```
 
-在 `project.toml` 里，通过 `[tasks]` 把 `tasks/` 下的文件夹分成 **`practice`（练习侧）** 和 **`exam`（考试侧）** 两组（两侧都不能为空，且同一道题不能同时出现在两侧）：
+| 文件 | 谁能看到 | 什么时候用到 |
+|---|---|---|
+| `instruction.md` | 做题程序；练习题的还给开发 agent | 做题开始时从标准输入传给做题程序 |
+| `task.toml` | `hb-host` 和 Harbor；练习题的还给开发 agent | 建容器、限时、收卷时读取 |
+| `environment/` | 做题程序；练习题的还给开发 agent | 构建做题容器 |
+| `solution/` | 只有出题人 | 只在 `tasks check --run` 验题时运行，正式做题从不运行 |
+| `tests/` | 只有判卷容器 | 做题结束后判卷 |
+
+练习题交给开发 agent 之前，`setup` 会去掉 `solution/` 和 `tests/`。考试题整个都不进开发沙盒。
+
+## 出一道题：完整例子 {#author}
+
+先向出题的人要四样东西：
+
+1. 做题者要完成什么，结果写成什么格式；
+2. 可以公开的输入文件；
+3. 一份正确的结果；
+4. 一份格式正确但内容错误的结果。
+
+第 4 样容易被忽略，但它是检验判卷脚本的唯一办法：只检查“文件存在、格式合法”的判卷会给它满分。
+
+下面的例子是一道点货题：两排货架分别有 17 件和 8 件，求总数。正确答案 `25`，容易少数一件写成 `24`。所有命令都可以直接复制执行。
+
+### 第 1 步：生成骨架
+
+```sh
+hb-host new stock-demo --example tiny
+cd stock-demo
+hb-host tasks new stock-count
+```
+
+```text
+task stock-count: /home/you/stock-demo/tasks/stock-count
+files:
+  instruction.md          task prompt (empty: fill before tasks check)
+  task.toml               schema_version, artifacts, workdir
+  environment/Dockerfile  container image & public inputs
+  solution/solve.sh       reference solution (mode 0755)
+  tests/test.sh           verifier writing /logs/verifier/reward.txt (mode 0755)
+next:    add "stock-count" to project.toml [tasks], fill the files, then run hb-host tasks check,
+         hb-host setup, and hb-host tasks check --run stock-count --wrong DIR
+```
+
+`--example tiny` 带来的 `example-exam` 在这里充当考试题，因为练习和考试两侧都不能为空。然后把新题登记为练习题，打开 `project.toml` 改成：
 
 ```toml
 [tasks]
 path = "tasks"
-practice = ["my-case-01", "my-case-02"]
-exam = ["my-exam-01"]
-
-# 可选：同源变体分组，强制同组题目只能全在练习侧或全在考试侧
-groups = { my-case-01 = "ota", my-case-02 = "ota" }
+practice = ["stock-count"]
+exam = ["example-exam"]
 ```
 
-### 2. 题量准备建议
+骨架是故意填不完整的：题面是空的，参考解直接失败，判卷固定给 0 分。没填完的题过不了检查。
 
-- **最小跑通闭环**：只需要 **1 道练习题 + 1 道考试题** 就能走完 `setup` → `baseline` → `develop` → `exam` 全流程。
-- **真实业务调优推荐**：准备 **5～15 道练习题**（刻意覆盖常见边界条件、输入格式变化与高频易错点）+ **5～10 道保留考题**（用于开发交付后的最终盲测验收，防止外挂只对练习题过拟合）。
+### 第 2 步：填五个文件
 
-### 3. 练习题 vs 考试题的可见性边界（防泄题核心）
+```sh
+task=tasks/stock-count
 
-`harness-builder` 通过物理隔离与锁定机制保证“提分真实有效”：
+cat > "$task/instruction.md" <<'EOF'
+读取 /work/counts.txt。每行是一个货架上的件数（非负整数）。
+求总件数，写入 /work/answer：十进制整数一行，以换行符结尾，不要附加说明。
+EOF
 
-| 对比项 | 练习题（`practice`） | 考试题（`exam`） |
+printf '17\n8\n' > "$task/environment/counts.txt"
+
+cat > "$task/environment/Dockerfile" <<'EOF'
+FROM python:3.12-bookworm
+WORKDIR /work
+COPY counts.txt /work/counts.txt
+EOF
+
+cat > "$task/solution/solve.sh" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+awk '{sum += $1} END {print sum}' /work/counts.txt > /work/answer
+EOF
+
+cat > "$task/tests/test.sh" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+mkdir -p /logs/verifier
+reward=0
+if printf '%s\n' '25' | cmp -s - /work/answer; then reward=1; fi
+printf '%s\n' "$reward" > /logs/verifier/reward.txt
+EOF
+```
+
+`task.toml` 用骨架生成的就行，里面已经写了 `artifacts = ["/work/answer"]`，和题面里的交卷路径一致。
+
+### 第 3 步：准备错误答案
+
+```sh
+mkdir -p samples/stock-wrong/artifacts/work
+printf '24\n' > samples/stock-wrong/artifacts/work/answer
+```
+
+路径的规则：容器里的交卷路径去掉开头的 `/`，接在 `<文件夹>/artifacts/` 后面。`/work/answer` 对应 `samples/stock-wrong/artifacts/work/answer`。
+
+错误答案要放在 `tasks/` 和 `materials/` 之外。`materials/` 里的东西开发 agent 都能看到。
+
+### 第 4 步：静态检查
+
+```sh
+hb-host tasks check
+```
+
+```text
+ok       practice  stock-count
+ok       exam      example-exam
+2 tasks, 0 with problems
+```
+
+这一步只读文件，不需要 Docker，几秒钟。它检查结构、交卷路径、禁止的联网设置、两侧有没有相同的题面。
+
+### 第 5 步：在容器里验证
+
+需要 Docker、Harbor 和配置好的站点文件，不调用模型。先在 `project.toml` 里填好模型名（见[教程 1](/tutorials/quickstart) 第 2 步），然后：
+
+```sh
+hb-host setup
+hb-host tasks check --run stock-count --wrong samples/stock-wrong
+```
+
+```text
+ok       practice  stock-count  reference 1  nop 0  replay 1  wrong 0  product ok
+1 tasks, 0 with problems; details in /home/you/stock-demo/task-check/<时间>
+```
+
+五项全部符合预期，这道题就可以用了。
+
+## 检查失败时 {#check-failed}
+
+`tasks check --run` 依次做五件事，哪一项不符合预期，那一行就以 `PROBLEM` 开头并写明 `failed at ...`。
+
+| 项 | 应该是 | 不是的话，通常因为 |
 |---|---|---|
-| **开发教练能否看到题面与输入** | **能看到**：`hb-host setup` 将剥离后的练习题复制到只读 `/tasks/<题号>/`（包含 `instruction.md`、`task.toml` 和 `environment/`），教练也可用 `hb enter` / `hb run` 进容器调试。 | **完全不可见**：不会挂进开发沙盒，沙盒里的任务简报 `BRIEF.md` 和 `/tasks` 均不含任何考题题号、题面、输入或运行日志，仅在最终 `exam` 阶段于沙盒外运行。 |
-| **标准解与判卷源码** | `hb-host setup` **自动剥离 `solution/` 和 `tests/`**，开发沙盒完全看不到参考答案与判卷脚本。 | 同样完全不可见，且在沙盒外独立运行。 |
-| **判卷得分与日志** | **默认私有**：Harbor 判卷目录存入宿主机的 `HB_PRIVATE_SCORE`，沙盒内默认只能看到 `score.json` 的最终得分数字，看不到判卷详细日志（除非 `[tasks]` 显式配置 `public_verifier_files`）。 | 仅在考试阶段运行，默认 `uses = 1`，考完即在账本中永久封禁继续开发。 |
+| `reference` | 参考解跑通并得到分数 | `Dockerfile` 构建失败；`solve.sh` 出错或没有执行权限；参考解没有在 `artifacts` 声明的每个路径都写出文件 |
+| `nop` | 低于 `reference` | 判卷把“文件不存在”也算了分；或者参考解自己分数就很低 |
+| `replay` | 等于 `reference` | 判卷读了没列在 `artifacts` 里的文件。重判时容器是全新的，只有交卷文件 |
+| `wrong` | 低于 `reference` | 判卷只检查了格式，没检查内容；或者错误答案文件夹里缺了某个交卷文件 |
+| `product` | `ok` | 题目镜像里没有 `python3`，或不是 glibc 系统；做题产品在这个镜像里启动不了 |
 
-此外，系统还有三道防泄题硬保险：
+每次运行的日志在 `task-check/<时间>/<题号>/` 下：
 
-1. **划分锁文件（`state/split.lock.json`）**：首次运行会创建 `state/` 的命令（如 `check`、`baseline`、`develop`、`go`、`status`、`add-material`、`exam` 等）时，当前 `practice`、`exam` 与 `groups` 会写入 `state/split.lock.json` 锁定；之后哪怕重新运行 `hb-host setup` 或继续命令，一旦 `[tasks]` 划分与锁文件不一致都会直接报错拒绝。
-2. **题面字节级跨侧去重**：`hb-host tasks check` 与 `hb-host setup` 会对比所有题目的 `instruction.md` 原始字节（SHA-256），自动拦截内容完全相同的题目同时出现在练习侧和考试侧。
-3. **同源变体分组（`groups`）**：如果多道题由同一个母电路或母案例改参数得来（例如 `ota-cap1`、`ota-cap2`），务必在 `[tasks]` 配置 `groups = { ota-cap1 = "ota", ota-cap2 = "ota" }`（未列出的题目默认以自身题号为组名）。系统会强制同组题目必须全在同一侧，避免“拿变体 A 练手、拿变体 B 当考题”造成虚假提分。
+| 文件 | 内容 |
+|---|---|
+| `result.json`、`traceback.txt` | 这道题的结果和出错时的堆栈 |
+| `oracle/harbor.log` | `reference` 一步 |
+| `nop/harbor.log` | `nop` 一步 |
+| `replay/score.log`、`wrong/score.log` | 两次重判 |
+| `version/harbor.log` | `product` 一步 |
 
-### 4. 三种题目来源速览
+## 每个文件怎么写
 
-| 来源方式 | 适用场景 | 核心配置 |
-|---|---|---|
-| **① 自建业务题（最常用）** | 把团队自有业务案例、网表、脚本任务做成 Harbor 题 | `hb-host tasks new` + 本地 `[tasks] path` |
-| **② 接入现成开源 Harbor 题集** | 直接复用标准评测集（如 `alw`、`analog-design-bench`） | `[tasks] taskset = "..."` + `path` |
-| **③ 本地练习题 + 共享盲测题库** | 团队内部练习，考题集中由站点管理员托管防本地泄露 | 本地 `practice` + `exam_group` + `site.toml` `task_bank` |
+### instruction.md
 
----
+做题程序只能看到题面，看不到 `task.toml`。所以题面里要写全三样：
 
-## 二、解剖一道题：5 个核心文件各自写什么、谁能看、在容器哪里跑？
+- 输入文件在容器里的绝对路径，例如 `/work/counts.txt`；
+- 结果写到哪个绝对路径，要和 `task.toml` 的 `artifacts` 一字不差；
+- 格式要求：字段名、单位、小数位数、是否以换行结尾。
 
-每道 Harbor 题目目录下有 5 个核心部分。先把全局关系看清，再逐个拆开写：
-
-| 文件/目录 | 核心职责 | 谁能看到？ | 容器内路径与运行时机 |
-|---|---|---|---|
-| **`instruction.md`** | 给做题程序的任务说明 | 做题程序（通过 `stdin` 收到）；开发教练（仅限练习题 `/tasks/<题号>/instruction.md`） | 做题容器启动时作为标准输入 `stdin` 传入（本身不要求挂载进工作区） |
-| **`task.toml`** | 声明 `artifacts` 交卷路径、工作目录、资源与超时 | 宿主机 `hb-host` 与 Harbor；开发教练仅能读练习题的 `/tasks/<题号>/task.toml`（做题程序运行时看不到它） | 由宿主机读取以控制容器建置、超时与交卷采集 |
-| **`environment/` + `Dockerfile`** | 定义断网做题镜像并打包公开输入文件 | 做题程序与开发教练（仅限练习题 `/tasks/<题号>/environment/`） | `environment/` 是镜像构建上下文；`COPY` 进镜像的文件在容器内（如 `/work/`）供做题读写 |
-| **`solution/solve.sh`** | 出题人的标准参考解 | **仅出题人与 `tasks check --run`**（`setup` 会对练习题剥离，开发与正式做题均不可见） | **正式做题绝不运行**；仅在 `tasks check --run` 第 1 步由 Harbor `oracle` 挂载到 `/solution/solve.sh`（在 `workdir` 下执行） |
-| **`tests/test.sh`**（+ 可选 `tests/Dockerfile`） | 读取交卷产物并计算评分写入 `/logs/verifier/` | **仅判卷阶段容器**（`setup` 会剥离；默认私有，不向开发教练暴露源码与细节） | 做题结束（或独立 `score.py` 重判）后在容器内执行，结果写入 `/logs/verifier/reward.txt` 或 `reward.json` |
-
-### 1. `instruction.md`（题面）
-
-做题开始时，启动器会把 `instruction.md` 的全文通过**标准输入（`stdin`）**传给做题程序（例如 `claude-code`、`dsh`、`codex` 或你的自研产品）。
-
-::: warning 写题面最容易踩的坑：路径与格式必须自包含
-做题程序在容器内运行时**看不到 `task.toml` 里的 `artifacts` 列表**！因此，`instruction.md` 必须明确写清以下三件事：
-1. **输入文件在哪**：容器内的精确绝对路径（如 `/work/input.csv`）；
-2. **交卷文件写到哪**：与 `task.toml` `artifacts` 完全一致的精确绝对路径（如 `/work/result.json`）；
-3. **格式要求**：字段名、单位、编码、小数位数或换行要求。
-:::
-
-### 2. `task.toml`（题目配置与交卷清单）
-
-下面是推荐的单题 `task.toml` 带注释模板：
+### task.toml
 
 ```toml
 schema_version = "1.4"
-
-# 交卷产物清单：系统只在做题结束后提取这里声明的路径用于判卷
-artifacts = ["/work/result.json"]
+artifacts = ["/work/result.json"]     # 交卷路径，判卷只能看到这里列出的东西
 
 [environment]
-workdir = "/work"          # 容器内工作目录，solve.sh 与做题程序默认从这里启动
-cpus = 2                   # 可选：分配 CPU 核数
-memory_mb = 4096           # 可选：内存上限（MB）
-build_timeout_sec = 600    # 可选：镜像构建超时（秒）
+workdir = "/work"                     # 做题程序和参考解从这里启动
+cpus = 2                              # 可选
+memory_mb = 4096                      # 可选
+build_timeout_sec = 600               # 可选
 
 [agent]
-timeout_sec = 1800         # 可选：单题做题超时上限（秒）
-
-# [verifier]
-# environment_mode = "separate"   # 可选：需要独立判卷镜像（tests/Dockerfile）时打开
+timeout_sec = 1800                    # 可选：这道题自己的做题时限（秒）
 ```
 
-编写 `task.toml` 时需要注意三条关键规则：
+`artifacts` 可以是一个文件、多个文件，或整个文件夹（`["/work/out"]`）。规则：
 
-- **实际做题超时计算公式**：单题实际给到做题选手的超时秒数为 `min(task [agent] timeout_sec, project [solver] hours_per_task * 3600 - site reserve_seconds)`（注意是先从项目 `hours_per_task * 3600` 减去站点预留收卷秒数 `reserve_seconds`，再和单题 `timeout_sec` 取最小值）。如果某道题设的 `timeout_sec` 比剩余项目预算更短，`hb-host setup` 会在终端打印提示提醒你。
-- **严禁联网配置**：所有做题容器都以 `--network none` 严格断网运行。`[environment]`、`[agent]`、`[verifier]`、`[verifier.environment]` 中严禁出现 `allow_internet`、`allowed_hosts`、`mcp_servers`，或除 `"no-network"` 之外的 `network_mode`。
-- **`artifacts` 契约与“干净重判”机制（极其重要）**：
-  - **支持的形式**：可写单个文件（`["/work/answer"]`）、多个文件（`["/work/a.json", "/work/b.csv"]`）、整个输出目录（`["/work/out"]`），或 Harbor 字典写法 `[{"source": "/work/out", "exclude": ["*.tmp"]}]`（`service` 仅支持省略或 `"main"`）。
-  - **路径合法性要求**：必须是容器内规范 POSIX 绝对路径——以 `/` 开头、不能是 `/` 本身、不能放在 `/logs/...` 之下、不能包含 `..` 或末尾多余 `/` 与 `//`、且多条路径之间不能重复或互相嵌套（例如不能同时写 `/work/out` 和 `/work/out/report.json`）。
-  - **文件类型限制**：收集与交卷校验时只接受**普通文件和普通目录**，符号链接、硬链接（`st_nlink != 1`）和特殊文件会被忽略或直接拒收。
-  - **干净重判机制**：做题结束后，系统只从做题容器提取 `artifacts` 中声明的路径；进入全新判卷容器重跑 `tests/test.sh` 前，判卷代理会先在容器内执行 `rm -rf` **清空所有 `artifacts` 声明的路径**（防止基础镜像里原有的同名文件冒充作答），再把收集到的产物上传进去。因此，**所有未列入 `artifacts` 的临时文件、中间脚本或草稿，在正式判卷时一律不存在！**
+- 必须是容器里的绝对路径，不能在 `/logs/` 下，路径之间不能重复或互相包含。
+- 判卷时容器是全新的：先清空这些路径，再放入做题时收集到的文件。没列进来的临时文件，判卷时都不存在。
+- 只收普通文件和文件夹，符号链接不收。
 
-### 3. `environment/` 与 `Dockerfile`（做题环境与公开输入）
+时限：每次做题实际能用的时间，是这道题的 `timeout_sec` 和项目的 `hours_per_task × 3600 − 站点的 reserve_seconds` 中较小的那个。`setup` 会打印哪些题用的是自己更短的时限。
 
-`environment/` 目录就是构建做题镜像时的 Docker 构建上下文，把允许求解者看到的输入数据放进去，再用 `COPY` 放进容器即可：
+题目容器不能联网。`task.toml` 里不能出现 `allow_internet`、`allowed_hosts`、`mcp_servers`，`network_mode` 只能是 `"no-network"`。
+
+### environment/
+
+这个文件夹是构建做题镜像的上下文。把公开的输入放进来，用 `COPY` 放到题面里写的路径。
 
 ```dockerfile
 FROM python:3.12-bookworm
@@ -133,13 +224,12 @@ WORKDIR /work
 COPY input.csv /work/input.csv
 ```
 
-::: danger 制作题目镜像时的两条铁律
-1. **镜像里必须保留 `python3` 且基于 glibc**：沙盒启动器通过 `python3` 拉起做题程序，且挂载进去的内置/自研运行包依赖 glibc（**不支持无 `python3` 的镜像或 Alpine/musl 镜像**）。
-2. **严禁把 `solution/` 或 `tests/` 复制进 `environment/Dockerfile`**：`environment/` 构建出的镜像会在练习、基线、开发和考试时作为做题环境启动，一旦把答案或判卷脚本打进镜像就会造成彻底泄题。
-:::
+两条限制：
 
-::: tip 实用提速技巧：重型工具链一定要抽成共用离线基础镜像
-如果业务需要 `ngspice`、开源/商业 EDA 工具或大量科学计算 Python 包，**千万不要在每道题的 `environment/Dockerfile` 里重复写 `apt-get` 或 `pip install`**。正确做法是先在宿主机预先 build 一个团队共用基础镜像（例如 `my-team/eda-tools:v1`），然后每道题的 `environment/Dockerfile` 只写三行：
+- 镜像里要有 `python3`，并且是 glibc 系统。Alpine 这类 musl 镜像不支持。
+- 不要把 `solution/` 或 `tests/` 的内容放进镜像，这个镜像就是做题环境。
+
+题目需要较重的工具链（仿真器、EDA 工具、大量 Python 包）时，先单独构建一个团队共用的基础镜像，每道题的 `Dockerfile` 只写 `FROM` 和 `COPY`。否则每道题都要重装一遍，验题和正式运行都会很慢。
 
 ```dockerfile
 FROM my-team/eda-tools:v1
@@ -147,265 +237,162 @@ WORKDIR /work
 COPY netlist.sp /work/netlist.sp
 ```
 
-这样每道题的镜像构建不到 1 秒，也不会因为 Docker 缓存失效拖慢 `tasks check --run` 和正式优化。
-:::
+### solution/solve.sh
 
-### 4. `solution/solve.sh`（标准参考解）
+它只在 `tasks check --run` 的 `reference` 一步运行，作用是证明题目按题面给的条件确实做得出来。运行时 `solution/` 挂在容器的 `/solution/`。
 
-很多新手会误以为“开发或做题时会跑 `solve.sh`”。实际上：**正式做题（`baseline`、`hb run`、`deliver`、`exam`）和开发优化全程绝不会运行 `solution/solve.sh`**！
-
-它的唯一作用，是在你制题后跑 `hb-host tasks check --run` 第 1 步（`reference`）时，由 Harbor 的 `oracle` 模式把 `solution/` 挂载到容器 `/solution/`，在 `workdir` 下执行一次 `/solution/solve.sh`：
-- 一方面生成一份标准满分交卷产物；
-- 另一方面向自己和团队证明“只靠题面给的公开条件，这道题确实闭环可解”。
-
-如果出题人手头已经有一份手工验证过的标准结果文件（比如 `solution/golden.spi`），不需要重写整套求解逻辑，`solve.sh` 只需一行复制即可（记得保留 `0755` 可执行权限，`hb-host tasks new` 已默认设好）：
+手里已经有正确结果文件时，不用重写求解过程，复制过去即可：
 
 ```sh
 #!/usr/bin/env bash
 set -eu
-cp /solution/golden.spi /work/circuit.spi
+cp /solution/golden.json /work/result.json
 ```
 
-### 5. `tests/test.sh`（判卷考官：二值分 vs 连续部分分 + 独立判卷容器）
+### tests/test.sh
 
-`tests/test.sh` 负责读取容器里 `artifacts` 交付物并产出数字分数。`harness-builder` 要求判卷结果必须为有限数值（`int` 或 `float`，不能是布尔值、`NaN` 或 `inf`），Harbor 支持两种写入方式：
+判卷脚本读交卷文件，把一个数字写到 `/logs/verifier/reward.txt`。也可以写 JSON 到 `/logs/verifier/reward.json`，形如 `{"reward": 0.75}`。分数必须是有限的数，不能是布尔值或 `NaN`。
 
-- **写法 A（最简推荐）**：向 `/logs/verifier/reward.txt` 写入单个数字（如 `1`、`0` 或 `0.75`）；
-- **写法 B（结构化）**：向 `/logs/verifier/reward.json` 写入 JSON 对象（如 `{"reward": 0.75}`；若你在 `project.toml` `[tasks]` 配了自定义 `reward_key`，也可写入对应键名）。
+**尽量给部分分。** 只有 0 和 1 的判卷，会让开发 agent 在很长时间里看到的全是 0，看不出哪次修改更接近目标。把评分拆成几项，每项对了给一部分分数，它能更快找到方向。
 
-#### 二值分（`0 / 1`）vs 连续部分分（`0.0 ~ 1.0`）
-
-在只验证单一答案对错的简单题里，写 `0` 或 `1` 即可；但在包含多项工程指标（例如格式合法、增益达标、带宽达标、功耗达标）的复杂任务上，**强烈建议写成连续部分分（`0.0 ~ 1.0`）**。因为全有全无的 `0 / 1` 判分会让开发教练在初期频繁拿到一堆 `0` 分而看不出改进方向；而部分分能把“每改对一项指标就从 `0.25` 涨到 `0.75`”的细粒度梯度信号喂给开发教练，通常能大幅加快自动调优的收敛速度。
-
-下面是一份可直接复制使用的 **Bash + 内嵌 Python 连续部分分 `tests/test.sh` 模板**（自带 `trap` 异常兜底，保证任何意外报错或缺失文件都会稳定输出 `0` 而非让 Harbor 判卷异常中断）：
+下面的模板检查四项指标，每项 0.25 分，任何意外情况都稳定地给 0 分：
 
 ```sh
 #!/usr/bin/env bash
 set -euo pipefail
 mkdir -p /logs/verifier
-
-write_zero() {
-  printf '0\n' > /logs/verifier/reward.txt
-}
-trap 'write_zero' ERR
+trap 'printf "0\n" > /logs/verifier/reward.txt' ERR
 
 python3 - <<'PY' > /logs/verifier/reward.txt
 import json, math, pathlib
 
-sub = pathlib.Path("/work/result.json")
-if not sub.is_file():
-    print("0")
-    raise SystemExit(0)
+def is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 try:
-    data = json.loads(sub.read_text(encoding="utf-8"))
+    data = json.loads(pathlib.Path("/work/result.json").read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
 except Exception:
     print("0")
     raise SystemExit(0)
 
-if not isinstance(data, dict):
-    print("0")
-    raise SystemExit(0)
-
-def is_num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-
-gain_db = data.get("gain_db")
-bw_mhz = data.get("bandwidth_mhz")
-power_mw = data.get("power_mw")
-
-# 按 4 项工程指标分别打分，每项通过得 0.25 分（满分 1.0）
 checks = [
     data.get("status") == "ok",
-    is_num(gain_db) and gain_db >= 60.0,
-    is_num(bw_mhz) and bw_mhz >= 10.0,
-    is_num(power_mw) and 0 < power_mw <= 2.5,
+    is_num(data.get("gain_db")) and data["gain_db"] >= 60.0,
+    is_num(data.get("bandwidth_mhz")) and data["bandwidth_mhz"] >= 10.0,
+    is_num(data.get("power_mw")) and 0 < data["power_mw"] <= 2.5,
 ]
-score = sum(1 for ok in checks if ok) / len(checks)
-print(f"{score:.4f}")
+print(f"{sum(checks) / len(checks):.4f}")
 PY
 ```
 
-#### 何时需要独立判卷镜像（`[verifier] environment_mode = "separate"` + `tests/Dockerfile`）？
-
-默认情况下，判卷脚本会在题目自带的环境镜像里执行。但如果你的判卷器需要加载**保密测试激励（如 `tests/benches/`）、专用仿真校验库或不想装进做题镜像的重型工具**，可以在 `task.toml` 启用独立判卷模式：
+判卷需要不能给做题者看的东西（保密的测试激励、专用的校验工具）时，让判卷在单独的镜像里运行：在 `task.toml` 里加上下面两行，并在 `tests/` 下放一个 `Dockerfile`。
 
 ```toml
 [verifier]
 environment_mode = "separate"
 ```
 
-同时在 `tests/` 下提供 `tests/Dockerfile`（或 `tests/docker-compose.yaml` / `[verifier.environment] docker_image`）来打包判卷专属依赖。这样做题镜像保持轻量且完全不接触判卷激励，只有最终判卷容器才会使用独立镜像核对交付物。
+## 划分练习题和考试题
 
----
-
-## 三、手把手完整制题流程（从出题人“四样原材料”到 `--wrong` 五步验题通过）
-
-在动手建题前，先让懂业务但不一定要写代码的出题人准备好**四样原材料**（外加判分标准）：
-
-1. **任务目标**：求解者要完成什么任务、输出什么格式、依据什么标准算对或部分得分；
-2. **公开输入**：允许做题程序看到的原始输入文件（如网表、日志、CSV、配置文件）；
-3. **一份正确交付**：人工或标准流程跑出来的满分结果文件；
-4. **一份格式合法但内容算错的反例交付**：格式完全符合要求（例如 JSON 字段齐全、文件非空），但关键数值或结论算错了的错误结果文件。
-
-### 第 1 步：生成五文件骨架并登记到 `project.toml`
-
-在项目目录下执行 `hb-host tasks new`（若需指定目录可加 `--tasks DIR`；题号不能命名为 `defaults.toml`）：
-
-```sh
-hb-host tasks new my-case-01
-```
-
-命令会立即生成 `tasks/my-case-01/`，其中 `instruction.md` 故意留空、`solution/solve.sh` 默认 `exit 1`、`tests/test.sh` 默认写 `0`（两个脚本都已自动设好 `0755` 可执行权限），防止未填完的空骨架误过检查。接着打开 `project.toml`，把 `my-case-01` 加入 `[tasks]` 的 `practice`（或 `exam`）列表中（注意 `practice` 与 `exam` 两侧均须非空）。
-
-### 第 2 步：填写 5 个文件的内容
-
-按第二节的说明依次填入：
-1. `instruction.md`：写明输入文件路径、输出 `artifacts` 的精确容器绝对路径与格式；
-2. `task.toml`：核对 `artifacts` 与题面输出路径逐字一致，按需调整 `workdir`、`timeout_sec` 或 `[verifier] environment_mode = "separate"`；
-3. `environment/` 与 `environment/Dockerfile`：放入公开输入并 `COPY` 到容器目标路径，严禁 `COPY` `solution/` 或 `tests/`，保留 `python3` 与 glibc；
-4. `solution/solve.sh`：生成或复制标准满分产物到 `artifacts` 路径；
-5. `tests/test.sh`：验证 `artifacts` 内容并向 `/logs/verifier/reward.txt`（或 `reward.json`）写入合法得分。
-
-### 第 3 步：准备 `--wrong` 错解反例目录（路径映射规则）
-
-把出题人提供的“格式合法但内容算错”的反例交付放进独立的 `samples/` 目录。**路径映射规则非常简单：把 `task.toml` `artifacts` 里的容器绝对路径去掉最前面的 `/`，直接拼在 `<反例目录>/artifacts/` 之下**：
-
-```text
-容器内 artifacts 声明                        宿主机 --wrong 目录里的对应路径
-──────────────────────────────────────────   ───────────────────────────────────────────────────────
-/work/answer                             ──▶ samples/my-case-01-wrong/artifacts/work/answer
-/work/out/report.json                    ──▶ samples/my-case-01-wrong/artifacts/work/out/report.json
-/work/out（整个输出目录）                  ──▶ samples/my-case-01-wrong/artifacts/work/out/...
-```
-
-如果 `artifacts` 声明了多个路径，`<反例目录>/artifacts/` 下必须把**每一个**声明的产物都准备齐全。
-
-::: warning 反例目录必须放在 `tasks/`、`materials/` 和 `--out` 之外
-- 不能放进 `tasks/`：避免混入题目目录引发误扫描或打包污染；
-- 不能放进 `materials/`：否则 `materials/` 会被挂载进开发沙盒，把错解反例（甚至答案结构提示）泄漏给开发教练；
-- 不能与 `--out` 输出目录重叠：`tasks check --run` 会主动拦截路径重叠。
-:::
-
-### 第 4 步：先静态排错，再 `setup` + 无模型五步动态验题
-
-静态检查零 Docker 依赖、秒级出结果；通过后再 `hb-host setup` 组装场景，并执行带 `--wrong` 的五步真容器验题（全程无需消耗大模型 Token）：
-
-<TerminalBlock
-  title="静态检查与真容器五步校验"
-  badge="无模型验题"
-  command="hb-host tasks check my-case-01 && hb-host setup && hb-host tasks check --run my-case-01 --wrong samples/my-case-01-wrong"
-  output="ok       practice  my-case-01\n1 tasks, 0 with problems\n...\nresults: /path/to/proj/task-check/20261208T035500Z\nok       practice  my-case-01  reference 1  nop 0  replay 1  wrong 0  product ok\n1 tasks, 0 with problems; details in /path/to/proj/task-check/20261208T035500Z"
-/>
-
-### 第 5 步：五步动态验题失败含义与排障速查表
-
-只要上面输出出现 `PROBLEM`（`failed at ...`）（而非 5 步全 `ok`），请按以下对照表直接定位根因：
-
-| 验证步骤 | 正常预期 | 常见失败含义与排查方向 |
-|---|---|---|
-| **`reference`** | 跑通并拿到参考满分 | `environment/Dockerfile` 构建失败；`solution/solve.sh` 非零退出或无可执行权限；或参考解未在 `artifacts` 声明的所有路径写出普通文件/目录。 |
-| **`nop`** | 得分严格低于 `reference`（`reference > nop`） | 什么都不做的空容器得分不低于参考解（说明 `tests/test.sh` 把文件缺失/默认状态误判成了高分，或 `reference` 自身分太低）。 |
-| **`replay`** | 干净重判得分严格等于 `reference` | 把收集到的 `artifacts` 放进全新容器用 `score.py` 重判时分数变了。**最常见原因**：`tests/test.sh` 偷读了未列入 `artifacts` 的容器临时文件或中间目录。 |
-| **`wrong`** | 错解得分严格低于 `reference`（`wrong < reference`） | `<反例目录>/artifacts/<rel>` 缺少某项声明产物；或 `wrong >= reference`，说明 `tests/test.sh` 只检查了“文件存在/JSON 合法”，没有真正核对业务内容对错！ |
-| **`product`** | 探针退出码 `0` 且输出版本号 | 题目镜像缺少 `python3`；缺少 `task.toml` `[agent] user` 指定的容器用户；或产品运行时因缺 glibc / 权限问题无法在题目镜像内执行 `version_command`。 |
-
-**日志位置**：每次 `--run` 都会在 `task-check/<UTC时间戳>/` 下生成总览 `summary.json`，并在 `task-check/<UTC时间戳>/<题号>/` 下保存排障所需的全部原始日志：
-- `result.json` 与 `traceback.txt`（单题结果与异常堆栈）
-- `oracle/harbor.log`（`reference` 步骤日志）
-- `nop/harbor.log`（`nop` 空跑日志）
-- `replay/score.log` 与 `wrong/score.log`（干净重判与错解重判日志）
-- `version/harbor.log`（产品探针校验日志）
-
----
-
-## 四、不会写 Dockerfile / Shell？直接让 AI 编程助手帮你批量制题
-
-如果你是芯片、仿真、算法或其他垂直领域的业务工程师，手里已经有“四样原材料”，可以直接把下面这段提示词连同你的原始案例文件一起发给 Claude Code、Antigravity 或 Codex，让编程助手全自动建题并验到全绿：
-
-```text
-请帮我在当前 harness-builder 项目中把手头的业务案例做成一道规范的 Harbor 题目，并完成全链路验题。
-
-【我提供的原材料】
-1. 题号：<例如 amp-gain-01>（归入练习侧 practice / 考试侧 exam）
-2. 基础镜像：<例如 python:3.12-bookworm 或团队共用镜像 my-team/eda-tools:v1>
-3. 公开输入文件：<给出本地文件或目录路径>
-4. 任务目标与格式要求：<描述求解者要做什么，输入在容器哪、最终交卷文件写到容器哪个绝对路径、具体字段和格式>
-5. 标准正确交付文件：<给出 golden 文件路径>
-6. 格式合法但内容算错的反例文件：<给出 wrong 文件路径>
-7. 判分标准：<写明如何打分；如果有多项指标，请写成 0.0~1.0 连续部分分>
-
-【请你严格按以下步骤执行】
-1. 运行 `hb-host tasks new <题号>` 创建五文件骨架，并在 `project.toml` 的 `[tasks]` 中加入该题号。
-2. 编写 `tasks/<题号>/instruction.md`（必须写清所有输入文件的容器路径、输出交卷文件的精确绝对路径及格式要求）。
-3. 编写 `tasks/<题号>/task.toml`（核对 `artifacts` 与题面输出路径完全一致，不添加任何联网配置）。
-4. 把公开输入放进 `tasks/<题号>/environment/` 并编写 `Dockerfile`（基于我指定的基础镜像，保留 python3 与 glibc，严禁 COPY solution/ 或 tests/）。
-5. 编写 `tasks/<题号>/solution/solve.sh`（0755 权限）生成或复制标准正确交付，确保能独立产出全部 `artifacts`。
-6. 编写 `tasks/<题号>/tests/test.sh`（0755 权限，带 `trap` 兜底写 `0`），按我的判分标准把 0.0~1.0 分数写入 `/logs/verifier/reward.txt`。
-7. 在 `samples/<题号>-wrong/artifacts/...` 下按容器路径去掉开头 `/` 的映射规则放好错误反例（绝对不要放进 `tasks/` 或 `materials/`）。
-8. 依次运行 `hb-host tasks check`、`hb-host setup` 和 `hb-host tasks check --run <题号> --wrong samples/<题号>-wrong`。如果任何一步失败，请根据 `task-check/<UTC时间戳>/<题号>/` 下的日志自动修复，直到 5 步全部显示 `ok`。
-```
-
----
-
-## 五、接入现成开源 Harbor 题集（含 `defaults.toml` 自动合并）与站点共享考题库（`task_bank`）
-
-如果你不需要从零出题，也可以直接接入现成的开源 Harbor 题集，或用团队共享盲测题库搭配本地练习题。
-
-### 1. 接入内置清单的开源 Harbor 题集（`taskset`）
-
-在 `project.toml` 的 `[tasks]` 中声明 `taskset` 与本地题集路径 `path` 即可（**不得私自覆盖 `groups` 或混入清单外题号**；`practice` / `exam` 可直接写 `"practice"` / `"exam"` 全选该侧，也可写该侧下的非空题号子集）：
+在 `project.toml` 的 `[tasks]` 里把题号分到两侧，两侧都不能为空，一道题不能同时在两侧。
 
 ```toml
 [tasks]
-taskset = "alw"                    # 或 "analog-design-bench"
-path = "/path/to/taskset/tasks"
-practice = "practice"              # 也可写该侧非空题号列表，例如 ["task-01", "task-02"]
-exam = "exam"                      # 也可写该侧非空题号列表
+path = "tasks"
+practice = ["case-01", "case-02", "case-03"]
+exam = ["case-04", "case-05"]
 ```
 
-目前内置支持两个开源硬件/算法题集元数据清单：
+**要多少题。** 走通流程一侧一道就够。真要得出结论，建议 5 到 15 道练习题、5 到 10 道考试题：练习题覆盖常见的输入变化和容易出错的地方，考试题用来确认改进不是只对练习题有效。
 
-| 题集名 | 状态与参考类型 | 题目划分 | 注意事项 |
-|---|---|---|---|
-| **`alw`** | `established` / `saved_artifact` | 12 练习、14 考试、14 备用（`reserve`） | 无 `solution/solve.sh`，固定交卷路径 `/alb-workspace/submission`（并预设公开判卷文件清单）；用 `hb-host tasks check --run <题号>` 验单题时需搭配 `--reference <DIR> --score <N>`（`<DIR>` 下须含 `artifacts/`）。 |
-| **`analog-design-bench`** | `proposed` / `oracle` | 共 50 题（36 练习、14 考试） | `setup` 与 `tasks check` 会提示该分组为提案（`status = "proposed"`）；代码采用 Apache-2.0，题目内容采用 **CC BY-NC 4.0**（非商业使用）。 |
+**防止考试题泄露，工具强制三件事：**
 
-### 2. `<task_root>/defaults.toml` 自动递归合并机制
-
-部分开源题集（如 `analog-design-bench`）会在题集根目录放一份 `tasks/defaults.toml` 来统一设置 `environment_mode = "separate"`、`network_mode = "no-network"` 等公共字段。**Harbor 0.24 本身并不直接读取 `defaults.toml`**，而是由 `hb-host tasks check` 与 `hb-host setup` 在校验和组装场景时自动合并写入每道题的 `scenario/tasks/<题号>/task.toml`：
-
-1. `defaults.toml` 顶层的 `schema_version` 会被自动忽略（不覆盖单题版本声明）；
-2. 同名嵌套表（`dict`）会进行**递归合并**；
-3. 单题 `task.toml` 明确声明的标量或列表键优先覆盖 `defaults.toml` 中的同名键。
-
-### 3. 站点共享盲测考题库（`task_bank` + `exam_group`）
-
-如果团队希望把一批高价值考题集中由站点管理员托管在共享题库目录（避免业务开发者在本地直接接触考题源码），可在 `site.toml` 顶层配置：
+- 划分一旦使用就锁定。第一次运行会用到状态文件夹的命令时，划分被记下来；之后再改 `practice` 或 `exam`，命令会拒绝。要换划分就新建项目。
+- 两侧不能有内容相同的题面。
+- 相关的题必须在同一侧。几道题如果是同一个案例改了参数得来的，给它们写同一个组名：
 
 ```toml
-task_bank = "/path/to/task-bank"
+groups = { ota-cap1 = "ota", ota-cap2 = "ota" }
 ```
 
-管理员将授权题目放到 `<task_bank>/alw/<task-id>/` 后，任何成员都可以运行 `hb-host tasks list` 查看当前站点可用的共享考题组、题量以及已被多少个不同项目使用过（**该命令只读 `site.toml` 与 `<task_bank>/usage.jsonl`，不读取任何 `project.toml` 或具体题目正文**）：
+工具检查不了的要靠你自己：考试题和练习题不应该是同一个真实案例的改写；`materials/` 里不能有考试题的内容或答案。
 
-<TerminalBlock
-  title="查看站点共享考试题组"
-  badge="共享题库"
-  command="hb-host tasks list"
-  output="alw/reserve  14 tasks, used by 0 project(s)"
-/>
+## 让编程 agent 帮你出题
 
-目前内置发布的共享考题组规范是 `alw/reserve`（14 道备用题；软件包仅附带题号清单与电路族分组标签，不含题目正文，且以 `saved_artifact` 模式参与考试，默认交卷路径为 `/alb-workspace/submission`）。在自己的项目中接入时，只需用本地练习题搭配 `exam_group`：
+手里有那四样原材料，但不想自己写 Dockerfile 和脚本，可以把下面这段话连同文件一起交给 Claude Code、Codex 之类的编程 agent：
+
+```text
+请在当前 harness-builder 项目里，把下面的案例做成一道 Harbor 格式的题，并验证通过。
+
+材料：
+1. 题号：<例如 amp-gain-01>，放在 <practice 或 exam> 一侧
+2. 基础镜像：<例如 python:3.12-bookworm>
+3. 公开的输入文件：<路径>
+4. 任务和格式要求：<做题者要做什么；输入在容器的哪个路径；结果写到哪个绝对路径；字段和格式>
+5. 正确结果文件：<路径>
+6. 格式正确但内容错误的结果文件：<路径>
+7. 评分标准：<怎么打分；有多项指标时给 0 到 1 之间的部分分>
+
+步骤：
+1. 运行 hb-host tasks new <题号>，并把题号加进 project.toml 的 [tasks]。
+2. 写 instruction.md：输入文件的容器路径、交卷文件的绝对路径、格式要求都要写明。
+3. 核对 task.toml 的 artifacts 与题面的交卷路径完全一致；不加任何联网设置。
+4. 把公开输入放进 environment/，写 Dockerfile；镜像保留 python3，不要 COPY solution/ 或 tests/。
+5. 写 solution/solve.sh，产出全部交卷文件。
+6. 写 tests/test.sh，按评分标准把分数写到 /logs/verifier/reward.txt，出错时写 0。
+7. 把错误结果放到 samples/<题号>-wrong/artifacts/ 下，路径是容器路径去掉开头的 /。不要放进 tasks/ 或 materials/。
+8. 依次运行 hb-host tasks check、hb-host setup、
+   hb-host tasks check --run <题号> --wrong samples/<题号>-wrong。
+   有失败就看 task-check/<时间>/<题号>/ 下的日志并修正，直到五项都符合预期。
+```
+
+## 用现成的题集 {#taskset}
+
+工具内置了两个题集的题号清单和划分。在 `project.toml` 里写题集名和题目所在的文件夹：
+
+```toml
+[tasks]
+taskset = "analog-design-bench"      # 或 "alw"
+path = "/path/to/taskset/tasks"
+practice = "practice"                # 用清单里的全部练习题；也可以写其中一部分题号
+exam = "exam"
+```
+
+| 题集 | 划分 | 注意 |
+|---|---|---|
+| `analog-design-bench` | 36 道练习，14 道考试 | 划分目前是提议状态，`setup` 会打印一行提醒。题目内容的许可是 CC BY-NC 4.0，仅限非商业使用。 |
+| `alw` | 12 道练习，14 道考试，另有 14 道备用 | 题目没有 `solve.sh`。验单题时要自己提供一份已知分数的交卷：`hb-host tasks check --run <题号> --reference <文件夹> --score <分数>`。 |
+
+使用题集时不能改它的分组，也不能混入清单以外的题。
+
+**共用的 `defaults.toml`。** 有的题集在题目文件夹的上一级放一份 `defaults.toml`，写所有题共用的设置。`tasks check` 和 `setup` 会把它合并进每道题的 `task.toml`，单题自己写了的键优先。自己的题集也可以这样用。
+
+## 共享考试题库 {#task-bank}
+
+团队希望考试题集中保管、出题的人和做优化的人分开时，管理员在站点文件里指定一个题库文件夹：
+
+```toml
+task_bank = "/data/hb-task-bank"
+```
+
+查看有哪些题组可用：
+
+```sh
+hb-host tasks list
+```
+
+```text
+alw/reserve  14 tasks, used by 0 project(s)
+```
+
+项目里用自己的练习题，考试题写题组名：
 
 ```toml
 [tasks]
 path = "tasks"
 practice = ["my-practice-01", "my-practice-02"]
 exam_group = "alw/reserve"
-
-# 可选：仅允许为自建练习题标注分组族名（已知题库题号保持原有组名不可修改）
-groups = { my-practice-01 = "analog", my-practice-02 = "digital" }
 ```
 
-每次有新项目运行 `hb-host setup` 时，系统会自动向 `<task_bank>/usage.jsonl` 追加一条使用记录（同一项目在同一 `exam_group` 下重复跑 `setup` 不会重复累加计数）。注意 `[materials] paths` 同样禁止与 `task_bank` 目录重叠。
+每个项目第一次 `setup` 时，题库里会记一行使用记录，`tasks list` 显示的“被几个项目用过”就来自这里。一组考试题被用的次数越多，越有可能已经间接影响过外挂的设计，这个数字帮你判断它还适不适合当考试题。

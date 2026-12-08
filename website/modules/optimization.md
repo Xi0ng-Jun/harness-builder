@@ -1,81 +1,170 @@
-# 模块 3：无人值守优化与投喂专家经验
+# 运行优化
 
-把题目与产品接好之后，真正耗时的多轮迭代全部交给 `hb-host go`。你只需要提前规划好预算、把领域经验放进 `materials/`，就能放心把任务丢到后台跑完。
+题目和产品都准备好之后，剩下的是运行。这一页讲：用一条命令跑完、中途怎么看和怎么干预、怎么给开发 agent 参考资料、预算怎么定、想一步步手动执行时怎么做。
 
-## `hb-host go` 全自动编排与断点续跑
+## 一条命令跑完
+
+```sh
+hb-host go --exam --detach
+```
+
+```text
+go:     started in background (pid 31042, target=exam)
+log:    /home/you/proj/state/go.log
+```
+
+`go` 按顺序做这些事，前一步成功才做下一步：
 
 <WorkflowHeroDiagram initialStage="loop" />
 
-`hb-host go` 按固定顺序驱动整个闭环：`check`（访问与隔离自检）→ `baseline`（初始外挂 `v0` 基线跑分）→ `develop ↔ deliver`（开发迭代与交付试跑循环）→（加 `--exam` 时）`exam`（隔离考题盲测）→ `report`。
+| 写法 | 做到哪里停 |
+|---|---|
+| `hb-host go` | 交付检查通过后停，不考试 |
+| `hb-host go --exam` | 考试并写出报告 |
+| `hb-host go --until baseline` | 跑完基线后停 |
+| `hb-host go --until develop` | 开发 agent 提名了一个交付版本后停，不做交付检查 |
+| `hb-host go --until deliver` | 同不带参数 |
 
-### 1. 基于账本的断点续跑
+加 `--detach` 就在后台运行，输出写到 `state/go.log`；不加则在前台运行，结束时打印每一步的结果。
 
-如果中途机器重启、手动 `hb-host stop` 或网络中断，**直接再次执行同一条 `hb-host go ...` 命令即可续跑**：
+**先不考试再决定。** 考试默认只能进行一次，考过之后这个状态文件夹里不能再开发。稳妥的做法是先 `hb-host go --detach`，看过练习题上的结果（`hb-host view`）觉得可以了，再 `hb-host go --exam`。
 
-- `go` 依据总账本 `state/ledger/ledger.jsonl` 判断已完成阶段（如已有 `check_finished (ok=true)` 则跳过 `check`，已有 `dev_session_started` 则跳过 `baseline`，已有 `delivery_accepted` 则跳过开发直奔考试）。
-- 即使是在 `baseline` 或 `exam` 多题多轮跑了一半时中断，已完成的运行槽位也不会重复耗费 Token 重跑。
+**中断后继续。** 机器重启、手动停止、中途出错之后，重新运行同一条 `go` 命令即可。它从记录里判断哪些阶段已经完成并跳过；基线或考试跑到一半的，已经完成的那几次运行也不会重做。
 
-### 2. 未交付自动续开会话与打回循环
+**开发 agent 没交付怎么办。** 一次开发会话可能没来得及交付就结束了，或者交付的版本没通过交付检查。只要开发时间和请求预算还有剩余，`go` 会自动再开一个会话；开发 agent 靠它留在工作区里的笔记和运行记录接着做。预算用完还没有通过检查的版本，`go` 就停下并说明原因。
 
-开发教练在沙盒里有时一轮会话用完上下文或工具预算还没来得及调用 `hb deliver`，或者交付后的干净试跑没通过（`dstate == "failed"`）。只要 `dev_seconds` 和 `dev_budget` 仍有余量，且上一轮会话不是超时退出（`timed_out = false`）并至少发起过 1 次模型请求，`go` 会**自动拉起下一轮开发会话**（开发教练通过保留在 `$HB_WORKSPACE` 里的自留笔记与 `/records` 恢复进度）。
+## 运行中看什么、能做什么
 
-若开发教练已标记交付（`dstate == "pending"`），`go` 会自动执行干净交付试跑：
-- 若出现 `invalid` 运行，最多按 `exam.invalid_reruns` 重跑确认；
-- 若试跑不达标（`failed`），自动把失败记录写进 `dev/trial/` 并重新开启开发会话继续修改。
+```sh
+hb-host status
+```
 
-### 3. `--until` 与 `--exam` 单次考试防过拟合保护
+```text
+in use:      development session (pid 31050)
+go:          running (pid 31042)
+development: 1 session(s), time 12m / 1h 0m, requests 61 / 300
+             4 run(s) (1 baseline), 3 version(s) saved, last designated: none
+delivery:    none
+exams:       none
+```
 
-- 默认不加参数时，`hb-host go` 在验收交付（`deliver`）通过后停止，让你先用 `hb-host report` / `view` 检查练习表现再决定是否开考。
-- 加上 `--exam` 则在交付冻结后自动运行最终盲测并出表（`--exam` 与 `--until {baseline,develop,deliver}` 互斥）。
-- **防刷分硬保护**：账本一旦记入 `exam_started`，同一 `state/` 目录就**永久禁止继续开发或交付**；且 `[exam] uses` 默认为 `1`，防止反复拿考题结果倒推修改外挂。
+| 行 | 含义 |
+|---|---|
+| `in use` | 当前正在进行的操作；`no` 表示空闲 |
+| `go` | 后台的 `go` 是否还在运行 |
+| `development` | 开了几次开发会话，时间和请求用了多少、上限多少；试跑了几次，存了几个外挂版本，最后提名交付的是哪个 |
+| `delivery` | 交付检查的结果；`accepted` 是正式交付的版本 |
+| `exam ...` | 每个对比对象的汇总分 |
 
-### 4. `--detach` 后台运行与动态干预
+其他能做的事：
 
-<TerminalBlock
-  title="后台运行与常用控制台指令"
-  badge="无人值守"
-  command="hb-host go --exam --detach"
-  output="go:     started in background (pid 12345, target=exam)\nlog:    /path/to/proj/state/go.log"
-/>
+| 想做什么 | 命令 |
+|---|---|
+| 看后台日志 | `tail -f state/go.log` |
+| 看每个版本和每次试跑的详情 | `hb-host view`，随时可以生成，见[看结果和导出](/modules/results) |
+| 停下来 | `hb-host stop`。正在进行的运行会收尾并记录，之后可以用同一条 `go` 命令继续 |
+| 中途改预算 | `hb-host limits`，见下 |
 
-后台运行期间，你可以随时在另一个终端做三件事：
-- **看进度与日志**：运行 `hb-host status` 或 `tail -f state/go.log`（`hb-host view` 也可随时只读生成当前快照）。
-- **临时调预算**：用 `hb-host limits dev_budget='{"requests":8000}'` 或 `hb-host limits parallel_runs=4` 调整下个会话/运行的限额（合法键：`run_seconds`、`score_seconds`、`enter_seconds`、`run_budget`、`dev_budget`、`dev_seconds`、`parallel_runs`）。
-- **优雅停机**：运行 `hb-host stop` 发送 `SIGTERM`，等当前正在运行的容器收尾记账后再安全退出。
+`hb-host limits` 不带参数时列出当前的限额；带 `键=值` 时修改，对之后开始的运行和会话生效：
 
-## 投喂专家经验：`materials/` 与 `hb-host add-material`
+```sh
+hb-host limits dev_budget='{"requests":500}'     # 开发阶段的请求上限改为 500
+hb-host limits dev_seconds=7200                  # 开发总时间改为 2 小时
+hb-host limits parallel_runs=2                   # 同时进行 2 个运行
+```
 
-开发教练在断网沙盒里除了能读练习题日志外，唯一额外的“老师”就是你投喂的只读材料目录。
+可以改的键：`run_seconds`、`score_seconds`、`enter_seconds`、`run_budget`、`dev_budget`、`dev_seconds`、`parallel_runs`。每次修改都记在账本里。
 
-### 两种投喂方式
+## 给开发 agent 参考资料
 
-1. **在 `project.toml` 中声明**：`[materials] paths = ["materials", "/path/to/official-docs"]`。运行 `develop` 或 `go` 启动开发会话前，系统会按内容树哈希自动去重导入 `state/materials/NNNN-<name>/` 并设成只读。
-2. **命令行手动追加**：在开发启动前执行：
+开发 agent 在沙盒里不能上网，除了练习题和运行日志，它知道的只有你给的材料。材料是只读的文件夹，放什么都可以：工具手册、文件格式说明、团队的排障笔记、相关论文。
 
-<TerminalBlock
-  title="投喂专家经验材料"
-  badge="开发前导入"
-  command='hb-host add-material ./docs-and-notes --note "团队排障手册与格式规范"'
-  output="material 0001-docs-and-notes: hash 9f3c12ab34de\nnote:     团队排障手册与格式规范\nrecords: /path/to/my-proj/state/materials/0001-docs-and-notes"
-/>
+两种给法，效果一样：
 
-### 必须遵守的两条隔离规则
+```toml
+# project.toml
+[materials]
+paths = ["materials", "/data/docs/signoff-rules"]
+```
 
-- **首次开发开始后永久锁定（规则 5）**：一旦账本出现第一条 `dev_session_started`，材料区立刻永久封板——哪怕会话中断，后续也不再接受任何 `add-material` 或新的 `--materials` 目录，保证提分归因干净可复现。
-- **严禁路径重叠与考题泄漏（规则 1）**：材料目录不能与 `[tasks] path`、`task_bank`、`scenario/`、`state/` 或 `task-check/` 重叠；编写材料的人（或提供经验的模型）绝不能接触过保留考题内容、考题答案或考试分数。
+```sh
+hb-host add-material ./docs-and-notes --note "团队排障手册"
+```
 
-::: tip 放什么材料提分最明显？
-- 业务输入/输出文件的真实字段说明、常见坑点和单位换算表（不要放题解答案）；
-- 自研工具的 CLI 用法、报错码含义或插件接口说明；
-- 如果使用 `dsh` 且希望开发教练定制底层插件或源码，记得把 `hb-host product install dsh` 打印提示的 `<dest>/source` 也加入 `[materials] paths`。
-:::
+```text
+material 0001-docs-and-notes: hash 9f3c12ab34de
+note:     团队排障手册
+records: /home/you/proj/state/materials/0001-docs-and-notes
+```
 
-## 时间与请求预算规划建议
+两条限制：
 
-合理的预算能避免开发教练在环境拉起或空转上浪费配额：
+- **只能在第一次开发开始之前给。** 开发开始后材料就固定了，之后不能再加。这样才能说清楚结果是在哪些材料下得到的。
+- **不能包含考试题的任何信息。** 材料文件夹不能和题目文件夹、共享题库、`scenario/`、`state/`、`task-check/` 重叠，这一点工具会检查。工具检查不了的是内容：写材料的人不应该看过考试题和考试结果。
 
-- **先预热镜像，再跑正式优化**：`[solver] hours_per_task` 会换算为 `limits.run_seconds = hours_per_task * 3600`（包含容器启动、首次构建镜像与 `reserve_seconds` 收卷时间）。首次跑新题集前先执行一遍 `hb-host tasks check --run`，把基础镜像提前缓存好，避免把构建时间算进做题预算。
-- **区分两层请求配额**：
-  - `[limits] run_budget`（如 `{ requests = 1000 }`）：限制**单次做题运行**最多发多少次请求/Token（支持 `requests`、`input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、`total_tokens`），防止做题死循环刷爆账单。
-  - `[developer] hours` 与 `[developer] requests`：分别对应开发总时长 `dev_seconds` 与开发池请求上限 `dev_budget`——**注意 `dev_budget` 同时统计开发教练自身调用和它在练习题上发起的 `hb run` 请求总和**（不含 `check`、`baseline`、`deliver` 试跑和 `exam`）。
-- **善用 `setup` 估算**：每次运行 `hb-host setup` 都会在终端算出实际扣完 `reserve_seconds` 的单题可用秒数以及考试最坏总耗时，对照确认后再启动 `go`。
+放什么最有用：
+
+- 输入输出文件的字段说明、单位、常见的坑；
+- 你的程序或工具的用法、报错的含义、扩展接口；
+- 这类任务里人会怎么做的经验。
+
+练习题的参考答案默认不给开发 agent；要不要作为材料提供由你决定。考试题的任何内容都不能放。
+
+## 预算和时限
+
+所有限额都在 `project.toml` 里：
+
+| 设置 | 限制的是什么 |
+|---|---|
+| `[solver] hours_per_task` | 一次做题从启动容器到收卷的总时间。第一次构建题目镜像的时间也算在内 |
+| `[limits] run_budget` | 一次做题的模型用量，例如 `{ requests = 200 }` 或 `{ requests = 200, total_tokens = 5000000 }` |
+| `[developer] hours` | 整个开发阶段的总时间 |
+| `[developer] requests` | 整个开发阶段的模型请求总数。开发 agent 自己的请求和它发起的试跑里的请求都算；接入检查、基线、交付检查和考试不算 |
+| `[limits] score_seconds` | 一次判卷的时间 |
+| `[limits] parallel_runs` | 同时进行几个运行 |
+
+怎么定：
+
+- **先预热镜像。** 正式运行前先跑一次 `hb-host tasks check --run`，题目镜像就构建并缓存好了，不会占用做题的时限。
+- **看 `setup` 的输出。** 它会打印每次做题实际能用多少秒、考试最多要跑多少次、按时限算最长多少小时。
+- **`[developer] requests` 是最直接的花费上限。** 开发阶段的 token 绝大部分花在开发 agent 自己身上。作为参考：一次实测里，300 次请求上限用掉了 250 次，约 2000 万 token。
+- **第一次用新题集先设小一点。** 跑一轮看看开发 agent 的行为，再用 `hb-host limits` 或改 `project.toml` 放大。
+
+预算用完时，新的模型请求和新的运行会被拒绝，已有的记录不受影响。
+
+## 一步步手动执行
+
+`go` 做的每一步都有对应的命令。排查问题或想在某一步之后停下来检查时可以单独用：
+
+```sh
+hb-host check --task <一道练习题>     # 接入检查
+hb-host baseline                      # 原始外挂做一遍练习题
+hb-host develop                       # 开一次开发会话，前台运行到会话结束
+hb-host deliver                       # 对最后提名的版本做交付检查
+hb-host exam                          # 考试
+hb-host report                        # 报告
+```
+
+各步的说明：
+
+- **`check`** 真的启动一次做题并判卷，会花少量模型额度。它逐项打印 `ok` 或 `FAILED`，最后给出记录所在的文件夹。失败就先解决，不要跳过。
+- **`baseline`** 可以用 `--task` 只跑某几道题，用 `--repeats N` 每题跑多次。
+- **`develop`** 一次调用是一次会话。会话结束时没交付的话，再运行一次就接着做。想放后台：`nohup hb-host develop > develop.log 2>&1 &`。
+- **`deliver`** 把最后提名的版本放进全新的环境，在一道练习题上试跑一次。只在开发沙盒里才能工作的外挂会在这里失败；失败的记录开发 agent 下次会话能看到。
+- **`exam`** 开始之后，这个状态文件夹不能再开发和交付。考试中断了可以重新运行 `hb-host exam` 接着考；`hb-host exam --close` 是按现状结束考试。
+
+## 在上一轮的结果上再做一轮 {#next-round}
+
+想换一个模型、加新的材料或新的题再优化一次，用上一轮导出的外挂作为起点：
+
+```sh
+hb-host export ../round1-export          # 在上一轮的项目里
+```
+
+```toml
+# 新项目的 project.toml
+[solver]
+harness = "../round1-export/harness"
+```
+
+新的一轮要用新的项目文件夹。上一轮的考试题已经用过了，不要把它们的内容或考试结果放进新一轮的材料里；理想情况下新一轮换一批考试题。

@@ -1,73 +1,71 @@
 # harness-builder
 
-`harness-builder`（命令行工具 `hb-host`）专为不想靠人工试错反复微调提示词与工作流的工程师打造：只需提供待优化的 Agent 或自研脚本，以及划分好的练习题与保留考题，它就能在断网沙盒中自动打磨外挂（`harness/`）。全流程在物理隔离的考题上做盲测验证，最终产出带对比汇总的中文验收报告，并导出可直接投入生产的成品外挂目录。
+同一个模型，配上不同的提示词、工具、配置和脚本，做同一件事的成功率可以差很多。这些“模型以外、决定 agent 怎么做事”的文件，这里统称**外挂**（harness）。
 
-![工作流程总览](docs/assets/overview-flow.svg)
+`harness-builder`（命令 `hb-host`）让一个 agent 在断网沙盒里替你改进外挂，再用它没见过的题目检验改进是否真实：
 
-> **完整交互式产品文档**：**[https://xi0ng-jun.github.io/harness-builder/](https://xi0ng-jun.github.io/harness-builder/)**（含动画工作流图解、10 分钟零代码上手、自研程序接入实战与排障手册）。
->
-> 本地预览文档站点：`cd website && npm install && npm run docs:dev`
+- 你提供：要优化的程序（内置的 `dsh`、`claude-code`、`codex`，或你自己调用模型的脚本）、分成练习和考试两组的题目、一个模型服务。
+- 它去做：开发 agent 读练习题的运行日志、修改外挂、试跑，直到交付一个版本；交付的版本和原版在考试题上用同样的模型、设置和预算各做一遍。
+- 你得到：一份并排对比分数和花费的报告，以及导出的外挂文件夹。
 
-## 一键安装
+![工作流程](docs/assets/overview-flow.svg)
 
-推荐使用单行安装脚本（纯 Python 3.12+ 标准库零第三方依赖，默认安装到 `~/.local/share/harness-builder` 并链接 `~/.local/bin/hb-host`）：
+**文档：<https://xi0ng-jun.github.io/harness-builder/>**
+
+## 安装
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Xi0ng-Jun/harness-builder/feat/hb-product/install.sh | sh
 ```
 
-也可通过 `uv`、`pipx` 或离线 `.whl` 包安装（支持 `--uninstall` 干净卸载）：
+`hb-host` 本身只需要 Python 3.12 以上，没有第三方依赖。真正运行还需要 x86_64 Linux 或 WSL2、Docker（当前用户能直接用）和 Harbor 0.24.x。只出题和静态查题不需要 Docker。
+
+其他安装方式（`uv`、`pipx`、离线 wheel）和每台机器一次的配置，见[安装和配置](https://xi0ng-jun.github.io/harness-builder/guide/installation.html)。
+
+## 用起来是什么样
+
+机器配置好之后，一次完整的运行是这几条命令：
 
 ```sh
-# 使用 uv / pipx 安装
-uv tool install git+https://github.com/Xi0ng-Jun/harness-builder@feat/hb-product
-pipx install git+https://github.com/Xi0ng-Jun/harness-builder.git@feat/hb-product
-
-# 从 GitHub Releases 下载 .whl 后完全离线安装
-./install.sh --wheel harness_builder-0.1.0-py3-none-any.whl
+hb-host new demo --example tiny && cd demo     # 新建项目，带两道示例题
+#   编辑 project.toml：填两个模型名
+hb-host doctor --model                          # 检查环境和模型服务
+hb-host setup                                   # 组装场景，锁定练习题和考试题的划分
+hb-host go --exam --detach                      # 后台：基线、开发、交付检查、考试、报告
+hb-host status                                  # 随时看进度
+hb-host report                                  # 对比表
+hb-host view                                    # 网页：每个版本改了什么、每次试跑的分数
+hb-host export ./out                            # 导出交付的外挂
 ```
 
-运行完整容器实验需 **Python 3.12+**、x86_64 Linux / WSL2、Docker（用户在 `docker` 组且对 `/var/run/docker.sock` 可写）与 **Harbor 0.24.0**；仅做静态查题（`hb-host tasks check`）无需 Docker。
+报告开头的对比表：
 
-## 4 步极速体验
-
-> **单机首次初始化（每台机器只需一次）**：先运行 `hb-host product install claude-code /data/hb-runtimes/claude-code`（内置支持 `claude-code` / `dsh` / `codex`）准备运行包，并按输出提示填写全局 `~/.config/harness-builder/site.toml`（模型地址、密钥环境变量名与运行包路径）。
-
-```sh
-# 1. 创建示例项目（内置 tiny 教学题）并在 project.toml 中填写模型名
-hb-host new my-project --example tiny && cd my-project
-
-# 2. 连通性自检、组装隔离场景并做静态查题
-hb-host doctor --model && hb-host setup && hb-host tasks check
-
-# 3. 后台无人值守打磨（如需在隔离考题上一次性盲测，加上 --exam）
-hb-host go --detach
-hb-host status                      # 另开终端随时查看进度、预算与结果
-
-# 4. 生成中文对比报告、HTML 视图并导出成品外挂
-hb-host report && hb-host view && hb-host export ./out-harness
+```text
+| 对象 | 版本 | 模型 | 汇总（mean） | 相对基线 | exam-01 | exam-02 | 耗时 | 请求数 | Token |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| delivered | v7 | 允许 | 0.9 | +0.5 | 1.0 | 0.8 | 42.5s | 12 | 28400 |
+| baseline | v0 | 允许 | 0.4 | — | 0.4 | 0.4 | 31s | 9 | 19200 |
 ```
 
-注意事项：
-- 全局选项（`--site`、`--scenario`、`--state`、`--json`）须放在子命令**之前**（如 `hb-host --site /srv/hb/site.toml setup`）。
-- 启用 `--detach` 时后台日志位于 `state/go.log`，可随时用 `hb-host stop` 优雅停止；执行 `hb-host verify` 可校验账本与版本哈希。
-- `hb-host report` 生成带中文对比汇总的 `report.md` 与 `report.json`；`hb-host view` 产出单文件 HTML 视图 `hb-view.html`。
-- `hb-host export ./out-harness` 导出的成品外挂可直接用于生产，或在下一轮 `project.toml` 的 `[solver] harness` 中继续迭代。
-- 无 Docker 服务器时，可运行 `python3 tools/offline_demo.py <WHEEL>` 在本地离线体验完整两轮流程。
+逐步的说明和每一步应该看到的输出，见[教程 1：跑通示例项目](https://xi0ng-jun.github.io/harness-builder/tutorials/quickstart.html)。
 
-## 文档导航
+## 文档
 
-| 主题 | 文档链接 |
+| 想做什么 | 看哪里 |
 |---|---|
-| 核心概念、四角色与标准流程 | [总览与核心概念](https://xi0ng-jun.github.io/harness-builder/guide/overview.html) |
-| 一键安装、单机初始化与 `site.toml` | [安装与单机初始化](https://xi0ng-jun.github.io/harness-builder/guide/installation.html) |
-| 10 分钟零代码跑通内置 Agent | [实战一：内置 Agent 快速上手](https://xi0ng-jun.github.io/harness-builder/tutorials/quickstart.html) |
-| 35 行 Python 脚本 + 内置 `tiny` 题极简接入 | [实战二：5 步接入最简自研脚本](https://xi0ng-jun.github.io/harness-builder/tutorials/hello-world.html) |
-| `adapter` 多轮工具与自制业务题完整实战 | [实战三：芯片签核多轮工具实战](https://xi0ng-jun.github.io/harness-builder/tutorials/custom-app.html) |
-| 无代码制题与 `--wrong` 判卷校验 | [模块 1：题目准备与制题](https://xi0ng-jun.github.io/harness-builder/modules/tasks.html) |
-| 内置产品、自研 `adapter` 与开发侧独立上游 | [模块 2：做题与开发产品](https://xi0ng-jun.github.io/harness-builder/modules/products.html) |
-| 断点续跑、交付回流与投喂 `materials/` | [模块 3：无人值守优化](https://xi0ng-jun.github.io/harness-builder/modules/optimization.html) |
-| 中文对比报告、网页快照与外挂接力复用 | [模块 4：结果分析与导出](https://xi0ng-jun.github.io/harness-builder/modules/results.html) |
-| 子命令、配置字段、报错排查与防泄题机制 | [CLI 速查](https://xi0ng-jun.github.io/harness-builder/reference/cli.html) · [常见排障](https://xi0ng-jun.github.io/harness-builder/reference/troubleshooting.html) · [安全架构](https://xi0ng-jun.github.io/harness-builder/reference/architecture.html) |
+| 了解它是什么、一次运行分哪几步 | [它是什么、怎么工作](https://xi0ng-jun.github.io/harness-builder/guide/overview.html) |
+| 在一台新机器上装好 | [安装和配置](https://xi0ng-jun.github.io/harness-builder/guide/installation.html) |
+| 先跑一遍看看 | [教程 1：跑通示例项目](https://xi0ng-jun.github.io/harness-builder/tutorials/quickstart.html) |
+| 优化自己写的程序 | [教程 2：接入自己的程序](https://xi0ng-jun.github.io/harness-builder/tutorials/hello-world.html)、[教程 3：完整案例 signoff-bot](https://xi0ng-jun.github.io/harness-builder/tutorials/custom-app.html) |
+| 把业务案例做成题 | [准备题目](https://xi0ng-jun.github.io/harness-builder/modules/tasks.html) |
+| 调预算、加参考材料、分步执行 | [运行优化](https://xi0ng-jun.github.io/harness-builder/modules/optimization.html) |
+| 读懂报告和网页 | [看结果和导出](https://xi0ng-jun.github.io/harness-builder/modules/results.html) |
+| 查命令和配置项、排查报错 | [命令和配置](https://xi0ng-jun.github.io/harness-builder/reference/cli.html)、[排障](https://xi0ng-jun.github.io/harness-builder/reference/troubleshooting.html) |
+| 弄清楚结果为什么可信 | [规则和隔离](https://xi0ng-jun.github.io/harness-builder/reference/architecture.html) |
 
-仓库内同时保留离线文档（`docs/project-setup.md`、`docs/task-preflight.md`、`docs/author-a-task.md`、`docs/add-a-product.md`、`docs/product-design.md` 等）与开发者内部设计说明（`docs/method-design.md`）。
+## 仓库里的其他东西
+
+- `website/`：文档站的源文件。本地预览：`cd website && npm install && npm run docs:dev`。
+- `docs/`：设计文档（`method-design.md`、`product-design.md`）和接口说明（`scenario-interface.md`、`harbor-adapter.md`），写给要改这个工具的人。
+- `tools/offline_demo.py`：不需要 Docker 和模型服务的全流程自测，`python3 tools/offline_demo.py <wheel 文件>`。
+- 测试：`PYTHONPATH=src python3 -m pytest -q tests`。

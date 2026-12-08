@@ -50,10 +50,10 @@ const markerActiveId = `hb-arrow-active-${useId()}`
 const STAGES: StageMeta[] = [
   {
     id: 'all',
-    label: '全部总览',
-    heading: '从准备输入到盲测导出的完整闭环',
+    label: '全部',
+    heading: '从题目和程序，到报告和外挂',
     summary:
-      '只需准备好待优化程序与业务题目，hb-host 会自动拆分练习题与隔离考题，在断网沙盒里持续试错打磨外挂（v0→vN），再在独立考官环境盲测对比并导出可投产目录。',
+      '你准备要优化的程序、练习题和考试题。开发 agent 在断网沙盒里用练习题反复修改外挂；交付的版本再和原版一起做考试题；最后得到对比报告和导出的外挂。',
     command: 'hb-host new demo --example tiny && cd demo && hb-host setup && hb-host go --exam --detach',
     activeNodes: [
       'input-product',
@@ -72,51 +72,51 @@ const STAGES: StageMeta[] = [
   },
   {
     id: 'prepare',
-    label: '① 准备输入',
-    heading: '准备待优化程序、业务题目与可选专家经验',
+    label: '① 准备',
+    heading: '准备程序、题目和参考材料',
     summary:
-      '选择内置 Agent（dsh / claude-code / codex）或自研程序适配器，划分公开练习题与上锁保留考题 🔒（或用 tasks new 无代码制题），再按需把规范手册与排障笔记放进 materials/。',
+      '做题产品用内置的 dsh、claude-code、codex，或接入自己的程序。题目分成练习题和考试题两组。有文档、规范或经验笔记的话放进 materials/，没有可以不放。',
     command: 'hb-host new my-proj && cd my-proj && hb-host tasks new case-01 && hb-host tasks check --run',
     activeNodes: ['input-product', 'input-tasks', 'input-materials'],
     activeFlows: ['in-to-loop'],
   },
   {
     id: 'setup',
-    label: '② 体检与组装',
-    heading: '环境连通体检、锁定题集划分与装配 v0',
+    label: '② 检查和组装',
+    heading: '检查环境，锁定划分，生成场景',
     summary:
-      '先运行 doctor 检查 Docker、Harbor、上游密钥与模型服务连通性；再运行 setup 锁定练习题与隔离考题划分（开发沙盒永不接触考题答案与判卷脚本），并将初始外挂 v0 装入工作区。',
+      'doctor 检查 Docker、Harbor、密钥和模型服务是否可用。setup 把配置和题目组装成场景，并锁定哪些是练习题、哪些是考试题。原始外挂记为 v0。',
     command: 'hb-host doctor --model && hb-host setup',
     activeNodes: ['input-product', 'input-tasks', 'loop-setup', 'loop-harness', 'guardrail'],
     activeFlows: ['in-to-loop'],
   },
   {
     id: 'loop',
-    label: '③ 自动打磨循环',
-    heading: '断网沙盒教练读日志改外挂，容器试跑并冻结交付',
+    label: '③ 开发',
+    heading: '开发 agent 读日志、改外挂、试跑，直到交付',
     summary:
-      'hb-host go 先执行访问检查（check）与基线跑分（baseline），随后启动断网开发教练沙盒（--network none），只看练习题日志迭代 harness/（v0→v1→vN），并通过本地计量网关与 deliver 试跑冻结版本。',
+      'go 先做接入检查和基线，然后启动开发 agent。它在断网沙盒里只能看到练习题和运行日志，每次试跑存下一个外挂版本。它交付的版本要在干净环境里再试跑一次，通过才算数。',
     command: 'hb-host go --detach && hb-host status',
     activeNodes: ['input-materials', 'loop-dev', 'loop-harness', 'loop-container', 'guardrail'],
     activeFlows: ['loop-cycle'],
   },
   {
     id: 'exam',
-    label: '④ 盲测对比考试',
-    heading: '独立考官在隔离考题上干净重判，生成中文对比表',
+    label: '④ 考试',
+    heading: '交付版和原版做同一批考试题',
     summary:
-      '考官容器仅在保留考题 🔒 上同条件运行基线 v0 与交付版本，防止过拟合或作弊。考后自动生成带账本序号的中文提分对比汇总表（report）与单文件交互网页快照（hb-view.html）。',
-    command: 'hb-host go --exam --detach && hb-host report && hb-host view --out hb-view.html',
+      '考试题从未进过开发沙盒。交付的版本和原版 v0 用同样的模型、设置和预算各做一遍，报告并排列出两者的分数和花费。',
+    command: 'hb-host go --exam --detach',
     activeNodes: ['input-tasks', 'loop-harness', 'loop-container', 'loop-exam', 'guardrail', 'out-report'],
     activeFlows: ['loop-to-report'],
   },
   {
     id: 'export',
-    label: '⑤ 导出投入使用',
-    heading: '校验哈希账本，导出可投产外挂或开启多轮接力',
+    label: '⑤ 导出',
+    heading: '把交付的外挂导出成一个文件夹',
     summary:
-      'hb-host export 会校验账本链路与目录树哈希，将最终外挂复制为可读写目录（含可执行 start 与使用说明 README.md），可直接接入生产或作为下一轮 [solver] harness 继续优化。',
-    command: 'hb-host export ./prod-harness',
+      'export 核对记录后，把交付的外挂复制成一个普通文件夹，附一份说明。可以直接用在生产环境，也可以作为下一轮优化的起点。',
+    command: 'hb-host export ./out',
     activeNodes: ['loop-harness', 'out-export'],
     activeFlows: ['loop-to-export'],
   },
@@ -178,7 +178,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="hb-wf" aria-label="harness-builder 工作流程交互总览">
+  <section class="hb-wf" aria-label="harness-builder 工作流程">
     <div class="hb-wf__tabs" role="tablist" aria-label="流程阶段切换">
       <button
         v-for="stage in STAGES"
@@ -197,31 +197,31 @@ onBeforeUnmount(() => {
       <div class="hb-wf__col hb-wf__col--input">
         <div class="hb-wf__col-head">
           <span class="hb-wf__col-tag">INPUT</span>
-          <span class="hb-wf__col-title">你准备的输入</span>
+          <span class="hb-wf__col-title">你准备的</span>
         </div>
 
         <div :class="['hb-node', { 'is-active': isNodeActive('input-product') }]">
           <div class="hb-node__head">
             <span class="hb-node__dot" aria-hidden="true" />
-            <span class="hb-node__title">待优化程序 / Agent</span>
+            <span class="hb-node__title">要优化的程序</span>
           </div>
-          <p class="hb-node__meta">内置 dsh / claude-code / codex 或自研程序适配器</p>
+          <p class="hb-node__meta">内置的 dsh、claude-code、codex，或你自己的程序</p>
         </div>
 
         <div :class="['hb-node', { 'is-active': isNodeActive('input-tasks') }]">
           <div class="hb-node__head">
             <span class="hb-node__dot" aria-hidden="true" />
-            <span class="hb-node__title">公开练习题 vs 隔离上锁考题 🔒</span>
+            <span class="hb-node__title">练习题和考试题</span>
           </div>
-          <p class="hb-node__meta">practice/ 供沙盒试错，exam 考题物理隔离防泄题</p>
+          <p class="hb-node__meta">练习题给开发 agent 反复试；考试题它看不到</p>
         </div>
 
         <div :class="['hb-node', { 'is-active': isNodeActive('input-materials') }]">
           <div class="hb-node__head">
             <span class="hb-node__dot" aria-hidden="true" />
-            <span class="hb-node__title">可选专家经验 materials/</span>
+            <span class="hb-node__title">参考材料（可选）</span>
           </div>
-          <p class="hb-node__meta">规范文档、排障经验与领域技巧（只读投喂教练）</p>
+          <p class="hb-node__meta">文档、规范、经验笔记，开发 agent 只读</p>
         </div>
       </div>
 
@@ -273,12 +273,12 @@ onBeforeUnmount(() => {
       <div class="hb-wf__col hb-wf__col--loop">
         <div class="hb-wf__col-head">
           <span class="hb-wf__col-tag">SANDBOX LOOP</span>
-          <span class="hb-wf__col-title">hb-host go 断网打磨循环</span>
+          <span class="hb-wf__col-title">hb-host go 自动完成</span>
         </div>
 
         <div :class="['hb-setup-pill', 'hb-node', { 'is-active': isNodeActive('loop-setup') }]">
           <span class="hb-node__dot" aria-hidden="true" />
-          <span class="hb-setup-pill__text">doctor 体检连通 + setup 锁定题集并装配 v0</span>
+          <span class="hb-setup-pill__text">doctor 检查环境，setup 锁定划分</span>
         </div>
 
         <div class="hb-loop-stage">
@@ -297,33 +297,33 @@ onBeforeUnmount(() => {
             <div :class="['hb-node', { 'is-active': isNodeActive('loop-dev') }]">
               <div class="hb-node__head">
                 <span class="hb-node__dot" aria-hidden="true" />
-                <span class="hb-node__title">开发教练沙盒</span>
+                <span class="hb-node__title">开发 agent（断网沙盒）</span>
               </div>
-              <p class="hb-node__meta">develop（--network none），读练习日志改策略</p>
+              <p class="hb-node__meta">读练习题的运行日志，修改外挂</p>
             </div>
 
             <div :class="['hb-node', { 'is-active': isNodeActive('loop-harness') }]">
               <div class="hb-node__head">
                 <span class="hb-node__dot" aria-hidden="true" />
-                <span class="hb-node__title">外挂演进 v0 → v1 → vN</span>
+                <span class="hb-node__title">外挂版本 v0、v1、…</span>
               </div>
-              <p class="hb-node__meta">harness/ 版本演进与 MANIFEST.md 账本记录</p>
+              <p class="hb-node__meta">每次试跑存下一个版本，v0 是原版</p>
             </div>
 
             <div :class="['hb-node', { 'is-active': isNodeActive('loop-container') }]">
               <div class="hb-node__head">
                 <span class="hb-node__dot" aria-hidden="true" />
-                <span class="hb-node__title">断网做题容器 + 本地计量网关</span>
+                <span class="hb-node__title">题目容器（断网）</span>
               </div>
-              <p class="hb-node__meta">Harbor 隔离运行 + Gateway 限流与 Token 计量</p>
+              <p class="hb-node__meta">做题并判卷；模型请求经本机出口计数和限额</p>
             </div>
 
             <div :class="['hb-node', { 'is-active': isNodeActive('loop-exam') }]">
               <div class="hb-node__head">
                 <span class="hb-node__dot" aria-hidden="true" />
-                <span class="hb-node__title">独立考官干净重判</span>
+                <span class="hb-node__title">交付检查和考试</span>
               </div>
-              <p class="hb-node__meta">deliver 冻结验收 / exam 考题盲测同条件对比</p>
+              <p class="hb-node__meta">交付版先试跑一次，再和原版做考试题</p>
             </div>
           </div>
         </div>
@@ -331,7 +331,7 @@ onBeforeUnmount(() => {
         <div :class="['hb-guardrail', 'hb-node', { 'is-active': isNodeActive('guardrail') }]">
           <span class="hb-guardrail__icon" aria-hidden="true">🔒</span>
           <span class="hb-guardrail__text">
-            安全护栏：隔离考题永不挂载进开发沙盒，零外网访问，账本 SHA-256 防篡改
+            考试题不进开发沙盒；沙盒和题目容器都不能上网；每一步都记进账本
           </span>
         </div>
       </div>
@@ -371,23 +371,23 @@ onBeforeUnmount(() => {
       <div class="hb-wf__col hb-wf__col--output">
         <div class="hb-wf__col-head">
           <span class="hb-wf__col-tag">OUTPUT</span>
-          <span class="hb-wf__col-title">你拿到的成果</span>
+          <span class="hb-wf__col-title">你得到的</span>
         </div>
 
         <div :class="['hb-node', { 'is-active': isNodeActive('out-report') }]">
           <div class="hb-node__head">
             <span class="hb-node__dot" aria-hidden="true" />
-            <span class="hb-node__title">中文盲测提分对比表 &amp; hb-view.html</span>
+            <span class="hb-node__title">对比报告和网页</span>
           </div>
-          <p class="hb-node__meta">清晰对比基线 v0 与交付版本的均分、耗时、请求与 Token</p>
+          <p class="hb-node__meta">交付版和原版在考试题上的分数、耗时和花费</p>
         </div>
 
         <div :class="['hb-node', { 'is-active': isNodeActive('out-export') }]">
           <div class="hb-node__head">
             <span class="hb-node__dot" aria-hidden="true" />
-            <span class="hb-node__title">hb-host export 成品外挂目录</span>
+            <span class="hb-node__title">导出的外挂</span>
           </div>
-          <p class="hb-node__meta">通过哈希校验的可读写目录与 start 入口，支持生产部署与接力</p>
+          <p class="hb-node__meta">一个普通文件夹，可直接使用或作为下一轮起点</p>
         </div>
       </div>
     </div>
@@ -401,7 +401,7 @@ onBeforeUnmount(() => {
 
       <div class="hb-wf__cmd-card">
         <div class="hb-wf__cmd-top">
-          <span class="hb-wf__cmd-label">对应命令行</span>
+          <span class="hb-wf__cmd-label">对应的命令</span>
           <button
             type="button"
             class="hb-wf__copy-btn"

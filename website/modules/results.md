@@ -1,77 +1,139 @@
-# 模块 4：对比报告、网页快照与外挂导出复用
+# 看结果和导出
 
-当 `hb-host go --exam` 跑完（或即使还在优化途中），你可以通过三个只读命令把所有过程数据变成可读的结论和可投产的成果：`report`、`view` 和 `export`。
+三个命令，都只读状态文件夹，运行过程中也可以随时用：
 
-## 解读中文盲测对比汇总表（`hb-host report`）
+| 命令 | 得到什么 |
+|---|---|
+| `hb-host report` | 文字报告：考试的对比表，加上每个数字的出处 |
+| `hb-host view` | 一个网页文件：每个版本改了什么、每次试跑的分数、花费 |
+| `hb-host export <文件夹>` | 交付的外挂，一个可以带走的文件夹 |
 
-`hb-host report` 会汇总总账本与考试记录，在终端打印中文报告，并把完整版写入 `state/report/report.md` 与 `state/report/report.json`。报告中每个数字后面的 `[#序号]` 都可以直接在 `state/ledger/ledger.jsonl` 中找到原始条目：
+## 报告
 
-<TerminalBlock
-  title="hb-host report 典型输出结构"
-  badge="盲测结果"
-  command="hb-host report"
-  output="# 报告\n\n生成时间（UTC）：2026-12-08T04:10:00+00:00。各项数字后的 `[#序号]` 表示它在总账本中的记录序号。\n\n## 对比汇总\n\n| 对象 | 版本 | 模型 | 汇总（mean） | 相对基线 | exam-01 | exam-02 | 耗时 | 请求数 | Token |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| delivered | v2 | 允许 | 0.9 | +0.5 | 1.0 | 0.8 | 42.5s | 12 | 28400 |\n| baseline | v0 | 允许 | 0.4 | — | 0.4 | 0.4 | 31.0s | 9 | 19200 |\n| delivered-without-model | v2 | 禁用 | 0 | -0.4 | 0 | 0 | 3.2s | 0 | 0 |\n\nhb-host: written to /path/to/proj/state/report/report.md and /path/to/proj/state/report/report.json"
-/>
+```sh
+hb-host report
+```
 
-表内每一列与标记都有明确含义：
+报告打印在终端，同时写到 `state/report/report.md` 和 `state/report/report.json`。开头是对比表：
 
-- **对象顺序**：默认优先展示 `delivered`（交付版）→ `baseline`（或初始 `harness`）→ `delivered-without-model`（若开启 `[exam] without_model = true`）→ 其余配置在 `exam.compare` 中的对比对象。
-- **模型列（`允许` / `禁用`）**：若配置了 `without_model = true`，考官还会用同一份交付外挂在“禁用一切模型请求”的情况下再考一次，帮你一眼验证外挂提分是不是靠离线硬脚本拼凑出来的。
-- **相对基线与星号 `*`**：显示相对基线汇总分（`mean` / `median` / `min` / `max` / `sum`）的增减值；如果某行或基线出现 `no_score`（按 `exam.failure_score` 计分）或 `without_valid_run`（无效运行重跑耗尽仍无效），差值后会标上 `*` 号并在下方附注提醒。
+```text
+## 对比汇总
 
-### 零成功响应与上游错误保护
+| 对象 | 版本 | 模型 | 汇总（mean） | 相对基线 | exam-01 | exam-02 | 耗时 | 请求数 | Token |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| delivered | v7 | 允许 | 0.9 | +0.5 | 1.0 | 0.8 | 42.5s | 12 | 28400 |
+| baseline | v0 | 允许 | 0.4 | — | 0.4 | 0.4 | 31s | 9 | 19200 |
+| delivered-without-model | v7 | 禁用 | 0.0 | -0.4 | 0.0 | 0.0 | 3.2s | 0 | 0 |
+```
 
-如果做题期间上游 API 出现 429 限流、5xx 故障或网络抖动，导致整次运行 **`successful_responses == 0` 且 `upstream_errors > 0`**，`hb-host` **绝对不会把上游故障误判成 `0` 分（`no_score`）**：
+| 列 | 含义 |
+|---|---|
+| 对象 | `delivered` 是交付的外挂；`baseline` 是原始外挂；`delivered-without-model` 是交付的外挂但不许调用模型（`[exam] without_model = true` 时才有） |
+| 版本 | 这个对象用的是哪个外挂版本 |
+| 汇总 | 这个对象在全部考试题上的分数，按 `[exam] aggregate` 的方式合成（默认取平均） |
+| 相对基线 | 汇总分减去 `baseline` 的汇总分。带 `*` 表示参与比较的一方有运行没拿到正式分数，差值只能作参考 |
+| 中间各列 | 每道考试题的分数 |
+| 耗时、请求数、Token | 这个对象做完全部考试题的总花费 |
 
-- 系统自动把该次运行判为 `invalid`（原因记录为 `upstream errors and no successful model response`），并按 `[exam] invalid_reruns` 配额干净重跑；
-- 若用尽重跑仍全遇到上游故障，该题在明细列标注 `without_valid_run` 且不拉低最终均分；
-- `hb-host report` 还会汇总全流程 `upstream_errors` 次数并在 `request_params` 小节核对发往模型的固定参数是否原样到达上游。
+读表时看三件事：
 
-## 交互式单文件网页快照（`hb-host view`）
+1. **`delivered` 比 `baseline` 高多少。** 这是在开发 agent 没见过的题上的差距，是这次优化的结论。
+2. **`delivered-without-model` 是否接近 0。** 它高，说明外挂靠写死的逻辑就能得分，改进的不是模型做事的能力。有些任务本来就该靠脚本，那没问题；但你要知道分数是怎么来的。
+3. **花费变了多少。** 分数提高常常伴随请求数和 token 增加。
 
-如果觉得终端看文本不够直观，可以随时执行 `hb-host view`（默认输出当前目录 `./hb-view.html`，也可以 `--out /path/to/snapshot.html` 指定路径，输出路径不能放在 `state/` 内部）：
+考试题很少时，一两道题的偶然结果就能改变结论。要更稳的数字，增加考试题，或把 `[exam] repeats` 调大让每题多做几次。
 
-<TerminalBlock
-  title="hb-host view"
-  badge="单文件 HTML"
-  command="hb-host view --out hb-view.html"
-  output="/path/to/proj/hb-view.html"
-/>
+对比表后面的“详细记录”列出场景和划分的哈希、模型和设置、每一次考试运行的分数、发给模型的请求参数、各阶段的花费。每个数字后面的 `[#序号]` 是它在账本（`state/ledger/ledger.jsonl`）里的记录号，可以据此查到原始记录。
 
-`hb-host view` **只读 `state/` 目录、不抢锁、也不写任何状态文件**，因此即使 `hb-host go --detach` 正在后台猛跑，你也可以随时刷新生成 `hb-view.html` 放到浏览器查看六大模块：
+### 没有分数和无效的运行
 
-1. **现在**：实时占用锁状态（`busy.lock`）与阶段进展；
-2. **版本**：外挂从 `v0` 到 `vN` 的演进时间线、每个版本的 `MANIFEST.md` 以及相邻版本间的逐文件 Diff；
-3. **练习题**：开发教练发起的每次 `hb run` 实跑分数与 `hb score` 单独判卷分；
-4. **考试**：隔离考题各轮明细分与统计汇总；
-5. **花费**：开发与各池子的耗时、请求数、Token 消耗及被限额拦截次数；
-6. **去哪里看**：直接给出对应日志目录与 Harbor 轨迹回放路径。
+考试里一次运行可能有三种结果，报告里分开计数：
 
-## 导出成品外挂与多轮接力优化（`hb-host export`）
+| 结果 | 怎么算 |
+|---|---|
+| 有分数 | 按分数计入 |
+| 没有分数（判卷没产出分数，例如做题程序崩溃） | 按 `[exam] failure_score` 计入，默认 0。这算作外挂的表现 |
+| 无效（不是外挂的问题，这次运行本身不成立） | 不计入，重做，最多重做 `[exam] invalid_reruns` 次 |
 
-当交付验收通过后，用 `hb-host export <导出目录>` 把成品外挂安全提取出来（目标目录必须是新目录或空目录、非符号链接且不与 `state/` 重叠）：
+判为无效的情况包括：模型服务出错导致一次成功的响应都没有；请求里的模型或固定设置与配置不一致；容器的隔离检查没通过。重做的次数用完仍然无效的，那一格留空，不拉低汇总分，报告里会单独列出。
 
-<TerminalBlock
-  title="hb-host export"
-  badge="导出投产"
-  command="hb-host export ./prod-harness"
-  output="exported v2 (hash c4d8e910a23b, 4 file(s))\nharness: /path/to/proj/prod-harness/harness\nreadme:  /path/to/proj/prod-harness/README.md\nnext:    set [solver] harness in the next project's project.toml, or see README.md"
-/>
+## 网页
 
-导出过程会自动执行三重一致性校验：
-1. 校验 `state/ledger/ledger.jsonl` 整条哈希链无篡改；
-2. 确认账本存在通过验收的 `delivery_checked (passed)` 记录，且对应版本仓库树哈希与之一致；
-3. 将外挂复制到 `<导出目录>/harness/`（恢复用户可写与 `start` 可执行权限），再次复核树哈希完全相等，并生成详尽的中文使用说明书 `<导出目录>/README.md`（包含版本哈希、来源模型/产品以及脱离 `hb-host` 单跑所需的 `HB_TASK`、`HB_HARNESS`、`HB_OUT`、`HB_MODEL_URL`、`HB_MODEL_KEY`、`HB_MODEL` 环境变量说明）。
+```sh
+hb-host view                       # 写出 ./hb-view.html
+hb-host view --out run1.html       # 指定文件名
+```
 
-### 多轮接力优化
+得到的是一个不依赖网络的单文件，用浏览器直接打开。在服务器上生成的，拷回自己的电脑看：
 
-如果你想在第一轮成果基础上更换更强模型或补充新材料开启第二轮打磨，只需在新项目的 `project.toml` 中指定：
+```sh
+scp 服务器:~/proj/hb-view.html .
+```
+
+输出文件不能放在状态文件夹里面。网页里有外挂的内容和分数，分享前想清楚对方该不该看到。
+
+网页回答的问题，从上到下：
+
+- **概览**：现在进行到哪一步，交付的是哪个版本，考试结果如何，开发预算用了多少。
+- **版本**：开发 agent 存下的每个外挂版本，各自的说明、在练习题上的分数、和相近版本相比改了哪些文件。
+- **练习题**：每道题、每个版本的试跑分数。
+- **考试**：和报告里相同的对比，加上每一次运行的明细。
+- **花费**：各个阶段用了多少请求和 token。
+- **运行记录**：每次运行的日志文件夹在哪。
+
+它是生成那一刻的快照。想看最新情况，重新运行 `hb-host view`。
+
+### 版本号是什么意思
+
+开发 agent 每次试跑或提名交付时，工作区里当时的外挂会被存成一个版本：`v0` 是原始外挂，之后是 `v1`、`v2`……内容和已有版本完全相同时不会产生新版本。
+
+版本号只表示**第一次保存的先后**，不表示谁是从谁改来的。系统不记录版本之间的派生关系。开发 agent 通常是在上一个版本上接着改，所以多数时候相邻版本确实是递进的；但它也可以放弃一条路线，把更早的版本拷回来另起一支。比如 `v5` 可能是从 `v2` 改出来的，和 `v3`、`v4` 无关。
+
+因此：
+
+- 交付的不一定是编号最大的版本，而是开发 agent 认为最好的那个。
+- 网页里每个版本的差异，是和内容最接近的更早版本比较得出的，这个“最接近”是按文件内容推断的。
+- 想知道某个版本为什么这么改，看它的 `MANIFEST.md`，以及开发 agent 留在 `state/workspace/` 里的笔记。
+
+## 导出
+
+```sh
+hb-host export ./out
+```
+
+```text
+exported v7 (hash c4d8e910a23b, 4 file(s))
+harness: /home/you/proj/out/harness
+readme:  /home/you/proj/out/README.md
+next:    set [solver] harness in the next project's project.toml, or see README.md
+```
+
+目标文件夹必须不存在或为空。导出的是通过了交付检查的那个版本；还没有通过检查的版本时，命令会拒绝。导出前它会核对账本和版本文件夹的哈希，确认导出的内容和记录一致。
+
+| 文件 | 内容 |
+|---|---|
+| `out/harness/` | 外挂本身。普通的可写文件夹，`start` 保留可执行权限 |
+| `out/README.md` | 版本号和哈希、来自哪个产品和模型、怎么单独运行、怎么作为下一轮的起点 |
+
+**用在生产环境。** 自己的程序：把它读外挂的那个参数指向 `out/harness/`，例如教程 3 里 `signoff-bot` 的 `--config-dir`。内置产品：`README.md` 里写了单独运行 `start` 需要哪些环境变量。
+
+**作为下一轮的起点。** 在新项目的 `project.toml` 里写：
 
 ```toml
 [solver]
-product = "dsh"
-model = "claude-sonnet-4-5"
-harness = "../round1-export/harness"   # 以第 1 轮导出外挂作为本轮 v0 起点
+harness = "../proj/out/harness"
 ```
 
-然后像新项目一样运行 `hb-host setup`（如果手动微调过导出目录里的文件，必须重跑 `setup` 刷新树哈希）。注意**第二轮必须使用全新的 `state` 目录**，并且严禁把第一轮考题的内容或考试结果带入第二轮材料中。
+见[运行优化](/modules/optimization#next-round)。
+
+## 核对记录
+
+```sh
+hb-host verify
+```
+
+```text
+ok: ledger, materials, and harness versions verified
+```
+
+它检查账本的每一条记录是否前后相连、材料和各个外挂版本的内容是否和记录时一致。需要向别人证明结果没有被事后改动时用。
