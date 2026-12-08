@@ -62,7 +62,8 @@ hb-host report && hb-host view && hb-host export ./out-harness
 | 核心概念、四角色与标准流程 | [总览与核心概念](https://xi0ng-jun.github.io/harness-builder/guide/overview.html) |
 | 一键安装、单机初始化与 `site.toml` | [安装与单机初始化](https://xi0ng-jun.github.io/harness-builder/guide/installation.html) |
 | 10 分钟零代码跑通内置 Agent | [实战一：内置 Agent 快速上手](https://xi0ng-jun.github.io/harness-builder/tutorials/quickstart.html) |
-| `adapter` 接入自研 Python 程序全流程 | [实战二：自研程序完整实战](https://xi0ng-jun.github.io/harness-builder/tutorials/custom-app.html) |
+| 35 行 Python 脚本 + 内置 `tiny` 题极简接入 | [实战二：5 步接入最简自研脚本](https://xi0ng-jun.github.io/harness-builder/tutorials/hello-world.html) |
+| `adapter` 多轮工具与自制业务题完整实战 | [实战三：芯片签核多轮工具实战](https://xi0ng-jun.github.io/harness-builder/tutorials/custom-app.html) |
 | 无代码制题与 `--wrong` 判卷校验 | [模块 1：题目准备与制题](https://xi0ng-jun.github.io/harness-builder/modules/tasks.html) |
 | 内置产品、自研 `adapter` 与开发侧独立上游 | [模块 2：做题与开发产品](https://xi0ng-jun.github.io/harness-builder/modules/products.html) |
 | 断点续跑、交付回流与投喂 `materials/` | [模块 3：无人值守优化](https://xi0ng-jun.github.io/harness-builder/modules/optimization.html) |

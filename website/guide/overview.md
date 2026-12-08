@@ -61,4 +61,5 @@
 
 - **第一次部署环境**：前往[安装与单机初始化](/guide/installation)，完成 `hb-host` 安装、内置产品预装和全局 `site.toml` 配置。
 - **直接动手跑一遍**：前往[实战一：10 分钟跑通内置 Agent](/tutorials/quickstart)，零代码体验完整闭环。
-- **接入自己的大模型脚本**：前往[实战二：从零接入自研大模型程序](/tutorials/custom-app)，看懂如何用 3 个小文件接入真实业务。
+- **5 步接一个最简自研脚本**：前往[实战二：5 步接入最简自研脚本（helloworld）](/tutorials/hello-world)，用 35 行 Python 脚本 + 内置 `tiny` 题看懂自研接入全流程。
+- **多轮工具与自制业务题实战**：前往[实战三：芯片签核多轮工具实战](/tutorials/custom-app)，看懂如何用 `plugin.py` 扩展工具并制作带 `--wrong` 校验的真实业务题。

@@ -30,7 +30,8 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: '实战一：10 分钟跑通内置 Agent', link: '/tutorials/quickstart' },
-          { text: '实战二：从零接入自研大模型程序', link: '/tutorials/custom-app' }
+          { text: '实战二：5 步接入最简自研脚本', link: '/tutorials/hello-world' },
+          { text: '实战三：芯片签核多轮工具实战', link: '/tutorials/custom-app' }
         ]
       },
       {

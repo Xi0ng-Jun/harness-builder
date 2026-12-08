@@ -54,6 +54,10 @@ features:
   output="project: /path/to/demo\nsite:    ~/.config/harness-builder/site.toml (found; the project uses it)\nnext:    cd demo; fill in project.toml, then run hb-host doctor and hb-host setup"
 />
 
-## 教程与核心模块
+## 实战教程
 
-<ModuleCards />
+<ModuleCards group="tutorials" />
+
+## 核心模块
+
+<ModuleCards group="modules" />

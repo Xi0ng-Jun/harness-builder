@@ -22,6 +22,11 @@
 
 任何通过标准输入读题目、通过本地 HTTP 接口调模型的程序，都可以写一个轻量的 `adapter` 目录接入 `hb-host`（也可为内置产品提供 `adapter` 覆盖内置启动器或初始外挂）。
 
+::: tip 上手示例推荐
+- 想先看最小可运行模板：前往[实战二：5 步接入最简自研脚本（helloworld）](/tutorials/hello-world)（35 行 `hello.py` + 3 样 `adapter` 文件 + 6 条避坑清单）。
+- 想看带 `plugin.py` 多轮工具与 `post_check` 自修复的完整工程：前往[实战三：芯片签核多轮工具实战](/tutorials/custom-app)。
+:::
+
 ### 1. 在 `site.toml` 注册
 
 ```toml

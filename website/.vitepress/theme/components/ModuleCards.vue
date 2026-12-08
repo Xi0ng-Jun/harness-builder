@@ -12,11 +12,12 @@ export interface ModuleCardItem {
 
 const props = defineProps<{
   cards?: ModuleCardItem[]
+  group?: 'all' | 'tutorials' | 'modules'
 }>()
 
 const { site } = useData()
 
-const DEFAULT_CARDS: ModuleCardItem[] = [
+const TUTORIAL_CARDS: ModuleCardItem[] = [
   {
     title: '实战一：10 分钟跑通内置 Agent',
     badge: '零代码入门',
@@ -25,12 +26,22 @@ const DEFAULT_CARDS: ModuleCardItem[] = [
     command: 'hb-host new demo --example tiny',
   },
   {
-    title: '实战二：接入自研大模型程序',
-    badge: '业务落地',
-    description: '以芯片签核脚本为例，编写 3 个小文件适配器，让自研程序自动迭代提分。',
+    title: '实战二：5 步接入最简自研脚本',
+    badge: '极简自研',
+    description: '只写 1 个 35 行 hello.py + 3 样 adapter 文件，复用 tiny 题亲眼看到 0 分 → 1 分提分。',
+    href: '/tutorials/hello-world',
+    command: 'hb-host new try-hello --example tiny',
+  },
+  {
+    title: '实战三：芯片签核多轮工具实战',
+    badge: '业务进阶',
+    description: '以 signoff-bot 为例，用 plugin.py 多轮工具和 tasks new --wrong 接入完整业务。',
     href: '/tutorials/custom-app',
     command: 'hb-host go --exam --detach',
   },
+]
+
+const MODULE_CARDS: ModuleCardItem[] = [
   {
     title: '模块 1：题目准备与无代码制题',
     badge: '题目管理',
@@ -61,10 +72,25 @@ const DEFAULT_CARDS: ModuleCardItem[] = [
   },
 ]
 
-const resolvedCards = computed(() => (props.cards && props.cards.length > 0 ? props.cards : DEFAULT_CARDS))
+const DEFAULT_CARDS: ModuleCardItem[] = [...TUTORIAL_CARDS, ...MODULE_CARDS]
+
+const resolvedCards = computed(() => {
+  if (props.cards && props.cards.length > 0) {
+    return props.cards
+  }
+  if (props.group === 'tutorials') {
+    return TUTORIAL_CARDS
+  }
+  if (props.group === 'modules') {
+    return MODULE_CARDS
+  }
+  return DEFAULT_CARDS
+})
 
 const gridClass = computed(() =>
-  resolvedCards.value.length <= 4 ? 'hb-module-grid hb-module-grid--two' : 'hb-module-grid'
+  resolvedCards.value.length === 2 || resolvedCards.value.length === 4
+    ? 'hb-module-grid hb-module-grid--two'
+    : 'hb-module-grid'
 )
 
 function resolveHref(raw: string): string {

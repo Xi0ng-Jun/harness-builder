@@ -147,4 +147,4 @@ requests = 6000
 
 导出的 `./exported-harness/README.md` 会完整记录版本哈希、来源模型/产品以及单跑测试所需的环境变量说明；如果想继续优化，只需在下一个新项目的 `project.toml` 里添上 `[solver] harness = "../demo/exported-harness/harness"` 即可接力起跑。
 
-恭喜！你已经完整跑通了 `harness-builder`。接下来可以继续看[实战二：从零接入自研大模型程序](/tutorials/custom-app)，把自己的业务脚本接进来。
+恭喜！你已经完整跑通了 `harness-builder`。接下来可以继续看[实战二：5 步接入最简自研脚本（helloworld）](/tutorials/hello-world)，用 35 行 Python 脚本快速上手自研程序接入；需要多轮工具扩展和自制业务题时，再进阶阅读[实战三：芯片签核多轮工具实战](/tutorials/custom-app)。
