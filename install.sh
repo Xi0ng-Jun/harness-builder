@@ -1,0 +1,371 @@
+#!/bin/sh
+set -eu
+unset CDPATH
+
+HB_REPO="${HB_REPO:-Xi0ng-Jun/harness-builder}"
+HB_REF="${HB_REF:-feat/hb-product}"
+HB_WHEEL="${HB_WHEEL:-}"
+HB_HOME="${HB_HOME:-$HOME/.local/share/harness-builder}"
+HB_BIN_DIR="${HB_BIN_DIR:-$HOME/.local/bin}"
+HB_PYTHON="${HB_PYTHON:-python3}"
+HB_ACTION="install"
+
+TMP_DIR=""
+
+cleanup() {
+    if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
+        rm -rf "$TMP_DIR"
+    fi
+}
+
+strip_trailing_slashes() {
+    val="$1"
+    while [ "$val" != "/" ] && [ "${val%/}" != "$val" ]; do
+        val="${val%/}"
+    done
+    printf '%s\n' "$val"
+}
+
+print_help() {
+    cat <<'EOF'
+harness-builder (hb-host) 一键安装脚本
+
+用法:
+  install.sh [选项]
+  curl -fsSL https://raw.githubusercontent.com/Xi0ng-Jun/harness-builder/feat/hb-product/install.sh | sh
+
+选项:
+  --wheel <PATH_OR_URL>   指定本地 .whl 文件路径或 .whl 下载 URL（支持完全离线安装）
+  --ref <GIT_REF>         指定 GitHub 分支或标签（默认：feat/hb-product）
+  --uninstall             卸载已安装的 hb-host 软链接与虚拟环境目录
+  -h, --help              显示此帮助信息
+
+环境变量:
+  HB_WHEEL                同 --wheel
+  HB_REF                  同 --ref（默认：feat/hb-product）
+  HB_REPO                 GitHub 仓库（默认：Xi0ng-Jun/harness-builder）
+  HB_HOME                 虚拟环境安装目录（默认：$HOME/.local/share/harness-builder）
+  HB_BIN_DIR              可执行软链接目录（默认：$HOME/.local/bin）
+  HB_PYTHON               用于创建虚拟环境的 Python >= 3.12 解释器（默认：python3）
+EOF
+}
+
+parse_args() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --wheel)
+                if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                    printf '错误：--wheel 需要提供路径或 URL。\n' >&2
+                    exit 2
+                fi
+                HB_WHEEL="$2"
+                shift 2
+                ;;
+            --wheel=*)
+                HB_WHEEL="${1#--wheel=}"
+                if [ -z "$HB_WHEEL" ]; then
+                    printf '错误：--wheel= 不能为空。\n' >&2
+                    exit 2
+                fi
+                shift
+                ;;
+            --ref)
+                if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+                    printf '错误：--ref 需要提供分支名或标签名。\n' >&2
+                    exit 2
+                fi
+                HB_REF="$2"
+                shift 2
+                ;;
+            --ref=*)
+                HB_REF="${1#--ref=}"
+                if [ -z "$HB_REF" ]; then
+                    printf '错误：--ref= 不能为空。\n' >&2
+                    exit 2
+                fi
+                shift
+                ;;
+            --uninstall)
+                HB_ACTION="uninstall"
+                shift
+                ;;
+            -h|--help)
+                print_help
+                exit 0
+                ;;
+            *)
+                printf '错误：未知参数：%s\n' "$1" >&2
+                printf '运行 install.sh --help 查看可用选项。\n' >&2
+                exit 2
+                ;;
+        esac
+    done
+}
+
+do_uninstall() {
+    if [ -z "$HB_HOME" ] || [ "$HB_HOME" = "/" ]; then
+        printf '错误：拒绝卸载危险的 HB_HOME 路径：%s\n' "${HB_HOME:-<空>}" >&2
+        exit 1
+    fi
+    if [ -z "$HB_BIN_DIR" ]; then
+        printf '错误：HB_BIN_DIR 路径不能为空。\n' >&2
+        exit 1
+    fi
+
+    if [ -d "$HB_HOME" ] && [ ! -L "$HB_HOME" ]; then
+        HB_HOME="$(CDPATH='' cd -- "$HB_HOME" >/dev/null && pwd)"
+        if [ -z "$HB_HOME" ] || [ "$HB_HOME" = "/" ]; then
+            printf '错误：拒绝卸载危险的 HB_HOME 路径：%s\n' "${HB_HOME:-<空>}" >&2
+            exit 1
+        fi
+    fi
+    if [ -d "$HB_BIN_DIR" ]; then
+        HB_BIN_DIR="$(CDPATH='' cd -- "$HB_BIN_DIR" >/dev/null && pwd)"
+    fi
+
+    bin_link="${HB_BIN_DIR%/}/hb-host"
+    if [ -d "$bin_link" ] && [ ! -L "$bin_link" ]; then
+        printf '错误：%s 是一个目录，拒绝删除。\n' "$bin_link" >&2
+        exit 1
+    fi
+    if [ -L "$bin_link" ] || [ -e "$bin_link" ]; then
+        rm -f "$bin_link"
+    fi
+    if [ -L "$HB_HOME" ] || [ -e "$HB_HOME" ]; then
+        rm -rf "$HB_HOME"
+    fi
+    printf '已完成卸载：已清理 %s 与 %s。\n' "$bin_link" "$HB_HOME"
+}
+
+check_python() {
+    case "$HB_PYTHON" in
+        */*)
+            if [ ! -x "$HB_PYTHON" ]; then
+                printf '错误：找不到可执行的 Python 解释器：%s（需要 Python >= 3.12）。\n' "$HB_PYTHON" >&2
+                exit 1
+            fi
+            ;;
+        *)
+            if ! command -v "$HB_PYTHON" >/dev/null 2>&1; then
+                printf '错误：未找到 %s，需要 Python >= 3.12。可通过 HB_PYTHON 指定解释器路径。\n' "$HB_PYTHON" >&2
+                exit 1
+            fi
+            ;;
+    esac
+
+    py_ver=""
+    if ! py_ver="$("$HB_PYTHON" -c 'import sys; print("%d.%d" % sys.version_info[:2]); raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' </dev/null 2>/dev/null)"; then
+        printf '错误：需要 Python >= 3.12（当前 %s 版本为 %s）。请通过 HB_PYTHON 指定 Python 3.12+ 路径。\n' "$HB_PYTHON" "${py_ver:-未知}" >&2
+        exit 1
+    fi
+
+    cr="$(printf '\r')"
+    while [ -n "$py_ver" ]; do
+        case "$py_ver" in
+            *"$cr"|*' '|*'	')
+                py_ver="${py_ver%?}"
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+
+    case "$py_ver" in
+        *.*)
+            ;;
+        *)
+            printf '错误：需要 Python >= 3.12（无法解析 %s 输出的版本：%s）。\n' "$HB_PYTHON" "${py_ver:-未知}" >&2
+            exit 1
+            ;;
+    esac
+
+    py_major="${py_ver%%.*}"
+    py_minor="${py_ver#*.}"
+    py_minor="${py_minor%%.*}"
+    case "$py_major" in
+        ''|*[!0-9]*)
+            printf '错误：需要 Python >= 3.12（无法解析 %s 输出的版本：%s）。\n' "$HB_PYTHON" "$py_ver" >&2
+            exit 1
+            ;;
+    esac
+    case "$py_minor" in
+        ''|*[!0-9]*)
+            printf '错误：需要 Python >= 3.12（无法解析 %s 输出的版本：%s）。\n' "$HB_PYTHON" "$py_ver" >&2
+            exit 1
+            ;;
+    esac
+    if [ "$py_major" -lt 3 ] || { [ "$py_major" -eq 3 ] && [ "$py_minor" -lt 12 ]; }; then
+        printf '错误：需要 Python >= 3.12（当前 %s 版本为 %s）。请通过 HB_PYTHON 指定 Python 3.12+ 路径。\n' "$HB_PYTHON" "$py_ver" >&2
+        exit 1
+    fi
+}
+
+install_from_wheel() {
+    venv_py="$1"
+    is_url="$2"
+
+    if [ "$is_url" -eq 0 ]; then
+        "$venv_py" -m pip install --no-index --no-deps --force-reinstall "$HB_WHEEL" </dev/null
+        return
+    fi
+
+    wheel_no_frag="${HB_WHEEL%%#*}"
+    wheel_no_query="${wheel_no_frag%%\?*}"
+    wheel_name="$(basename "$wheel_no_query")"
+    case "$wheel_name" in
+        *.whl)
+            if command -v curl >/dev/null 2>&1; then
+                curl -fsSL "$HB_WHEEL" -o "$TMP_DIR/$wheel_name" </dev/null
+                "$venv_py" -m pip install --no-index --no-deps --force-reinstall "$TMP_DIR/$wheel_name" </dev/null
+            else
+                "$venv_py" -m pip install --no-deps --force-reinstall "$HB_WHEEL" </dev/null
+            fi
+            ;;
+        *)
+            "$venv_py" -m pip install --no-deps --force-reinstall "$HB_WHEEL" </dev/null
+            ;;
+    esac
+}
+
+install_from_source() {
+    venv_py="$1"
+
+    case "$HB_REF" in
+        v*)
+            tar_url="https://github.com/${HB_REPO}/archive/refs/tags/${HB_REF}.tar.gz"
+            ;;
+        *)
+            tar_url="https://github.com/${HB_REPO}/archive/refs/heads/${HB_REF}.tar.gz"
+            ;;
+    esac
+
+    tar_installed=0
+    if command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
+        mkdir -p "$TMP_DIR/src"
+        if curl -fsSL "$tar_url" -o "$TMP_DIR/src.tar.gz" </dev/null \
+            && tar -xzf "$TMP_DIR/src.tar.gz" -C "$TMP_DIR/src" </dev/null; then
+            extracted_dir=""
+            for candidate in "$TMP_DIR/src"/*; do
+                if [ -d "$candidate" ] && [ -f "$candidate/pyproject.toml" ]; then
+                    extracted_dir="$candidate"
+                    break
+                fi
+            done
+            if [ -z "$extracted_dir" ] && [ -f "$TMP_DIR/src/pyproject.toml" ]; then
+                extracted_dir="$TMP_DIR/src"
+            fi
+            if [ -n "$extracted_dir" ]; then
+                if "$venv_py" -c 'import setuptools' </dev/null >/dev/null 2>&1; then
+                    if "$venv_py" -m pip install --no-deps --no-build-isolation --force-reinstall "$extracted_dir" </dev/null; then
+                        tar_installed=1
+                    fi
+                else
+                    if "$venv_py" -m pip install --no-deps --force-reinstall "$extracted_dir" </dev/null; then
+                        tar_installed=1
+                    fi
+                fi
+            fi
+        fi
+    fi
+
+    if [ "$tar_installed" -ne 1 ]; then
+        printf '源码压缩包下载或安装未成功，正在回退到 git+https 安装...\n' >&2
+        if ! command -v git >/dev/null 2>&1; then
+            printf '错误：源码压缩包安装失败，且当前环境未安装 git。\n' >&2
+            exit 1
+        fi
+        "$venv_py" -m pip install --no-deps --force-reinstall "git+https://github.com/${HB_REPO}.git@${HB_REF}" </dev/null
+    fi
+}
+
+main() {
+    unset CDPATH
+    parse_args "$@"
+    HB_HOME="$(strip_trailing_slashes "$HB_HOME")"
+    HB_BIN_DIR="$(strip_trailing_slashes "$HB_BIN_DIR")"
+
+    if [ "$HB_ACTION" = "uninstall" ]; then
+        do_uninstall
+        exit 0
+    fi
+
+    if [ -z "$HB_HOME" ] || [ "$HB_HOME" = "/" ]; then
+        printf '错误：HB_HOME 路径无效：%s\n' "${HB_HOME:-<空>}" >&2
+        exit 1
+    fi
+    if [ -z "$HB_BIN_DIR" ]; then
+        printf '错误：HB_BIN_DIR 路径不能为空。\n' >&2
+        exit 1
+    fi
+
+    check_python
+
+    wheel_is_url=0
+    if [ -n "$HB_WHEEL" ]; then
+        case "$HB_WHEEL" in
+            http://*|https://*)
+                wheel_is_url=1
+                ;;
+            *)
+                if [ ! -f "$HB_WHEEL" ]; then
+                    printf '错误：找不到本地 wheel 文件：%s\n' "$HB_WHEEL" >&2
+                    exit 1
+                fi
+                wheel_dir_part="$(dirname "$HB_WHEEL")"
+                wheel_base_part="$(basename "$HB_WHEEL")"
+                wheel_abs_dir="$(CDPATH='' cd -- "$wheel_dir_part" >/dev/null && pwd)"
+                HB_WHEEL="${wheel_abs_dir%/}/$wheel_base_part"
+                ;;
+        esac
+    fi
+
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hb-install.XXXXXX")"
+
+    mkdir -p -- "$HB_HOME"
+    HB_HOME="$(CDPATH='' cd -- "$HB_HOME" >/dev/null && pwd)"
+    if [ -z "$HB_HOME" ] || [ "$HB_HOME" = "/" ]; then
+        printf '错误：HB_HOME 路径无效：%s\n' "${HB_HOME:-<空>}" >&2
+        exit 1
+    fi
+    "$HB_PYTHON" -m venv --clear "$HB_HOME/venv" </dev/null
+    venv_py="$HB_HOME/venv/bin/python"
+
+    if [ -n "$HB_WHEEL" ]; then
+        install_from_wheel "$venv_py" "$wheel_is_url"
+    else
+        install_from_source "$venv_py"
+    fi
+
+    mkdir -p -- "$HB_BIN_DIR"
+    HB_BIN_DIR="$(CDPATH='' cd -- "$HB_BIN_DIR" >/dev/null && pwd)"
+    bin_link="${HB_BIN_DIR%/}/hb-host"
+    if [ -d "$bin_link" ] && [ ! -L "$bin_link" ]; then
+        printf '错误：%s 是一个目录，无法创建 hb-host 软链接。\n' "$bin_link" >&2
+        exit 1
+    fi
+    ln -sf "$HB_HOME/venv/bin/hb-host" "$bin_link"
+
+    "$bin_link" --help </dev/null >/dev/null
+
+    printf '安装完成！hb-host 已安装到：%s\n' "$bin_link"
+    printf '虚拟环境位置：%s/venv\n' "$HB_HOME"
+    case ":${PATH:-}:" in
+        *":$HB_BIN_DIR:"*)
+            printf '现在可以直接运行：hb-host --help\n'
+            ;;
+        *)
+            printf '提示：%s 当前不在 PATH 中，可运行以下命令将其加入 PATH：\n' "$HB_BIN_DIR"
+            printf '  export PATH="%s:$PATH"\n' "$HB_BIN_DIR"
+            if [ "$HB_BIN_DIR" != "$HOME/.local/bin" ]; then
+                printf '（若使用默认安装目录，对应命令为：export PATH="$HOME/.local/bin:$PATH"）\n'
+            fi
+            ;;
+    esac
+    printf '卸载命令：curl -fsSL https://raw.githubusercontent.com/Xi0ng-Jun/harness-builder/feat/hb-product/install.sh | sh -s -- --uninstall\n'
+}
+
+main "$@"

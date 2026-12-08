@@ -1,0 +1,147 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     viewBox="0 0 1160 500" width="1160" height="500"
+     role="img" aria-labelledby="hb-flow-title hb-flow-desc">
+  <title id="hb-flow-title">harness-builder 核心工作流总览</title>
+  <desc id="hb-flow-desc">展示 harness-builder 从输入准备、hb-host go 断网打磨闭环（考题物理隔离）到盲测对比报告与导出成品外挂的三阶段流程。</desc>
+  <style>
+    .ui { font-family: 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+    .mono { font-family: 'Geist Mono', 'JetBrains Mono', 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace; }
+  </style>
+  <defs>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#00b48a"/>
+    </marker>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#5a5a5c"/>
+    </marker>
+  </defs>
+
+  <!-- Opaque Light-Neutral Outer Canvas (Light & Dark GitHub safe) -->
+  <rect x="4" y="4" width="1152" height="492" rx="16" fill="#f8faf9" stroke="#d9e2ec" stroke-width="1.5"/>
+
+  <!-- Header Strip -->
+  <rect x="28" y="20" width="96" height="26" rx="13" fill="#00d4a4"/>
+  <text x="76" y="37" text-anchor="middle" class="mono" font-size="12.5" font-weight="700" fill="#0a0a0a">hb-host</text>
+  <text x="138" y="38" class="ui" font-size="17" font-weight="700" fill="#0a0a0a">harness-builder 核心工作流：自动打磨与盲测验证 Agent 外挂</text>
+  <rect x="936" y="20" width="196" height="26" rx="13" fill="#1c1c1e"/>
+  <text x="1034" y="37" text-anchor="middle" class="ui" font-size="12" font-weight="600" fill="#ffffff">断网沙盒 · 考题全程隔离</text>
+  <line x1="28" y1="58" x2="1132" y2="58" stroke="#e5e5e5" stroke-width="1"/>
+
+  <!-- Zone 1: Input -->
+  <rect x="28" y="74" width="296" height="338" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  <rect x="44" y="90" width="76" height="24" rx="12" fill="#e8f1fc" stroke="#bfd6f6" stroke-width="1"/>
+  <text x="82" y="106" text-anchor="middle" class="ui" font-size="12" font-weight="700" fill="#1d4ed8">① 输入</text>
+  <text x="128" y="106" class="ui" font-size="11.5" font-weight="500" fill="#5a5a5c">准备输入（5 项中仅 2 项必填）</text>
+
+  <!-- Sub-card 1A -->
+  <rect x="44" y="126" width="264" height="78" rx="8" fill="#f7f7f7" stroke="#e5e5e5" stroke-width="1"/>
+  <text x="58" y="149" class="ui" font-size="13.5" font-weight="700" fill="#0a0a0a">待优化程序（做题选手）</text>
+  <text x="58" y="170" class="ui" font-size="12" font-weight="500" fill="#3a3a3c">内置：dsh / claude-code / codex</text>
+  <text x="58" y="189" class="ui" font-size="11.5" font-weight="400" fill="#5a5a5c">或自研脚本（site.toml adapter）</text>
+
+  <!-- Sub-card 1B -->
+  <rect x="44" y="216" width="264" height="88" rx="8" fill="#f7f7f7" stroke="#e5e5e5" stroke-width="1"/>
+  <text x="58" y="239" class="ui" font-size="13.5" font-weight="700" fill="#0a0a0a">业务题（Harbor 题集）</text>
+  <rect x="54" y="252" width="116" height="40" rx="6" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+  <text x="112" y="269" text-anchor="middle" class="ui" font-size="12" font-weight="700" fill="#065f46">练习题</text>
+  <text x="112" y="285" text-anchor="middle" class="ui" font-size="11" font-weight="500" fill="#065f46">教练可读日志</text>
+  <rect x="178" y="252" width="120" height="40" rx="6" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.2"/>
+  <text x="238" y="269" text-anchor="middle" class="ui" font-size="12" font-weight="700" fill="#92400e">保留考题 🔒</text>
+  <text x="238" y="285" text-anchor="middle" class="ui" font-size="11" font-weight="500" fill="#78350f">全程物理隔离</text>
+
+  <!-- Sub-card 1C -->
+  <rect x="44" y="316" width="264" height="80" rx="8" fill="#f7f7f7" stroke="#e5e5e5" stroke-width="1"/>
+  <text x="58" y="339" class="ui" font-size="13.5" font-weight="700" fill="#0a0a0a">专家经验（可选 materials/）</text>
+  <text x="58" y="360" class="ui" font-size="12" font-weight="500" fill="#3a3a3c">规范文档、排障经验、领域说明</text>
+  <text x="58" y="379" class="ui" font-size="11.5" font-weight="400" fill="#5a5a5c">开发前锁定 SHA-256，防止作弊注入</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="324" y1="243" x2="352" y2="243" stroke="#00b48a" stroke-width="2.5" marker-end="url(#arrow-emerald)"/>
+
+  <!-- Zone 2: Automated Refinement Loop -->
+  <rect x="356" y="74" width="456" height="338" rx="12" fill="#ffffff" stroke="#00b48a" stroke-width="2"/>
+  <rect x="358" y="76" width="452" height="46" rx="10" fill="#ecfdf8"/>
+  <line x1="358" y1="122" x2="810" y2="122" stroke="#a7f3d0" stroke-width="1"/>
+  <rect x="372" y="87" width="96" height="24" rx="12" fill="#00d4a4"/>
+  <text x="420" y="103" text-anchor="middle" class="ui" font-size="12" font-weight="700" fill="#0a0a0a">② 自动打磨</text>
+  <rect x="478" y="87" width="318" height="24" rx="6" fill="#1c1c1e"/>
+  <text x="637" y="103" text-anchor="middle" class="mono" font-size="12" font-weight="600" fill="#7cebcb">hb-host go --exam --detach</text>
+
+  <!-- Stage Mini-Ribbon -->
+  <rect x="372" y="133" width="84" height="24" rx="12" fill="#f7f7f7" stroke="#e5e5e5" stroke-width="1"/>
+  <text x="414" y="149" text-anchor="middle" class="ui" font-size="11" font-weight="600" fill="#3a3a3c">check 体检</text>
+  <text x="462" y="149" text-anchor="middle" class="ui" font-size="11" font-weight="700" fill="#00b48a">→</text>
+  <rect x="468" y="133" width="100" height="24" rx="12" fill="#f7f7f7" stroke="#e5e5e5" stroke-width="1"/>
+  <text x="518" y="149" text-anchor="middle" class="ui" font-size="11" font-weight="600" fill="#3a3a3c">baseline 基线</text>
+  <text x="574" y="149" text-anchor="middle" class="ui" font-size="11" font-weight="700" fill="#00b48a">→</text>
+  <rect x="580" y="133" width="124" height="24" rx="12" fill="#ecfdf5" stroke="#00b48a" stroke-width="1.2"/>
+  <text x="642" y="149" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#065f46">develop ↔ deliver</text>
+  <text x="710" y="149" text-anchor="middle" class="ui" font-size="11" font-weight="700" fill="#00b48a">→</text>
+  <rect x="716" y="133" width="80" height="24" rx="12" fill="#fffbeb" stroke="#f59e0b" stroke-width="1"/>
+  <text x="756" y="149" text-anchor="middle" class="ui" font-size="11" font-weight="700" fill="#92400e">exam 盲测</text>
+
+  <!-- Left Loop Node: Coach Agent -->
+  <rect x="372" y="170" width="192" height="134" rx="10" fill="#f7f7f7" stroke="#d4d4d8" stroke-width="1.2"/>
+  <text x="384" y="194" class="ui" font-size="13.5" font-weight="700" fill="#0a0a0a">教练 Agent</text>
+  <rect x="492" y="179" width="60" height="20" rx="10" fill="#1c1c1e"/>
+  <text x="522" y="193" text-anchor="middle" class="ui" font-size="10.5" font-weight="600" fill="#ffffff">断网沙盒</text>
+  <text x="384" y="222" class="ui" font-size="11.5" font-weight="400" fill="#3a3a3c">• 读练习日志与 materials/</text>
+  <text x="384" y="246" class="ui" font-size="11.5" font-weight="400" fill="#3a3a3c">• 改写 harness/ 与 MANIFEST</text>
+  <text x="384" y="270" class="ui" font-size="11.5" font-weight="400" fill="#3a3a3c">• 调 hb run / score / deliver</text>
+
+  <!-- Center Evolution Arrows -->
+  <text x="590" y="206" text-anchor="middle" class="mono" font-size="11.5" font-weight="700" fill="#065f46">v0 → vN</text>
+  <line x1="567" y1="216" x2="611" y2="216" stroke="#00b48a" stroke-width="2" marker-end="url(#arrow-emerald)"/>
+  <line x1="611" y1="258" x2="567" y2="258" stroke="#5a5a5c" stroke-width="1.8" marker-end="url(#arrow-slate)"/>
+  <text x="590" y="276" text-anchor="middle" class="ui" font-size="10.5" font-weight="500" fill="#5a5a5c">日志回流</text>
+
+  <!-- Right Loop Node: Independent Verifier -->
+  <rect x="616" y="170" width="180" height="134" rx="10" fill="#f0fdf9" stroke="#00b48a" stroke-width="1.2"/>
+  <text x="628" y="194" class="ui" font-size="13.5" font-weight="700" fill="#065f46">独立判卷器</text>
+  <rect x="726" y="179" width="60" height="20" rx="10" fill="#00d4a4"/>
+  <text x="756" y="193" text-anchor="middle" class="ui" font-size="10.5" font-weight="700" fill="#0a0a0a">干净重判</text>
+  <text x="628" y="222" class="ui" font-size="11.5" font-weight="400" fill="#3a3a3c">• 断网 Harbor 容器重跑</text>
+  <text x="628" y="246" class="ui" font-size="11.5" font-weight="400" fill="#3a3a3c">• 本地网关计量与审参数</text>
+  <text x="628" y="270" class="ui" font-size="11.5" font-weight="400" fill="#3a3a3c">• deliver 不过即回流</text>
+
+  <!-- Isolation Guardrail Box -->
+  <rect x="372" y="316" width="424" height="80" rx="8" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.2"/>
+  <text x="386" y="338" class="ui" font-size="12.5" font-weight="700" fill="#92400e">🔒 考题全程物理隔离（仅在最终 exam 使用）</text>
+  <text x="386" y="361" class="ui" font-size="11.5" font-weight="400" fill="#78350f">• 开发沙盒无外网，看不到保留考题、参考解与考试记录</text>
+  <text x="386" y="381" class="ui" font-size="11.5" font-weight="400" fill="#78350f">• 做题模型、固定设置与官方判卷不可改；账本哈希可验（verify）</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="812" y1="243" x2="840" y2="243" stroke="#00b48a" stroke-width="2.5" marker-end="url(#arrow-emerald)"/>
+
+  <!-- Zone 3: Output -->
+  <rect x="844" y="74" width="288" height="338" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  <rect x="860" y="90" width="76" height="24" rx="12" fill="#dcfce7" stroke="#86efac" stroke-width="1"/>
+  <text x="898" y="106" text-anchor="middle" class="ui" font-size="12" font-weight="700" fill="#166534">③ 输出</text>
+  <text x="946" y="106" class="ui" font-size="12" font-weight="500" fill="#5a5a5c">盲测验收与生产交付</text>
+
+  <!-- Sub-card 3A -->
+  <rect x="860" y="126" width="256" height="132" rx="8" fill="#f7f7f7" stroke="#e5e5e5" stroke-width="1"/>
+  <text x="874" y="149" class="ui" font-size="13.5" font-weight="700" fill="#0a0a0a">盲测提分对比报告</text>
+  <rect x="872" y="160" width="232" height="48" rx="6" fill="#ffffff" stroke="#e5e5e5" stroke-width="1"/>
+  <text x="882" y="179" class="mono" font-size="11" font-weight="600" fill="#3a3a3c">delivered vs baseline</text>
+  <text x="1094" y="179" text-anchor="end" class="ui" font-size="11.5" font-weight="700" fill="#059669">+Δ 提分</text>
+  <text x="882" y="198" class="ui" font-size="11" font-weight="400" fill="#5a5a5c">耗时 · 请求数 · Token · 账本序号</text>
+  <rect x="872" y="220" width="114" height="24" rx="6" fill="#1c1c1e"/>
+  <text x="929" y="236" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#ffffff">hb-host report</text>
+  <rect x="996" y="220" width="108" height="24" rx="6" fill="#1c1c1e"/>
+  <text x="1050" y="236" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#ffffff">hb-host view</text>
+
+  <!-- Sub-card 3B -->
+  <rect x="860" y="270" width="256" height="126" rx="8" fill="#f0fdf9" stroke="#00b48a" stroke-width="1.2"/>
+  <text x="874" y="293" class="ui" font-size="13.5" font-weight="700" fill="#065f46">可直接投入生产的成品外挂</text>
+  <text x="874" y="314" class="ui" font-size="11.5" font-weight="400" fill="#3a3a3c">校验树哈希并导出完整外挂目录：</text>
+  <text x="874" y="333" class="mono" font-size="11" font-weight="600" fill="#0a0a0a">• DIR/harness/start + MANIFEST</text>
+  <text x="874" y="351" class="ui" font-size="11.5" font-weight="400" fill="#3a3a3c">• DIR/README.md（支持下轮复用）</text>
+  <rect x="872" y="362" width="232" height="24" rx="6" fill="#1c1c1e"/>
+  <text x="988" y="378" text-anchor="middle" class="mono" font-size="11.5" font-weight="600" fill="#7cebcb">hb-host export &lt;DIR&gt;</text>
+
+  <!-- Bottom Summary Bar -->
+  <rect x="28" y="426" width="1104" height="52" rx="10" fill="#1c1c1e"/>
+  <text x="48" y="456" class="ui" font-size="12.5" font-weight="700" fill="#00d4a4">标准 4 步闭环：</text>
+  <text x="156" y="456" class="mono" font-size="11.5" font-weight="500" fill="#ffffff">1) hb-host new / setup  →  2) hb-host doctor &amp; tasks check  →  3) hb-host go --exam --detach  →  4) report / view / export</text>
+</svg>

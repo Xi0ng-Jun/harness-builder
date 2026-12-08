@@ -1,0 +1,217 @@
+:root,
+:root:where(:lang(zh)) {
+  --vp-font-family-base: 'Punctuation SC', 'Inter', 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', 'Noto Sans SC', 'Noto Sans CJK SC', ui-sans-serif, system-ui, sans-serif;
+  --vp-font-family-mono: 'Geist Mono', 'SF Mono', Menlo, Monaco, Consolas,
+    ui-monospace, monospace;
+
+  /* Mintlify Light Surfaces & Hairlines */
+  --vp-c-bg: #ffffff;
+  --vp-c-bg-alt: #f7f7f7;
+  --vp-c-bg-elv: #ffffff;
+  --vp-c-bg-soft: #fafafa;
+  --vp-c-border: #e5e5e5;
+  --vp-c-divider: #e5e5e5;
+  --vp-c-gutter: #ededed;
+
+  /* Mintlify Light Ink Scale */
+  --vp-c-text-1: #0a0a0a;
+  --vp-c-text-2: #5a5a5c;
+  --vp-c-text-3: #888888;
+
+  /* Mintlify Emerald / Mint Brand Accents */
+  --vp-c-brand-1: #00b48a;
+  --vp-c-brand-2: #009c77;
+  --vp-c-brand-3: #00b48a;
+  --vp-c-brand-soft: rgba(0, 180, 138, 0.12);
+
+  /* Semantic Accents */
+  --vp-c-tip-1: #00b48a;
+  --vp-c-tip-soft: rgba(0, 180, 138, 0.1);
+  --vp-c-warning-1: #c37d0d;
+  --vp-c-warning-soft: rgba(195, 125, 13, 0.12);
+  --vp-c-danger-1: #d45656;
+  --vp-c-danger-soft: rgba(212, 86, 86, 0.12);
+
+  /* Buttons (Mintlify pill CTA) */
+  --vp-button-brand-border: transparent;
+  --vp-button-brand-text: #ffffff;
+  --vp-button-brand-bg: #00b48a;
+  --vp-button-brand-hover-border: transparent;
+  --vp-button-brand-hover-text: #ffffff;
+  --vp-button-brand-hover-bg: #009c77;
+  --vp-button-brand-active-bg: #008565;
+
+  --vp-button-alt-border: #e5e5e5;
+  --vp-button-alt-text: #0a0a0a;
+  --vp-button-alt-bg: #ffffff;
+  --vp-button-alt-hover-border: #00b48a;
+  --vp-button-alt-hover-text: #0a0a0a;
+  --vp-button-alt-hover-bg: #f7f7f7;
+
+  /* Home Hero Gradient Name */
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(135deg, #00b48a 0%, #0a0a0a 100%);
+
+  /* Inline & Block Code (Light surface keeps --shiki-light readable) */
+  --vp-code-bg: #f7f7f7;
+  --vp-code-color: #1c1c1e;
+  --vp-code-block-bg: #f7f7f7;
+  --vp-code-block-divider-color: #e5e5e5;
+
+  /* Mintlify Semantic Tokens for Custom Components */
+  --hb-mint: #00b48a;
+  --hb-mint-bright: #00d4a4;
+  --hb-mint-soft: rgba(0, 180, 138, 0.1);
+  --hb-surface: #ffffff;
+  --hb-surface-muted: #f7f7f7;
+  --hb-surface-soft: #fafafa;
+  --hb-surface-code: #1c1c1e;
+  --hb-hairline: #e5e5e5;
+  --hb-ink: #0a0a0a;
+  --hb-steel: #5a5a5c;
+  --hb-muted: #888888;
+  --hb-line-muted: #d4d4d8;
+  --hb-warn: #c37d0d;
+  --hb-warn-soft: rgba(195, 125, 13, 0.1);
+  --hb-warn-border: rgba(195, 125, 13, 0.35);
+  --hb-radius-card: 12px;
+  --hb-radius-code: 8px;
+  --hb-radius-pill: 9999px;
+  --hb-transition: 180ms ease;
+}
+
+.dark {
+  --vp-c-bg: #0a0a0a;
+  --vp-c-bg-alt: #141416;
+  --vp-c-bg-elv: #1c1c1e;
+  --vp-c-bg-soft: #1c1c1e;
+  --vp-c-border: #1f1f1f;
+  --vp-c-divider: #1f1f1f;
+  --vp-c-gutter: #1f1f1f;
+
+  --vp-c-text-1: #ffffff;
+  --vp-c-text-2: #b3b3b3;
+  --vp-c-text-3: #888888;
+
+  --vp-c-brand-1: #00d4a4;
+  --vp-c-brand-2: #7cebcb;
+  --vp-c-brand-3: #00b48a;
+  --vp-c-brand-soft: rgba(0, 212, 164, 0.14);
+
+  --vp-button-brand-text: #0a0a0a;
+  --vp-button-brand-bg: #00d4a4;
+  --vp-button-brand-hover-text: #0a0a0a;
+  --vp-button-brand-hover-bg: #7cebcb;
+  --vp-button-alt-border: #2a2a2e;
+  --vp-button-alt-text: #ffffff;
+  --vp-button-alt-bg: #1c1c1e;
+  --vp-button-alt-hover-border: #00d4a4;
+  --vp-button-alt-hover-bg: #242428;
+
+  --vp-home-hero-name-background: linear-gradient(135deg, #00d4a4 0%, #7cebcb 100%);
+
+  --vp-code-bg: #1c1c1e;
+  --vp-code-color: #7cebcb;
+  --vp-code-block-bg: #1c1c1e;
+  --vp-code-block-divider-color: #2a2a2e;
+
+  --hb-mint: #00d4a4;
+  --hb-mint-bright: #7cebcb;
+  --hb-mint-soft: rgba(0, 212, 164, 0.14);
+  --hb-surface: #141416;
+  --hb-surface-muted: #1c1c1e;
+  --hb-surface-soft: #111113;
+  --hb-hairline: #2a2a2e;
+  --hb-ink: #ffffff;
+  --hb-steel: #b3b3b3;
+  --hb-muted: #888888;
+  --hb-line-muted: #3a3a3c;
+  --hb-warn: #f5b942;
+  --hb-warn-soft: rgba(195, 125, 13, 0.16);
+  --hb-warn-border: rgba(195, 125, 13, 0.45);
+}
+
+/* Home Container Alignment */
+.VPHome .vp-doc {
+  max-width: 1152px;
+  margin: 0 auto;
+  padding: 0 24px 64px;
+}
+
+@media (min-width: 640px) {
+  .VPHome .vp-doc {
+    padding: 0 48px 72px;
+  }
+}
+
+@media (min-width: 960px) {
+  .VPHome .vp-doc {
+    padding: 0 64px 80px;
+  }
+}
+
+.VPHome .vp-doc h2 {
+  border-top: 1px solid var(--vp-c-divider);
+  padding-top: 28px;
+  margin-top: 40px;
+}
+
+.VPHome .vp-doc h2:first-child {
+  border-top: none;
+  margin-top: 12px;
+  padding-top: 8px;
+}
+
+/* Pill Buttons (9999px) & Smooth 150-200ms Transitions */
+.VPButton {
+  border-radius: var(--hb-radius-pill) !important;
+  transition: color var(--hb-transition), border-color var(--hb-transition),
+    background-color var(--hb-transition), transform var(--hb-transition) !important;
+}
+
+/* Crisp Cards (12px) */
+.VPFeature {
+  border-radius: var(--hb-radius-card) !important;
+  border: 1px solid var(--vp-c-border) !important;
+  transition: border-color var(--hb-transition), transform var(--hb-transition),
+    box-shadow var(--hb-transition) !important;
+}
+
+.VPFeature.link:hover {
+  border-color: var(--vp-c-brand-1) !important;
+  transform: translateY(-1px);
+  box-shadow: 0 8px 24px rgba(0, 180, 138, 0.08);
+}
+
+/* Crisp Code Blocks & Inline Code */
+.vp-doc div[class*='language-'] {
+  border: 1px solid var(--vp-c-border);
+  border-radius: var(--hb-radius-code);
+}
+
+.vp-doc :not(pre) > code {
+  border: 1px solid var(--vp-c-border);
+  border-radius: 4px;
+  padding: 2px 6px;
+}
+
+.vp-doc .custom-block {
+  border-radius: var(--hb-radius-card);
+}
+
+.vp-doc p,
+.vp-doc li {
+  line-height: 1.7;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .VPButton,
+  .VPFeature {
+    transition: none !important;
+  }
+
+  .VPFeature.link:hover {
+    transform: none;
+  }
+}
