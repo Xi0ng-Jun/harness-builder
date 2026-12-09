@@ -1,5 +1,0 @@
-#!/bin/sh
-set -eu
-: "${HB_HARNESS:?absolute saved harness directory required}"
-case "$HB_HARNESS" in /*) ;; *) echo 'HB_HARNESS must be absolute' >&2; exit 64;; esac
-exec /opt/hb-dsh/bin/node /opt/hb-dsh/run.mjs /opt/hb-dsh/runtime "$@"

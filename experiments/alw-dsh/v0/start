@@ -1,3 +1,0 @@
-#!/bin/sh
-# Task instruction on stdin; the fixed launcher reads this version's product/.
-exec python3 -B /opt/harness/bin/launch.py

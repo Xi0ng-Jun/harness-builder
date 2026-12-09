@@ -26,8 +26,19 @@ uv tool install harbor==0.24.0      # 或：pipx install harbor==0.24.0
 
 ## 2. 安装 hb-host
 
+从 GitHub 一键安装：
+
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Xi0ng-Jun/harness-builder/feat/hb-product/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Xi0ng-Jun/harness-builder/main/install.sh | sh
+```
+
+从公司内部 Git 仓或本地克隆一键安装：
+
+```sh
+git clone <仓库地址> harness-builder && cd harness-builder && ./install.sh
+# 或用 uv / pipx：
+uv tool install git+<仓库地址>
+pipx install git+<仓库地址>
 ```
 
 脚本会建一个独立的虚拟环境（`~/.local/share/harness-builder/venv`），并把命令链接到 `~/.local/bin/hb-host`。结束时如果提示 `~/.local/bin` 不在 `PATH` 里，按提示加上。然后确认：
@@ -39,15 +50,15 @@ hb-host --help
 卸载用同一个脚本加 `--uninstall`：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Xi0ng-Jun/harness-builder/feat/hb-product/install.sh | sh -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/Xi0ng-Jun/harness-builder/main/install.sh | sh -s -- --uninstall
 ```
 
 ::: details 其他安装方式（uv、pipx、离线 wheel、源码）
 用 `uv` 或 `pipx`：
 
 ```sh
-uv tool install git+https://github.com/Xi0ng-Jun/harness-builder@feat/hb-product
-pipx install git+https://github.com/Xi0ng-Jun/harness-builder.git@feat/hb-product
+uv tool install git+https://github.com/Xi0ng-Jun/harness-builder@main
+pipx install git+https://github.com/Xi0ng-Jun/harness-builder.git@main
 ```
 
 机器不能访问 GitHub 时，先在别处从 GitHub Releases 下载 `.whl` 和 `SHA256SUMS.txt`，拷过去后：
@@ -60,18 +71,22 @@ sha256sum -c SHA256SUMS.txt
 要改代码时用源码安装：
 
 ```sh
-git clone -b feat/hb-product https://github.com/Xi0ng-Jun/harness-builder.git
+git clone -b main https://github.com/Xi0ng-Jun/harness-builder.git
 cd harness-builder
 python3 -m venv .venv && . .venv/bin/activate
 python3 -m pip install -e .
 ```
 
-`install.sh` 的选项：`--ref <分支或标签>` 换版本，`--wheel <路径或 URL>` 从 wheel 安装，`--uninstall` 卸载；环境变量 `HB_HOME`、`HB_BIN_DIR`、`HB_PYTHON` 分别改安装目录、命令所在目录和使用的 Python。
+`install.sh` 的选项：`--local [目录]` 从指定本地源码目录非可编辑安装（默认：当前脚本所在仓库或当前目录），`--remote` 即使在本地仓库目录内运行也强制从远端下载，`--ref <分支或标签>` 换版本，`--wheel <路径或 URL>` 从 wheel 安装，`--uninstall` 卸载；环境变量 `HB_HOME`、`HB_BIN_DIR`、`HB_PYTHON` 分别改安装目录、命令所在目录和使用的 Python。
 :::
 
 ## 3. 安装产品运行包
 
 题目容器和开发沙盒都不能上网，所以 agent 产品要提前在主机上准备成一个自带运行环境的文件夹，运行时只读挂进容器。
+
+::: tip 本机已经装过 claude，还需要执行 product install 吗？
+需要。`hb-host` 在运行题目和开发时，会把产品运行包以只读方式挂进完全断网的容器里；宿主机直接安装的 `claude` 往往依赖宿主机 Node 环境或软链接，在隔离容器里无法运行，而且自动更新会改变锁定后的目录哈希。`hb-host product install` 会把自带运行时的独立目录装到你指定的目标路径，不会改动或覆盖本机原有的 `claude`。
+:::
 
 装哪些取决于你打算用什么：
 

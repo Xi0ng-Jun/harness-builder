@@ -45,7 +45,7 @@ docker tag gogost/gost@sha256:afc0137758ab4ce399d47a299f9abbacbf522b52a17e59cbb4
 通过 HTTPS 克隆仓库并安装 `hb-host`：
 
 ```sh
-git clone -b feat/hb-product https://github.com/Xi0ng-Jun/harness-builder.git
+git clone -b main https://github.com/Xi0ng-Jun/harness-builder.git
 cd harness-builder
 python3 -m venv .venv
 . .venv/bin/activate

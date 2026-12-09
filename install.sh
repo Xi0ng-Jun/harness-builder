@@ -2,13 +2,28 @@
 set -eu
 unset CDPATH
 
+HB_REF_ENV_SET=0
+if [ -n "${HB_REF:-}" ]; then
+    HB_REF_ENV_SET=1
+fi
+HB_WHEEL_ENV_SET=0
+if [ -n "${HB_WHEEL:-}" ]; then
+    HB_WHEEL_ENV_SET=1
+fi
+
 HB_REPO="${HB_REPO:-Xi0ng-Jun/harness-builder}"
-HB_REF="${HB_REF:-feat/hb-product}"
+HB_REF="${HB_REF:-main}"
 HB_WHEEL="${HB_WHEEL:-}"
 HB_HOME="${HB_HOME:-$HOME/.local/share/harness-builder}"
 HB_BIN_DIR="${HB_BIN_DIR:-$HOME/.local/bin}"
 HB_PYTHON="${HB_PYTHON:-python3}"
 HB_ACTION="install"
+HB_LOCAL_DIR=""
+SCRIPT_DIR=""
+CLI_LOCAL=0
+CLI_WHEEL=0
+CLI_REF=0
+CLI_REMOTE=0
 
 TMP_DIR=""
 
@@ -32,17 +47,19 @@ harness-builder (hb-host) 一键安装脚本
 
 用法:
   install.sh [选项]
-  curl -fsSL https://raw.githubusercontent.com/Xi0ng-Jun/harness-builder/feat/hb-product/install.sh | sh
+  curl -fsSL https://raw.githubusercontent.com/Xi0ng-Jun/harness-builder/main/install.sh | sh
 
 选项:
+  --local [DIR]           从本地源码目录非可编辑安装（默认：当前脚本所在仓库或当前目录）
+  --remote                强制从 GitHub 远端下载安装（即使在本地仓库目录内运行）
   --wheel <PATH_OR_URL>   指定本地 .whl 文件路径或 .whl 下载 URL（支持完全离线安装）
-  --ref <GIT_REF>         指定 GitHub 分支或标签（默认：feat/hb-product）
+  --ref <GIT_REF>         指定 GitHub 分支或标签（默认：main）
   --uninstall             卸载已安装的 hb-host 软链接与虚拟环境目录
   -h, --help              显示此帮助信息
 
 环境变量:
   HB_WHEEL                同 --wheel
-  HB_REF                  同 --ref（默认：feat/hb-product）
+  HB_REF                  同 --ref（默认：main）
   HB_REPO                 GitHub 仓库（默认：Xi0ng-Jun/harness-builder）
   HB_HOME                 虚拟环境安装目录（默认：$HOME/.local/share/harness-builder）
   HB_BIN_DIR              可执行软链接目录（默认：$HOME/.local/bin）
@@ -53,11 +70,47 @@ EOF
 parse_args() {
     while [ "$#" -gt 0 ]; do
         case "$1" in
+            --local)
+                CLI_LOCAL=1
+                if [ "$#" -ge 2 ]; then
+                    case "$2" in
+                        '')
+                            printf '错误：--local 需要提供非空目录路径。\n' >&2
+                            exit 2
+                            ;;
+                        -*)
+                            HB_LOCAL_DIR="${SCRIPT_DIR:-.}"
+                            shift
+                            ;;
+                        *)
+                            HB_LOCAL_DIR="$2"
+                            shift 2
+                            ;;
+                    esac
+                else
+                    HB_LOCAL_DIR="${SCRIPT_DIR:-.}"
+                    shift
+                fi
+                ;;
+            --local=*)
+                CLI_LOCAL=1
+                HB_LOCAL_DIR="${1#--local=}"
+                if [ -z "$HB_LOCAL_DIR" ]; then
+                    printf '错误：--local= 不能为空。\n' >&2
+                    exit 2
+                fi
+                shift
+                ;;
+            --remote)
+                CLI_REMOTE=1
+                shift
+                ;;
             --wheel)
                 if [ "$#" -lt 2 ] || [ -z "$2" ]; then
                     printf '错误：--wheel 需要提供路径或 URL。\n' >&2
                     exit 2
                 fi
+                CLI_WHEEL=1
                 HB_WHEEL="$2"
                 shift 2
                 ;;
@@ -67,6 +120,7 @@ parse_args() {
                     printf '错误：--wheel= 不能为空。\n' >&2
                     exit 2
                 fi
+                CLI_WHEEL=1
                 shift
                 ;;
             --ref)
@@ -74,6 +128,7 @@ parse_args() {
                     printf '错误：--ref 需要提供分支名或标签名。\n' >&2
                     exit 2
                 fi
+                CLI_REF=1
                 HB_REF="$2"
                 shift 2
                 ;;
@@ -83,6 +138,7 @@ parse_args() {
                     printf '错误：--ref= 不能为空。\n' >&2
                     exit 2
                 fi
+                CLI_REF=1
                 shift
                 ;;
             --uninstall)
@@ -228,6 +284,55 @@ install_from_wheel() {
     esac
 }
 
+pip_install_source_dir() {
+    venv_py="$1"
+    pkg_dir="$2"
+
+    if "$venv_py" -c 'import setuptools' </dev/null >/dev/null 2>&1; then
+        "$venv_py" -m pip install --no-deps --no-build-isolation --force-reinstall "$pkg_dir" </dev/null
+        return $?
+    fi
+
+    st_site="$("$HB_PYTHON" -c 'import pathlib, setuptools; print(pathlib.Path(setuptools.__file__).resolve().parent.parent)' </dev/null 2>/dev/null || true)"
+    if [ -n "$st_site" ] && [ -d "$st_site" ]; then
+        if PYTHONPATH="${st_site}${PYTHONPATH:+:$PYTHONPATH}" "$venv_py" -m pip install --no-deps --no-build-isolation --force-reinstall "$pkg_dir" </dev/null; then
+            return 0
+        fi
+    fi
+
+    "$venv_py" -m pip install --no-deps --force-reinstall "$pkg_dir" </dev/null
+}
+
+install_from_local() {
+    venv_py="$1"
+    src_dir="$2"
+    stage_dir="$TMP_DIR/src-pkg"
+
+    printf '正在从本地源码目录安装: %s\n' "$src_dir"
+    "$HB_PYTHON" -c '
+import os, pathlib, shutil, stat, sys
+src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+dst.mkdir(parents=True, exist_ok=True)
+shutil.copy2(src / "pyproject.toml", dst / "pyproject.toml")
+readme = src / "README.md"
+if readme.is_file():
+    shutil.copy2(readme, dst / "README.md")
+shutil.copytree(
+    src / "src",
+    dst / "src",
+    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.egg-info"),
+)
+for root, _dirs, files in os.walk(dst):
+    os.chmod(root, os.stat(root).st_mode | stat.S_IWUSR | stat.S_IRUSR | stat.S_IXUSR)
+    for name in files:
+        p = os.path.join(root, name)
+        if not os.path.islink(p):
+            os.chmod(p, os.stat(p).st_mode | stat.S_IWUSR | stat.S_IRUSR)
+' "$src_dir" "$stage_dir" </dev/null
+
+    pip_install_source_dir "$venv_py" "$stage_dir"
+}
+
 install_from_source() {
     venv_py="$1"
 
@@ -256,14 +361,8 @@ install_from_source() {
                 extracted_dir="$TMP_DIR/src"
             fi
             if [ -n "$extracted_dir" ]; then
-                if "$venv_py" -c 'import setuptools' </dev/null >/dev/null 2>&1; then
-                    if "$venv_py" -m pip install --no-deps --no-build-isolation --force-reinstall "$extracted_dir" </dev/null; then
-                        tar_installed=1
-                    fi
-                else
-                    if "$venv_py" -m pip install --no-deps --force-reinstall "$extracted_dir" </dev/null; then
-                        tar_installed=1
-                    fi
+                if pip_install_source_dir "$venv_py" "$extracted_dir"; then
+                    tar_installed=1
                 fi
             fi
         fi
@@ -281,13 +380,50 @@ install_from_source() {
 
 main() {
     unset CDPATH
+    if [ -f "$0" ] && [ "$(basename -- "$0")" = "install.sh" ]; then
+        SCRIPT_DIR="$(CDPATH='' cd -P -- "$(dirname -- "$0")" >/dev/null 2>&1 && pwd || true)"
+    fi
+
     parse_args "$@"
     HB_HOME="$(strip_trailing_slashes "$HB_HOME")"
     HB_BIN_DIR="$(strip_trailing_slashes "$HB_BIN_DIR")"
 
+    if [ "$CLI_LOCAL" -eq 1 ] && { [ "$CLI_WHEEL" -eq 1 ] || [ "$HB_WHEEL_ENV_SET" -eq 1 ]; }; then
+        printf '错误：--local 不能与 --wheel 或 HB_WHEEL 同时使用。\n' >&2
+        exit 2
+    fi
+    if [ "$CLI_LOCAL" -eq 1 ] && [ "$CLI_REF" -eq 1 ]; then
+        printf '错误：--local 不能与 --ref 同时使用。\n' >&2
+        exit 2
+    fi
+    if [ "$CLI_LOCAL" -eq 1 ] && [ "$CLI_REMOTE" -eq 1 ]; then
+        printf '错误：--local 不能与 --remote 同时使用。\n' >&2
+        exit 2
+    fi
+    if [ "$CLI_REMOTE" -eq 1 ] && { [ "$CLI_WHEEL" -eq 1 ] || [ "$HB_WHEEL_ENV_SET" -eq 1 ]; }; then
+        printf '错误：--remote 不能与 --wheel 或 HB_WHEEL 同时使用。\n' >&2
+        exit 2
+    fi
+
     if [ "$HB_ACTION" = "uninstall" ]; then
         do_uninstall
         exit 0
+    fi
+
+    if [ "$CLI_LOCAL" -eq 1 ]; then
+        if [ ! -d "$HB_LOCAL_DIR" ]; then
+            printf '错误：本地源码目录不存在：%s\n' "$HB_LOCAL_DIR" >&2
+            exit 1
+        fi
+        HB_LOCAL_DIR="$(CDPATH='' cd -P -- "$HB_LOCAL_DIR" >/dev/null && pwd)"
+    elif [ "$CLI_WHEEL" -eq 0 ] && [ "$CLI_REF" -eq 0 ] && [ "$CLI_REMOTE" -eq 0 ] \
+        && [ "$HB_WHEEL_ENV_SET" -eq 0 ] && [ "$HB_REF_ENV_SET" -eq 0 ]; then
+        if [ -n "$SCRIPT_DIR" ] \
+            && [ -f "$SCRIPT_DIR/src/harness_builder/__init__.py" ] \
+            && [ -f "$SCRIPT_DIR/pyproject.toml" ] \
+            && grep -Eq '^name[[:space:]]*=[[:space:]]*"harness-builder"' "$SCRIPT_DIR/pyproject.toml"; then
+            HB_LOCAL_DIR="$SCRIPT_DIR"
+        fi
     fi
 
     if [ -z "$HB_HOME" ] || [ "$HB_HOME" = "/" ]; then
@@ -300,6 +436,15 @@ main() {
     fi
 
     check_python
+
+    if [ -n "$HB_LOCAL_DIR" ]; then
+        if [ ! -f "$HB_LOCAL_DIR/pyproject.toml" ] \
+            || ! grep -Eq '^name[[:space:]]*=[[:space:]]*"harness-builder"' "$HB_LOCAL_DIR/pyproject.toml" \
+            || [ ! -f "$HB_LOCAL_DIR/src/harness_builder/__init__.py" ]; then
+            printf '错误：目录 %s 不是有效的 harness-builder 源码目录（缺少 pyproject.toml 或 src/harness_builder/__init__.py）。\n' "$HB_LOCAL_DIR" >&2
+            exit 1
+        fi
+    fi
 
     wheel_is_url=0
     if [ -n "$HB_WHEEL" ]; then
@@ -336,6 +481,8 @@ main() {
 
     if [ -n "$HB_WHEEL" ]; then
         install_from_wheel "$venv_py" "$wheel_is_url"
+    elif [ -n "$HB_LOCAL_DIR" ]; then
+        install_from_local "$venv_py" "$HB_LOCAL_DIR"
     else
         install_from_source "$venv_py"
     fi
@@ -365,7 +512,7 @@ main() {
             fi
             ;;
     esac
-    printf '卸载命令：curl -fsSL https://raw.githubusercontent.com/Xi0ng-Jun/harness-builder/feat/hb-product/install.sh | sh -s -- --uninstall\n'
+    printf '卸载命令：curl -fsSL https://raw.githubusercontent.com/Xi0ng-Jun/harness-builder/main/install.sh | sh -s -- --uninstall\n'
 }
 
 main "$@"

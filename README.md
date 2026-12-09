@@ -15,7 +15,12 @@
 ## 安装
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Xi0ng-Jun/harness-builder/feat/hb-product/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Xi0ng-Jun/harness-builder/main/install.sh | sh
+```
+
+```sh
+# 从公司内部 Git 仓（或任意镜像仓）克隆安装：
+git clone <仓库地址> harness-builder && cd harness-builder && ./install.sh
 ```
 
 `hb-host` 本身只需要 Python 3.12 以上，没有第三方依赖。真正运行还需要 x86_64 Linux 或 WSL2、Docker（当前用户能直接用）和 Harbor 0.24.x。只出题和静态查题不需要 Docker。

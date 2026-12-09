@@ -78,19 +78,3 @@ exam = "exam"
 
 - **ALW**：[清单](../src/harness_builder/tasksets/alw.toml)沿用既有划分：12 练习、14 考试、14 备用。备用题不进默认场景。没有参考解，`--run` 用上面的 `--reference` 写法。
 - **Analog Design Bench**：[清单](../src/harness_builder/tasksets/analog-design-bench.toml)只有公开目录里的 50 个题号和一份分组提案（36 练习、14 考试），不含题目、答案或成绩。清单标为 `status = "proposed"`：可以直接使用，`setup` 和 `tasks check` 会打印一行，说明这个划分是尚未确认的提案。正式使用前请在看成绩之前审查分组。上游软件为 Apache-2.0，题目内容为 CC BY-NC 4.0；商业使用须另取书面许可。
-
-## ALW：同一份交卷，新旧判卷对分
-
-在有完整题包、ALW、Harbor 和所需镜像的评测机上，选一份**已知历史得分**的练习题交卷。准备好旧 ALW 场景和 `hb-host setup` 生成的新场景，两侧都把该题列为练习题。下面的命令只运行两个场景的 `score`，不启动模型：
-
-```sh
-python -m harness_builder.alw_parity \
-  --legacy /path/to/prepared/scenarios/alw \
-  --native /path/to/generated/scenario \
-  --task "$PRACTICE_ID" \
-  --submission /path/to/archive/product/submission \
-  --audit /private/audits/alw-parity-001 \
-  --expected-score "$ARCHIVED_SCORE" --check-empty
-```
-
-`--submission` 指向交卷文件所在的文件夹，不是整个产品文件夹。`--audit` 的父文件夹须已存在，目标不能已存在。`--expected-score` 要求新旧两次分数都等于历史分数；`--check-empty` 另判一次空交卷，要求历史交卷的分数高于它。结果在审计文件夹的 `comparison.json`：退出码 `0` 表示全部成立，`1` 表示分数不符，`2` 表示没拿到两份有效分数。这只验证这一道题的这一份交卷。

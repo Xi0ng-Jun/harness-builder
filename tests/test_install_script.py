@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -92,9 +93,13 @@ def test_install_script_is_executable_and_prints_chinese_help(tmp_path: Path) ->
         check=False,
     )
     assert res.returncode == 0
+    assert "--local" in res.stdout
+    assert "--remote" in res.stdout
     assert "--wheel" in res.stdout
     assert "--ref" in res.stdout
     assert "--uninstall" in res.stdout
+    assert "main" in res.stdout
+    assert "feat/hb-product" not in res.stdout
     assert "一键安装" in res.stdout
 
 
@@ -331,5 +336,277 @@ def test_install_script_rejects_malformed_python_version_string(
     assert res.returncode != 0
     assert "Illegal number" not in res.stderr
     assert "3.12" in res.stderr
+    assert not (hb_home / "venv").exists()
+    assert not (hb_bin / "hb-host").exists()
+
+
+
+def _copy_checkout(dst: Path) -> Path:
+    dst.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(INSTALL_SH, dst / "install.sh")
+    (dst / "install.sh").chmod(0o755)
+    shutil.copy2(ROOT / "pyproject.toml", dst / "pyproject.toml")
+    if (ROOT / "README.md").is_file():
+        shutil.copy2(ROOT / "README.md", dst / "README.md")
+    shutil.copytree(
+        ROOT / "src",
+        dst / "src",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.egg-info"),
+    )
+    return dst
+
+
+def _set_readonly(tree: Path, readonly: bool) -> None:
+    if readonly:
+        for root, _dirs, files in os.walk(tree, topdown=False):
+            for name in files:
+                p = Path(root) / name
+                p.chmod(p.stat().st_mode & ~0o222)
+            r = Path(root)
+            r.chmod(r.stat().st_mode & ~0o222)
+    else:
+        for root, _dirs, files in os.walk(tree, topdown=True):
+            r = Path(root)
+            r.chmod(r.stat().st_mode | stat.S_IWUSR | stat.S_IRUSR | stat.S_IXUSR)
+            for name in files:
+                p = Path(root) / name
+                p.chmod(p.stat().st_mode | stat.S_IWUSR | stat.S_IRUSR)
+
+
+def _snapshot_tree(tree: Path) -> set[str]:
+    items: set[str] = set()
+    for root, dirs, files in os.walk(tree):
+        rel_root = Path(root).relative_to(tree)
+        for d in dirs:
+            items.add(str(rel_root / d))
+        for f in files:
+            items.add(str(rel_root / f))
+    return items
+
+
+def _env_with_failing_network_tools(tmp_path: Path, env: dict[str, str]) -> dict[str, str]:
+    fake_bin = tmp_path / "fake-net-bin"
+    fake_bin.mkdir(parents=True, exist_ok=True)
+    for tool in ("curl", "git"):
+        stub = fake_bin / tool
+        stub.write_text("#!/bin/sh\nexit 22\n", encoding="utf-8")
+        stub.chmod(0o755)
+    patched = dict(env)
+    patched["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
+    return patched
+
+
+def test_install_script_auto_local_readonly_checkout(tmp_path: Path) -> None:
+    repo_ro = _copy_checkout(tmp_path / "repo_ro")
+    before = _snapshot_tree(repo_ro)
+    _set_readonly(repo_ro, True)
+    try:
+        env, hb_home, hb_bin, _ = _isolated_env(tmp_path)
+        res = subprocess.run(
+            [str(repo_ro / "install.sh")],
+            cwd=repo_ro,
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        assert f"正在从本地源码目录安装: {repo_ro.resolve()}" in res.stdout
+
+        symlink = hb_bin / "hb-host"
+        assert symlink.is_symlink()
+        assert symlink.resolve() == (hb_home / "venv" / "bin" / "hb-host").resolve()
+
+        help_res = subprocess.run(
+            [str(symlink), "--help"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert help_res.returncode == 0, help_res.stderr
+
+        work_dir = tmp_path / "work"
+        work_dir.mkdir()
+        new_res = subprocess.run(
+            [str(symlink), "new", "tiny-test", "--example", "tiny"],
+            cwd=work_dir,
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert new_res.returncode == 0, new_res.stderr
+        for task_name in ("example-practice", "example-exam"):
+            task_dir = work_dir / "tiny-test" / "tasks" / task_name
+            assert os.access(task_dir / "solution" / "solve.sh", os.X_OK)
+            assert os.access(task_dir / "tests" / "test.sh", os.X_OK)
+
+        assert _snapshot_tree(repo_ro) == before
+    finally:
+        _set_readonly(repo_ro, False)
+
+
+def test_install_script_piped_stdin_does_not_autodetect_local_checkout(
+    tmp_path: Path, built_wheel: Path
+) -> None:
+    repo_copy = _copy_checkout(tmp_path / "repo_copy")
+    script_text = INSTALL_SH.read_text(encoding="utf-8")
+
+    env_wheel, hb_home_w, hb_bin_w, _ = _isolated_env(tmp_path / "w")
+    res_wheel = subprocess.run(
+        ["/bin/sh", "-s", "--", "--wheel", str(built_wheel)],
+        input=script_text,
+        cwd=repo_copy,
+        capture_output=True,
+        text=True,
+        env=env_wheel,
+        check=False,
+    )
+    assert res_wheel.returncode == 0, res_wheel.stderr
+    assert "正在从本地源码目录安装" not in res_wheel.stdout
+    assert (hb_bin_w / "hb-host").is_symlink()
+    assert (hb_home_w / "venv" / "bin" / "hb-host").is_file()
+
+    env_net, hb_home_n, hb_bin_n, _ = _isolated_env(tmp_path / "n")
+    env_net = _env_with_failing_network_tools(tmp_path / "n", env_net)
+    res_piped = subprocess.run(
+        ["/bin/sh"],
+        input=script_text,
+        cwd=repo_copy,
+        capture_output=True,
+        text=True,
+        env=env_net,
+        check=False,
+    )
+    assert res_piped.returncode != 0
+    assert "正在从本地源码目录安装" not in res_piped.stdout
+    assert not (hb_bin_n / "hb-host").exists()
+    assert (hb_home_n / "venv").exists()
+
+
+def test_install_script_local_flag_relative_path_with_spaces_and_defaults(
+    tmp_path: Path,
+) -> None:
+    spaced_repo = _copy_checkout(tmp_path / "my local checkout")
+    before = _snapshot_tree(spaced_repo)
+
+    env1, hb_home1, hb_bin1, _ = _isolated_env(tmp_path / "case1")
+    env1["CDPATH"] = f"/tmp:{tmp_path}"
+    res1 = subprocess.run(
+        [str(INSTALL_SH), "--local", "./my local checkout"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        env=env1,
+        check=False,
+    )
+    assert res1.returncode == 0, res1.stderr
+    assert f"正在从本地源码目录安装: {spaced_repo.resolve()}" in res1.stdout
+    assert (hb_bin1 / "hb-host").is_symlink()
+    assert (hb_home1 / "venv" / "bin" / "hb-host").is_file()
+    assert _snapshot_tree(spaced_repo) == before
+
+    # --local at end of args defaults to SCRIPT_DIR even when cwd is outside repo.
+    env2, _, hb_bin2, _ = _isolated_env(tmp_path / "case2")
+    outside_cwd = tmp_path / "outside"
+    outside_cwd.mkdir()
+    res2 = subprocess.run(
+        [str(spaced_repo / "install.sh"), "--local"],
+        cwd=outside_cwd,
+        capture_output=True,
+        text=True,
+        env=env2,
+        check=False,
+    )
+    assert res2.returncode == 0, res2.stderr
+    assert f"正在从本地源码目录安装: {spaced_repo.resolve()}" in res2.stdout
+    assert (hb_bin2 / "hb-host").is_symlink()
+
+    # --local followed by another flag must not swallow that flag.
+    res_help = subprocess.run(
+        [str(spaced_repo / "install.sh"), "--local", "--help"],
+        cwd=outside_cwd,
+        capture_output=True,
+        text=True,
+        env=env2,
+        check=False,
+    )
+    assert res_help.returncode == 0
+    assert "一键安装" in res_help.stdout
+
+    # Missing or invalid local source dir must fail before creating venv.
+    env_bad, hb_home_bad, hb_bin_bad, _ = _isolated_env(tmp_path / "case_bad")
+    empty_dir = tmp_path / "empty_dir"
+    empty_dir.mkdir()
+    for bad_target in (tmp_path / "does-not-exist", empty_dir):
+        res_bad = subprocess.run(
+            [str(INSTALL_SH), "--local", str(bad_target)],
+            capture_output=True,
+            text=True,
+            env=env_bad,
+            check=False,
+        )
+        assert res_bad.returncode != 0
+        assert not (hb_home_bad / "venv").exists()
+        assert not (hb_bin_bad / "hb-host").exists()
+
+
+def test_install_script_remote_flag_and_hb_ref_env_skip_local_autodetect(
+    tmp_path: Path,
+) -> None:
+    repo_copy = _copy_checkout(tmp_path / "repo_copy")
+
+    for label, args, extra_env in (
+        ("remote", ["--remote"], {}),
+        ("hb_ref_env", [], {"HB_REF": "v0.1.0"}),
+    ):
+        env, _, hb_bin, _ = _isolated_env(tmp_path / label)
+        env = _env_with_failing_network_tools(tmp_path / label, env)
+        env.update(extra_env)
+        res = subprocess.run(
+            [str(repo_copy / "install.sh"), *args],
+            cwd=repo_copy,
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert res.returncode != 0
+        assert "正在从本地源码目录安装" not in res.stdout
+        assert not (hb_bin / "hb-host").exists()
+
+
+@pytest.mark.parametrize(
+    ("args_template", "extra_env_template"),
+    [
+        (["--local", "--wheel", "{wheel}"], {}),
+        (["--local", "--remote"], {}),
+        (["--local", "--ref", "main"], {}),
+        (["--wheel", "{wheel}", "--remote"], {}),
+        (["--local"], {"HB_WHEEL": "{wheel}"}),
+        (["--remote"], {"HB_WHEEL": "{wheel}"}),
+    ],
+)
+def test_install_script_conflicting_source_flags(
+    tmp_path: Path,
+    built_wheel: Path,
+    args_template: list[str],
+    extra_env_template: dict[str, str],
+) -> None:
+    env, hb_home, hb_bin, _ = _isolated_env(tmp_path)
+    args = [item.format(wheel=str(built_wheel)) for item in args_template]
+    for k, v in extra_env_template.items():
+        env[k] = v.format(wheel=str(built_wheel))
+
+    res = subprocess.run(
+        [str(INSTALL_SH), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert res.returncode == 2
+    assert "不能与" in res.stderr
     assert not (hb_home / "venv").exists()
     assert not (hb_bin / "hb-host").exists()

@@ -35,7 +35,7 @@ features:
 需要 Python 3.12 以上。真正运行还需要 Linux（或 WSL2）、Docker 和 Harbor 0.24，见[安装和配置](/guide/installation)。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Xi0ng-Jun/harness-builder/feat/hb-product/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Xi0ng-Jun/harness-builder/main/install.sh | sh
 ```
 
 ## 从哪里开始
