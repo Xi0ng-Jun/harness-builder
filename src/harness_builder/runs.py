@@ -115,6 +115,12 @@ class Runner:
             harness = self.state.repo.path(version)
         elif tree_hash(harness) != meta["hash"]:
             raise RunRefused(f"{harness} is not a copy of {version}")
+        from . import simple
+        from .project_paths import ConfigError
+        try:
+            simple.validate_candidate(self.scenario, harness)
+        except ConfigError as e:
+            raise RunRefused(str(e)) from None
         if self.gateway is not None:
             over = self.gateway.pool_exceeded(self.pool)
             if over:

@@ -72,11 +72,13 @@ def task_identity(folder: Path) -> dict:
     return {'tree': tree_hash(folder), 'effective': digest(spec), 'verifier': digest(verifier)}
 
 
-def manifest(config: Project, site: Site) -> dict:
-    tasks = {tid: task_identity(config.task_source(side, tid))
+def manifest(config: Project, site: Site, *, layout=None) -> dict:
+    tasks = {tid: (layout.task_identity(tid) if layout else task_identity(config.task_source(side, tid)))
              for side, ids in config.split.items() for tid in ids}
     rule = config.evaluation.get('rule')
-    if rule is not None:
+    if layout:
+        rule = sha256(layout.files[Path('rules.md')][0].encode()).hexdigest()
+    elif rule is not None:
         path = resolve(config.root, rule)
         if not path.is_file() or not (content := path.read_bytes()).strip():
             raise ConfigError(f'[evaluation] rule: missing or empty file {path}')
@@ -91,7 +93,7 @@ def manifest(config: Project, site: Site) -> dict:
                                          ignore_suffixes=('.pyc', '.pyo'))}
 
 
-def checks(config: Project, evaluation: dict) -> dict:
+def checks(config: Project, evaluation: dict, *, layout=None) -> dict:
     """Coverage and expected values are approved separately from the rule itself."""
     given = config.evaluation.get('checks', {})
     selected = given or dict.fromkeys(evaluation['tasks'], {})
@@ -108,6 +110,9 @@ def checks(config: Project, evaluation: dict) -> dict:
         row = dict(sample)
         for key in ('wrong', 'reference'):
             if key not in sample:
+                continue
+            if layout:
+                row[key] = layout.digest(sample[key])
                 continue
             path = resolve(config.root, sample[key])
             for other in (config.task_root, config.state, config.scenario, config.task_check):

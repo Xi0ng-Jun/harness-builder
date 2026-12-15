@@ -291,6 +291,10 @@ def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
     if 'format' in data:
         from .intake import normalize
         data = normalize(data)
+    return parse_project(path, data, digest, site_path=site_path)
+
+
+def parse_project(path, data, digest, *, site_path=None, generated=False) -> Project:
     label = PROJECT_NAME
     _table(data, label, {'name': str, 'state': str, 'tasks': dict, 'materials': dict,
                          'solver': dict, 'developer': dict, 'limits': dict, 'exam': dict},
@@ -354,9 +358,11 @@ def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
                     {'product': str, 'model': str, 'hours_per_task': NUMBER, 'settings': dict},
                     {'harness': str})
     solver_harness = resolve(path.parent, solver['harness']) if 'harness' in solver else None
+    if solver['product'] == 'hb-file-program':
+        reference = 'saved_artifact'
     try:
-        described = runtime.descriptor(runtime.folder(solver['product'],
-                                                      site.descriptions if site else {}))
+        described = ({'settings': {}} if generated and solver['product'] == 'hb-file-program' else
+                     runtime.descriptor(runtime.folder(solver['product'], site.descriptions if site else {})))
     except ConfigError as e:
         raise ConfigError(f'{label} [solver] product = {show(solver["product"])}'
                           f'{f" (site file {site.path})" if site else " (no site file found)"}: '

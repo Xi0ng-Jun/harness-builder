@@ -334,7 +334,7 @@ def setup(project: Project, site: Site, *, qualification=False) -> tuple[scenari
         os.rename(stage, dest)
     if project.exam_group and not qualification:
         bank.record_use(project)
-    return built, replacing
+    return scenario.load(dest), replacing
 
 
 def _task_timeout(path: Path):

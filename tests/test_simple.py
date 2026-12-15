@@ -1,0 +1,174 @@
+"""Offline contract for the file-program adapter and generated Harbor tasks."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tomllib
+
+import pytest
+
+from harness_builder import simple, project, planning, setup, task_toml
+from harness_builder.harness_repo import tree_hash
+from harness_builder.project_paths import ConfigError
+from project_support import SITE, make_runtime
+
+
+@pytest.fixture
+def signoff(tmp_path):
+    root = tmp_path / 'signoff'
+    for folder in ('runtime/bin', 'grading', 'plugins', 'private/good', 'private/bad'):
+        (root / folder).mkdir(parents=True)
+    for tid in ['a', 'b']:
+        case = root / 'cases' / tid
+        (case / 'input').mkdir(parents=True)
+        (case / 'private').mkdir()
+        (case / 'private/limit').write_text('10')
+        (case / 'input/value').write_text('11')
+        (case / 'instruction.md').write_text(f'Check {tid}')
+    make_runtime(root / 'dev', 'claude-code')
+    image = 'python@sha256:' + '1' * 64
+    (root / 'site.toml').write_text(SITE.replace('study/runtimes/claude-code', 'dev')
+                                .replace('example-developer-image', image))
+    (root / 'grading/rules.md').write_text('Report only values strictly above the limit.')
+    (root / 'grading/grade.py').write_text('''import os, json
+from pathlib import Path
+assert 'HOST_PRIVATE_TOKEN' not in os.environ
+limit = int((Path(os.environ['HB_CASE_DIR']) / 'limit').read_text())
+report = Path(os.environ['HB_SUBMISSION_DIR']) / 'signoff.json'
+score = 0
+if report.exists():
+    row = json.loads(report.read_text())
+    score = int(row['over'] == (row['value'] > limit))
+print(json.dumps({'score': score}))
+''')
+    (root / 'private/good/signoff.json').write_text('{"value":11,"over":true}')
+    (root / 'private/bad/signoff.json').write_text('{"value":11,"over":false}')
+    bot = root / 'runtime/bin/signoff-bot'
+    bot.write_text('''#!/usr/bin/env python3
+import json, sys, pathlib
+if '--version' in sys.argv:
+    print('1.0')
+else:
+    assert sys.stdin.read() == 'Check a'
+    assert (pathlib.Path(sys.argv[1]) / 'config.json').exists()
+    pathlib.Path('signoff.json').write_text(json.dumps({'value': int(pathlib.Path('value').read_text()), 'over': True}))
+''')
+    bot.chmod(0o755)
+    (root / 'config.json').write_text('{}')
+    (root / 'project.toml').write_text(task_toml.dump_toml({
+        'format': 2, 'name': 'signoff',
+        'agent': {'runtime': 'runtime', 'model': 'solver', 'command': ['bin/signoff-bot', '{harness}'],
+                  'editable': ['config.json', 'plugins/']},
+        'tasks': {'path': 'cases', 'practice': ['a'], 'exam': ['b']},
+        'evaluation': {'rule': 'grading/rules.md', 'command': ['python3', 'grade.py'],
+                       'artifact': 'signoff.json', 'checks': {'a': {'reference': 'private/good',
+                          'wrong': 'private/bad', 'score': 1, 'wrong_score': 0, 'empty_score': 0}}},
+        'developer': {'product': 'claude-code', 'model': 'dev', 'hours': .75, 'requests': 200}}))
+    return root
+
+
+def test_stage_and_execute(signoff, tmp_path, monkeypatch):
+    before = tree_hash(signoff)
+    staged = simple.stage(signoff, tmp_path / 'stage')
+    config = project.load_project(staged / 'project.toml')
+    site = project.load_site(staged / 'site.toml')
+    scene, _ = setup.setup(config, site, qualification=True)
+    assert tree_hash(signoff) == before
+    for folder in [scene.initial_harness, scene.root / 'practice', staged / 'runtime']:
+        assert not any(p.name in ('grade.py', 'limit', 'rules.md', 'signoff.json') for p in folder.rglob('*'))
+    work = tmp_path / 'work space'
+    work.mkdir()
+    (work / 'value').write_text('11')
+    launch = tmp_path / 'launch.py'
+    launch.write_text((scene.root / 'launch.py').read_text().replace('/opt/hb/product', str(staged / 'runtime')))
+    subprocess.run([sys.executable, '-I', '-B', str(launch)], input='Check a', text=True, cwd=work,
+                   env={**os.environ, 'HB_HARNESS': str(scene.initial_harness)}, check=True)
+    assert json.loads((work / 'signoff.json').read_text())['over'] is True
+    monkeypatch.setenv('HOST_PRIVATE_TOKEN', 'secret')
+    for value, over, expected in [(11, True, 1), (11, False, 0), (9, True, 0), (10, False, 1)]:
+        (work / 'signoff.json').write_text(json.dumps({'value': value, 'over': over}))
+        assert simple.grade(scene.root / 'tasks/a/tests', work) == expected
+    (work / 'signoff.json').unlink()
+    assert simple.grade(scene.root / 'tasks/a/tests', work) == 0
+    simple.validate_candidate(scene, scene.initial_harness)
+    (scene.initial_harness / 'plugins/ok.py').write_text('pass')
+    simple.validate_candidate(scene, scene.initial_harness)
+    (scene.initial_harness / 'start').write_text('exit 0')
+    with pytest.raises(ConfigError):
+        simple.validate_candidate(scene, scene.initial_harness)
+
+
+@pytest.mark.parametrize('payload', ['not-json', '{"score":false}', '{"score":NaN}',
+                                      '{"score":Infinity}', '{"score":0,"other":1}', '{"score":1,"score":0}'])
+def test_bad_grade_rejected(signoff, tmp_path, payload):
+    (signoff / 'grading/grade.py').write_text(f'print({payload!r})')
+    stage = simple.stage(signoff, tmp_path / 'stage')
+    with pytest.raises(ValueError):
+        simple.grade(stage / 'tasks/a/tests', tmp_path)
+
+
+@pytest.mark.parametrize('bad', ['../grading', 'grading', 'cases/a/private', 'runtime/bin', 'private/good', 'start'])
+def test_bad_editable_paths(signoff, tmp_path, bad):
+    cfg = signoff / 'project.toml'
+    data = tomllib.loads(cfg.read_text())
+    data['agent']['editable'] = [bad]
+    cfg.write_text(task_toml.dump_toml(data))
+    with pytest.raises(ConfigError):
+        simple.stage(signoff, tmp_path / 'stage')
+
+
+def test_link_to_private_file(signoff, tmp_path):
+    (signoff / 'runtime/leak').symlink_to(signoff / 'grading/grade.py')
+    with pytest.raises(ConfigError):
+        simple.stage(signoff, tmp_path / 'stage')
+
+
+def test_staging_does_not_change_identity(signoff, tmp_path):
+    before = tree_hash(tmp_path)
+    direct = planning.preview(signoff, None)
+    assert tree_hash(tmp_path) == before
+    assert direct['plan_id'], direct['issues']
+    ids = [(direct['evaluation_id'], direct['plan_id'])]
+    for name in ('first', 'second'):
+        staged = simple.stage(signoff, tmp_path / name)
+        plan = planning.preview(staged, None)
+        assert plan['plan_id'], plan['issues']
+        ids.append((plan['evaluation_id'], plan['plan_id']))
+    assert ids[0] == ids[1] == ids[2]
+    (signoff / 'grading/grade.py').write_text('print(0)')
+    assert planning.preview(signoff, None)['evaluation_id'] != direct['evaluation_id']
+
+
+def test_original_project_qualifies_with_private_evidence(signoff, tmp_path):
+    from test_tasks_check_run import HARBOR
+    harbor = tmp_path / 'harbor'
+    stub = (HARBOR.replace('inputs/work/answer', 'inputs/work/signoff.json')
+            .replace("answer == 'correct'", "json.loads(answer)['over']")
+            .replace('else 0.75', 'else 1').replace('score = 0.25', 'score = 0')
+            .replace("default_user = 'worker'", 'default_user = None')
+            .replace("args[-1] == 'worker'", "args[-1] == ''")
+            .replace('/bin/dsh', '/bin/signoff-bot'))
+    harbor.write_text(f'#!{sys.executable}\n{stub}')
+    harbor.chmod(0o755)
+    site = signoff / 'site.toml'
+    site.write_text(site.read_text().replace('/usr/bin/true', str(harbor)))
+    first = planning.preview(signoff, None)
+    tested = planning.preview(signoff, None, test=True)
+    assert tested['ready'], tested
+    assert first['plan_id'] == tested['plan_id']
+    assert tested['validation']['covered'] == ['a']
+    assert planning.preview(signoff, None) == tested
+    assert not (signoff / 'state').exists() and not (signoff / 'scenario').exists()
+
+
+@pytest.mark.parametrize('name', ['grading', 'private', 'cases/a/private'])
+def test_private_inputs_cannot_be_materials(signoff, name):
+    from harness_builder import cli
+    options = cli._parser().parse_args(['plan', '--materials', str(signoff / name)])
+    assert not planning.preview(signoff, None, options=options)['plan_id']
+    cfg = signoff / 'project.toml'
+    data = tomllib.loads(cfg.read_text())
+    data['materials'] = {'paths': [name]}
+    cfg.write_text(task_toml.dump_toml(data))
+    assert not planning.preview(signoff, None)['plan_id']

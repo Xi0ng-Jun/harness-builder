@@ -62,8 +62,8 @@ def _folder(config: project.Project) -> Path:
     return root
 
 
-def run(config: project.Project, site: project.Site, inputs: dict) -> None:
-    root = _folder(config)
+def run(config: project.Project, site: project.Site, inputs: dict, *, evidence_for=None) -> None:
+    root = _folder(evidence_for or config)
     root.mkdir(mode=0o700, exist_ok=True)
     key = identity(inputs)
     with exclusive(root, 'plan --test', 'qualification.lock'):

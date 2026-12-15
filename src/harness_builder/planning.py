@@ -111,9 +111,13 @@ def budget(split: dict, exam: dict, limits: dict) -> dict:
             'exam': attempts(objects * len(split['exam']) * exam['repeats'])}
 
 
-def _products(config: project.Project, site: project.Site) -> dict:
+def _products(config: project.Project, site: project.Site, layout=None) -> dict:
     products = {}
     for role, name in [('solver', config.solver_product), ('developer', config.developer_product)]:
+        if role == 'solver' and layout:
+            products[role] = {'product': name, 'runtime': layout.digest('runtime'),
+                              'adapter': layout.digest('adapter'), 'model': config.models[role]}
+            continue
         if name not in site.products:
             raise ConfigError(f'configure [products.{name}] in the site file')
         folder, adapter = site.products[name], site.descriptions[name]
@@ -126,13 +130,13 @@ def _products(config: project.Project, site: project.Site) -> dict:
     return products
 
 
-def resolve(config: project.Project, site: project.Site, *, target: str) -> Plan:
+def resolve(config: project.Project, site: project.Site, *, target: str, layout=None) -> Plan:
     selected = method.load(config.developer_method)
     summary = incomplete([], name=config.name, target=target, method=selected['name'],
                          method_id=selected['method_id'], tasks={k: len(v) for k, v in config.split.items()},
                          models=config.models, solver=config.solver_product, developer=config.developer_product)
     errors = summary['issues']
-    for row in tasks_check.read(config):
+    for row in ([] if layout else tasks_check.read(config)):
         errors.extend(issue('TASK_INVALID', row['id'], m) for m in row['problems'])
     if not evaluation.pinned(site.developer['image']):
         errors.append(issue('IMAGE_NOT_PINNED', 'developer.image',
@@ -145,15 +149,19 @@ def resolve(config: project.Project, site: project.Site, *, target: str) -> Plan
         scenario._exam(config.exam, config.scenario)
         summary['budget'] = budget(config.split, config.exam, config.limits)
         project.check_solver_harness(config)
-        products = _products(config, site)
+        products = _products(config, site, layout)
         if errors:
             return Plan(config, site, {}, {}, summary)
-        grading = evaluation.manifest(config, site)
-        checks = evaluation.checks(config, grading)
-        adapter = site.descriptions[config.solver_product]
-        harness = config.solver_harness or adapter / runtime.descriptor(adapter)['harness']
+        grading = evaluation.manifest(config, site, layout=layout)
+        checks = evaluation.checks(config, grading, layout=layout)
+        if layout:
+            initial = layout.digest('adapter/harness')
+        else:
+            adapter = site.descriptions[config.solver_product]
+            harness = config.solver_harness or adapter / runtime.descriptor(adapter)['harness']
+            initial = setup._harness_tree_hash(harness)
         inputs = {'evaluation_id': evaluation.digest(grading), 'products': products,
-                  'harness': setup._harness_tree_hash(harness), 'method_id': selected['method_id'],
+                  'harness': initial, 'method_id': selected['method_id'],
                   'materials': [tree_hash(p) for p in config.materials], 'settings': config.settings,
                   'developer': site.developer, 'limits': config.limits, 'exam': config.exam,
                   'target': target, 'checks': checks, 'new_verifier': config.evaluation.get('new_verifier', False),
@@ -194,6 +202,9 @@ def preview(root: Path, site: Path | None, *, exam: bool = False, test: bool = F
             draft = intake.assess(root, data, site)
             if draft['issues']:
                 return draft
+            if 'runtime' in data.get('agent', {}):
+                from . import simple
+                return simple.preview(root, site, exam=exam, test=test, options=options)
         config = project.load_project(root / project.PROJECT_NAME, site_path=site)
         machine = project.load_site(project.find_site(site, config.root))
         target = 'exam' if exam else 'deliver'
