@@ -89,7 +89,7 @@ from .state import Busy, State, holder, open_state, read_state
 PROG = "hb-host"
 REQUEST_LOG = "model-requests.jsonl"  # the model exit's request log, in the state directory
 NEEDS_CURRENT_SCENARIO = ("check", "baseline", "develop", "deliver", "exam", "go")
-OPERATOR = {'init', 'plan', 'try', 'go', 'status', 'results', 'doctor', 'setup'}
+OPERATOR = {'init', 'plan', 'try', 'go', 'status', 'results', 'doctor', 'setup', 'study'}
 
 
 class Refused(Exception):
@@ -103,6 +103,11 @@ ERRORS = (Refused, sc.ScenarioError, SplitChanged, LedgerError, GatewayError, Se
 
 
 def _open(ns) -> State:
+    if (ns.state / 'ledger/ledger.jsonl').exists():
+        from .ledger import Ledger
+        ledger = Ledger(ns.state / 'ledger')
+        if ledger.last('study_registered') or ledger.last('study_round'):
+            raise Refused('Use the study entry point for this state')
     if ns.cmd in ('baseline', 'develop', 'deliver', 'exam', 'go') and not getattr(ns, 'close', False):
         from . import authorization
         return authorization.start(ns)
@@ -550,6 +555,16 @@ def _product_install(ns) -> int:
     return 0
 
 
+def _study(ns):
+    from . import study
+    try:
+        row = study.execute(ns, _gateway)
+    except KeyboardInterrupt:
+        raise Refused('Study interrupted; resume the same approved action') from None
+    _emit(ns, row, lambda: json.dumps(row, indent=2, ensure_ascii=False))
+    return 0
+
+
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog=PROG, description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -565,6 +580,12 @@ def _parser() -> argparse.ArgumentParser:
         c.set_defaults(func=func)
         return c
 
+    c = command('study', _study, 'compare methods in isolated rounds and one shared exam')
+    c.add_argument('action', choices=('plan', 'run', 'seal', 'exam', 'results'))
+    c.add_argument('--pairs', type=int, default=1)
+    c.add_argument('--min-delta', type=float)
+    c.add_argument('--max-requests', type=int)
+    c.add_argument('--accept-plan', metavar='ID')
     c = command('try', _try, 'authorize one public case without starting a formal experiment')
     c.add_argument('task')
     c.add_argument('--accept-plan', metavar='ID')
