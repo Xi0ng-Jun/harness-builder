@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import evaluation, method, project, runtime, scenario, setup, tasks_check
+from . import evaluation, method, project, qualification, runtime, scenario, setup, tasks_check
 from .harness_repo import HarnessError, tree_hash
 from .project_paths import ConfigError
 
@@ -98,15 +98,30 @@ def resolve(config: project.Project, site: project.Site, *, target: str) -> Plan
                             'rule': config.evaluation.get('rule', 'task_verifiers')},
                    initial_harness=inputs['harness'], checks=list(checks),
                    next_action='test_evaluation')
-    errors.append(issue('VALIDATION_REQUIRED', 'evaluation', 'Run hb-host plan --test.'))
+    validation, reason = qualification.read(config, grading, inputs)
+    if validation is not None:
+        summary['validation'] = validation
+    if reason:
+        message = {'VALIDATION_REQUIRED': 'Run hb-host plan --test.',
+                   'VALIDATION_COVERAGE': 'Include a sample for every distinct verifier.',
+                   'VALIDATION_FAILED': 'Check the failed step and expected scores.'}.get(
+                       reason, 'Validation evidence is incomplete or damaged. Run hb-host plan --test.')
+        errors.append(issue(reason, 'evaluation', message))
+    else:
+        summary.update(ready=True, next_action='confirm_plan')
     return Plan(config, site, grading, inputs, summary)
 
 
-def preview(root: Path, site: Path | None, *, exam: bool = False) -> dict:
+def preview(root: Path, site: Path | None, *, exam: bool = False, test: bool = False) -> dict:
     try:
         config = project.load_project(root / project.PROJECT_NAME, site_path=site)
         machine = project.load_site(project.find_site(site, config.root))
-        return resolve(config, machine, target='exam' if exam else 'deliver').summary
+        target = 'exam' if exam else 'deliver'
+        plan = resolve(config, machine, target=target)
+        if test and plan.inputs:
+            qualification.run(config, machine, plan.inputs)
+            return preview(root, site, exam=exam)
+        return plan.summary
     except (ConfigError, OSError) as e:
         return incomplete([issue('CONFIG_INVALID', 'project', str(e))])
 
@@ -130,6 +145,13 @@ def describe(plan: dict) -> str:
         for label, key in [('Baseline', 'baseline'), ('Delivery per nomination', 'delivery_per_nomination'),
                            ('Exam' if plan['target'] == 'exam' else 'Exam (not requested)', 'exam')]:
             lines.append(f"{label}: {b[key]['runs']} runs, at most {b[key]['max_runs']} with retries")
+    if validation := plan.get('validation'):
+        lines.append(f"Validated: {len(validation['covered'])}; untested: {validation['untested']}")
+        for row in validation['tasks']:
+            lines.append(tasks_check._line(row, 0, Path(validation['directory'])))
+            if row['expected']:
+                lines.append(f"  expected: {row['expected']}")
+        lines.append(f"Evidence: {validation['directory']}")
     lines.extend(f"{i['code']} [{i['path']}]: {i['message']}" for i in plan['issues'])
     lines.append('Next: ' + plan['next_action'])
     return '\n'.join(lines)

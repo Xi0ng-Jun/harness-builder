@@ -370,9 +370,9 @@ def _doctor(ns) -> int:
 
 def _plan(ns) -> int:
     from . import planning
-    result = planning.preview(Path.cwd(), ns.site, exam=ns.exam)
+    result = planning.preview(Path.cwd(), ns.site, exam=ns.exam, test=ns.test)
     _emit(ns, result, lambda: planning.describe(result))
-    return int(result['plan_id'] is None)
+    return int(not result['ready'] and (ns.test or result['issues'][0]['code'] != 'VALIDATION_REQUIRED'))
 
 
 def _setup(ns) -> int:
@@ -448,6 +448,7 @@ def _parser() -> argparse.ArgumentParser:
     command("setup", _setup, "build or rebuild the current project's scenario")
     c = command('plan', _plan, 'preview grading, inputs, scope and budgets without running the project')
     c.add_argument('--exam', action='store_true', help='include the final exam in the proposed scope')
+    c.add_argument('--test', action='store_true', help='validate grading privately without model calls')
     c = sub.add_parser("product", help="manage built-in product runtime folders")
     product_sub = c.add_subparsers(dest="product_cmd", required=True)
     c = product_sub.add_parser("install", help="install a built-in product runtime folder")

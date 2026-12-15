@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import tomllib
 
-from . import task_toml
+from . import task_toml, tasks_check
 from .harness_repo import tree_hash, tree_hash_filtered
 from .project import Project, Site
 from .project_paths import ConfigError, disjoint, resolve
@@ -114,6 +114,9 @@ def checks(config: Project, evaluation: dict) -> dict:
                 disjoint(path, other, f'{tid}: keep private samples separate')
             if not path.is_dir() or any(p.is_symlink() for p in path.rglob('*')):
                 raise ConfigError(f'{tid}: {key} must be a folder of regular files: {path}')
+            for rel in tasks_check._declared_outputs(config, side, tid).values():
+                if not (path / 'artifacts' / rel).exists():
+                    raise ConfigError(f'{tid}: {key} sample missing artifacts/{rel}')
             row[key] = tree_hash(path)
         rows[tid] = row
     return rows

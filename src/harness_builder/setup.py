@@ -217,7 +217,7 @@ def _copy_tasks(project: Project, stage: Path, site_json: dict) -> list[dict]:
     return rows
 
 
-def setup(project: Project, site: Site) -> tuple[scenario.Scenario, bool]:
+def setup(project: Project, site: Site, *, qualification=False) -> tuple[scenario.Scenario, bool]:
     """Build the scenario next to its destination, then put it in place.
 
     Returns the scenario as built and whether an earlier one was replaced.
@@ -321,7 +321,8 @@ def setup(project: Project, site: Site) -> tuple[scenario.Scenario, bool]:
         _json(stage / scenario.CONFIG_NAME, cfg)
         built = scenario.load(stage)
         built.compare_folder('baseline')
-        _fits_state(project, built)
+        if not qualification:
+            _fits_state(project, built)
         if replacing:
             old = Path(scratch) / 'old'
             os.rename(dest, old)  # deleted with the scratch folder
@@ -331,7 +332,7 @@ def setup(project: Project, site: Site) -> tuple[scenario.Scenario, bool]:
                 except OSError:
                     pass
         os.rename(stage, dest)
-    if project.exam_group:
+    if project.exam_group and not qualification:
         bank.record_use(project)
     return built, replacing
 
