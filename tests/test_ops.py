@@ -68,6 +68,50 @@ def test_malformed_requests(server):
     assert server.ledger.last("op_refused")["data"]["error"] == "bad request id"
 
 
+def test_research_tools_are_host_gated_and_private(server, make_harness):
+    assert not request(server, 'history', {'task':'p1'})['ok']
+    assert not request(server, 'restore', {'version':'v0', 'to':'other'})['ok']
+    assert not server.ledger.entries('run_started')
+    server.tools = frozenset(('history', 'diff', 'compare', 'restore'))
+    server.ledger.append('evaluation_frozen', evaluation_id='fixed')
+    server.ledger.append('plan_accepted', inputs={'products': {'solver': {'runtime':'test'}}})
+    server.ledger.append('run_finished', area='exam/x1', task='e1', run='r0001', version='v0', secret='hidden')
+    folder = make_harness('correct')
+    (folder / 'blob').write_bytes(b'\0binary-secret')
+    version = server.state.repo.save(folder)['version']
+    server.runner.run('p1', 'v0')
+    server.runner.run('p1', version)
+    first = request(server, 'history', {'task':'p1','limit':1})['result']
+    assert first['next_offset'] == 1 and first['rows'][0]['path'].startswith('/records/')
+    second = request(server, 'history', {'task':'p1','version':version})['result']
+    assert len(second['rows']) == 1 and second['rows'][0]['version'] == version
+    assert request(server, 'history', {'task':'e1'})['error'] == request(server, 'history', {'task':'unknown'})['error']
+    args = {'left':'v0', 'right':version}
+    pair = request(server, 'compare', args)['result']
+    assert pair['common'] == 1
+    diff = request(server, 'diff', args)['result']
+    text = json.dumps([first, second, pair, diff])
+    assert 'blob' in text and 'binary-secret' not in text and 'hidden' not in text
+    assert str(server.state.root) not in text and 'exam/x1' not in text
+    assert len(server.ledger.entries('run_started')) == 2
+
+
+def test_restore_cannot_overwrite_or_escape(server, tmp_path):
+    server.tools = frozenset(('restore',))
+    ws = server.workspace
+    (ws / 'link').symlink_to(tmp_path)
+    (ws / 'harness').mkdir()
+    for target in ['../copy', 'link/copy', 'harness', 'harness/nested', '/tmp/outside']:
+        assert not request(server, 'restore', {'version':'v0','to':target})['ok']
+    args = {'version':'v0', 'to':'candidates/units'}
+    assert request(server, 'restore', args)['ok']
+    copy = ws / 'candidates/units'
+    assert server.state.repo.save(copy)['version'] == 'v0'
+    (copy / 'settings.json').write_text('changed')
+    assert server.state.repo.verify('v0') and not request(server, 'restore', args)['ok']
+    assert len(server.ledger.entries('version_restored')) == 1
+
+
 def test_run_from_workspace_folder_makes_a_version(server):
     harness = server.workspace / "harness"
     import shutil

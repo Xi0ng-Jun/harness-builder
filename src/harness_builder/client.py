@@ -87,6 +87,18 @@ def main(argv=None):
     g.add_argument("--version")
     g.add_argument("--harness")
     sub.add_parser("status", help="budget, time, versions, materials, deliveries")
+    h = sub.add_parser('history', help='inspect public practice runs')
+    h.add_argument('--task', required=True)
+    h.add_argument('--version')
+    h.add_argument('--limit', type=int, default=20)
+    h.add_argument('--offset', type=int, default=0)
+    for name in ('compare', 'diff'):
+        c = sub.add_parser(name)
+        c.add_argument('left')
+        c.add_argument('right')
+    restore = sub.add_parser('restore')
+    restore.add_argument('version')
+    restore.add_argument('--to', required=True)
     w = sub.add_parser("wait", help="wait for the reply to an earlier request")
     w.add_argument("request_id")
     w.add_argument("--timeout", type=float)
@@ -101,6 +113,8 @@ def main(argv=None):
         return 0 if reply.get("ok") else 1
 
     args, no_wait = {}, getattr(ns, "no_wait", False)
+    if ns.cmd in ('history', 'compare', 'diff', 'restore'):
+        args = {k: v for k,v in vars(ns).items() if k != 'cmd'}
     if ns.cmd in ("run", "deliver"):
         if ns.version:
             args["version"] = ns.version

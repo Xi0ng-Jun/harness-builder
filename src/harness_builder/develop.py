@@ -142,6 +142,7 @@ class DevSession:
                     else method.load(self.scenario.developer.get('method', 'default')))
         if self.scenario.developer.get('method_id', selected['method_id']) != selected['method_id']:
             raise SessionRefused('developer method changed since setup')
+        self.tools = selected['tools']
         lay.brief.write_text(selected['templates']['brief.md'].format(
             practice=", ".join(self.scenario.practice),
             run_seconds=lim["run_seconds"] or "unlimited", run_budget=_caps(lim["run_budget"]),
@@ -208,7 +209,7 @@ class DevSession:
         ops = OpsServer(runner=runner, materials=self.materials,
                         requests=lay.requests, responses=lay.responses,
                         workspace=lay.workspace, view=self.sandbox.view(lay),
-                        parallel_runs=lim["parallel_runs"], status_extra=time_status)
+                        parallel_runs=lim["parallel_runs"], status_extra=time_status, tools=self.tools)
         ledger.append("dev_session_started", session=sid, sandbox=self.sandbox.kind,
                       brief_sha256=sha256(lay.brief.read_bytes()).hexdigest(),
                       command=self.command, model=model, remaining_seconds=remaining)

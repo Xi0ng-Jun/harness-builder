@@ -2,9 +2,36 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from difflib import unified_diff
+import stat
 from statistics import fmean
 
 from .evaluation import digest
+
+
+def diff(old, new, *, limit=64000):
+    from .view import _version_files, _version_equal, _version_text
+    before, after = _version_files(old), _version_files(new)
+    changes = []
+    for name in sorted(before.keys() | after.keys()):
+        a, b = before.get(name), after.get(name)
+        row = {'file': name, 'before': a.st_size if a else None, 'after': b.st_size if b else None}
+        if all(not s or stat.S_ISREG(s.st_mode) for s in (a, b)):
+            if a and b and a.st_mode & 0o111 == b.st_mode & 0o111 and _version_equal(old / name, new / name):
+                continue
+            try:
+                left = _version_text(old / name) if a else ''
+                right = _version_text(new / name) if b else ''
+                row['patch'] = '\n'.join(unified_diff(left.splitlines(), right.splitlines(),
+                                                       fromfile=name, tofile=name, lineterm=''))
+            except ValueError:
+                row['binary_or_large'] = True
+        size = len(str(row).encode())
+        if size > limit:
+            return {'changes': changes, 'truncated': True}
+        limit -= size
+        changes.append(row)
+    return {'changes': changes, 'truncated': False}
 
 
 def conditions(state, seconds):
