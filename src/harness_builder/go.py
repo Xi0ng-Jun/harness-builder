@@ -170,17 +170,21 @@ def run(
                 add_materials(state, materials, note='frozen plan')
                 sessions: list[dict] = []
                 checks: list[dict] = []
-                invalid_counts: dict[int, int] = {}
                 reruns = state.scenario.exam_settings["invalid_reruns"]
                 dev_sandbox = None
                 stop_info: tuple[str, str] | None = None
 
                 while True:
-                    dstate, named, _mine = _delivery_state(state)
+                    dstate, named, mine = _delivery_state(state)
                     if dstate == "accepted":
                         break
                     if dstate == "pending":
                         if target == "develop":
+                            break
+                        invalid_count = sum(row['outcome'] == 'invalid' for row in mine)
+                        if invalid_count >= 1 + reruns:
+                            stop_info = ('deliver', f"delivery check {named['data']['version']} returned invalid "
+                                                    f"{invalid_count} time(s)")
                             break
                         _note(
                             progress,
@@ -191,15 +195,6 @@ def run(
                         if deliv_res["outcome"] == "passed":
                             break
                         if deliv_res["outcome"] == "invalid":
-                            seq = named["seq"]
-                            invalid_counts[seq] = invalid_counts.get(seq, 0) + 1
-                            if invalid_counts[seq] >= 1 + reruns:
-                                stop_info = (
-                                    "deliver",
-                                    f"delivery check {deliv_res['version']} returned invalid "
-                                    f"{invalid_counts[seq]} time(s)",
-                                )
-                                break
                             continue
                         # outcome == "failed": loop back to development
                         _note(

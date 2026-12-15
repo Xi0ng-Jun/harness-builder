@@ -11,6 +11,26 @@ from test_plan import read_plan
 from project_support import approved, call, native_samples
 
 
+def test_go_prepares_fresh_project_without_manual_setup(qualifying, capsys, monkeypatch):
+    from contextlib import nullcontext
+    root, site = qualifying
+    plan = read_plan(site, capsys)
+    assert not (root / 'scenario').exists()
+    assert call(site, 'go', '--accept-plan', 'wrong') == 1
+    assert not (root / 'state').exists() and not (root / 'task-check').exists()
+    monkeypatch.setattr(cli, '_gateway', lambda s: nullcontext())
+    def run(state, *args, **kwargs):
+        state.revalidate()
+        assert state.scenario.root == root / 'state/frozen/scenario'
+        return 0, {'reached': True}
+    monkeypatch.setattr(cli.go, 'run', run)
+    assert call(site, '--json', 'go', '--accept-plan', plan['plan_id']) == 0
+    assert not (root / 'scenario').exists()
+    assert call(site, '--json', 'go', '--accept-plan', plan['plan_id']) == 0
+    assert call(site, '--json', 'status') == 0
+    assert len(Ledger(root / 'state/ledger').entries('evaluation_frozen')) == 1
+
+
 def test_cli_overrides_need_their_own_plan(stub_dir, tmp_path, monkeypatch, capsys):
     native_samples(stub_dir)
     state = tmp_path / 'run'

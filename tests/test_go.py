@@ -320,6 +320,8 @@ subprocess.check_call(["hb", "deliver"])
     assert res["stopped_at"] == "deliver" and "invalid" in res["reason"]
     # 1 initial try + 1 invalid_reruns = 2 delivery_checked entries.
     assert len(Ledger(host.state / "ledger").entries("delivery_checked")) == 2
+    assert host('--json', 'go', '--sandbox', 'local')[0] == 1
+    assert len(Ledger(host.state / 'ledger').entries('delivery_checked')) == 2
     rendered = display.go_text(res, host.state)
     assert "FAILED" in rendered and "stopped at: deliver" in rendered
     assert all(len(line) <= 100 for line in rendered.splitlines())
@@ -459,7 +461,7 @@ def test_check_failure_stops_go_and_writes_report(host):
     assert Path(res["report"]["text"]).is_file()
 
 
-def test_needs_current_scenario_refuses_stale_go_and_detach(tmp_path, monkeypatch, capsys):
+def test_go_and_detach_do_not_reuse_stale_setup_to_bypass_preflight(tmp_path, monkeypatch, capsys):
     from tests.test_project_setup import SITE, fill, make_runtime, make_task
     from harness_builder import runtime
 
@@ -481,12 +483,12 @@ def test_needs_current_scenario_refuses_stale_go_and_detach(tmp_path, monkeypatc
     assert cli.main(["--site", str(site), "setup"]) == 0
     capsys.readouterr()
 
-    # Edit project.toml without re-running setup -> go and go --detach both refuse!
+    # The current sources fail preflight even though an old setup directory exists.
     cfg = root / "project.toml"
     cfg.write_text(cfg.read_text().replace("score_seconds = 1800", "score_seconds = 900"))
     for extra in ([], ["--detach"]):
         assert cli.main(["--site", str(site), "go", "--sandbox", "local", *extra]) == 1
-        assert "run hb-host setup again" in capsys.readouterr().err
+        assert 'IMAGE_NOT_PINNED' in capsys.readouterr().err
         assert not (root / "state" / "go.log").exists()
 
 

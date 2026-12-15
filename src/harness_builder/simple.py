@@ -278,7 +278,9 @@ def stage(root: Path, dest: Path, *, site=None) -> Path:
     return dest
 
 
-def preview(root, site, *, exam, test, options):
+def resolve_plan(root, site, *, exam, test, options):
+    from . import trial
+    trial.check_exam(root, project._read(root / project.PROJECT_NAME)[1]['tasks'])
     layout, data, machine = layout_for(root, site, extra=getattr(options, 'materials', ()))
     path = root / project.PROJECT_NAME
     config = project.parse_project(path, data, _file_hash(path), site_path=machine.path, generated=True)
@@ -294,5 +296,5 @@ def preview(root, site, *, exam, test, options):
             if not actual.inputs or qualification.identity(actual.inputs) != qualification.identity(plan.inputs):
                 raise ConfigError('Generated tasks or products differ from the preview')
             qualification.run(staged, local, actual.inputs, evidence_for=config)
-        return preview(root, site, exam=exam, test=False, options=options)
-    return plan.summary
+        return resolve_plan(root, site, exam=exam, test=False, options=options)
+    return plan

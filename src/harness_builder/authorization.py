@@ -9,7 +9,7 @@ import shutil
 import sys
 from tempfile import TemporaryDirectory
 
-from . import method, native_plan, planning, project, qualification, scenario, setup
+from . import bank, method, native_plan, planning, project, qualification, scenario, setup, simple
 from .harness_repo import make_read_only, tree_hash
 from .ledger import Ledger
 from .project_paths import ConfigError, disjoint
@@ -19,9 +19,15 @@ from .state import State, exclusive, open_state
 def _resolve(ns, *, test=False) -> planning.Plan:
     target = 'exam' if ns.cmd == 'exam' or getattr(ns, 'exam', False) else 'deliver'
     if ns.project is not None and ns.scenario == ns.project.scenario:
+        if getattr(ns, 'file_program', False):
+            result = simple.resolve_plan(ns.project.root, ns.site, exam=target == 'exam', test=test, options=ns)
+            if not result.inputs:
+                raise ConfigError(planning.describe(result.summary))
+            return result
         config = project.load_project(ns.project.path, site_path=ns.site)
         site = project.load_site(project.find_site(ns.site, config.root))
-        setup.require_current(config, site)
+        if ns.cmd != 'go' and not (ns.state / 'frozen').exists():
+            setup.require_current(config, site)
         result = planning.resolve(config, site, target=target)
         if test and result.inputs:
             qualification.run(config, site, result.inputs)
@@ -72,11 +78,21 @@ def _snapshot(ns, plan: planning.Plan, frozen: Path) -> None:
         dest = stage / 'scenario'
         if plan.project is not None:
             # Rebuild from the approved sources, not from arbitrary edited setup outputs.
-            private = replace(plan.project, path=stage / project.PROJECT_NAME)
-            setup.setup(private, plan.site, qualification=True)
+            source, site = plan.project, plan.site
+            if getattr(ns, 'file_program', False):
+                layout, _, _ = simple.layout_for(source.root, ns.site)
+                folder = Path(tmp) / 'program'
+                layout.publish(folder)
+                site = project.load_site(folder / 'site.toml')
+                source = project.load_project(folder / project.PROJECT_NAME, site_path=site.path)
+                built = planning.resolve(source, site, target=plan.inputs['target'])
+                if not built.inputs or any(built.inputs[k] != plan.inputs[k] for k in built.inputs):
+                    raise ConfigError('Generated program inputs differ from the approved plan')
+            private = replace(source, path=stage / project.PROJECT_NAME)
+            setup.setup(private, site, qualification=True)
         else:
             shutil.copytree(ns.scenario, dest)
-        if tree_hash(dest) != tree_hash(ns.scenario):
+        if (not plan.project or ns.cmd != 'go') and tree_hash(dest) != tree_hash(ns.scenario):
             raise ConfigError('Prepared scenario differs from the approved inputs; run setup again')
         if plan.project:
             site_data = setup.site_data(dest)
@@ -105,6 +121,8 @@ def _snapshot(ns, plan: planning.Plan, frozen: Path) -> None:
             setup._json(stage / f'{name}.json', data)
         latest = _resolve(ns)
         planning.authorize(latest.summary, plan.summary['plan_id'], exam=plan.inputs['target'] == 'exam')
+        if plan.project and plan.project.exam_group and ns.cmd == 'go':
+            bank.record_use(plan.project)
         stage.rename(frozen)
         make_read_only(frozen)
 

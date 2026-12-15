@@ -105,13 +105,13 @@ def _open(ns) -> State:
     if ns.cmd in ('baseline', 'develop', 'deliver', 'exam', 'go') and not getattr(ns, 'close', False):
         from . import authorization
         return authorization.start(ns)
-    scenario = sc.load(ns.scenario)
     if (ns.state / 'frozen').exists():
         if ns.cmd == 'add-material':
             raise Refused('Plan frozen; new materials are no longer accepted')
         if ns.cmd == 'limits' and ns.changes:
             raise Refused('Plan frozen; edit the source development limits and approve a new plan')
         return read_state(ns.state, sc.load(ns.state / 'frozen/scenario'))
+    scenario = sc.load(ns.scenario)
     try:
         return open_state(ns.state, scenario)
     except ValueError as e:
@@ -254,16 +254,22 @@ def _stop(ns) -> int:
     return 0
 
 
+def _history(ns):
+    frozen = ns.state / 'frozen/scenario'
+    return read_state(ns.state, sc.load(frozen if frozen.is_dir() else ns.scenario))
+
+
 def _status(ns) -> int:
-    scene = sc.load(ns.scenario)
-    if scene.root == ns.state or scene.root in ns.state.parents:
+    if ns.scenario == ns.state or ns.scenario in ns.state.parents:
         raise Refused('state must not be inside the scenario directory')
     if not (ns.state / 'ledger/ledger.jsonl').exists():
+        if ns.project is None:
+            sc.load(ns.scenario)
         _emit(ns, {'stage': 'not_started', 'next_action': 'plan', 'in_use': None,
                    'go': None, 'exams': [], 'delivery': {'delivered': None}},
               lambda: 'Not started. Preview with hb-host plan.')
         return 0
-    state = read_state(ns.state, scene)
+    state = _history(ns)
     r = report.build(state)
     delivered = r["delivery"]["delivered"]
     payload = {"in_use": holder(state.root),
@@ -348,14 +354,14 @@ def _export(ns) -> int:
 
 
 def _report(ns) -> int:
-    json_path, text_path = report.write(read_state(ns.state, sc.load(ns.scenario)))
+    json_path, text_path = report.write(_history(ns))
     print(text_path.read_text())
     print(f"{PROG}: written to {text_path} and {json_path}", file=sys.stderr)
     return 0
 
 
 def _verify(ns) -> int:
-    state = read_state(ns.state, sc.load(ns.scenario))
+    state = _history(ns)
     problems = {"ledger": state.ledger.verify(),
                 "materials": Materials(state.root / 'materials', state.ledger, create=False).verify(),
                 "harness_versions": [f"{v['version']}: does not match its recorded hash"
@@ -619,13 +625,23 @@ def main(argv=None) -> int:
                     missing = [opt for opt, needed in (("--scenario", need_scenario),
                                                         ("--state", ns.state is None)) if needed]
                     parser.error("the following arguments are required: " + ", ".join(missing))
-                ns.project = project.load_project(site_path=ns.site)
+                _, data, _ = project._read(project.PROJECT_NAME)
+                ns.file_program = (data.get('format') == 2 and isinstance(data.get('agent'), dict)
+                                   and 'runtime' in data['agent'])
+                if ns.file_program and ns.scenario is None:
+                    from . import simple
+                    plan = simple.resolve_plan(Path.cwd(), ns.site, exam=getattr(ns, 'exam', False),
+                                               test=False, options=ns)
+                    ns.project = plan.project
+                else:
+                    ns.project = project.load_project(site_path=ns.site)
                 if ns.state is None:
                     ns.state = ns.project.state
                 if need_scenario:
                     ns.scenario = ns.project.scenario
                 # What is run must match the configuration and the tasks it was built from.
                 if (ns.cmd in NEEDS_CURRENT_SCENARIO and ns.scenario == ns.project.scenario
+                        and ns.cmd != 'go' and not (ns.state / 'frozen').exists()
                         and not getattr(ns, "close", False)):
                     if not setup.is_generated(ns.project.scenario):
                         raise project.ConfigError(

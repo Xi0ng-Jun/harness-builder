@@ -209,7 +209,7 @@ def preview(root: Path, site: Path | None, *, exam: bool = False, test: bool = F
                 return draft
             if 'runtime' in data.get('agent', {}):
                 from . import simple
-                return simple.preview(root, site, exam=exam, test=test, options=options)
+                return simple.resolve_plan(root, site, exam=exam, test=test, options=options).summary
         config = project.load_project(root / project.PROJECT_NAME, site_path=site)
         machine = project.load_site(project.find_site(site, config.root))
         target = 'exam' if exam else 'deliver'

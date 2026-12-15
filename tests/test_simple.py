@@ -140,7 +140,7 @@ def test_staging_does_not_change_identity(signoff, tmp_path):
     assert planning.preview(signoff, None)['evaluation_id'] != direct['evaluation_id']
 
 
-def test_original_project_qualifies_with_private_evidence(signoff, tmp_path):
+def install_harbor_stub(signoff, tmp_path):
     from test_tasks_check_run import HARBOR
     harbor = tmp_path / 'harbor'
     stub = (HARBOR.replace('inputs/work/answer', 'inputs/work/signoff.json')
@@ -153,6 +153,10 @@ def test_original_project_qualifies_with_private_evidence(signoff, tmp_path):
     harbor.chmod(0o755)
     site = signoff / 'site.toml'
     site.write_text(site.read_text().replace('/usr/bin/true', str(harbor)))
+
+
+def test_original_project_qualifies_with_private_evidence(signoff, tmp_path):
+    install_harbor_stub(signoff, tmp_path)
     first = planning.preview(signoff, None)
     tested = planning.preview(signoff, None, test=True)
     assert tested['ready'], tested
@@ -160,6 +164,28 @@ def test_original_project_qualifies_with_private_evidence(signoff, tmp_path):
     assert tested['validation']['covered'] == ['a']
     assert planning.preview(signoff, None) == tested
     assert not (signoff / 'state').exists() and not (signoff / 'scenario').exists()
+
+
+def test_original_project_go_uses_generated_snapshot(signoff, tmp_path, monkeypatch, capsys):
+    from contextlib import nullcontext
+    from harness_builder import cli
+    install_harbor_stub(signoff, tmp_path)
+    monkeypatch.chdir(signoff)
+    assert cli.main(['--json', 'plan']) == 0
+    plan = json.loads(capsys.readouterr().out)
+    monkeypatch.setattr(cli, '_gateway', lambda s: nullcontext())
+    def run(state, *args, **kwargs):
+        state.revalidate()
+        assert (state.scenario.root / 'tasks/a/tests/verify.py').exists()
+        assert (state.root / 'frozen/runtimes/solver/bin/signoff-bot').exists()
+        return 0, {'reached': True}
+    monkeypatch.setattr(cli.go, 'run', run)
+    args = ['--json', 'go', '--accept-plan', plan['plan_id']]
+    assert cli.main(args) == 0
+    assert cli.main(args) == 0
+    assert cli.main(['--json', 'status']) == 0
+    (signoff / 'grading/grade.py').write_text('raise ValueError()')
+    assert cli.main(args) == 1
 
 
 @pytest.mark.parametrize('name', ['grading', 'private', 'cases/a/private'])
