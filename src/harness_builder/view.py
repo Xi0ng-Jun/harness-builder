@@ -14,7 +14,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import display, report
+from . import display, evidence, report
 
 MISSING = "缺失（missing）"
 DASH = "—"
@@ -301,7 +301,19 @@ def _practice_cells(root, tasks, spec, runs):
         baseline = d.get('pool') == 'baseline'
         version = 'v0' if baseline else d['version']
         label = f'基线 baseline · {ident}' if baseline else ident if area == 'dev' else f'{area}/{ident}'
-        cells[d['task'], version].append((label, *_result(root, spec, e, 'run')))
+        text, number, status = _result(root, spec, e, 'run')
+        if area != 'dev' or d.get('pool', 'dev') not in ('baseline', 'dev'):
+            number = None
+        elif d.get('condition_id'):
+            number = None
+            if evidence.eligible(dict(d, status=e['kind'][4:])):
+                number = d.get('score')
+                if number is None:
+                    number = d['failure_score']
+                    text += f' (按缺分规则计 {number})'
+            elif d.get('shortened'):
+                text += ' (缩短时限，不计入比较)'
+        cells[d['task'], version].append((label, text, number, status))
     return cells
 
 
@@ -564,10 +576,27 @@ def _trend(names, means, total, delivered) -> str:
     return ''.join(out)
 
 
-def _practice(tasks, names, cells, means, scorings_rows, delivered):
+def _practice(tasks, names, cells, means, scorings_rows, delivered, history=()):
     out = ['<section id="practice"><h2>练习题</h2>',
            '<p class="lead">开发 agent 能看到的只有这些练习题的分数。考题不在这里。</p>']
     values = [m for t in tasks for v in names if (m := _cell_mean(cells.get((t, v), []))) is not None]
+    if history:
+        rows = []
+        for version in names:
+            if version == 'v0':
+                continue
+            pair = evidence.compare(history, 'v0', version)
+            delta = pair['delta']
+            scores = f"{pair['left_mean']:.2f} → {pair['right_mean']:.2f}" if delta is not None else '不可比较'
+            regressions = ', '.join(f"{tid} {pair['tasks'][tid]['delta']:+.2f}" for tid in pair['regressions'])
+            rows.append((version, f"共同覆盖 {pair['common']}/{len(tasks)}", scores,
+                         f'{delta:+.2f}' if delta is not None else DASH, regressions or DASH,
+                         ', '.join(sorted(set(tasks) - pair['tasks'].keys())) or DASH))
+        if rows:
+            out.extend(['<h3>与初始版本同条件比较</h3>', _table(
+                ['版本', '练习题', '共同题均分', '变化', '退步', '未验证'], rows)])
+        if any(not r.get('condition_id') for r in history):
+            out.append('<p class="hint">历史运行缺少条件记录，仅展示原始成绩，不计入同条件比较。</p>')
     if not tasks:
         out.append('<p class="hint">记录里没有练习题划分。</p>')
     elif not any(cells.values()):
@@ -961,7 +990,7 @@ def _render(root):
              _header(root, entries, config, split, now, _status(dev, delivery, sittings, names)),
              _overview(root, entries, dev, delivery, sittings, names, runs, scorings, now, ledger_missing),
              _versions(root, entries, names, tasks, cells, means, delivered),
-             _practice(tasks, names, cells, means, scoring_rows, delivered),
+             _practice(tasks, names, cells, means, scoring_rows, delivered, evidence.history(entries)),
              _exams(sittings, side, run_entries), _cost_section(costs), _where(root, entries),
              '<p class="foot">本页是生成时刻的只读快照，由 <code>hb-host view</code> 从状态目录的记录生成；'
              '不含外部资源，可直接离线打开。</p>',

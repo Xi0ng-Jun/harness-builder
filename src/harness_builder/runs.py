@@ -115,7 +115,7 @@ class Runner:
             harness = self.state.repo.path(version)
         elif tree_hash(harness) != meta["hash"]:
             raise RunRefused(f"{harness} is not a copy of {version}")
-        from . import simple
+        from . import evidence, simple
         from .project_paths import ConfigError
         try:
             simple.validate_candidate(self.scenario, harness)
@@ -128,11 +128,13 @@ class Runner:
                 self.ledger.append("run_refused", area=self.area, task=task, version=version,
                                    reason=reason)
                 raise RunRefused(reason)
+        conditions = (evidence.conditions(self.state, run_seconds) if self.area == 'dev'
+                      and self.pool in ('dev', 'baseline') else {})
         d = self._new_dir("runs", "r")
         base = {"area": self.area, "pool": self.pool, "run": d.name, "task": task,
                 "version": version, "harness_hash": meta["hash"], "run_seconds": run_seconds,
                 "solver_settings": dict(self.scenario.solver_settings),
-                "model_allowed": model}
+                "model_allowed": model, **conditions}
         self.ledger.append("run_started", **base)
         limits = self.scenario.limits
         usage = None
@@ -160,6 +162,8 @@ class Runner:
             raise
         record = {**base, "run_result": result_dict(run), "score_result": result_dict(score),
                   "invalid": invalid, "usage": usage}
+        if conditions:
+            record['score'] = self.scenario.score_value(d / 'score') if score.exit_code == 0 and not score.timed_out else None
         (d / "record.json").write_text(json.dumps(record, indent=1))
         make_read_only(d)
         self.ledger.append("run_finished", **record)
