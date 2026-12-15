@@ -87,6 +87,10 @@ def main(argv=None):
     g.add_argument("--version")
     g.add_argument("--harness")
     sub.add_parser("status", help="budget, time, versions, materials, deliveries")
+    batch = sub.add_parser('run-many', help='run a saved version on a list of practice tasks')
+    batch.add_argument('--tasks', nargs='+', required=True)
+    batch.add_argument('--version', required=True)
+    batch.add_argument('--no-wait', action='store_true')
     h = sub.add_parser('history', help='inspect public practice runs')
     h.add_argument('--task', required=True)
     h.add_argument('--version')
@@ -113,6 +117,8 @@ def main(argv=None):
         return 0 if reply.get("ok") else 1
 
     args, no_wait = {}, getattr(ns, "no_wait", False)
+    if ns.cmd == 'run-many':
+        args = {'tasks': ns.tasks, 'version': ns.version}
     if ns.cmd in ('history', 'compare', 'diff', 'restore'):
         args = {k: v for k,v in vars(ns).items() if k != 'cmd'}
     if ns.cmd in ("run", "deliver"):

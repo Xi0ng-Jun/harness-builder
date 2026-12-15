@@ -434,6 +434,10 @@ class Gateway:
         with self._lock:
             return self._pools.get(pool, Usage()).to_dict()
 
+    def pool_inflight(self, pool: str) -> int:
+        with self._lock:
+            return self._reserved.get(pool, 0)
+
     def pool_exceeded(self, pool: str) -> list[str]:
         with self._lock:
             return exceeded(self._pools.get(pool, Usage()), self._pool_caps.get(pool))
