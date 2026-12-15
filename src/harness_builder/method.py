@@ -7,7 +7,7 @@ import tomllib
 from .project_paths import ConfigError
 
 ROOT = Path(__file__).parent / 'methods'
-TEMPLATES = {'default': ('brief.md',)}
+TEMPLATES = {'default': ('brief.md',), 'research-v1': ('brief.md', 'progress.md')}
 
 
 def load(name: str) -> dict:

@@ -29,7 +29,7 @@ def test_default_preserves_original_brief(configured):
         assert dev['method_id'] == default['method_id']
 
 
-@pytest.mark.parametrize('name', ['../default', 'other', 'research-v1'])
+@pytest.mark.parametrize('name', ['../default', 'other', 'research-v2'])
 def test_method_is_registered_not_a_path(configured, name):
     root, site = configured
     path = root / 'project.toml'

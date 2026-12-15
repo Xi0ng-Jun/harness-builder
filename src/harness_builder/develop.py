@@ -22,7 +22,7 @@ from pathlib import Path
 from .gateway import secret_envs
 from .harness_repo import make_read_only, remove_tree, tree_hash
 from .materials import Materials
-from . import method, runtime
+from . import evidence, method, runtime
 from .ops import OpsServer
 from .runs import Runner, result_dict
 from .sandbox import ContainerSandbox, Layout, LocalSandbox, install_bin
@@ -127,6 +127,8 @@ class DevSession:
         for d in (lay.requests, lay.responses, lay.records, lay.workspace):
             d.mkdir(parents=True, exist_ok=True)
         harness = lay.workspace / "harness"
+        if harness.is_symlink():
+            raise SessionRefused('harness must be a workspace directory')
         if not harness.exists():
             shutil.copytree(self.state.repo.path("v0"), harness, symlinks=True)
             for dirpath, _, filenames in os.walk(harness):
@@ -143,12 +145,59 @@ class DevSession:
         if self.scenario.developer.get('method_id', selected['method_id']) != selected['method_id']:
             raise SessionRefused('developer method changed since setup')
         self.tools = selected['tools']
+        if selected['name'] == 'research-v1':
+            view['snapshot'] = self._snapshot(lay, selected)
         lay.brief.write_text(selected['templates']['brief.md'].format(
             practice=", ".join(self.scenario.practice),
             run_seconds=lim["run_seconds"] or "unlimited", run_budget=_caps(lim["run_budget"]),
             dev_budget=_caps(lim["dev_budget"]), dev_seconds=lim["dev_seconds"] or "unlimited",
             solver_settings=_pairs(self.scenario.solver_settings), **view))
         return lay
+
+    def _snapshot(self, lay, selected):
+        for name in ('candidates', 'research', 'research/experiments', 'tools'):
+            path = lay.workspace / name
+            if path.is_symlink():
+                raise SessionRefused('Research directories cannot be links')
+            path.mkdir(exist_ok=True)
+        notes = lay.workspace / 'research/progress.md'
+        if notes.is_symlink():
+            raise SessionRefused('Research notes cannot be a link')
+        if not notes.exists():
+            with notes.open('x', encoding='utf-8') as f:
+                f.write(selected['templates']['progress.md'])
+
+        ledger = self.state.ledger
+        entries = ledger.entries()
+        practice = set(self.scenario.practice)
+        runs = [r for r in evidence.history(entries) if r['task'] in practice]
+        complete = {r['task'] for r in runs if r['version'] == 'v0' and evidence.eligible(r)}
+        pending = set()
+        for e in entries:
+            if e['kind'] in ('batch_queued', 'op_request'):
+                pending.add(e['data']['id'])
+            elif e['kind'] in ('batch_done', 'op_done'):
+                pending.discard(e['data']['id'])
+        versions = self.state.repo.versions()
+        current = tree_hash(lay.workspace / 'harness')
+        saved = next((v['version'] for v in versions if v['hash'] == current), None)
+        named = ledger.last('delivery_designated')
+        caps = self.scenario.limits['dev_budget'] or {}
+        used = self.gateway.pool_usage(POOL)
+        seconds = self.scenario.limits['dev_seconds']
+        elapsed = self.time_used()
+        return json.dumps({
+            'prior_sessions': len(ledger.entries('dev_session_started')),
+            'used_seconds': elapsed, 'remaining_seconds': None if seconds is None else max(0, seconds - elapsed),
+            'remaining': {k: max(0, v - used.get(k, 0)) for k, v in caps.items()},
+            'baseline_gaps': sorted(practice - complete), 'pending_requests': sorted(pending),
+            'workspace_version': saved, 'unsaved': saved is None, 'versions': len(versions),
+            'nomination': named['data']['version'] if named else None,
+            'delivery_checks': [{k: e['data'].get(k) for k in ('version','outcome','run')}
+                                for e in ledger.entries('delivery_checked')[-5:]],
+            'recent_runs': [{k: r.get(k) for k in ('task','run','version','status','score')}
+                            for r in runs[-10:]],
+        }, sort_keys=True)
 
     def time_used(self) -> float:
         return sum(e["data"]["seconds"] for e in self.state.ledger.entries("dev_session_finished"))

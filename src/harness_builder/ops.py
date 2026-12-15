@@ -353,8 +353,13 @@ class OpsServer:
         if not (self.state.repo.path(version) / "MANIFEST.md").is_file():
             raise OpError(f"{version} has no MANIFEST.md; a delivery needs one")
         meta = self.state.repo.get(version)
+        reply = {"version": version, "hash": meta["hash"]}
+        if 'compare' in self.tools:
+            comparison = evidence.compare(self._history(), 'v0', version)
+            reply.update(common=comparison['common'], regressions=comparison['regressions'],
+                         unverified=sorted(set(self.runner.tasks) - set(comparison['tasks'])))
         self.ledger.append("delivery_designated", version=version, hash=meta["hash"])
-        return {"version": version, "hash": meta["hash"]}
+        return reply
 
     def _op_status(self, args) -> dict:
         gw = self.runner.gateway
