@@ -4,7 +4,7 @@ Every value is written out in the files; nothing about the experiment is a hidde
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import getpass
 from hashlib import sha256
 import json
@@ -155,6 +155,7 @@ class Project:
     proposed: str | None = None  # the named task set, if its split is only a proposal
     solver_harness: Path | None = None
     developer_method: str = 'default'
+    evaluation: dict = field(default_factory=dict)
 
     def task_source(self, side: str, tid: str) -> Path:
         if tid not in self.split[side]:
@@ -182,6 +183,12 @@ class Project:
         rows = [('the task folder', self.task_root), ('the task check results', self.task_check)]
         if self.task_bank is not None:
             rows.append(('the shared task bank', self.task_bank))
+        if 'rule' in self.evaluation:
+            rows.append(('the grading rule', resolve(self.root, self.evaluation['rule'])))
+        for check in self.evaluation.get('checks', {}).values():
+            for key in ('reference', 'wrong'):
+                if key in check:
+                    rows.append((f'the {key} sample', resolve(self.root, check[key])))
         return rows
 
 
@@ -283,7 +290,8 @@ def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
     path, data, digest = _read(path)
     label = PROJECT_NAME
     _table(data, label, {'name': str, 'state': str, 'tasks': dict, 'materials': dict,
-                         'solver': dict, 'developer': dict, 'limits': dict, 'exam': dict})
+                         'solver': dict, 'developer': dict, 'limits': dict, 'exam': dict},
+           {'evaluation': dict})
     # A project of built-in products loads without a site file; a site may add products.
     found = find_site(site_path, path.parent, required='exam_group' in data['tasks'])
     site = found and load_site(found)
@@ -328,6 +336,16 @@ def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
                           'as ["id", ...]')
     _table(tasks, tlabel, {'path': str, 'practice': list, 'exam': list}, TASK_OPTIONS)
     split, groups = _split(tasks, tlabel)
+    evaluation = _table(data.get('evaluation', {}), '[evaluation]', {},
+                        {'rule': str, 'checks': dict, 'new_verifier': bool})
+    for tid, check in evaluation.get('checks', {}).items():
+        if tid not in groups:
+            raise ConfigError(f'[evaluation.checks] unknown task: {tid}')
+        _table(check, f'[evaluation.checks.{tid}]', {},
+               {'score': NUMBER, 'empty_score': NUMBER, 'wrong_score': NUMBER,
+                'reference': str, 'wrong': str})
+        if 'wrong_score' in check and 'wrong' not in check:
+            raise ConfigError(f'[evaluation.checks.{tid}] wrong_score needs a wrong sample')
     materials = _table(data['materials'], f'{label} [materials]', {'paths': list})['paths']
     solver = _table(data['solver'], f'{label} [solver]',
                     {'product': str, 'model': str, 'hours_per_task': NUMBER, 'settings': dict},
@@ -379,7 +397,8 @@ def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
                      _solver_settings(solver, described['settings'], f'{label} [solver]'), limits,
                      dict(exam, compare={'baseline': 'harness'}),
                      reference, manifest_sha256, exam_group, bank, exam_root, digest, proposed,
-                     solver_harness=solver_harness, developer_method=selected['name'])
+                     solver_harness=solver_harness, developer_method=selected['name'],
+                     evaluation=evaluation)
     paths = [resolve(path.parent, m) for m in _strings(materials, f'{label} [materials] paths')]
     keep_apart = [*result.keep_apart(), ('the scenario directory', result.scenario),
                   ('the state directory', result.state)]
@@ -416,7 +435,7 @@ def load_site(path) -> Site:
                                   'expected "x-api-key" or "bearer"')
     for key_field in ('upstream_key_env', 'developer_upstream_key_env'):
         if key_field in models and not ENV_VAR.fullmatch(models[key_field]):
-            raise ConfigError(f'{label} [models] {key_field} = {show(models[key_field])}: '
+            raise ConfigError(f'{label} [models] {key_field}: '
                               'write the name of the environment variable that holds the key, '
                               'not the key itself')
     dev = _table(data['developer'], f'{label} [developer]', {'image': str},

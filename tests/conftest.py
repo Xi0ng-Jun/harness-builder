@@ -33,6 +33,18 @@ def configured(tmp_path, monkeypatch, capsys):
 
 
 @pytest.fixture
+def plannable(configured):
+    root, site = configured
+    pinned = 'python@sha256:' + 'a' * 64
+    site.write_text(site.read_text().replace('example-developer-image', pinned))
+    for task in (root / 'tasks').iterdir():
+        (task / 'environment/Dockerfile').write_text(f'FROM {pinned}\n')
+        (task / 'tests/test.sh').write_text('exit 55\n')
+        (task / 'solution/solve.sh').write_text('exit 55\n')
+    return root, site
+
+
+@pytest.fixture
 def stub_dir(tmp_path):
     """A fresh copy of the stub scenario, safe to modify."""
     dst = tmp_path / "scenario"

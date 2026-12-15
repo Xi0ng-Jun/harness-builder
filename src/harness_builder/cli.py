@@ -368,6 +368,13 @@ def _doctor(ns) -> int:
     return 1 if any(problem for _, problem in rows) else 0
 
 
+def _plan(ns) -> int:
+    from . import planning
+    result = planning.preview(Path.cwd(), ns.site, exam=ns.exam)
+    _emit(ns, result, lambda: planning.describe(result))
+    return int(result['plan_id'] is None)
+
+
 def _setup(ns) -> int:
     config = project.load_project(site_path=ns.site)
     site = project.load_site(project.find_site(ns.site, config.root))
@@ -439,6 +446,8 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("--model", nargs="?", const="", default=None, metavar="NAME",
                    help="send one tiny request to test the model (default: project.toml models)")
     command("setup", _setup, "build or rebuild the current project's scenario")
+    c = command('plan', _plan, 'preview grading, inputs, scope and budgets without running the project')
+    c.add_argument('--exam', action='store_true', help='include the final exam in the proposed scope')
     c = sub.add_parser("product", help="manage built-in product runtime folders")
     product_sub = c.add_subparsers(dest="product_cmd", required=True)
     c = product_sub.add_parser("install", help="install a built-in product runtime folder")
@@ -535,7 +544,7 @@ def main(argv=None) -> int:
         for key in ("scenario", "state"):
             if getattr(ns, key) is not None:
                 setattr(ns, key, Path(getattr(ns, key)).resolve())
-        if ns.cmd not in ("new", "doctor", "setup", "tasks", "product"):
+        if ns.cmd not in ("new", "doctor", "setup", "tasks", "product", "plan"):
             need_scenario = ns.cmd not in ("view", "export") and ns.scenario is None
             if need_scenario or ns.state is None:
                 if not (Path(project.PROJECT_NAME).exists() or Path(project.PROJECT_NAME).is_symlink()):
