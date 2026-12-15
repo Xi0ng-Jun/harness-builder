@@ -131,6 +131,9 @@ def _products(config: project.Project, site: project.Site, layout=None) -> dict:
 
 
 def resolve(config: project.Project, site: project.Site, *, target: str, layout=None) -> Plan:
+    from . import trial
+    if not layout and not config.exam_group:
+        trial.check_exam(config.root, dict(config.split, path=str(config.task_root), groups=config.groups))
     selected = method.load(config.developer_method)
     summary = incomplete([], name=config.name, target=target, method=selected['name'],
                          method_id=selected['method_id'], tasks={k: len(v) for k, v in config.split.items()},
@@ -199,6 +202,8 @@ def preview(root: Path, site: Path | None, *, exam: bool = False, test: bool = F
             return intake.assess(root, intake.inspect(root)['data'], site)
         _, data, _ = project._read(path)
         if data.get('format') == 2:
+            from . import trial
+            trial.check_exam(root, data.get('tasks', {}))
             draft = intake.assess(root, data, site)
             if draft['issues']:
                 return draft
@@ -214,7 +219,8 @@ def preview(root: Path, site: Path | None, *, exam: bool = False, test: bool = F
             return preview(root, site, exam=exam, options=options)
         return plan.summary
     except (ConfigError, OSError) as e:
-        return incomplete([issue('CONFIG_INVALID', 'project', str(e))])
+        code = 'EXAM_EXPOSED' if str(e).startswith('EXAM_EXPOSED:') else 'CONFIG_INVALID'
+        return incomplete([issue(code, 'project', str(e))])
 
 
 def describe(plan: dict) -> str:

@@ -217,11 +217,13 @@ def _copy_tasks(project: Project, stage: Path, site_json: dict) -> list[dict]:
     return rows
 
 
-def setup(project: Project, site: Site, *, qualification=False) -> tuple[scenario.Scenario, bool]:
+def setup(project: Project, site: Site, *, qualification=False, trial=False) -> tuple[scenario.Scenario, bool]:
     """Build the scenario next to its destination, then put it in place.
 
     Returns the scenario as built and whether an earlier one was replaced.
     """
+    if trial and not qualification:
+        raise ConfigError('A trial requires private staging')
     dest = project.scenario
     replacing = _replaceable(dest)
     if not project.task_root.is_dir():
@@ -319,7 +321,7 @@ def setup(project: Project, site: Site, *, qualification=False) -> tuple[scenari
                'developer': dev, 'solver_settings': project.settings, 'exam': project.exam}
         _json(stage / 'site.json', site_json)
         _json(stage / scenario.CONFIG_NAME, cfg)
-        built = scenario.load(stage)
+        built = scenario.load(stage, trial=trial)
         built.compare_folder('baseline')
         if not qualification:
             _fits_state(project, built)
@@ -334,7 +336,7 @@ def setup(project: Project, site: Site, *, qualification=False) -> tuple[scenari
         os.rename(stage, dest)
     if project.exam_group and not qualification:
         bank.record_use(project)
-    return scenario.load(dest), replacing
+    return scenario.load(dest, trial=trial), replacing
 
 
 def _task_timeout(path: Path):

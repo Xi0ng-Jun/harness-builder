@@ -389,6 +389,13 @@ def _doctor(ns) -> int:
     return 1 if any(problem for _, problem in rows) else 0
 
 
+def _try(ns) -> int:
+    from . import trial
+    code, result = trial.run(ns)
+    _emit(ns, result, lambda: trial.describe(result))
+    return code
+
+
 def _init(ns) -> int:
     from . import intake, planning
     result = intake.initialize(Path.cwd(), rule=ns.rule, agent=ns.agent, tasks=ns.tasks, site=ns.site)
@@ -483,6 +490,9 @@ def _parser() -> argparse.ArgumentParser:
         c.set_defaults(func=func)
         return c
 
+    c = command('try', _try, 'authorize one public case without starting a formal experiment')
+    c.add_argument('task')
+    c.add_argument('--accept-plan', metavar='ID')
     c = command('init', _init, 'start a scoring-first draft without running project code')
     c.add_argument('--rule', metavar='FILE', help='user-defined scoring standard')
     c.add_argument('--agent', metavar='PRODUCT', help='registered solver product')
@@ -602,7 +612,7 @@ def main(argv=None) -> int:
         for key in ("scenario", "state"):
             if getattr(ns, key) is not None:
                 setattr(ns, key, Path(getattr(ns, key)).resolve())
-        if ns.cmd not in ("new", "doctor", "setup", "tasks", "product", "plan", "init"):
+        if ns.cmd not in ("new", "doctor", "setup", "tasks", "product", "plan", "init", "try"):
             need_scenario = ns.cmd not in ("view", "export") and ns.scenario is None
             if need_scenario or ns.state is None:
                 if not (Path(project.PROJECT_NAME).exists() or Path(project.PROJECT_NAME).is_symlink()):

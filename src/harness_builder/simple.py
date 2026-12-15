@@ -141,7 +141,7 @@ def validate_candidate(scene, harness):
             raise ConfigError(f'Not an editable path: {rel}')
 
 
-def layout_for(root: Path, site=None, *, extra=()):
+def layout_for(root: Path, site=None, *, extra=(), trial_id=None):
     layout = Layout()
     _, data, _ = project._read(root / project.PROJECT_NAME)
     agent, tasks, _, grading = intake._sections(data)
@@ -149,7 +149,14 @@ def layout_for(root: Path, site=None, *, extra=()):
     project._table(agent, 'agent', {'runtime': str, 'command': list, 'editable': list, 'model': str},
                    {'hours_per_task': project.NUMBER})
     project._table(grading, 'evaluation', {'rule': str, 'command': list, 'artifact': str, 'checks': dict})
-    split, _ = project._split(tasks, 'tasks')
+    if trial_id is not None:
+        if not project.IDENTIFIER.fullmatch(trial_id) or trial_id in tasks['exam']:
+            raise ConfigError('Expected a public case')
+        split = {'practice': [trial_id], 'exam': []}
+        tasks = {'path': tasks['path'], **split, 'groups': {trial_id: tasks.get('groups', {}).get(trial_id, trial_id)}}
+        grading['checks'] = {k: v for k, v in grading['checks'].items() if k == trial_id}
+    else:
+        split, _ = project._split(tasks, 'tasks')
     source = _path(root, agent['runtime'])
     cases = _path(root, tasks['path'])
     rule = _path(root, grading['rule'], directory=False)

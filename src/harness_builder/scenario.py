@@ -237,7 +237,7 @@ def call(argv: tuple[str, ...] | list[str], *, cwd: Path, env: dict[str, str], l
                          round(time.monotonic() - t0, 3), out_path, err_path)
 
 
-def load(root: str | Path) -> Scenario:
+def load(root: str | Path, *, trial=False) -> Scenario:
     """Read and check ``root/scenario.json``. Raises ScenarioError on any mismatch."""
     root = Path(root).resolve()
     path = root / CONFIG_NAME
@@ -257,7 +257,10 @@ def load(root: str | Path) -> Scenario:
         raise ScenarioError(f"missing keys: {sorted(missing)}")
 
     tasks = _tasks(config["tasks"], root)
-    practice, exam = _split(config["split"], tasks)
+    if trial and len(tasks) == 1 and config['split'] == {'practice': list(tasks), 'exam': []}:
+        practice, exam = tuple(tasks), ()
+    else:
+        practice, exam = _split(config["split"], tasks)
     _no_shared_files(tasks, practice, exam, root)
     _score_spec(config["score"])
     return Scenario(root=root, config=config, tasks=tasks, practice=practice, exam=exam,

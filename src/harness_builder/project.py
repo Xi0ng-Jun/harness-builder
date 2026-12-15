@@ -294,7 +294,7 @@ def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
     return parse_project(path, data, digest, site_path=site_path)
 
 
-def parse_project(path, data, digest, *, site_path=None, generated=False) -> Project:
+def parse_project(path, data, digest, *, site_path=None, generated=False, trial_id=None) -> Project:
     label = PROJECT_NAME
     _table(data, label, {'name': str, 'state': str, 'tasks': dict, 'materials': dict,
                          'solver': dict, 'developer': dict, 'limits': dict, 'exam': dict},
@@ -342,7 +342,13 @@ def parse_project(path, data, digest, *, site_path=None, generated=False) -> Pro
         raise ConfigError(f'{tlabel}: named task sets require taskset; otherwise list task ids '
                           'as ["id", ...]')
     _table(tasks, tlabel, {'path': str, 'practice': list, 'exam': list}, TASK_OPTIONS)
-    split, groups = _split(tasks, tlabel)
+    if trial_id is not None:
+        if (not IDENTIFIER.fullmatch(trial_id) or tasks['practice'] != [trial_id] or tasks['exam']):
+            raise ConfigError('A trial must select a single public case')
+        split = {'practice': [trial_id], 'exam': []}
+        groups = {trial_id: tasks.get('groups', {}).get(trial_id, trial_id)}
+    else:
+        split, groups = _split(tasks, tlabel)
     evaluation = _table(data.get('evaluation', {}), '[evaluation]', {},
                         {'rule': str, 'checks': dict, 'new_verifier': bool})
     for tid, check in evaluation.get('checks', {}).items():
