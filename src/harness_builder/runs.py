@@ -165,6 +165,9 @@ class Runner:
                   "invalid": invalid, "usage": usage}
         if conditions:
             record['score'] = self.scenario.score_value(d / 'score') if score.exit_code == 0 and not score.timed_out else None
+            imported = self.ledger.last('baseline_imported')
+            if imported and (usage or {}).get('response_models') != imported['data']['response_models']:
+                record.update(condition_id=None, comparison_excluded='solver_response_model_changed')
         (d / "record.json").write_text(json.dumps(record, indent=1))
         make_read_only(d)
         self.ledger.append("run_finished", **record)

@@ -294,7 +294,7 @@ class OpsServer:
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
             raise OpError('Use offset >= 0 and limit 1..100')
         matches = [r for r in self._history() if r['task'] == task and (not version or r['version'] == version)]
-        fields = ('run', 'version', 'task', 'pool', 'status', 'score', 'condition_id', 'run_seconds', 'shortened')
+        fields = ('run', 'version', 'task', 'pool', 'status', 'score', 'condition_id', 'run_seconds', 'shortened', 'imported')
         rows = [{**{k:r.get(k) for k in fields}, 'path': self._view('records','runs',r['run']),
                  'verdict': r.get('invalid', {}).get('verdict')} for r in matches[offset:offset+limit]]
         return {'rows': rows, 'next_offset': offset+limit if offset+limit < len(matches) else None}

@@ -97,7 +97,9 @@ def summary(state, data=None):
         action = 'export'
     if not state.ledger.last('evaluation_frozen') and not done:
         action = 'review_history'
+    imported = state.ledger.last('baseline_imported')
     return {'schema_version': 1, 'experiment': identity, 'stage': stage, 'candidate': candidate,
+            'baseline_import': imported['data'] if imported else None,
             'last_activity': {k: entries[-1][k] for k in ('seq', 'time', 'kind')},
             'remaining_after_settled_usage': balance, 'practice': pair, 'output': output,
             'next_action': action, 'delivery': data['delivery'], 'costs': data['costs'],
@@ -108,6 +110,8 @@ def describe(result):
     lines = [f"Stage: {result['stage']}; candidate: {result['candidate'] or 'none'}",
              f"Development usage: {result['costs']['development']['total']}",
              f"Remaining after settled usage: {result['remaining_after_settled_usage']}"]
+    if imported := result.get('baseline_import'):
+        lines.append(f"Reused baseline: {len(imported['runs'])} v0 runs (excluded from current costs)")
     if pair := result['practice']:
         lines.append(f"Practice: {pair['common']}/{pair['total']} shared tasks")
         if pair['delta'] is not None:

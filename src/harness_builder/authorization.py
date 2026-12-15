@@ -177,6 +177,9 @@ def _start(ns, plan: planning.Plan) -> State:
     if not last or last['data']['plan_id'] != plan.summary['plan_id']:
         ledger.append('plan_accepted', plan_id=plan.summary['plan_id'], inputs=plan.inputs,
                       target=plan.inputs['target'], budget_change=change)
+    if imported := plan.inputs.get('baseline_import'):
+        from . import baseline_import
+        baseline_import.install(state, imported)
     snapshot_hash = ledger.last('evaluation_frozen')['data']['snapshot_hash']
     def revalidate():
         latest = _resolve(ns)

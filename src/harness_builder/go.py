@@ -150,6 +150,10 @@ def run(
                 or ledger.last("exam_started") is not None
             ):
                 steps.append({"step": "baseline", "skipped": True, "result": None})
+            elif imported := ledger.last('baseline_imported'):
+                runs = imported['data']['runs']
+                _note(progress, f'hb-host go: reusing {len(runs)} approved baseline runs')
+                steps.append({'step': 'baseline', 'skipped': True, 'result': {'reused': len(runs)}})
             else:
                 _note(progress, "hb-host go: running baseline...")
                 base_res = baseline.run(state, gateway)

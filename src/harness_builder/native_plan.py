@@ -7,14 +7,14 @@ import shutil
 import tomllib
 from uuid import uuid4
 
-from . import evaluation, method, planning, project, qualification, scenario, setup
+from . import baseline_import, evaluation, method, planning, project, qualification, scenario, setup
 from .harness_repo import tree_hash
 from .project_paths import ConfigError, disjoint
 from .state import exclusive
 
 
 def _samples(scene, raw):
-    project._table(raw, 'evaluation.toml', {'rule': str, 'checks': dict})
+    project._table(raw, 'evaluation.toml', {'rule': str, 'checks': dict}, {'baseline_sha256': str})
     if not raw['checks']:
         raise ConfigError('evaluation.toml: provide at least one known scored submission')
     samples = {}
@@ -105,6 +105,8 @@ def resolve(scene: scenario.Scenario, *, target: str, test=False) -> planning.Pl
               'limits': scene.limits, 'exam': config['exam'], 'models': evaluation.digest(scene.models),
               'scenario_files': {p.name: tree_hash(p) if p.is_dir() else sha256(p.read_bytes()).hexdigest()
                                  for p in root.iterdir() if p.name not in ('__pycache__', scenario.CONFIG_NAME)}}
+    if 'baseline_sha256' in raw or (root / 'private/baseline').exists():
+        inputs['baseline_import'] = baseline_import.inspect(scene, raw.get('baseline_sha256'))
     summary = planning.incomplete([], name=root.name, target=target, method=selected['name'],
         method_id=selected['method_id'], tasks={k: len(v) for k, v in config['split'].items()},
         models={role: scene.models[role] for role in ('solver', 'developer')},

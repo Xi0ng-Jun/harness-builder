@@ -71,6 +71,11 @@ def scoped(plan: Plan, options) -> Plan:
     baseline = {'runs': runs, 'max_runs': runs * (1 + inputs['exam']['invalid_reruns'])}
     summary = dict(plan.summary, target=target, plan_id=evaluation.digest(inputs), scope=scope,
                    materials=materials + saved, budget=dict(plan.summary['budget'], baseline=baseline))
+    if imported := inputs.get('baseline_import'):
+        if tasks or repeats != 1:
+            raise ConfigError('Reused baseline requires one repeat of the full practice set')
+        summary['baseline_import'] = imported
+        baseline.update(runs=0, max_runs=0, reused=len(imported['runs']))
     score = plan.evaluation.get('score', {'file': 'score.json', 'key': 'score'})
     field = score['file'] + (':' + score['key'] if 'key' in score else '')
     summary['scoring'] = dict(summary['scoring'], field=field)
@@ -252,6 +257,8 @@ def describe(plan: dict) -> str:
         for label, key in [('Baseline', 'baseline'), ('Delivery per nomination', 'delivery_per_nomination'),
                            ('Exam' if plan['target'] == 'exam' else 'Exam (not requested)', 'exam')]:
             lines.append(f"{label}: {b[key]['runs']} runs, at most {b[key]['max_runs']} with retries")
+    if imported := plan.get('baseline_import'):
+        lines.append(f"Reused baseline: {len(imported['runs'])} valid v0 runs; archive {imported['sha256']}")
     if validation := plan.get('validation'):
         lines.append(f"Validated: {len(validation['covered'])}; untested: {validation['untested']}")
         for row in validation['tasks']:

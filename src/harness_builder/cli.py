@@ -430,6 +430,13 @@ def _verify(ns) -> int:
                 "harness_versions": [f"{v['version']}: does not match its recorded hash"
                                      for v in state.repo.versions()
                                      if not state.repo.verify(v["version"])]}
+    plan = state.ledger.last('plan_accepted')
+    if plan and (imported := plan['data']['inputs'].get('baseline_import')):
+        from . import baseline_import
+        try:
+            baseline_import.install(state, imported, verify_only=True)
+        except (project.ConfigError, OSError) as exc:
+            problems['baseline_import'] = [str(exc)]
     _emit(ns, problems, lambda: display.verify_text(problems))
     return 1 if any(problems.values()) else 0
 
