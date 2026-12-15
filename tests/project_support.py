@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 from harness_builder import cli, runtime
@@ -52,3 +53,41 @@ def fill(project_toml: Path, practice='["example-practice"]', exam='["example-ex
 
 def call(site, *args):
     return cli.main(['--site', str(site), *args])
+
+
+def native_samples(root):
+    reference = root / 'private/reference'
+    reference.mkdir(parents=True, exist_ok=True)
+    fields = json.loads((root / 'tasks/p1/task.json').read_text())['fields']
+    (reference / 'answer.json').write_text(json.dumps(fields))
+    wrong = root / 'private/wrong'
+    wrong.mkdir(exist_ok=True)
+    (wrong / 'answer.json').write_text('{"color": "blue"}')
+    (root / 'evaluation.toml').write_text('''
+rule = "Exact fraction of correct fields per task"
+[checks.p1]
+reference = "private/reference"
+score = 1
+empty_score = 0
+wrong = "private/wrong"
+wrong_score = 0
+''')
+
+
+def approved(root, args, state=None):
+    """Explicitly approve the selected scope in trusted offline CLI tests only."""
+    from harness_builder import native_plan, scenario, planning
+    if not set(args) & {'baseline', 'develop', 'deliver', 'exam', 'go'}:
+        return list(args)
+    if not (root / 'evaluation.toml').exists():
+        native_samples(root)
+    target = 'exam' if 'exam' in args or '--exam' in args else 'deliver'
+    plan = native_plan.resolve(scenario.load(root), target=target)
+    options = cli._parser().parse_args(['--scenario', str(root), *args])
+    options.state = state
+    try:
+        plan = planning.scoped(plan, options)
+    except (planning.ConfigError, OSError):
+        return [*args, '--accept-plan', 'invalid']
+    assert plan.summary['plan_id'], plan.summary
+    return [*args, '--accept-plan', plan.summary['plan_id']]

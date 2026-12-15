@@ -11,6 +11,7 @@ accepted, so nothing of an exam can reach the development it examines (rule 6).
 """
 from __future__ import annotations
 
+from hashlib import sha256
 import json
 import os
 import shutil
@@ -136,7 +137,9 @@ class DevSession:
                         os.chmod(p, os.stat(p).st_mode | 0o200)
         lim = self.scenario.limits
         view = self.sandbox.view(lay)
-        selected = method.load(self.scenario.developer.get('method', 'default'))
+        frozen = self.state.root / 'frozen/method.json'
+        selected = (json.loads(frozen.read_bytes()) if self.state.ledger.last('evaluation_frozen')
+                    else method.load(self.scenario.developer.get('method', 'default')))
         if self.scenario.developer.get('method_id', selected['method_id']) != selected['method_id']:
             raise SessionRefused('developer method changed since setup')
         lay.brief.write_text(selected['templates']['brief.md'].format(
@@ -164,6 +167,8 @@ class DevSession:
     def run(self) -> dict:
         """One session from start to end; SessionRefused or state.Busy if it may not start."""
         with exclusive(self.state.root, "development session"):
+            if self.state.revalidate:
+                self.state.revalidate()
             if self.state.ledger.last("exam_started") is not None:
                 raise SessionRefused("an exam has been started in this state directory; "
                                      "its development cannot continue")
@@ -205,6 +210,7 @@ class DevSession:
                         workspace=lay.workspace, view=self.sandbox.view(lay),
                         parallel_runs=lim["parallel_runs"], status_extra=time_status)
         ledger.append("dev_session_started", session=sid, sandbox=self.sandbox.kind,
+                      brief_sha256=sha256(lay.brief.read_bytes()).hexdigest(),
                       command=self.command, model=model, remaining_seconds=remaining)
         ops.start()
         error = None

@@ -164,6 +164,8 @@ def _outcome(state: State, runner: Runner, record: dict) -> tuple[str, float | N
 def run(state: State, gateway) -> dict:
     """Hold the exam, or continue the one that was interrupted; return its closing record."""
     with exclusive(state.root, "exam"):
+        if state.revalidate:
+            state.revalidate()
         ledger = state.ledger
         sitting = _open_sitting(state)
         if sitting is None:

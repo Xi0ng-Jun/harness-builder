@@ -1,5 +1,6 @@
 """The baseline: v0 on the practice tasks before development, in the developer's records."""
 import json
+from project_support import approved
 
 import pytest
 
@@ -127,13 +128,13 @@ def test_baseline_from_the_command_line(stub_dir, tmp_path, stub_model, monkeypa
     set_v0(stub_dir, answer="wrong", model_calls=1)
     edit_config(lambda c: c["developer"].update(command=["true"]))
     base = ["--scenario", str(stub_dir), "--state", str(tmp_path / "state")]
-    assert cli.main(base + ["--json", "baseline", "--task", "p1", "--task", "p3"]) == 0
+    assert cli.main(base + approved(stub_dir, ["--json", "baseline", "--task", "p1", "--task", "p3"])) == 0
     shown = json.loads(capsys.readouterr().out)
     assert sorted(r["task"] for r in shown["runs"]) == ["p1", "p3"]
-    assert cli.main(base + ["baseline", "--task", "e1"]) == 1
-    assert cli.main(base + ["develop", "--sandbox", "local"]) == 0
+    assert cli.main(base + approved(stub_dir, ["baseline", "--task", "e1"])) == 1
+    assert cli.main(base + approved(stub_dir, ["develop", "--sandbox", "local"])) == 0
     capsys.readouterr()
-    assert cli.main(base + ["baseline"]) == 1
+    assert cli.main(base + approved(stub_dir, ["baseline"])) == 1
     assert "development has started" in capsys.readouterr().err
     ledger = Ledger(tmp_path / "state" / "ledger")
     assert len(ledger.entries("baseline_run")) == 2
@@ -148,7 +149,7 @@ def test_baseline_plain_text_output(stub_dir, tmp_path, stub_model, monkeypatch,
     set_v0(stub_dir, answer="wrong", model_calls=1)
     state = tmp_path / "st"
     base = ["--scenario", str(stub_dir), "--state", str(state)]
-    assert cli.main(base + ["baseline", "--task", "p1", "--task", "p3"]) == 0
+    assert cli.main(base + approved(stub_dir, ["baseline", "--task", "p1", "--task", "p3"])) == 0
     out = capsys.readouterr().out
     assert "baseline: 2 run(s), 0 task(s) without a valid run" in out
     assert "p1: r000" in out and "(valid)" in out
@@ -159,7 +160,7 @@ def test_baseline_plain_text_output(stub_dir, tmp_path, stub_model, monkeypatch,
     state2 = tmp_path / "st2"
     set_v0(stub_dir, answer="unreachable")
     assert cli.main(["--scenario", str(stub_dir), "--state", str(state2),
-                     "baseline", "--task", "p1"]) == 1
+                     *approved(stub_dir, ["baseline", "--task", "p1"])]) == 1
     fail_out = capsys.readouterr().out
     assert "1 task(s) without a valid run" in fail_out
     assert "(invalid)" in fail_out

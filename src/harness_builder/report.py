@@ -320,7 +320,7 @@ def build(state: State) -> dict:
         "generated": now(),
         "ledger": {"entries": len(entries), "last_hash": entries[-1]["hash"] if entries else "",
                    "problems": ledger.verify()},
-        "materials_problems": Materials(state.root / "materials", ledger).verify(),
+        "materials_problems": Materials(state.root / "materials", ledger, create=False).verify(),
         "scenario": _scenario(of("scenario"), of("split_locked")[0]),
         "exams": [_exam(s, {(e["data"]["area"], e["data"]["run"]): e for e in runs})
                   for s in exam.sittings(ledger)],

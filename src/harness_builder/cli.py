@@ -79,7 +79,7 @@ from .materials import Materials, MaterialsError
 from .project_paths import check_materials
 from .runs import RunRefused
 from .split_lock import SplitChanged
-from .state import Busy, State, holder, open_state
+from .state import Busy, State, holder, open_state, read_state
 
 PROG = "hb-host"
 REQUEST_LOG = "model-requests.jsonl"  # the model exit's request log, in the state directory
@@ -97,7 +97,16 @@ ERRORS = (Refused, sc.ScenarioError, SplitChanged, LedgerError, GatewayError, Se
 
 
 def _open(ns) -> State:
+    if ns.cmd in ('baseline', 'develop', 'deliver', 'exam', 'go') and not getattr(ns, 'close', False):
+        from . import authorization
+        return authorization.start(ns)
     scenario = sc.load(ns.scenario)
+    if (ns.state / 'frozen').exists():
+        if ns.cmd == 'add-material':
+            raise Refused('Plan frozen; new materials are no longer accepted')
+        if ns.cmd == 'limits' and ns.changes:
+            raise Refused('Plan frozen; edit the source development limits and approve a new plan')
+        return read_state(ns.state, sc.load(ns.state / 'frozen/scenario'))
     try:
         return open_state(ns.state, scenario)
     except ValueError as e:
@@ -135,12 +144,11 @@ def _check_materials(ns, paths, where):
 
 def _develop(ns) -> int:
     _check_materials(ns, ns.materials, "--materials")
-    ns.materials = [*(ns.project.materials if ns.project else ()), *ns.materials]
     state = _open(ns)
     _before_exam(state, "its development cannot continue")
     with _gateway(state) as gateway:
         session = DevSession(state, gateway, make_sandbox(state.scenario, ns.sandbox))
-        add_materials(state, ns.materials)
+        add_materials(state, state.approved_materials, note='frozen plan')
         try:
             previous = signal.signal(signal.SIGTERM, _on_term)
         except ValueError:  # not in the main thread
@@ -242,7 +250,15 @@ def _stop(ns) -> int:
 
 
 def _status(ns) -> int:
-    state = _open(ns)
+    scene = sc.load(ns.scenario)
+    if scene.root == ns.state or scene.root in ns.state.parents:
+        raise Refused('state must not be inside the scenario directory')
+    if not (ns.state / 'ledger/ledger.jsonl').exists():
+        _emit(ns, {'stage': 'not_started', 'next_action': 'plan', 'in_use': None,
+                   'go': None, 'exams': [], 'delivery': {'delivered': None}},
+              lambda: 'Not started. Preview with hb-host plan.')
+        return 0
+    state = read_state(ns.state, scene)
     r = report.build(state)
     delivered = r["delivery"]["delivered"]
     payload = {"in_use": holder(state.root),
@@ -277,7 +293,7 @@ def _go(ns) -> int:
     with _gateway(state) as gateway:
         try:
             code, result = go.run(state, gateway, target=target, sandbox=ns.sandbox,
-                                  materials=all_materials)
+                                  materials=state.approved_materials)
         except KeyboardInterrupt:
             print(f"{PROG}: go was stopped", file=sys.stderr)
             return 1
@@ -327,16 +343,16 @@ def _export(ns) -> int:
 
 
 def _report(ns) -> int:
-    json_path, text_path = report.write(_open(ns))
+    json_path, text_path = report.write(read_state(ns.state, sc.load(ns.scenario)))
     print(text_path.read_text())
     print(f"{PROG}: written to {text_path} and {json_path}", file=sys.stderr)
     return 0
 
 
 def _verify(ns) -> int:
-    state = _open(ns)  # a ledger that does not verify stops here
+    state = read_state(ns.state, sc.load(ns.scenario))
     problems = {"ledger": state.ledger.verify(),
-                "materials": _materials(state).verify(),
+                "materials": Materials(state.root / 'materials', state.ledger, create=False).verify(),
                 "harness_versions": [f"{v['version']}: does not match its recorded hash"
                                      for v in state.repo.versions()
                                      if not state.repo.verify(v["version"])]}
@@ -369,8 +385,16 @@ def _doctor(ns) -> int:
 
 
 def _plan(ns) -> int:
-    from . import planning
-    result = planning.preview(Path.cwd(), ns.site, exam=ns.exam, test=ns.test)
+    from . import native_plan, planning
+    if ns.scenario is not None:
+        try:
+            plan = native_plan.resolve(sc.load(ns.scenario), target='exam' if ns.exam else 'deliver',
+                                       test=ns.test)
+            result = planning.scoped(plan, ns).summary
+        except ERRORS + (OSError, ValueError) as e:
+            result = planning.incomplete([planning.issue('CONFIG_INVALID', 'scenario', str(e))])
+    else:
+        result = planning.preview(Path.cwd(), ns.site, exam=ns.exam, test=ns.test, options=ns)
     _emit(ns, result, lambda: planning.describe(result))
     return int(not result['ready'] and (ns.test or result['issues'][0]['code'] != 'VALIDATION_REQUIRED'))
 
@@ -447,7 +471,13 @@ def _parser() -> argparse.ArgumentParser:
                    help="send one tiny request to test the model (default: project.toml models)")
     command("setup", _setup, "build or rebuild the current project's scenario")
     c = command('plan', _plan, 'preview grading, inputs, scope and budgets without running the project')
-    c.add_argument('--exam', action='store_true', help='include the final exam in the proposed scope')
+    g = c.add_mutually_exclusive_group()
+    g.add_argument('--exam', action='store_true', help='include the final exam in the proposed scope')
+    g.add_argument('--until', choices=('baseline', 'develop', 'deliver'))
+    c.add_argument('--sandbox', choices=('container', 'local'), default='container')
+    c.add_argument('--materials', action='append', default=[], metavar='DIR')
+    c.add_argument('--task', action='append', metavar='TASK')
+    c.add_argument('--repeats', type=int, default=1)
     c.add_argument('--test', action='store_true', help='validate grading privately without model calls')
     c = sub.add_parser("product", help="manage built-in product runtime folders")
     product_sub = c.add_subparsers(dest="product_cmd", required=True)
@@ -531,6 +561,9 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("dir", metavar="DIR", help="destination directory (new or empty)")
     command("report", _report, "write and print the report")
     command("verify", _verify, "check ledger, materials and harness versions")
+    for name in ('baseline', 'develop', 'deliver', 'exam', 'go'):
+        sub.choices[name].add_argument('--accept-plan', metavar='ID',
+                                       help='confirm the exact proposed plan and its scope')
     return p
 
 

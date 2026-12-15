@@ -246,6 +246,8 @@ def _folder_problems(state: State, version: str) -> tuple[list[str], str | None]
 def check(state: State, gateway, task: str | None = None) -> dict:
     """Freeze the delivered version and try it on one practice task; return the check's record."""
     with exclusive(state.root, "delivery check"):
+        if state.revalidate:
+            state.revalidate()
         ledger, scenario = state.ledger, state.scenario
         if ledger.last("exam_started") is not None:
             raise DeliveryError("an exam has been started in this state directory")

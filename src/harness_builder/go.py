@@ -21,7 +21,8 @@ GO_LOCK = GO_NAME
 LOG_NAME = "go.log"
 TARGETS = ("baseline", "develop", "deliver", "exam")
 DETACH_TIMEOUT = 30.0
-VALUE_OPTS = frozenset({"--site", "--scenario", "--state", "--until", "--sandbox", "--materials"})
+VALUE_OPTS = frozenset({"--site", "--scenario", "--state", "--until", "--sandbox", "--materials",
+                        "--accept-plan"})
 
 
 def _on_term(signum, frame):
@@ -166,7 +167,7 @@ def run(
                 if target in ("deliver", "exam"):
                     steps.append({"step": "deliver", "skipped": True, "result": accepted})
             else:
-                add_materials(state, materials)
+                add_materials(state, materials, note='frozen plan')
                 sessions: list[dict] = []
                 checks: list[dict] = []
                 invalid_counts: dict[int, int] = {}

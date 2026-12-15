@@ -1,21 +1,84 @@
 """Resolve an experiment without initializing a state, running code or using a bank."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import evaluation, method, project, qualification, runtime, scenario, setup, tasks_check
 from .harness_repo import HarnessError, tree_hash
-from .project_paths import ConfigError
+from .project_paths import ConfigError, check_materials
 
 
 @dataclass(frozen=True)
 class Plan:
-    project: project.Project
-    site: project.Site
+    project: project.Project | None
+    site: project.Site | None
     evaluation: dict
     inputs: dict
     summary: dict
+    folders: tuple[Path, ...] = ()
+
+
+def scoped(plan: Plan, options) -> Plan:
+    """Use exactly the same execution overrides for a preview and its approval."""
+    if not plan.inputs or options is None:
+        return plan
+    config = plan.project
+    state = options.state or (config.state if config else None)
+    scene = config.scenario if config else Path(options.scenario)
+    keep = [('scenario', scene), *(config.keep_apart() if config else
+            [('private qualification', scene.parent / f'.{scene.name}-qualification')])]
+    if state:
+        keep.append(('state', state))
+    extra = getattr(options, 'materials', [])
+    folders = check_materials([*(config.materials if config else ()), *extra], 'materials', keep)
+    materials = []
+    for path in folders:
+        if not path.is_dir() or any(p.is_symlink() for p in path.rglob('*')):
+            raise ConfigError(f'{path}: materials must be directories without symbolic links')
+        materials.append({'name': path.name, 'hash': tree_hash(path)})
+    if state and (state / 'materials').exists():
+        # Existing add-material entries are part of the proposal, not a side channel.
+        from .ledger import Ledger
+        from .materials import Materials
+        if not (state / 'ledger/lock').is_file():
+            raise ConfigError('Unrecorded materials in state')
+        store = Materials(state / 'materials', Ledger(state / 'ledger'), create=False)
+        if store.verify():
+            raise ConfigError('Materials changed since registration')
+        frozen = store.ledger.last('evaluation_frozen')
+        saved = [{'name': e['data']['material'], 'hash': e['data']['hash']}
+                 for e in store.ledger.entries('material_added') if not frozen or e['seq'] < frozen['seq']]
+    else:
+        saved = []
+    if state and not extra and (state / 'frozen/materials').is_dir():
+        materials = [{'name': p.name, 'hash': tree_hash(p)}
+                     for p in sorted((state / 'frozen/materials').glob('*/*'))]
+    target = getattr(options, 'until', None) or plan.inputs['target']
+    tasks = getattr(options, 'task', None)
+    if isinstance(tasks, str):
+        tasks = [tasks]
+    repeats = getattr(options, 'repeats', 1)
+    if repeats < 1 or (tasks and len(set(tasks)) != len(tasks)):
+        raise ConfigError('Use a positive repeat count and unique practice tasks')
+    if tasks:
+        practice = config.split['practice'] if config else plan.evaluation['split']['practice']
+        if not set(tasks) <= set(practice):
+            raise ConfigError('Select only practice tasks')
+    scope = {'sandbox': getattr(options, 'sandbox', 'container'), 'tasks': tasks, 'repeats': repeats}
+    inputs = dict(plan.inputs, target=target, scope=scope, material_files=materials, registered=saved)
+    runs = (len(tasks) if tasks else plan.summary['tasks']['practice']) * repeats
+    baseline = {'runs': runs, 'max_runs': runs * (1 + inputs['exam']['invalid_reruns'])}
+    summary = dict(plan.summary, target=target, plan_id=evaluation.digest(inputs), scope=scope,
+                   materials=materials + saved, budget=dict(plan.summary['budget'], baseline=baseline))
+    return replace(plan, inputs=inputs, summary=summary, folders=folders)
+
+
+def authorize(plan: dict, accepted_id: str, *, exam: bool) -> None:
+    if not accepted_id or accepted_id != plan['plan_id'] or exam != (plan.get('target') == 'exam'):
+        raise ConfigError('PLAN_CHANGED: preview the requested scope and confirm its current plan ID')
+    if not plan['ready']:
+        raise ConfigError('Validation required: ' + '; '.join(i['message'] for i in plan['issues']))
 
 
 def issue(code: str, path: str, message: str, *, user=False) -> dict:
@@ -112,15 +175,15 @@ def resolve(config: project.Project, site: project.Site, *, target: str) -> Plan
     return Plan(config, site, grading, inputs, summary)
 
 
-def preview(root: Path, site: Path | None, *, exam: bool = False, test: bool = False) -> dict:
+def preview(root: Path, site: Path | None, *, exam: bool = False, test: bool = False, options=None) -> dict:
     try:
         config = project.load_project(root / project.PROJECT_NAME, site_path=site)
         machine = project.load_site(project.find_site(site, config.root))
         target = 'exam' if exam else 'deliver'
-        plan = resolve(config, machine, target=target)
+        plan = scoped(resolve(config, machine, target=target), options)
         if test and plan.inputs:
             qualification.run(config, machine, plan.inputs)
-            return preview(root, site, exam=exam)
+            return preview(root, site, exam=exam, options=options)
         return plan.summary
     except (ConfigError, OSError) as e:
         return incomplete([issue('CONFIG_INVALID', 'project', str(e))])
@@ -139,6 +202,11 @@ def describe(plan: dict) -> str:
                       f"missing score = {scoring['failure_score']}",
                       f"Evaluation: {plan['evaluation_id']}", f"Plan: {plan['plan_id']}"])
     if 'budget' in plan:
+        if 'scope' in plan:
+            scope = plan['scope']
+            lines.append(f"Sandbox: {scope['sandbox']}; tasks: {scope['tasks'] or 'all practice'}; "
+                         f"repeats: {scope['repeats']}")
+            lines.extend(f"Material: {row['name']} ({row['hash']})" for row in plan['materials'])
         b = plan['budget']
         lines.extend([f"Development only: {b['developer']}; parallel runs: {b['parallel_runs']}",
                       f"Per run: {b['per_run']}; access check: 1 run"])

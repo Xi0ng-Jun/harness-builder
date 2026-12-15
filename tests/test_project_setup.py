@@ -15,7 +15,7 @@ from harness_builder.develop import copy_practice_tasks, make_sandbox, DevSessio
 from harness_builder.harness_repo import tree_hash
 from harness_builder.ledger import Ledger
 from harness_builder.sandbox import Layout, install_bin
-from harness_builder.state import exclusive
+from harness_builder.state import exclusive, open_state
 
 from project_support import SITE, call, fill, make_runtime, make_task
 
@@ -96,6 +96,8 @@ def test_setup_builds_a_scenario_the_core_loads(configured, capsys, tmp_path, mo
     assert [p.relative_to(scene).as_posix() for p in scene.rglob('*')
             if 'example-exam' in p.parts and p.parts[len(scene.parts)] != 'tasks'] == []
     assert cli.main(['status']) == 0
+    assert not (root / 'state').exists()
+    open_state(root / 'state', s)
     assert cli.main(['view', '--out', 'view.html']) == 0 and (root / 'view.html').is_file()
 
 
@@ -196,7 +198,7 @@ def test_site_lookup_order(tmp_path, monkeypatch, capsys):
 def test_setup_again_after_a_changed_limit(configured, capsys):
     root, site = configured
     assert call(site, 'setup') == 0
-    assert cli.main(['status']) == 0  # opens the state
+    open_state(root / 'state', scenario.load(root / 'scenario'))
     config = root / 'project.toml'
     config.write_text(config.read_text().replace('score_seconds = 1800', 'score_seconds = 45'))
     capsys.readouterr()
@@ -205,7 +207,8 @@ def test_setup_again_after_a_changed_limit(configured, capsys):
     assert not [p for p in root.iterdir() if p.name.startswith('.hb-setup-')]
     assert cli.main(['status']) == 0
     records = Ledger(root / 'state/ledger').entries('scenario')
-    assert [r['data']['config']['limits']['score_seconds'] for r in records] == [1800, 45]
+    assert [r['data']['config']['limits']['score_seconds'] for r in records] == [1800]
+    assert scenario.load(root / 'scenario').limits['score_seconds'] == 45
 
 
 def test_setup_again_after_moving_a_task_is_refused(configured, capsys):
@@ -215,7 +218,7 @@ def test_setup_again_after_moving_a_task_is_refused(configured, capsys):
     (root / 'project.toml').write_text(fill_text.replace(
         'practice = ["example-practice"]', 'practice = ["example-practice", "example-extra"]'))
     assert call(site, 'setup') == 0
-    assert cli.main(['status']) == 0
+    open_state(root / 'state', scenario.load(root / 'scenario'))
     (root / 'project.toml').write_text(fill_text.replace(
         'exam = ["example-exam"]', 'exam = ["example-exam", "example-extra"]'))
     before = (root / 'scenario/scenario.json').read_text()
@@ -230,7 +233,7 @@ def test_setup_again_after_moving_a_task_is_refused(configured, capsys):
 def test_setup_waits_for_whatever_holds_the_state(configured, capsys):
     root, site = configured
     assert call(site, 'setup') == 0
-    assert cli.main(['status']) == 0
+    open_state(root / 'state', scenario.load(root / 'scenario'))
     capsys.readouterr()
     with exclusive(root / 'state', 'development session'):
         assert call(site, 'setup') == 1
@@ -1230,7 +1233,8 @@ def test_dsh_as_developer_product_and_custom_developer_adapter_e2e(configured, t
     class State:
         def __init__(self, sc):
             self.root = tmp_path / 'custom-state'
-            self.ledger = None
+            from harness_builder.ledger import Ledger
+            self.ledger = Ledger(self.root / 'ledger')
             self.scenario = sc
 
             class Repo:

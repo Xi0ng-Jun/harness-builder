@@ -142,6 +142,8 @@ def run(state: State, gateway, *, task: str | None = None, seconds: float | None
     ``sandbox`` is the sandbox to probe (step 5), or None to leave that step out.
     """
     with exclusive(state.root, "access check"):
+        if state.revalidate:
+            state.revalidate()
         scenario, ledger = state.scenario, state.ledger
         task = scenario.practice[0] if task is None else task
         if task not in scenario.practice:
