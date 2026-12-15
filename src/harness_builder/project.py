@@ -288,6 +288,9 @@ def _solver_settings(solver, accepted, label):
 
 def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
     path, data, digest = _read(path)
+    if 'format' in data:
+        from .intake import normalize
+        data = normalize(data)
     label = PROJECT_NAME
     _table(data, label, {'name': str, 'state': str, 'tasks': dict, 'materials': dict,
                          'solver': dict, 'developer': dict, 'limits': dict, 'exam': dict},

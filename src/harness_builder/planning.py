@@ -71,6 +71,14 @@ def scoped(plan: Plan, options) -> Plan:
     baseline = {'runs': runs, 'max_runs': runs * (1 + inputs['exam']['invalid_reruns'])}
     summary = dict(plan.summary, target=target, plan_id=evaluation.digest(inputs), scope=scope,
                    materials=materials + saved, budget=dict(plan.summary['budget'], baseline=baseline))
+    score = plan.evaluation.get('score', {'file': 'score.json', 'key': 'score'})
+    field = score['file'] + (':' + score['key'] if 'key' in score else '')
+    summary['scoring'] = dict(summary['scoring'], field=field)
+    summary['check_samples'] = {
+        tid: {'expected': qualification._expected(row), 'digest': evaluation.digest(row)}
+        for tid, row in inputs['checks'].items()}
+    summary['not_selected'] = [tid for group in plan.evaluation['split'].values()
+                               for tid in group if tid not in inputs['checks']]
     return replace(plan, inputs=inputs, summary=summary, folders=folders)
 
 
@@ -177,6 +185,15 @@ def resolve(config: project.Project, site: project.Site, *, target: str) -> Plan
 
 def preview(root: Path, site: Path | None, *, exam: bool = False, test: bool = False, options=None) -> dict:
     try:
+        from . import intake
+        path = root / project.PROJECT_NAME
+        if not path.exists():
+            return intake.assess(root, intake.inspect(root)['data'], site)
+        _, data, _ = project._read(path)
+        if data.get('format') == 2:
+            draft = intake.assess(root, data, site)
+            if draft['issues']:
+                return draft
         config = project.load_project(root / project.PROJECT_NAME, site_path=site)
         machine = project.load_site(project.find_site(site, config.root))
         target = 'exam' if exam else 'deliver'
@@ -201,6 +218,11 @@ def describe(plan: dict) -> str:
         lines.extend([f"Scoring: {scoring['rule']}, higher is better, {scoring['aggregate']}, "
                       f"missing score = {scoring['failure_score']}",
                       f"Evaluation: {plan['evaluation_id']}", f"Plan: {plan['plan_id']}"])
+        if 'check_samples' in plan:
+            lines.append(f"Score field: {scoring['field']}")
+            for tid, sample in plan['check_samples'].items():
+                lines.append(f"Check {tid}: {sample['digest']}; expected: {sample['expected'] or 'reference above empty'}")
+            lines.append(f"Outside validation sample: {plan['not_selected']}")
     if 'budget' in plan:
         if 'scope' in plan:
             scope = plan['scope']

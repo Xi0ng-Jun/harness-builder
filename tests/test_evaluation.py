@@ -43,6 +43,9 @@ def test_qualification_is_private_and_reusable(qualifying, capsys, monkeypatch):
     for obj, key in ((cli, '_gateway'), (cli, '_open'), (bank, 'record_use')):
         monkeypatch.setattr(obj, key, forbidden)
     before = read_plan(site, capsys)
+    assert before['check_samples']['example-practice']['expected']['wrong'] == 0.25
+    assert before['not_selected'] == ['example-exam']
+    assert before['scoring']['field'] == 'score.json:score'
     result = read_plan(site, capsys, '--test')
     assert result['ready'] and result['next_action'] == 'confirm_plan'
     assert result['plan_id'] == before['plan_id']

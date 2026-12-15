@@ -6,6 +6,11 @@
 The name ``hb`` is the developer agent's command inside the sandbox (client.py);
 the host side is called ``hb-host`` so the two cannot be confused.
 
+  init [--rule FILE] [--agent PRODUCT] [--tasks DIR]
+                      create a project draft without executing discovered files
+  plan [--test] [--exam | --until STAGE]
+                      preview effective inputs and budgets; --test also validates scoring
+                      privately. Confirm the exact plan with --accept-plan ID on formal commands.
   new NAME [--example tiny]
                       create a project folder with project.toml (and a site.toml template
                       when no site file is found), optionally with two tutorial tasks
@@ -384,6 +389,21 @@ def _doctor(ns) -> int:
     return 1 if any(problem for _, problem in rows) else 0
 
 
+def _init(ns) -> int:
+    from . import intake, planning
+    result = intake.initialize(Path.cwd(), rule=ns.rule, agent=ns.agent, tasks=ns.tasks, site=ns.site)
+    def describe():
+        if result['created']:
+            line = 'Created project.toml (draft).'
+        elif result['next_action'] == 'request_scoring_rule':
+            line = 'No project created.'
+        else:
+            line = 'Kept existing project.toml. Different fields: ' + (', '.join(result['differences']) or 'none')
+        return line + '\n' + planning.describe(result)
+    _emit(ns, result, describe)
+    return int(result['next_action'] == 'request_scoring_rule')
+
+
 def _plan(ns) -> int:
     from . import native_plan, planning
     if ns.scenario is not None:
@@ -463,6 +483,10 @@ def _parser() -> argparse.ArgumentParser:
         c.set_defaults(func=func)
         return c
 
+    c = command('init', _init, 'start a scoring-first draft without running project code')
+    c.add_argument('--rule', metavar='FILE', help='user-defined scoring standard')
+    c.add_argument('--agent', metavar='PRODUCT', help='registered solver product')
+    c.add_argument('--tasks', metavar='DIR', help='existing task or case directory')
     c = command("new", _new, "create a local project with example configuration")
     c.add_argument("name")
     c.add_argument("--example", choices=("tiny",), help="include two synthetic Harbor tutorial tasks")
@@ -578,7 +602,7 @@ def main(argv=None) -> int:
         for key in ("scenario", "state"):
             if getattr(ns, key) is not None:
                 setattr(ns, key, Path(getattr(ns, key)).resolve())
-        if ns.cmd not in ("new", "doctor", "setup", "tasks", "product", "plan"):
+        if ns.cmd not in ("new", "doctor", "setup", "tasks", "product", "plan", "init"):
             need_scenario = ns.cmd not in ("view", "export") and ns.scenario is None
             if need_scenario or ns.state is None:
                 if not (Path(project.PROJECT_NAME).exists() or Path(project.PROJECT_NAME).is_symlink()):

@@ -1,0 +1,141 @@
+"""Static, non-executing intake. Only init may create project.toml."""
+from __future__ import annotations
+
+from pathlib import Path
+import tomllib
+
+from . import planning, project, task_toml
+from .project_paths import ConfigError, resolve
+
+
+def _cases(folder: Path) -> list[str]:
+    if not folder.is_dir():
+        return []
+    return sorted(p.name for p in folder.iterdir() if not p.is_symlink() and
+                  project.IDENTIFIER.fullmatch(p.name) and (p / 'instruction.md').is_file())
+
+
+def inspect(root: Path) -> dict:
+    path = root / project.PROJECT_NAME
+    if path.is_symlink():
+        raise ConfigError('init does not follow a linked project.toml')
+    if path.exists():
+        _, data, _ = project._read(path)
+        return {'existing': True, 'format': data.get('format', 1), 'data': data}
+    tasks = 'cases' if (root / 'cases').is_dir() else 'tasks'
+    agent = {'runtime': 'runtime', 'command': [], 'editable': []} if (root / 'runtime').is_dir() else {}
+    name = root.name if project.IDENTIFIER.fullmatch(root.name) else 'experiment'
+    return {'existing': False, 'format': 2, 'data': {
+        'format': 2, 'name': name, 'agent': agent, 'tasks': {'path': tasks, 'practice': [], 'exam': []},
+        'evaluation': {}, 'developer': {'method': 'default', 'hours': 0.75, 'requests': 200}}}
+
+
+def _sections(data):
+    for key in ('agent', 'tasks', 'developer', 'evaluation'):
+        if not isinstance(data.get(key, {}), dict):
+            raise ConfigError(f'[{key}] must be a table')
+    return tuple(data.get(key, {}) for key in ('agent', 'tasks', 'developer', 'evaluation'))
+
+
+def assess(root: Path, data: dict, site=None) -> dict:
+    agent, tasks, dev, grading = _sections(data)
+    path = tasks.get('path', 'tasks')
+    if not project._is(path, str):
+        raise ConfigError('[tasks] path must be a folder name')
+    folder = resolve(root, path)
+    cases = _cases(folder)
+    harbor = bool(cases) and all((folder / tid / 'task.toml').is_file() and
+                                 (folder / tid / 'tests/test.sh').is_file() for tid in cases)
+    issues = []
+    def need(code, field, text, *, user=False):
+        issues.append(planning.issue(code, field, text, user=user))
+
+    rule = grading.get('rule')
+    if rule is not None:
+        if not project._is(rule, str) or not (p := resolve(root, rule)).is_file() or not p.read_bytes().strip():
+            need('SCORING_RULE_REQUIRED', 'evaluation.rule', 'Specify a nonempty scoring rule file.', user=True)
+    elif not harbor or 'runtime' in agent:
+        need('SCORING_RULE_REQUIRED', 'evaluation.rule', 'Provide the user scoring standard with --rule FILE.', user=True)
+    if issues:
+        return planning.incomplete(issues, cases=cases, next_action='request_scoring_rule')
+    if not cases:
+        need('TASKS_REQUIRED', 'tasks.path', f'Add cases with instruction.md under {path}.')
+    if not tasks.get('practice') or not tasks.get('exam'):
+        need('SPLIT_REQUIRED', 'tasks', 'Confirm separate practice and exam groups before scoring.', user=True)
+    if 'runtime' in agent:
+        for key, section in [('agent.command', agent), ('agent.editable', agent),
+                             ('evaluation.command', grading), ('evaluation.artifact', grading)]:
+            if not section.get(key.split('.')[1]):
+                need('PROGRAM_INPUT_REQUIRED', key, f'Specify {key} for the file program.')
+    elif not agent.get('product'):
+        need('AGENT_REQUIRED', 'agent.product', 'Choose a site product or declare an agent.runtime.')
+    found = project.find_site(site, root, required=False)
+    if not found:
+        need('SITE_REQUIRED', 'site.toml', 'Configure site.toml or specify --site FILE.')
+    else:
+        machine = project.load_site(found)
+        for name in (agent.get('product'), dev.get('product')):
+            if name and (not isinstance(name, str) or name not in machine.products):
+                need('PRODUCT_REQUIRED', 'site.products', f'Configure the product runtime in {found}.')
+            elif name and not machine.products[name].is_dir():
+                need('PRODUCT_REQUIRED', f'site.products.{name}.path',
+                     f'Install {name} at {machine.products[name]} or update its path in {found}.')
+    for field, value in [('agent.model', agent.get('model')), ('developer.product', dev.get('product')),
+                         ('developer.model', dev.get('model'))]:
+        if not project._is(value, str) or project.PLACEHOLDER.search(value):
+            need('SETTING_REQUIRED', field, f'Specify {field} in project.toml.')
+    return planning.incomplete(issues, cases=cases, stage='intake',
+                               next_action='complete_project' if issues else 'plan')
+
+
+def initialize(root: Path, *, rule=None, agent=None, tasks=None, site=None) -> dict:
+    info = inspect(root)
+    data = info['data']
+    requested = {'agent.product': agent, 'tasks.path': tasks, 'evaluation.rule': rule}
+    if info['existing']:
+        _sections(data)
+        if not isinstance(data.get('solver', {}), dict):
+            raise ConfigError('[solver] must be a table')
+        diff = []
+        for field, value in requested.items():
+            section, key = field.split('.')
+            if section == 'agent' and info['format'] == 1:
+                section = 'solver'
+            if value is not None and data.get(section, {}).get(key) != value:
+                diff.append(field)
+        return planning.incomplete([], stage='intake', format=info['format'], created=False,
+                                   differences=diff, next_action='plan')
+    if agent:
+        data['agent'] = {'product': agent}
+    if tasks:
+        data['tasks']['path'] = tasks
+    if rule:
+        data['evaluation']['rule'] = rule
+    result = assess(root, data, site)
+    create = result['next_action'] != 'request_scoring_rule'
+    if create:
+        text = task_toml.dump_toml(data)
+        with (root / project.PROJECT_NAME).open('x', encoding='utf-8') as stream:
+            stream.write(text)
+    return dict(result, format=2, created=create, differences=[])
+
+
+def normalize(data: dict) -> dict:
+    """Expand v2 defaults into the same strict schema used for v1 Harbor projects."""
+    if type(data['format']) is not int or data['format'] != 2:
+        raise ConfigError('Unsupported project format; expected 2')
+    agent, _, _, _ = _sections(data)
+    if 'runtime' in agent:
+        raise ConfigError('File programs require a staged adapter; complete intake with hb-host plan')
+    if 'solver' in data:
+        raise ConfigError('Use [agent] instead of [solver] in format 2')
+    defaults = tomllib.loads(project.PROJECT_EXAMPLE.format(name='experiment', practice='[]', exam='[]'))
+    result = {k: v for k, v in data.items() if k not in ('agent', 'format')}
+    result.setdefault('state', 'state')
+    result.setdefault('materials', {'paths': []})
+    result['solver'] = {'settings': {}, 'hours_per_task': 2, **agent}
+    for key in ('limits', 'exam'):
+        if not isinstance(result.get(key, {}), dict):
+            raise ConfigError(f'[{key}] must be a table')
+        result[key] = {**defaults[key], **result.get(key, {})}
+    return result
