@@ -17,7 +17,7 @@ import subprocess
 import tomllib
 from urllib.parse import urlsplit
 
-from . import runtime, scenario
+from . import method, runtime, scenario
 from .gateway import CAP_KEYS, ROLES, Gateway, GatewayError, expand_env, upstream_settings
 from .project_paths import ConfigError, check_materials, overlap, resolve
 
@@ -154,6 +154,7 @@ class Project:
     sha256: str = ''
     proposed: str | None = None  # the named task set, if its split is only a proposal
     solver_harness: Path | None = None
+    developer_method: str = 'default'
 
     def task_source(self, side: str, tid: str) -> Path:
         if tid not in self.split[side]:
@@ -340,7 +341,8 @@ def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
                           f'{f" (site file {site.path})" if site else " (no site file found)"}: '
                           f'{e}') from None
     dev = _table(data['developer'], f'{label} [developer]',
-                 {'product': str, 'model': str, 'hours': NUMBER, 'requests': int})
+                 {'product': str, 'model': str, 'hours': NUMBER, 'requests': int}, {'method': str})
+    selected = method.load(dev.get('method', 'default'))
     descriptions = site.descriptions if site else {}
     try:
         dev_where = runtime.folder(dev['product'], descriptions)
@@ -377,7 +379,7 @@ def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
                      _solver_settings(solver, described['settings'], f'{label} [solver]'), limits,
                      dict(exam, compare={'baseline': 'harness'}),
                      reference, manifest_sha256, exam_group, bank, exam_root, digest, proposed,
-                     solver_harness=solver_harness)
+                     solver_harness=solver_harness, developer_method=selected['name'])
     paths = [resolve(path.parent, m) for m in _strings(materials, f'{label} [materials] paths')]
     keep_apart = [*result.keep_apart(), ('the scenario directory', result.scenario),
                   ('the state directory', result.state)]

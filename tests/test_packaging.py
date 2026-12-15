@@ -14,6 +14,6 @@ def test_every_staged_file_is_listed_as_package_data():
     with (ROOT / 'pyproject.toml').open('rb') as stream:
         patterns = tomllib.load(stream)['tool']['setuptools']['package-data']['harness_builder']
     listed = {path for pattern in patterns for path in PACKAGE.glob(pattern)}
-    staged = {path for folder in ('harbor', 'products') for path in (PACKAGE / folder).rglob('*')
+    staged = {path for folder in ('harbor', 'products', 'methods') for path in (PACKAGE / folder).rglob('*')
               if path.is_file() and '__pycache__' not in path.parts}
     assert staged and not sorted(str(p.relative_to(PACKAGE)) for p in staged - listed)

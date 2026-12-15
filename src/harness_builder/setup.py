@@ -11,7 +11,7 @@ import shutil
 from tempfile import TemporaryDirectory
 import tomllib
 
-from . import bank, project as project_mod, runtime, scenario, split_lock, task_toml
+from . import bank, method, project as project_mod, runtime, scenario, split_lock, task_toml
 from .harbor.files.artifacts import declared
 from .harbor.files.job import outputs
 from .harness_repo import HarnessError, make_user_writable, tree_hash, tree_hash_filtered
@@ -304,6 +304,8 @@ def setup(project: Project, site: Site) -> tuple[scenario.Scenario, bool]:
                 *site.developer.get('args', []),
             ],
             product=developer,
+            method=project.developer_method,
+            method_id=method.load(project.developer_method)['method_id'],
             adapter='developer',
             product_runtime=str(runtimes[developer]),
             product_runtime_sha256=hashes[developer],
