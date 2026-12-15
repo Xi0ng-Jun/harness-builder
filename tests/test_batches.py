@@ -1,4 +1,9 @@
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+from harness_builder.gateway import Gateway, Usage
+from harness_builder.runs import RunRefused
 from test_ops import server, request
 
 
@@ -56,7 +61,6 @@ def test_child_receipt_before_next_run_and_stop(server, monkeypatch):
 
 
 def test_run_many_respects_pool_exhaustion(server, monkeypatch):
-    from harness_builder.gateway import Gateway
     server.tools = frozenset(('run-many',))
     gw = Gateway(upstream_url='http://localhost', upstream_key='unused')
     server.runner.gateway = gw
@@ -64,3 +68,33 @@ def test_run_many_respects_pool_exhaustion(server, monkeypatch):
     result = request(server, 'run-many', {'tasks':['p1','p2'], 'version':'v0'})
     assert all(c['status'] == 'refused' and 'score' not in c for c in result['result']['children'])
     assert not server.ledger.entries('run_started')
+
+
+def test_two_slots_compete_with_developer_for_last_request(server, monkeypatch):
+    server.tools = frozenset(('run-many',))
+    server.slots = threading.Semaphore(2)
+    server.parallel_runs = 2
+    gw = Gateway(upstream_url='http://localhost', upstream_key='unused')
+    server.runner.gateway = gw
+    gw.set_pool_caps('dev', {'requests':1})
+    start = threading.Barrier(3, timeout=5)
+    def attempt(name):
+        key = gw.issue(name, 'dev', 'model')
+        start.wait()
+        credential, refusal = gw._admit(key, {'model':'model'}, 'POST')
+        if refusal:
+            gw._account(credential, Usage(), 'budget', {})
+            return False
+        gw._account(credential, Usage(requests=1), None, {})
+        return True
+    def run(task, version):
+        if not attempt(task):
+            raise RunRefused('budget')
+        return {'run':task, 'invalid':{'verdict':'valid'}}
+    monkeypatch.setattr(server.runner, 'run', run)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        developer = pool.submit(attempt, 'developer')
+        children = request(server, 'run-many', {'version':'v0', 'tasks':['p1','p2']})['result']['children']
+    assert developer.result() + sum(c['status'] == 'finished' for c in children) == 1
+    assert not any('score' in c for c in children if c['status'] == 'refused')
+    assert gw.pool_usage('dev')['requests'] == 1 and not gw.pool_inflight('dev')
