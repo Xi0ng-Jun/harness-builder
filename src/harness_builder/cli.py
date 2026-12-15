@@ -256,7 +256,27 @@ def _stop(ns) -> int:
 
 def _history(ns):
     frozen = ns.state / 'frozen/scenario'
-    return read_state(ns.state, sc.load(frozen if frozen.is_dir() else ns.scenario))
+    path = frozen if frozen.is_dir() else ns.scenario
+    if path is None:
+        from .ledger import Ledger
+        ledger = Ledger(ns.state / 'ledger')
+        ledger.check()
+        record = ledger.last('scenario')
+        if not record:
+            raise Refused('Missing scenario history')
+        path = record['data']['path']
+    return read_state(ns.state, sc.load(path))
+
+
+def _results(ns):
+    from . import results
+    if not (ns.state / 'ledger/ledger.jsonl').is_file():
+        _emit(ns, {'schema_version': 1, 'stage': 'not_started', 'next_action': 'plan'},
+              lambda: 'Not started. Preview with hb-host plan.')
+        return 0
+    payload = results.summary(_history(ns))
+    _emit(ns, payload, lambda: results.describe(payload))
+    return 0
 
 
 def _status(ns) -> int:
@@ -282,6 +302,10 @@ def _status(ns) -> int:
                "exams": [{k: x[k] for k in ("exam", "status", "objects", "results")}
                          for x in r["exams"]],
                "exams_refused": r["exams_refused"]}
+    from . import results
+    summary = results.summary(state, r)
+    payload.update({k: summary[k] for k in ('stage', 'candidate', 'last_activity', 'practice',
+                   'remaining_after_settled_usage', 'output', 'next_action')})
     _emit(ns, payload, lambda: display.status_text(
         r, in_use=payload["in_use"], versions=len(state.repo.versions()),
         state_root=state.root, go=payload["go"]))
@@ -576,6 +600,7 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("changes", nargs="*", metavar="KEY=JSON")
     command("stop", _stop, "stop the running go or development session")
     command("status", _status, "what is on record so far")
+    command('results', _results, 'inspect the delivery, comparable practice scores and measured usage')
     c = command("deliver", _deliver, "freeze the delivered version and try it once")
     c.add_argument("--task", help="the practice task of the trial (default: the first one)")
     c = command("exam", _exam, "hold the final exam")
@@ -619,13 +644,21 @@ def main(argv=None) -> int:
             if getattr(ns, key) is not None:
                 setattr(ns, key, Path(getattr(ns, key)).resolve())
         if ns.cmd not in ("new", "doctor", "setup", "tasks", "product", "plan", "init", "try"):
-            need_scenario = ns.cmd not in ("view", "export") and ns.scenario is None
+            need_scenario = ns.cmd not in ("view", "export", "results") and ns.scenario is None
             if need_scenario or ns.state is None:
                 if not (Path(project.PROJECT_NAME).exists() or Path(project.PROJECT_NAME).is_symlink()):
                     missing = [opt for opt, needed in (("--scenario", need_scenario),
                                                         ("--state", ns.state is None)) if needed]
                     parser.error("the following arguments are required: " + ", ".join(missing))
-                _, data, _ = project._read(project.PROJECT_NAME)
+                path, data, _ = project._read(project.PROJECT_NAME)
+                if ns.cmd in ('results', 'view', 'export', 'status', 'report', 'verify') and ns.scenario is None:
+                    state_name = data.get('state', 'state')
+                    if not project._is(state_name, str):
+                        raise Refused('Invalid project state path')
+                    ns.state = ns.state or (path.parent / Path(state_name).expanduser()).resolve()
+                    ns.scenario = path.parent / 'scenario'
+                    ns.project = path
+                    return ns.func(ns)
                 ns.file_program = (data.get('format') == 2 and isinstance(data.get('agent'), dict)
                                    and 'runtime' in data['agent'])
                 if ns.file_program and ns.scenario is None:

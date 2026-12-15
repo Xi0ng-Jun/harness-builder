@@ -105,7 +105,12 @@ def run(
                             }
                         )
                 json_path, text_path = report.write(state)
+                from . import results
+                output = results.publish(state, state.root.parent / 'output')
+                if not output and delivery.accepted(state):
+                    _note(progress, 'Delivery retained. Export failed; retry with hb-host export DIR.')
                 payload = {
+                    'output': str(output) if output else None,
                     "target": target,
                     "reached": reached,
                     "stopped_at": stopped_at,
