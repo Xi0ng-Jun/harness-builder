@@ -13,6 +13,7 @@ from project_support import native_samples
 
 @pytest.fixture
 def group(stub_dir, edit_config, tmp_path, capsys, monkeypatch, make_harness, designate):
+    monkeypatch.setenv('STUB_UPSTREAM_KEY', 'test-only')
     for tid in ('e4', 'e5'):
         shutil.copytree(stub_dir / 'tasks/e1', stub_dir / 'tasks' / tid)
         edit_config(lambda c: c['tasks'].append({'id': tid, 'files': 'tasks/' + tid}))

@@ -71,7 +71,7 @@ def assess(root: Path, data: dict, site=None) -> dict:
         need('AGENT_REQUIRED', 'agent.product', 'Choose a site product or declare an agent.runtime.')
     found = project.find_site(site, root, required=False)
     if not found:
-        need('SITE_REQUIRED', 'site.toml', 'Configure site.toml or specify --site FILE.')
+        need('SITE_REQUIRED', 'site.toml', 'Run hb-host prepare to preview machine setup, or specify --site FILE.')
     else:
         machine = project.load_site(found)
         for name in (agent.get('product'), dev.get('product')):
@@ -88,10 +88,21 @@ def assess(root: Path, data: dict, site=None) -> dict:
                                next_action='complete_project' if issues else 'plan')
 
 
-def initialize(root: Path, *, rule=None, agent=None, tasks=None, site=None) -> dict:
+def initialize(root: Path, *, rule=None, agent=None, tasks=None, site=None, example=None,
+               model=None, developer=None, developer_model=None, practice=None, exam=None,
+               hours=None, requests=None, method=None) -> dict:
     info = inspect(root)
     data = info['data']
-    requested = {'agent.product': agent, 'tasks.path': tasks, 'evaluation.rule': rule}
+    if example and any((rule, tasks, practice, exam)):
+        raise ConfigError('The tiny example already has a fixed rule and split. Omit --example for your own tasks.')
+    requested = {'agent.product': agent, 'tasks.path': tasks, 'evaluation.rule': rule,
+                 'agent.model': model, 'developer.model': developer_model or model,
+                 'developer.product': developer, 'developer.method': method,
+                 'developer.hours': hours, 'developer.requests': requests,
+                 'tasks.practice': practice, 'tasks.exam': exam}
+    if example:
+        requested.update({'tasks.path': 'tasks', 'tasks.practice': ['example-practice'],
+                          'tasks.exam': ['example-exam']})
     if info['existing']:
         _sections(data)
         if not isinstance(data.get('solver', {}), dict):
@@ -105,12 +116,36 @@ def initialize(root: Path, *, rule=None, agent=None, tasks=None, site=None) -> d
                 diff.append(field)
         return planning.incomplete([], stage='intake', format=info['format'], created=False,
                                    differences=diff, next_action='plan')
-    if agent:
-        data['agent'] = {'product': agent}
-    if tasks:
-        data['tasks']['path'] = tasks
-    if rule:
-        data['evaluation']['rule'] = rule
+    if hours is not None and (not project._is(hours, project.NUMBER) or hours <= 0):
+        raise ConfigError('Use positive finite --hours.')
+    if requests is not None and requests <= 0:
+        raise ConfigError('Use a positive --requests limit.')
+    if agent or example:
+        data['agent'] = {}
+    if model or example:
+        data['developer']['product'] = 'claude-code'
+    if example:
+        if not model:
+            raise ConfigError('MODEL_REQUIRED: use hb-host init --example tiny --model NAME.')
+        for name in ('tasks', 'README.md', 'state', 'scenario', 'output', '.hb'):
+            if (root / name).exists() or (root / name).is_symlink():
+                raise ConfigError(f'{name} already exists; use a fresh directory for the example.')
+        data['agent'].update(product='dsh', hours_per_task=0.05)
+        if not agent or agent == 'dsh':
+            data['agent']['settings'] = {'reasoning_effort': 'high'}
+        data['developer'].update(hours=5 / 60, requests=40)
+        data['limits'] = {'run_budget': {'requests': 10}, 'score_seconds': 120, 'enter_seconds': 120}
+    for field, value in requested.items():
+        if value is not None:
+            section, key = field.split('.')
+            data[section][key] = value
+    if data['tasks']['practice'] and data['tasks']['exam']:
+        project._split(data['tasks'], '[tasks]')
+    if example:
+        found = project.find_site(site, root, required=False)
+        if found:
+            project.load_site(found)
+        project.copy_tiny(root)
     result = assess(root, data, site)
     create = result['next_action'] != 'request_scoring_rule'
     if create:

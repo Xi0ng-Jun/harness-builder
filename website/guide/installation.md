@@ -1,6 +1,16 @@
 # 安装和配置
 
-一台机器只需要做一次，按顺序是五件事：确认环境、装 `hb-host`、装产品运行包、写站点文件、检查。做完后这台机器上的所有项目共用这套配置。
+一台机器通常只准备一次。确认环境并安装当前版本的 `hb-host` 后，优先用下面的命令自动准备站点。第 3、4 节是需要定制时的手动路径。
+
+```sh
+hb-host prepare            # 只读预览站点路径、运行包和将用到的镜像
+hb-host prepare --install  # 仅同意下载后执行；已安装的包会复用
+hb-host doctor             # 不带 --model，不访问模型服务
+```
+
+运行包是挂进容器的 Agent 可执行文件及依赖。默认目录 `~/.local/share/harness-builder/runtimes/`，每个产品一个子目录。Node 镜像只用于安装，Python 3.12 Bookworm 的固定摘要用于开发沙盒和教学题。首次安装可能需要较长时间；中断后重试同一命令即可复用已完成的包。默认站点写到 `~/.config/harness-builder/site.toml`，已有文件只检查，不改写。
+
+默认使用环境变量 `ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN` 和 `x-api-key`。创建时可用 `--url-env NAME --key-env NAME --auth bearer` 改成服务要求的变量名和认证方式，不能传密钥值。若只想复用现有运行包，在新项目目录运行 `hb-host prepare --local --runtime-dir /path/to/runtimes --apply`，不下载，只写当前目录的 `site.toml`。`--local` 与 `HB_SITE`、`--site` 冲突时会停止。
 
 ## 1. 确认环境
 

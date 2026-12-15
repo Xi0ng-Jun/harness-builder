@@ -13,6 +13,7 @@ from project_support import approved, call, native_samples
 
 def test_go_prepares_fresh_project_without_manual_setup(qualifying, capsys, monkeypatch):
     from contextlib import nullcontext
+    monkeypatch.setenv('HB_UPSTREAM_KEY', 'test-only')
     root, site = qualifying
     plan = read_plan(site, capsys)
     assert not (root / 'scenario').exists()

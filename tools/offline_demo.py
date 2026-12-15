@@ -28,7 +28,6 @@ import tomllib
 PRACTICE, EXAM = 'example-practice', 'example-exam'
 SRC = '/work/answer'
 KEY = 'offline-upstream-key'
-IMAGE = 'offline-fixture@sha256:' + '1' * 64
 
 
 def read(path):
@@ -290,41 +289,38 @@ def demo(wheel, output):
             raise RuntimeError(f'{name}: exit {p.returncode}\n{p.stdout.decode()}\n{p.stderr.decode()}')
         return p.stdout.decode().strip() if text else json.loads(p.stdout)
 
-    host('new', 'my-project', '--example', 'tiny', text=True)
-    def pin(folder):
-        for dockerfile in folder.glob('*/environment/Dockerfile'):
-            dockerfile.write_text(dockerfile.read_text().replace('python:3.12-bookworm', IMAGE))
-
-    path = project/'project.toml'; raw = path.read_text()
-    raw = raw.replace('<做题模型名>', 'offline-solver').replace('<开发模型名>', 'offline-developer')
-    path.write_text(raw)
+    project.mkdir()
+    scripts = {'dsh': ('dsh', wrapper(script, 'solver')), 'claude-code': ('claude', wrapper(script, 'developer'))}
+    for name, (entry, body) in scripts.items():
+        binary = root/'runtimes'/name/'bin'/entry
+        binary.parent.mkdir(parents=True); binary.write_text(body); binary.chmod(0o755)
+    rc, preview, _ = host('prepare', '--local', '--runtime-dir', '../runtimes', check_rc=False)
+    assert rc == 1 and not (project/'site.toml').exists()
+    prepared = host(*json.loads(preview)['next_command'][1:])
+    assert prepared['created'] and all(p['action'] == 'reuse' for p in prepared['products'])
+    draft = host('init', '--example', 'tiny', '--model', 'offline-solver', '--developer-model', 'offline-developer')
+    assert draft['created'] and not draft['issues']
+    path = project/'project.toml'
     project_bytes = path.read_bytes(); config = tomllib.loads(path.read_text()); tasks = project/config['tasks']['path']
-    pin(tasks)
     original = tree(tasks)
     assert config['tasks']['practice'] == [PRACTICE] and config['tasks']['exam'] == [EXAM]
     pre = host('tasks', 'check', text=True).splitlines()
     assert pre == [f'ok       practice  {PRACTICE}', f'ok       exam      {EXAM}', '2 tasks, 0 with problems'], pre
-    path = project/'site.toml'; site = path.read_text(); data = tomllib.loads(site)
+    path = project/'site.toml'
     with ThreadingHTTPServer(('127.0.0.1', 0), Model) as srv:
         srv.answers = {(tasks/t/'instruction.md').read_text(): answer for t, answer in
                        [(PRACTICE, '25'), (EXAM, 'apple,banana,cherry')]}
         srv.calls = []; threading.Thread(target=srv.serve_forever, daemon=True).start()
-        site = site.replace(data['models']['upstream_url'], f'http://127.0.0.1:{srv.server_port}')
-        env[data['models']['upstream_key_env']] = KEY
-        site = site.replace(data['developer']['image'], IMAGE)
-        scripts = {'dsh': ('dsh', wrapper(script, 'solver')), 'claude-code': ('claude', wrapper(script, 'developer'))}
-        for name, spec in data['products'].items():
-            entry, body = scripts[name]; binary = project/'runtimes'/name/'bin'/entry
-            binary.parent.mkdir(parents=True); binary.write_text(body); binary.chmod(0o755)
-            site = site.replace(spec['path'], f'runtimes/{name}', 1)
-        path.write_text(site)
+        env.update(ANTHROPIC_BASE_URL=f'http://127.0.0.1:{srv.server_port}', ANTHROPIC_AUTH_TOKEN=KEY)
+        assert KEY not in path.read_text() and KEY not in str(prepared)
         doctor = host('doctor', text=True); assert 'PROBLEM' not in doctor, doctor
-        setup = host('setup', text=True); scene, state = project/'scenario', project/config['state']
+        setup = host('setup', text=True); scene, state = project/'scenario', project/config.get('state', 'state')
         assert f'scenario: {scene} (new)' in setup and f'state:    {state}' in setup and not state.exists()
         staged = tree(scene)
         preview = host('plan')
         assert preview['method'] == 'default' and not preview['ready'] and not state.exists()
-        plan = host('plan', '--test')
+        plan = host(*draft['next_command'][1:])
+        assert plan['next_command'] == ['hb-host', 'go', '--detach'] and not plan['launch_issues']
         assert plan['ready'] and plan['plan_id'] == preview['plan_id'] and not srv.calls
         for args, expected in [((), 'PLAN_CONFIRMATION_REQUIRED'), (('--accept-plan','stale'), 'PLAN_CHANGED')]:
             rc, raw, _ = host('go', *args, check_rc=False)
@@ -384,7 +380,6 @@ def demo(wheel, output):
         p2_raw = p2_raw.replace('settings = { reasoning_effort = "high" }',
                                 'settings = { reasoning_effort = "high" }\nharness = "../round1-export/harness"')
         p2_toml.write_text(p2_raw.replace('[developer]', '[developer]\nmethod = "research-v1"'))
-        pin(project2/config['tasks']['path'])
         site_flag = ('--site', str(path))
         host(*site_flag, 'setup', text=True, cwd=project2)
         s2_json = read(project2/'scenario/site.json')
@@ -410,7 +405,7 @@ def demo(wheel, output):
 
         prompts = Counter(req['messages'][0]['content'] for req in srv.calls)
         assert prompts == {(tasks/PRACTICE/'instruction.md').read_text(): 6, (tasks/EXAM/'instruction.md').read_text(): 2}
-        assert all(r['model'] == config['solver']['model'] and r['output_config']['effort'] == 'high' for r in srv.calls)
+        assert all(r['model'] == config['agent']['model'] and r['output_config']['effort'] == 'high' for r in srv.calls)
         srv.shutdown()
     assert tree(scene) == staged and tree(tasks) == original and (project/'project.toml').read_bytes() == project_bytes
     assert (home/'docker.jsonl').stat().st_size > 0

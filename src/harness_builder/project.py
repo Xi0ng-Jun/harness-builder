@@ -25,6 +25,8 @@ PROJECT_NAME = 'project.toml'
 SITE_NAME = 'site.toml'
 SITE_ENV = 'HB_SITE'
 HOME_SITE = Path('~/.config/harness-builder') / SITE_NAME
+# Python 3.12 Bookworm, shared by the bundled tasks and the default developer sandbox.
+PYTHON_IMAGE = 'python@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7'
 NUMBER = (int, float)
 IDENTIFIER = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
 ENV_VAR = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
@@ -489,10 +491,13 @@ def _url_problem(value, env, *, name='upstream_url') -> str | None:
         text = expand_env(value, env)
     except GatewayError as e:
         return str(e)
-    u = urlsplit(text)
-    if u.scheme not in ('http', 'https') or not u.hostname:
-        return f'{name} {show(text)} is not an http(s):// address'
-    return None
+    try:
+        u = urlsplit(text)
+        if u.scheme in ('http', 'https') and u.hostname and not u.username and not u.password:
+            return None
+    except ValueError:
+        pass
+    return f'{name} is not an http(s):// address without credentials'
 
 
 def _find_placeholders(value, prefix: str = '') -> list[tuple[str, str]]:
@@ -636,7 +641,7 @@ def doctor(site: Site, env=None, *, project_dir: Path | None = None,
                 if placeholders:
                     shown = ', '.join(f'{k} = {show(v)}' for k, v in placeholders)
                     proj_problems.append(f'replace <...> placeholder(s): {shown}')
-                used = [raw_data.get(sec, {}).get('product') for sec in ('solver', 'developer')
+                used = [raw_data.get(sec, {}).get('product') for sec in ('solver', 'agent', 'developer')
                         if isinstance(raw_data.get(sec), dict)
                         and isinstance(raw_data.get(sec, {}).get('product'), str)
                         and raw_data.get(sec, {}).get('product').strip()]
@@ -780,7 +785,6 @@ failure_score = 0
 invalid_reruns = 1
 # 这些考试题最多考几次
 uses = 1
-# 是否加一组“交付的 harness、但不许调用模型”的对照：true 或 false
 without_model = false
 '''
 SITE_EXAMPLE = '''# 站点配置：描述这台服务器，每台机器写一次，多个项目共用。
@@ -838,10 +842,22 @@ path = "<Claude Code 运行包文件夹>"
 '''
 
 
+def copy_tiny(root: Path):
+    source = Path(__file__).parent / 'examples' / 'tiny'
+    shutil.copytree(source / 'tasks', root / 'tasks')
+    for task in (root / 'tasks').iterdir():
+        for script in ('solution/solve.sh', 'tests/test.sh'):
+            (task / script).chmod(0o755)
+    with (root / 'README.md').open('xb') as out:
+        out.write((source / 'README.md').read_bytes())
+
+
 def new(name: str, *, example: str | None = None, site=None) -> tuple[Path, Path, bool]:
     """Create the project folder; (folder, the site file it will use, whether a template was written)."""
     if not IDENTIFIER.fullmatch(name):
         raise ConfigError(f'project name {show(name)}: use one name of letters, digits, ., _, -')
+    if (Path.cwd() / PROJECT_NAME).exists():
+        raise ConfigError('PROJECT_EXISTS: Already in a project. Run hb-host plan or change to its parent first.')
     found = find_site(site, required=False)
     root = Path.cwd() / name
     try:
@@ -858,10 +874,5 @@ def new(name: str, *, example: str | None = None, site=None) -> tuple[Path, Path
             codex=runtime.executable(runtime.built_in('codex'))), encoding='utf-8')
     (root / 'materials').mkdir()
     if example == 'tiny':
-        source = Path(__file__).parent / 'examples' / 'tiny'
-        shutil.copytree(source / 'tasks', root / 'tasks')
-        shutil.copyfile(source / 'README.md', root / 'README.md')
-        for task in (root / 'tasks').iterdir():
-            for script in ('solution/solve.sh', 'tests/test.sh'):
-                (task / script).chmod(0o755)
+        copy_tiny(root)
     return root, found or root / SITE_NAME, found is None

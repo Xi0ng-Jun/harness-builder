@@ -4,7 +4,7 @@
 
 `harness-builder`（命令 `hb-host`）让一个 agent 在断网沙盒里替你改进外挂，再用它没见过的题目检验改进是否真实：
 
-- 你提供：要优化的程序（内置的 `dsh`、`claude-code`、`codex`，或你自己调用模型的脚本）、分成练习和考试两组的题目、一个模型服务。
+- 你决定：什么结果更好。可以采用已有基准的固定判卷，也可以给出业务评分规则。没有固定标准，不启动优化。没有自己的 Agent，可以从 `dsh`、`claude-code` 或 `codex` 开始。
 - 它去做：开发 agent 读练习题的运行日志、修改外挂、试跑，直到交付一个版本；交付的版本和原版在考试题上用同样的模型、设置和预算各做一遍。
 - 你得到：一份并排对比分数和花费的报告，以及导出的外挂文件夹。
 
@@ -29,21 +29,22 @@ git clone <仓库地址> harness-builder && cd harness-builder && ./install.sh
 
 ## 用起来是什么样
 
-机器配置好之后，一次完整的运行是这几条命令：
+下列命令对应当前源码。先用 `hb-host prepare --help` 确认安装的版本支持新入口。新机器运行 `hb-host prepare` 只预览；同意联网安装缺少的 DSH 和 Claude Code 运行包后执行 `hb-host prepare --install`。默认从 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN` 取服务地址和密钥，站点文件只保存变量名。已有站点不会被覆盖。
+
+在空目录用内置固定判卷走一遍。将 `MODEL` 换成服务里的模型名：
 
 ```sh
-hb-host new demo --example tiny && cd demo     # 新建项目，带两道示例题
-#   编辑 project.toml：填两个模型名
-hb-host doctor --model                          # 检查环境和模型服务
-hb-host setup                                   # 组装场景，锁定练习题和考试题的划分
-hb-host go --exam --detach                      # 后台：基线、开发、交付检查、考试、报告
-hb-host status                                  # 随时看进度
-hb-host report                                  # 对比表
-hb-host view                                    # 网页：每个版本改了什么、每次试跑的分数
-hb-host export ./out                            # 导出交付的外挂
+hb-host init --example tiny --model MODEL
+hb-host plan --test        # 验证评分，不调用模型；只想检查接入就停在这里
+hb-host go --detach        # 核对后确认，开始使用模型，默认只到交付
+hb-host results            # 随时查看进度、用量、候选与交付路径
 ```
 
-报告开头的对比表：
+示例开发最多 5 分钟或 40 次请求，先到为止。接入检查、基线、交付验收另计，**不是整轮 5 分钟**。已交付不等于已提分。另行确认 `hb-host plan --exam` 后才用 `hb-host go --exam --detach` 开考。
+
+已有业务规则：`hb-host init --rule grading/rules.md` 建草稿。已有 Harbor 基准：`hb-host init --agent dsh --model MODEL --tasks ./tasks --practice a --exam b`，按实际分组重复指定题号。`hb-host plan` 只读列出缺项。委托操作 Agent 时使用[主机操作手册](skills/hb-operator/SKILL.md)，不要把私有验题资料给开发 Agent。
+
+考试后报告开头的对比表：
 
 ```text
 | 对象 | 版本 | 模型 | 汇总（mean） | 相对基线 | exam-01 | exam-02 | 耗时 | 请求数 | Token |

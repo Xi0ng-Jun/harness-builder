@@ -169,6 +169,7 @@ def test_original_project_qualifies_with_private_evidence(signoff, tmp_path):
 def test_original_project_go_uses_generated_snapshot(signoff, tmp_path, monkeypatch, capsys):
     from contextlib import nullcontext
     from harness_builder import cli
+    monkeypatch.setenv('HB_UPSTREAM_KEY', 'test-only')
     install_harbor_stub(signoff, tmp_path)
     monkeypatch.chdir(signoff)
     assert cli.main(['--json', 'plan']) == 0

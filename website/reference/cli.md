@@ -23,6 +23,8 @@
 
 | 命令 | 作用 |
 |---|---|
+| `hb-host prepare` | 只读预览。`--apply` 只登记已有运行包，`--install` 允许安装缺失的包；已有站点不覆盖。`--local` 使用项目目录，`--runtime-dir DIR` 指定产品目录的父文件夹 |
+| `hb-host init --example tiny --model NAME` | 当前空目录生成两道固定评分教学题。开发上限 5 分钟、40 请求；另有接入、基线和交付开销 |
 | `hb-host init --rule grading/rules.md` | 从用户的固定评分标准生成草稿。已有完整 Harbor 判卷可用 `init --agent dsh --tasks tasks`，不会覆盖已有项目 |
 | `hb-host plan` | 只读检查缺项，预览评分、划分、方法、范围、资源上限和计划编号 |
 | `hb-host plan --test` | 执行私有验题，不消耗模型额度。检查已知交卷、空交卷、重判及产品启动，核对错误样例 |
@@ -30,7 +32,9 @@
 | `hb-host go --detach` | 确认计划后自动准备和运行，默认停在交付。已批准的非交互执行用 `--accept-plan ID` |
 | `hb-host results` | 只读查看当前候选、练习证据、用量、交付目录和考试状态 |
 
-`--json` 放在子命令前。以上命令及 `status` 的业务响应都包含 `schema_version`、`stage`、`ready`、`issues`、`next_action`。预览成功不等于已授权。`PLAN_CHANGED` 不能沿用旧批准，`SCORING_RULE_REQUIRED` 要向用户询问，`BUDGET_EXHAUSTED` 不自动追加额度。`plan --exam` 和默认 `plan` 的编号不同，必须分别确认。改变沙盒、材料、目标阶段等选项时也要按相同选项预览。
+`init` 可用 `--model` 同时指定两端模型，`--developer-model` 单独指定开发模型，`--developer` 选择开发产品，`--method research-v1` 选择研究方法。`--hours` 和 `--requests` 只限开发阶段。对已有 Harbor 题集，重复 `--practice ID` 和 `--exam ID` 登记确认过的划分，不会自动开考。
+
+`--json` 放在子命令前。以上命令及 `status` 的业务响应都包含 `schema_version`、`stage`、`ready`、`issues`、`next_action`。`next_command` 是可选的参数数组，不带 `--json`，不能视作执行授权。计划的 `launch_issues` 列出缺失的本地模型环境，`launch_ready` 不代表服务已经实测。`PLAN_CHANGED` 不能沿用旧批准，`SCORING_RULE_REQUIRED` 要向用户询问，`BUDGET_EXHAUSTED` 不自动追加额度。`plan --exam` 和默认 `plan` 的编号不同，必须分别确认。改变沙盒、材料、目标阶段等选项时也要按相同选项预览。
 
 `[developer] method` 默认是 `"default"`。显式选择 `"research-v1"` 可用练习历史、版本比较、还原、批量试跑和跨会话研究快照。冻结后换方法需新实验。离线发行包里的 `skills/hb-operator/SKILL.md` 只供主机操作者使用。
 

@@ -1,6 +1,35 @@
 # 教程 1：跑通示例项目
 
-已有业务项目时，从用户确认的评分标准开始：`hb-host init --rule grading/rules.md`，按 `hb-host plan` 补齐缺项，验题并确认后 `hb-host go --detach`，最后 `hb-host results`。下文的 `tiny` 已有判卷，展示更详细的检查步骤。它只用来验证流程。
+已有业务项目时，从用户确认的评分标准开始：`hb-host init --rule grading/rules.md`。这里的 `tiny` 已有固定判卷，只用来验证流程。
+
+## 第一次使用
+
+完成[安装和配置](/guide/installation)的环境和 CLI 安装后，在空目录运行 `hb-host prepare`，查看实际站点和运行包。新机器确认允许联网后运行 `hb-host prepare --install`。若已有 `dsh/` 和 `claude-code/` 且想隔离旧站点，改用 `hb-host prepare --local --runtime-dir /path/to/runtimes --apply`。已有可用站点就跳过这一步。
+
+```sh
+hb-host init --example tiny --model MODEL
+hb-host plan --test
+```
+
+把 `MODEL` 换成模型服务里的名称，两端共用。不同模型加 `--developer-model NAME`。默认方法 `default`，选择研究方法加 `--method research-v1`。不需要改 Dockerfile、执行 `setup` 或再次建子目录。
+
+`plan --test` 可能构建镜像，但不调用模型。检查两题各自的 `reference 1.0`、`nop 0.0`、`replay 1.0` 和 `product ok`。只想验证判卷和程序启动，就停在这里。想在公开题上付费试一次，可以用 `hb-host try example-practice`，它不启动开发，也不替代正式基线。
+
+## 授权运行
+
+确认模型环境变量、题目划分和预算，再执行：
+
+```sh
+hb-host go --detach
+hb-host status
+hb-host results
+```
+
+交互确认后才开始访问模型。开发最多 5 分钟或 40 次请求；每次做题最多 3 分钟或 10 次请求。准备镜像、接入检查、基线、判卷、交付另计，没有整轮 10 分钟的保证。小预算可能用尽而未交付。`results` 显示交付路径时可取回 `harness/`；未提名不会把最后一个版本当成交付。另行查看 `hb-host plan --exam` 并授权 `hb-host go --exam --detach` 后才开考。
+
+::: details 旧版 new 模板和分步操作参考（不要接在上述命令后执行）
+
+旧模板使用不同预算。使用当前版的正式执行门槛时须先固定站点开发镜像摘要并通过 `plan --test`；旧安装生成的题目 Dockerfile 也要固定 `FROM` 摘要。以下历史运行耗时和请求数不对应新版 tiny。
 
 用自带的两道示例题把整个流程走一遍：建项目、检查、后台自动优化、考试、看报告、导出外挂。不需要写代码。
 
@@ -208,6 +237,8 @@ next:    set [solver] harness in the next project's project.toml, or see README.
 ```
 
 `out/harness/` 就是交付的外挂，一个可以随意复制的普通文件夹。`out/README.md` 写着它的版本、哈希、来自哪个产品和模型，以及怎么单独运行它。
+
+:::
 
 ## 接下来
 

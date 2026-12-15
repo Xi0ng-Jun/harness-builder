@@ -108,6 +108,7 @@ def resolve(scene: scenario.Scenario, *, target: str, test=False) -> planning.Pl
     if 'baseline_sha256' in raw or (root / 'private/baseline').exists():
         inputs['baseline_import'] = baseline_import.inspect(scene, raw.get('baseline_sha256'))
     summary = planning.incomplete([], name=root.name, target=target, method=selected['name'],
+        launch_issues=planning.model_issues(scene.models),
         method_id=selected['method_id'], tasks={k: len(v) for k, v in config['split'].items()},
         models={role: scene.models[role] for role in ('solver', 'developer')},
         developer=scene.developer.get('product', 'native'), solver='native',

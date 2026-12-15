@@ -6,7 +6,9 @@
 The name ``hb`` is the developer agent's command inside the sandbox (client.py);
 the host side is called ``hb-host`` so the two cannot be confused.
 
-  init [--rule FILE] [--agent PRODUCT] [--tasks DIR]
+  prepare [--local] [--apply | --install]
+                      preview a site, register existing runtimes or explicitly install missing ones
+  init [--example tiny --model NAME | --rule FILE | --agent PRODUCT --tasks DIR]
                       create a project draft without executing discovered files
   plan [--test] [--exam | --until STAGE]
                       preview effective inputs and budgets; --test also validates scoring
@@ -68,6 +70,8 @@ environment variable HB_SITE, site.toml in the project folder,
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext, redirect_stderr
+import io
 import json
 import os
 import signal
@@ -89,7 +93,7 @@ from .state import Busy, State, holder, open_state, read_state
 PROG = "hb-host"
 REQUEST_LOG = "model-requests.jsonl"  # the model exit's request log, in the state directory
 NEEDS_CURRENT_SCENARIO = ("check", "baseline", "develop", "deliver", "exam", "go")
-OPERATOR = {'init', 'plan', 'try', 'go', 'status', 'results', 'doctor', 'setup', 'study'}
+OPERATOR = {'prepare', 'new', 'init', 'plan', 'try', 'go', 'status', 'results', 'doctor', 'setup', 'study'}
 
 
 class Refused(Exception):
@@ -153,8 +157,12 @@ def _problem(ns, message, code='REQUEST_REFUSED', action='resolve_issues'):
         action = 'plan'
     elif code == 'PLAN_CONFIRMATION_REQUIRED':
         action = 'confirm_plan'
+    elif code == 'MODEL_ENV_REQUIRED':
+        action = 'configure_model'
+    elif code == 'PROJECT_EXISTS':
+        action = 'plan'
     _emit(ns, {'ready': False, 'issues': [issue(code, ns.cmd, message, user=action in
-          ('confirm_plan', 'plan', 'review_budget'))], 'next_action': action}, lambda: message)
+          ('confirm_plan', 'plan', 'review_budget', 'configure_model'))], 'next_action': action}, lambda: message)
 
 
 def _on_term(signum, frame):
@@ -443,6 +451,12 @@ def _verify(ns) -> int:
 
 def _new(ns) -> int:
     root, site, template = project.new(ns.name, example=ns.example, site=ns.site)
+    if ns.json:
+        prefix = [PROG, *(['--site', str(site)] if ns.site else [])]
+        _emit(ns, dict(created=True, project=str(root), site=str(site), site_template=template,
+                       ready=False, next_action='complete_project', next_command=[*prefix, 'plan'],
+                       cwd=str(root)), None)
+        return 0
     print(f"project: {root}")
     if template:
         print(f"site:    {site} (a template: fill it in; or put one site file for this machine "
@@ -451,8 +465,7 @@ def _new(ns) -> int:
         print(f"site:    {site} (found; the project uses it)")
     files = "project.toml and site.toml" if template else "project.toml"
     tasks = "" if ns.example else "put each task in tasks/<task id>/, "
-    print(f"next:    cd {ns.name}; fill in {files}, {tasks}then run hb-host doctor and "
-          "hb-host setup")
+    print(f"next:    cd {ns.name}; fill in {files}, {tasks}then run hb-host plan")
     return 0
 
 
@@ -485,12 +498,33 @@ def _try(ns) -> int:
     return code
 
 
+def _prepare(ns) -> int:
+    from . import prepare
+    result = prepare.run(ns)
+    _emit(ns, result, lambda: prepare.describe(result))
+    return int(not result['ready'])
+
+
 def _init(ns) -> int:
     from . import intake, planning
-    result = intake.initialize(Path.cwd(), rule=ns.rule, agent=ns.agent, tasks=ns.tasks, site=ns.site)
+    result = intake.initialize(Path.cwd(), rule=ns.rule, agent=ns.agent, tasks=ns.tasks, site=ns.site,
+        example=ns.example, model=ns.model, developer=ns.developer, developer_model=ns.developer_model,
+        method=ns.method, hours=ns.hours, requests=ns.requests, practice=ns.practice, exam=ns.exam)
+    result['project'] = str(Path.cwd())
+    if result['next_action'] != 'request_scoring_rule':
+        result['site'] = project.find_site(ns.site, Path.cwd(), required=False)
+        if result['site']:
+            result['site'] = str(result['site'])
+        prefix = [PROG, *(['--site', ns.site] if ns.site else [])]
+        if not result['site']:
+            result['next_command'] = [PROG, 'prepare']
+        elif not result['issues'] and result['created']:
+            result['next_command'] = [*prefix, 'plan', '--test']
+        else:
+            result['next_command'] = [*prefix, 'plan']
     def describe():
         if result['created']:
-            line = 'Created project.toml (draft).'
+            line = 'Created project.toml' + (' (draft).' if result['issues'] else '.')
         elif result['next_action'] == 'request_scoring_rule':
             line = 'No project created.'
         else:
@@ -511,6 +545,25 @@ def _plan(ns) -> int:
             result = planning.incomplete([planning.issue('CONFIG_INVALID', 'scenario', str(e))])
     else:
         result = planning.preview(Path.cwd(), ns.site, exam=ns.exam, test=ns.test, options=ns)
+    if result.get('plan_id') and result['next_action'] in ('test_evaluation', 'confirm_plan'):
+        prefix = [PROG]
+        for flag in ('site', 'scenario', 'state'):
+            if value := getattr(ns, flag):
+                prefix.extend(['--' + flag, str(value)])
+        scope = ['--exam'] if ns.exam else (['--until', ns.until] if ns.until else [])
+        if ns.sandbox != 'container':
+            scope.extend(['--sandbox', ns.sandbox])
+        for folder in ns.materials:
+            scope.extend(['--materials', folder])
+        for task in ns.task or []:
+            scope.extend(['--task', task])
+        if ns.repeats != 1:
+            scope.extend(['--repeats', str(ns.repeats)])
+        result['launch_ready'] = result['ready'] and not result.get('launch_issues')
+        if result['launch_ready'] and not ns.task and ns.repeats == 1 and (not ns.scenario or ns.state):
+            result['next_command'] = [*prefix, 'go', '--detach', *scope]
+        elif not result['ready'] and result['issues'][0]['code'] == 'VALIDATION_REQUIRED':
+            result['next_command'] = [*prefix, 'plan', '--test', *scope]
     _emit(ns, result, lambda: planning.describe(result))
     return int(not result['ready'] and (ns.test or result['issues'][0]['code'] != 'VALIDATION_REQUIRED'))
 
@@ -602,7 +655,26 @@ def _parser() -> argparse.ArgumentParser:
     c = command('try', _try, 'authorize one public case without starting a formal experiment')
     c.add_argument('task')
     c.add_argument('--accept-plan', metavar='ID')
+    c = command('prepare', _prepare, 'preview machine setup; no writes or downloads by default')
+    g = c.add_mutually_exclusive_group()
+    g.add_argument('--apply', action='store_true', help='create site.toml using existing runtimes only')
+    g.add_argument('--install', action='store_true', help='install missing runtimes with Docker/npm and create site.toml')
+    c.add_argument('--local', action='store_true', help='use ./site.toml instead of the shared home site')
+    c.add_argument('--runtime-dir', metavar='DIR', help='parent of runtime directories, one per product')
+    c.add_argument('--product', action='append', choices=tuple(runtime.BUILT_IN), help='repeatable; defaults to dsh and claude-code')
+    c.add_argument('--url-env', help='service URL variable name (default: ANTHROPIC_BASE_URL)')
+    c.add_argument('--key-env', help='key variable name (default: ANTHROPIC_AUTH_TOKEN)')
+    c.add_argument('--auth', choices=('x-api-key', 'bearer'))
     c = command('init', _init, 'start a scoring-first draft without running project code')
+    c.add_argument('--example', choices=('tiny',), help='create two scored tutorial tasks in the current directory')
+    c.add_argument('--model', help='solver model and default developer model')
+    c.add_argument('--developer-model', help='override developer model')
+    c.add_argument('--developer', help='developer product (default with --model: claude-code)')
+    c.add_argument('--method', choices=('default', 'research-v1'))
+    c.add_argument('--practice', action='append', metavar='ID', help='confirmed practice task (repeatable)')
+    c.add_argument('--exam', action='append', metavar='ID', help='reserve an exam task, not authorize an exam (repeatable)')
+    c.add_argument('--hours', type=float, help='development hours only')
+    c.add_argument('--requests', type=int, help='shared development requests')
     c.add_argument('--rule', metavar='FILE', help='user-defined scoring standard')
     c.add_argument('--agent', metavar='PRODUCT', help='registered solver product')
     c.add_argument('--tasks', metavar='DIR', help='existing task or case directory')
@@ -713,8 +785,21 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     parser = _parser()
-    ns = parser.parse_args(argv)
-    ns._argv = list(sys.argv[1:] if argv is None else argv)
+    args = list(sys.argv[1:] if argv is None else argv)
+    structured = '--json' in args
+    try:
+        # argparse echoes invalid arguments, which may include accidentally pasted credentials.
+        with redirect_stderr(io.StringIO()) if structured else nullcontext():
+            ns = parser.parse_args(args)
+    except SystemExit as exc:
+        if not structured or exc.code != 2:
+            raise
+        from . import planning
+        problem = planning.issue('USAGE_ERROR', 'argv', 'Check command options; put --json before the command.')
+        print(json.dumps(planning.incomplete([problem], stage='arguments', next_action='check_usage',
+                                             next_command=[PROG, '--help'])))
+        return 2
+    ns._argv = args
     ns.project = None
     try:
         # Real paths, as inside a project: the scenario's commands refuse what is reached
@@ -722,7 +807,7 @@ def main(argv=None) -> int:
         for key in ("scenario", "state"):
             if getattr(ns, key) is not None:
                 setattr(ns, key, Path(getattr(ns, key)).resolve())
-        if ns.cmd not in ("new", "doctor", "setup", "tasks", "product", "plan", "init", "try"):
+        if ns.cmd not in ("prepare", "new", "doctor", "setup", "tasks", "product", "plan", "init", "try"):
             need_scenario = ns.cmd not in ("view", "export", "results") and ns.scenario is None
             if need_scenario or ns.state is None:
                 if not (Path(project.PROJECT_NAME).exists() or Path(project.PROJECT_NAME).is_symlink()):

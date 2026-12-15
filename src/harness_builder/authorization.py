@@ -201,6 +201,8 @@ def start(ns) -> State:
         _reject_legacy(ledger)
     plan = _resolve(ns)
     accepted = _confirm(ns, plan)
+    if ns.cmd == 'go' and plan.summary.get('launch_issues'):
+        raise ConfigError('MODEL_ENV_REQUIRED: ' + ' '.join(i['message'] for i in plan.summary['launch_issues']))
     if not plan.summary['ready'] and plan.summary['issues'][0]['code'] == 'VALIDATION_REQUIRED':
         plan = _resolve(ns, test=True)
     if not plan.summary['ready'] and plan.summary['issues']:

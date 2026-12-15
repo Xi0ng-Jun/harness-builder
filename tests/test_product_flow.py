@@ -15,6 +15,7 @@ from test_simple import signoff, install_harbor_stub
 
 
 def _install_products(signoff, monkeypatch):
+    monkeypatch.setenv('HB_UPSTREAM_KEY', 'test-only')
     monkeypatch.setattr(cli, '_gateway', lambda _: nullcontext())
     monkeypatch.setattr(go.check, 'sandbox_probe', lambda *_: (True, {}))
     def run_bot(runtime, harness, work):

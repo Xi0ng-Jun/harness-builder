@@ -9,7 +9,11 @@ description: 在主机上受托接入 Harness Builder，核对固定评分规则
 
 在项目目录运行 `hb-host --json 子命令`。全局 `--site 文件` 放在子命令前。只解析标准输出的单个 JSON 对象。检查 `schema_version = 1`、`stage`、`ready`、`issues` 和 `next_action`，同时检查退出码；缺字段、未知版本、未获授权时停止。不要打印密钥或把私有判卷、样例答案放进开发材料。
 
-1. `hb-host --json init --rule grading/rules.md` 建草稿；已有项目用 `hb-host --json init`，不会覆盖原文件。`SCORING_RULE_REQUIRED` 必须由用户回答。`hb-host --json plan` 只读，按 `issues[].path` 补缺。站点可用 `hb-host --json doctor` 检查，不加 `--model`。
+首次机器准备：`hb-host --json prepare` 只预览。若需要隔离旧站点，获准后在新目录用 `--local`，先确认没有 `HB_SITE` 覆盖。已有 `dsh/`、`claude-code/` 时指定 `--runtime-dir DIR`。`confirm_site` 需授权 `--apply` 写配置，`confirm_install` 需单独同意 `--install` 联网。安装中断可重试，不能自动改全局站点。只传密钥和地址的环境变量名。
+
+`next_command` 是建议的参数数组，不是授权。先检查 `issues`、`launch_issues`、`requires_user`、作用目录和行为，再在 `hb-host` 后插入 `--json`，不要拼成 Shell 字符串。预览缺项可返回 1。`plan` 的 `ready` 说明验题状态，`launch_ready` 还检查本地模型环境变量，不证明服务可达。遇到 `MODEL_ENV_REQUIRED` 由用户配置环境后重新预览，禁止代填密钥。不要直接执行 `next_command` 中的付费或联网操作。
+
+1. `hb-host --json init --rule grading/rules.md` 建草稿；已有项目用 `hb-host --json init`，不会覆盖原文件。`SCORING_RULE_REQUIRED` 必须由用户回答。`hb-host --json plan` 只读，按 `issues[].path` 补缺。站点可用 `hb-host --json doctor` 检查，不加 `--model`。既有 Harbor 判卷可用 `init --agent dsh --model MODEL --tasks tasks --practice a --exam b`，分组必须经确认，`--exam b` 只保留题目。只有用户要求体验示例时才在空目录运行 `init --example tiny --model MODEL`，不能拿示例判卷代替业务标准。
 2. 有明确规则且获委托时可实现判卷，给出正确、边界、空和错误样例及各自预期。普通程序在 `project.toml` 使用如下结构（路径相对项目，程序入口相对 runtime，判卷入口相对规则所在目录）：
 
 ```toml

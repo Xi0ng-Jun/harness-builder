@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import os
 from pathlib import Path
+import shlex
 
 from . import evaluation, method, project, qualification, runtime, scenario, setup, tasks_check
 from .harness_repo import HarnessError, tree_hash
@@ -98,6 +100,18 @@ def issue(code: str, path: str, message: str, *, user=False) -> dict:
     return {'code': code, 'path': path, 'message': message, 'requires_user': user}
 
 
+def model_issues(models):
+    problems = []
+    for role in ('solver', 'developer'):
+        settings = project.upstream_settings(models, role)
+        key = settings['key_env']
+        if not os.getenv(key):
+            problems.append(issue('KEY_REQUIRED', key, f'Set ${key} in the launch environment.', user=True))
+        if problem := project._url_problem(settings['url'], os.environ):
+            problems.append(issue('SERVICE_REQUIRED', 'models', problem, user=True))
+    return [row for i, row in enumerate(problems) if row not in problems[:i]]
+
+
 def incomplete(issues: list[dict], **fields) -> dict:
     return {'schema_version': 1, 'stage': 'evaluation', 'ready': False,
             'plan_id': None, 'evaluation_id': None, 'issues': issues,
@@ -116,22 +130,29 @@ def budget(split: dict, exam: dict, limits: dict) -> dict:
             'exam': attempts(objects * len(split['exam']) * exam['repeats'])}
 
 
-def _products(config: project.Project, site: project.Site, layout=None) -> dict:
+def _products(config: project.Project, site: project.Site, errors, layout=None) -> dict:
     products = {}
     for role, name in [('solver', config.solver_product), ('developer', config.developer_product)]:
+        if project.PLACEHOLDER.search(config.models[role]):
+            errors.append(issue('MODEL_REQUIRED', role + '.model',
+                                f'Set the {role} model name in project.toml.', user=True))
         if role == 'solver' and layout:
             products[role] = {'product': name, 'runtime': layout.digest('runtime'),
                               'adapter': layout.digest('adapter'), 'model': config.models[role]}
             continue
         if name not in site.products:
-            raise ConfigError(f'configure [products.{name}] in the site file')
+            errors.append(issue('PRODUCT_REQUIRED', f'site.products.{name}.path',
+                                f'Configure [products.{name}] in {site.path}.'))
+            continue
         folder, adapter = site.products[name], site.descriptions[name]
         if problem := runtime.problem(folder, adapter):
-            raise ConfigError(f'product {name}: {problem}')
+            hint = f'Set [products.{name}] path in {site.path}.'
+            if name in runtime.BUILT_IN and not folder.exists() and not project.PLACEHOLDER.search(str(folder)):
+                hint = shlex.join(['hb-host', 'product', 'install', name, str(folder)])
+            errors.append(issue('PRODUCT_REQUIRED', f'site.products.{name}.path', f'{problem}. {hint}'))
+            continue
         products[role] = {'product': name, 'runtime': tree_hash(folder),
                           'adapter': tree_hash(adapter), 'model': config.models[role]}
-        if project.PLACEHOLDER.search(config.models[role]):
-            raise ConfigError(f'[{role}] set a model name in project.toml')
     return products
 
 
@@ -140,7 +161,8 @@ def resolve(config: project.Project, site: project.Site, *, target: str, layout=
     if not layout and not config.exam_group:
         trial.check_exam(config.root, dict(config.split, path=str(config.task_root), groups=config.groups))
     selected = method.load(config.developer_method)
-    summary = incomplete([], name=config.name, target=target, method=selected['name'],
+    summary = incomplete([], name=config.name, target=target, method=selected['name'], site=str(site.path),
+                         launch_issues=model_issues(site.models),
                          method_id=selected['method_id'], tasks={k: len(v) for k, v in config.split.items()},
                          models=config.models, solver=config.solver_product, developer=config.developer_product)
     errors = summary['issues']
@@ -157,7 +179,7 @@ def resolve(config: project.Project, site: project.Site, *, target: str, layout=
         scenario._exam(config.exam, config.scenario)
         summary['budget'] = budget(config.split, config.exam, config.limits)
         project.check_solver_harness(config)
-        products = _products(config, site, layout)
+        products = _products(config, site, errors, layout)
         if errors:
             return Plan(config, site, {}, {}, summary)
         grading = evaluation.manifest(config, site, layout=layout)
@@ -206,15 +228,22 @@ def preview(root: Path, site: Path | None, *, exam: bool = False, test: bool = F
         if not path.exists():
             return intake.assess(root, intake.inspect(root)['data'], site)
         _, data, _ = project._read(path)
+        found = project.find_site(site, root, required=False)
         if data.get('format') == 2:
             from . import trial
             trial.check_exam(root, data.get('tasks', {}))
             draft = intake.assess(root, data, site)
             if draft['issues']:
+                draft['site'] = str(found) if found else None
+                if any(i['code'] == 'SITE_REQUIRED' for i in draft['issues']):
+                    draft['next_command'] = ['hb-host', 'prepare']
                 return draft
             if 'runtime' in data.get('agent', {}):
                 from . import simple
                 return simple.resolve_plan(root, site, exam=exam, test=test, options=options).summary
+        if not found:
+            return incomplete([issue('SITE_REQUIRED', 'site.toml', 'Preview machine setup with hb-host prepare.')],
+                              next_command=['hb-host', 'prepare'])
         config = project.load_project(root / project.PROJECT_NAME, site_path=site)
         machine = project.load_site(project.find_site(site, config.root))
         target = 'exam' if exam else 'deliver'
@@ -228,8 +257,22 @@ def preview(root: Path, site: Path | None, *, exam: bool = False, test: bool = F
         return incomplete([issue(code, 'project', str(e))])
 
 
+def _limits(values):
+    seconds = values.get('seconds')
+    duration = 'no time limit'
+    if seconds is not None:
+        for size, unit in ((3600, 'h'), (60, 'min'), (1, 's')):
+            if seconds % size == 0 or size == 1:
+                duration = f'{seconds / size:g} {unit}'
+                break
+    caps = [f'{v} {k}' for k, v in values.items() if k != 'seconds']
+    return ', '.join([duration, *(caps or ['no request cap'])])
+
+
 def describe(plan: dict) -> str:
     lines = []
+    if plan.get('site'):
+        lines.append('Site: ' + plan['site'])
     if 'tasks' in plan:
         lines.extend([f"Project: {plan['name']} ({plan['target']})",
                       f"Tasks: {plan['tasks']['practice']} practice, {plan['tasks']['exam']} exam",
@@ -242,9 +285,13 @@ def describe(plan: dict) -> str:
                       f"Evaluation: {plan['evaluation_id']}", f"Plan: {plan['plan_id']}"])
         if 'check_samples' in plan:
             lines.append(f"Score field: {scoring['field']}")
-            for tid, sample in plan['check_samples'].items():
-                lines.append(f"Check {tid}: {sample['digest']}; expected: {sample['expected'] or 'reference above empty'}")
-            lines.append(f"Outside validation sample: {plan['not_selected']}")
+            if not plan.get('validation'):
+                lines.append(f"Validation sample: {len(plan['check_samples'])} tasks (no model calls)")
+                for tid, sample in plan['check_samples'].items():
+                    if sample['expected']:
+                        lines.append(f"Check {tid}: expected {sample['expected']}")
+                if plan['not_selected']:
+                    lines.append('Outside validation sample: ' + ', '.join(plan['not_selected']))
     if 'budget' in plan:
         if 'scope' in plan:
             scope = plan['scope']
@@ -252,20 +299,34 @@ def describe(plan: dict) -> str:
                          f"repeats: {scope['repeats']}")
             lines.extend(f"Material: {row['name']} ({row['hash']})" for row in plan['materials'])
         b = plan['budget']
-        lines.extend([f"Development only: {b['developer']}; parallel runs: {b['parallel_runs']}",
-                      f"Per run: {b['per_run']}; access check: 1 run"])
+        lines.extend([f"Development only: {_limits(b['developer'])}; parallel runs: {b['parallel_runs']}",
+                      f"Per run: {_limits(b['per_run'])}; access check: 1 run",
+                      'Access check, baseline, delivery and exam are outside the development budget.'])
         for label, key in [('Baseline', 'baseline'), ('Delivery per nomination', 'delivery_per_nomination'),
                            ('Exam' if plan['target'] == 'exam' else 'Exam (not requested)', 'exam')]:
             lines.append(f"{label}: {b[key]['runs']} runs, at most {b[key]['max_runs']} with retries")
     if imported := plan.get('baseline_import'):
         lines.append(f"Reused baseline: {len(imported['runs'])} valid v0 runs; archive {imported['sha256']}")
     if validation := plan.get('validation'):
-        lines.append(f"Validated: {len(validation['covered'])}; untested: {validation['untested']}")
+        lines.append(f"Validated: {len(validation['covered'])}; untested: " +
+                     (', '.join(validation['untested']) or 'none'))
         for row in validation['tasks']:
-            lines.append(tasks_check._line(row, 0, Path(validation['directory'])))
+            lines.append(tasks_check._line(row, len(row['id']), Path(validation['directory'])))
             if row['expected']:
                 lines.append(f"  expected: {row['expected']}")
         lines.append(f"Evidence: {validation['directory']}")
     lines.extend(f"{i['code']} [{i['path']}]: {i['message']}" for i in plan['issues'])
-    lines.append('Next: ' + plan['next_action'])
+    lines.extend(f"Before launch: {i['message']}" for i in plan.get('launch_issues', ()))
+    if plan.get('cases') and any(i['code'] == 'SPLIT_REQUIRED' for i in plan['issues']):
+        lines.append('Available cases: ' + ', '.join(plan['cases']))
+    if plan['ready'] and plan.get('launch_issues'):
+        lines.append('Next: configure the model environment above, then repeat this plan.')
+    elif plan.get('next_command'):
+        lines.append('Next: ' + shlex.join(plan['next_command']))
+    else:
+        lines.append('Next: ' + {'request_scoring_rule': 'provide a fixed scoring rule with hb-host init --rule FILE',
+                    'complete_project': 'complete project.toml, then run hb-host plan',
+                    'resolve_issues': 'resolve the issues above, then run hb-host plan',
+                    'confirm_plan': 'review and confirm the plan before using models',
+                    'test_evaluation': 'validate scoring before using models'}.get(plan['next_action'], plan['next_action']))
     return '\n'.join(lines)
