@@ -1,7 +1,9 @@
 import json
 from pathlib import Path
 
-from harness_builder import cli, results, report
+import pytest
+
+from harness_builder import cli, go, results, report
 from harness_builder.harness_repo import tree_hash
 from test_export import _passed_state
 
@@ -11,6 +13,19 @@ def test_empty_results_are_read_only(tmp_path, capsys):
     assert cli.main(['--state', str(root), '--json', 'results']) == 0
     assert json.loads(capsys.readouterr().out)['stage'] == 'not_started'
     assert not root.exists()
+
+
+def test_exam_interruption_preserves_delivery(open_stub_state, designate, make_harness, make_gateway,
+                                              tmp_path, monkeypatch):
+    state, meta, _ = _passed_state(open_stub_state, designate, make_harness, make_gateway, tmp_path)
+    state.ledger.append('dev_session_started', session='finished')
+    def interrupt(*args):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(go.exam, 'run', interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        go.run(state, None, target='exam')
+    output = results.summary(state)['output']
+    assert output and tree_hash(Path(output) / 'harness') == meta['hash']
 
 
 def test_no_nomination_is_not_a_delivery(open_stub_state, make_harness, capsys):

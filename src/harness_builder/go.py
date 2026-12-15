@@ -265,6 +265,8 @@ def run(
                 return finish(True)
 
             # 4. Exam (once only)
+            from . import results
+            results.publish(state, state.root.parent / 'output')
             all_sittings = exam.sittings(ledger)
             open_sits = [s for s in all_sittings if s["end"] is None]
             ended = [s for s in all_sittings if s["end"] is not None]

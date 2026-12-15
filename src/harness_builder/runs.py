@@ -19,7 +19,8 @@ request at all, so the model exit refuses every call and counts it under
 commands are told (``HB_NO_MODEL``).
 
 Every run is scored, whatever its exit code. Whether a run is invalid is decided
-only by the scenario's invalid-run command. Nothing here reads the score.
+only by the scenario's invalid-run command. Frozen practice runs retain the numeric
+score alongside the raw scoring output for later comparison.
 Finished directories are made read-only.
 
 A run may be given a shorter time limit than ``limits.run_seconds``, never a longer

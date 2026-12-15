@@ -96,6 +96,15 @@ def test_registration_failure_blocks_execution(single, monkeypatch, capsys):
     assert 'disk full' in capsys.readouterr().err
 
 
+def test_locked_exam_stays_reserved_after_edit(single):
+    from harness_builder.split_lock import split_hash
+    split = {'exam': ['a'], 'practice': ['b'], 'groups': {'a':'a', 'b':'b'}}
+    (single / 'state').mkdir()
+    (single / 'state/split.lock.json').write_text(json.dumps({'split':split, 'hash':split_hash(split)}))
+    with pytest.raises(project.ConfigError, match='reserved'):
+        trial._proposal(single, None, 'a')
+
+
 def test_harbor_trial_uses_only_the_selected_task(plannable, capsys, monkeypatch):
     root, site = plannable
     capsys.readouterr()

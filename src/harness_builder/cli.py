@@ -370,17 +370,22 @@ def _go(ns) -> int:
 
 
 def _deliver(ns) -> int:
+    from . import results
     state = _open(ns)
     with _gateway(state) as gateway:
         record = delivery.check(state, gateway, task=ns.task)
+    if record['outcome'] == 'passed' and not results.publish(state, state.root.parent / 'output'):
+        print('Delivery retained. Retry with hb-host export DIR.', file=sys.stderr)
     _emit(ns, record, lambda: display.deliver_text(record, state.root))
     return 0 if record["outcome"] == "passed" else 1
 
 
 def _exam(ns) -> int:
+    from . import results
     state = _open(ns)
     if ns.close:
         record = exam.close(state)
+        results.publish(state, state.root.parent / 'output')
         _emit(ns, record, lambda: display.exam_text(record, closed=True))
         return 0
     with _gateway(state) as gateway:
@@ -390,6 +395,7 @@ def _exam(ns) -> int:
             print(f"{PROG}: the exam was interrupted; run 'exam' again to continue it",
                   file=sys.stderr)
             return 1
+    results.publish(state, state.root.parent / 'output')
     _emit(ns, record, lambda: display.exam_text(record, closed=False))
     return 0
 

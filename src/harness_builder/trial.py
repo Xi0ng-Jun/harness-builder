@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 
-from . import evaluation, intake, planning, project, setup, simple
+from . import evaluation, intake, planning, project, setup, simple, split_lock
 from .gateway import Gateway
 from .harness_repo import tree_hash
 from .ledger import now
@@ -70,12 +70,28 @@ def check_exam(root, tasks):
             raise ConfigError(f'EXAM_EXPOSED: {tid} or a related case has already been shown to a solver')
 
 
-def _proposal(root, site, tid):
+def _proposal(root, site, tid, state=None):
     path, raw, digest = project._read(root / project.PROJECT_NAME)
     tasks = raw.get('tasks', {})
     if not isinstance(tasks, dict) or 'path' not in tasks or not isinstance(tasks.get('groups', {}), dict):
         raise ConfigError('Provide local cases and explicit group information')
     candidate = _case(root, tasks, tid)
+    for folder in {resolve(root, raw.get('state', 'state')), state} - {None}:
+        locked = folder / split_lock.LOCK_NAME
+        if not locked.exists():
+            continue
+        try:
+            record = json.loads(locked.read_bytes())
+            split = record['split']
+            if record['hash'] != split_lock.split_hash(split):
+                raise ValueError
+            groups = {split['groups'][t] for t in split['exam']}
+            if (tid in split['exam'] or split['groups'].get(tid, tid) in groups or
+                    candidate['group'] and candidate['group'] in groups or
+                    conflicts([_case(root, tasks, t) for t in split['exam']], candidate)):
+                raise ConfigError('This task or a relative is reserved by the locked split')
+        except (ValueError, TypeError, KeyError):
+            raise ConfigError('Cannot verify locked examination split') from None
     if conflicts([_case(root, tasks, name) for name in tasks.get('exam', [])], candidate):
         raise ConfigError('This task or a relative is reserved for examination')
     layout = None
@@ -123,7 +139,7 @@ def _execute(state, tid):
 
 def run(ns):
     root = Path.cwd()
-    _, _, proposal = _proposal(root, ns.site, ns.task)
+    _, _, proposal = _proposal(root, ns.site, ns.task, ns.state)
     accepted = ns.accept_plan
     if not accepted and not ns.json and sys.stdin.isatty():
         print(describe(proposal))
@@ -136,7 +152,7 @@ def run(ns):
     log = _path(root)
     log.parent.mkdir(mode=0o700, exist_ok=True)
     with exclusive(log.parent, 'trial', 'exposures.lock'), TemporaryDirectory(prefix='hb-try-') as tmp:
-        (layout, config, site), candidate, current = _proposal(root, ns.site, ns.task)
+        (layout, config, site), candidate, current = _proposal(root, ns.site, ns.task, ns.state)
         if current != proposal:
             raise ConfigError('Trial plan changed while waiting for the lock')
         dest = Path(tmp) / 'project'
@@ -154,7 +170,7 @@ def run(ns):
             config = replace(config, path=dest / project.PROJECT_NAME, state=dest / 'state')
         scene, _ = setup.setup(config, site, qualification=True, trial=True)
         state = open_state(Path(tmp) / 'run', scene)
-        if _proposal(root, ns.site, ns.task)[2] != proposal:
+        if _proposal(root, ns.site, ns.task, ns.state)[2] != proposal:
             raise ConfigError('Trial inputs changed during preparation')
         _register(log, candidate, accepted)
         try:
