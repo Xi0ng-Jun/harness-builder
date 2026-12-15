@@ -19,6 +19,21 @@
 
 ## 命令
 
+### 日常流程
+
+| 命令 | 作用 |
+|---|---|
+| `hb-host init --rule grading/rules.md` | 从用户的固定评分标准生成草稿。已有完整 Harbor 判卷可用 `init --agent dsh --tasks tasks`，不会覆盖已有项目 |
+| `hb-host plan` | 只读检查缺项，预览评分、划分、方法、范围、资源上限和计划编号 |
+| `hb-host plan --test` | 执行私有验题，不消耗模型额度。检查已知交卷、空交卷、重判及产品启动，核对错误样例 |
+| `hb-host try 题号` | 单次试用公开案例，另行确认。执行前登记曝光，关联案例不能再用于盲测 |
+| `hb-host go --detach` | 确认计划后自动准备和运行，默认停在交付。已批准的非交互执行用 `--accept-plan ID` |
+| `hb-host results` | 只读查看当前候选、练习证据、用量、交付目录和考试状态 |
+
+`--json` 放在子命令前。以上命令及 `status` 的业务响应都包含 `schema_version`、`stage`、`ready`、`issues`、`next_action`。预览成功不等于已授权。`PLAN_CHANGED` 不能沿用旧批准，`SCORING_RULE_REQUIRED` 要向用户询问，`BUDGET_EXHAUSTED` 不自动追加额度。`plan --exam` 和默认 `plan` 的编号不同，必须分别确认。改变沙盒、材料、目标阶段等选项时也要按相同选项预览。
+
+`[developer] method` 默认是 `"default"`。显式选择 `"research-v1"` 可用练习历史、版本比较、还原、批量试跑和跨会话研究快照。冻结后换方法需新实验。离线发行包里的 `skills/hb-operator/SKILL.md` 只供主机操作者使用。
+
 ### 准备
 
 | 命令 | 作用 |
@@ -42,7 +57,7 @@
 
 ### 运行
 
-下面的命令启动前会核对配置和题目是否在上次 `setup` 之后改过，改过就拒绝。
+独立阶段命令在首次冻结前要求 `setup`；日常入口 `go` 自行准备。冻结后会复核输入和快照，不允许在同一实验内替换判卷。
 
 | 命令 | 作用 |
 |---|---|

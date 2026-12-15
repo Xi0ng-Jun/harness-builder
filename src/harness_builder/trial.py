@@ -132,7 +132,7 @@ def run(ns):
     if not accepted:
         return 1, proposal
     if accepted != proposal['plan_id']:
-        raise ConfigError('Trial plan changed or already used; confirm a fresh single attempt')
+        raise ConfigError('PLAN_CHANGED: Trial plan changed or already used; confirm a fresh single attempt')
     log = _path(root)
     log.parent.mkdir(mode=0o700, exist_ok=True)
     with exclusive(log.parent, 'trial', 'exposures.lock'), TemporaryDirectory(prefix='hb-try-') as tmp:

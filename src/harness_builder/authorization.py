@@ -200,6 +200,9 @@ def start(ns) -> State:
     accepted = _confirm(ns, plan)
     if not plan.summary['ready'] and plan.summary['issues'][0]['code'] == 'VALIDATION_REQUIRED':
         plan = _resolve(ns, test=True)
+    if not plan.summary['ready'] and plan.summary['issues']:
+        issue = plan.summary['issues'][0]
+        raise ConfigError(f"{issue['code']}: Validation required: {issue['message']}")
     exam = plan.inputs['target'] == 'exam'
     planning.authorize(plan.summary, accepted, exam=exam)
     if getattr(ns, 'detach', False) and not ns.accept_plan:

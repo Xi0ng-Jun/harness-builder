@@ -89,6 +89,7 @@ from .state import Busy, State, holder, open_state, read_state
 PROG = "hb-host"
 REQUEST_LOG = "model-requests.jsonl"  # the model exit's request log, in the state directory
 NEEDS_CURRENT_SCENARIO = ("check", "baseline", "develop", "deliver", "exam", "go")
+OPERATOR = {'init', 'plan', 'try', 'go', 'status', 'results', 'doctor', 'setup'}
 
 
 class Refused(Exception):
@@ -132,7 +133,23 @@ def _before_exam(state: State, what: str) -> None:
 
 
 def _emit(ns, obj, render) -> None:
+    if ns.json and ns.cmd in OPERATOR:
+        obj = {'schema_version': 1, 'stage': ns.cmd, 'ready': True, 'issues': [],
+               'next_action': 'status' if obj.get('detached') else 'results', **obj}
     print(json.dumps(obj, indent=1) if ns.json else render())
+
+
+def _problem(ns, message, code='REQUEST_REFUSED', action='resolve_issues'):
+    from .planning import issue
+    tag = message.partition(':')[0]
+    if tag.isupper() and tag.replace('_', '').isalnum():
+        code = tag
+    if code == 'PLAN_CHANGED':
+        action = 'plan'
+    elif code == 'PLAN_CONFIRMATION_REQUIRED':
+        action = 'confirm_plan'
+    _emit(ns, {'ready': False, 'issues': [issue(code, ns.cmd, message, user=action in
+          ('confirm_plan', 'plan', 'review_budget'))], 'next_action': action}, lambda: message)
 
 
 def _on_term(signum, frame):
@@ -324,6 +341,8 @@ def _go(ns) -> int:
         code, payload = go.detach(state.root, ns._argv, target=target)
         if payload is not None:
             _emit(ns, payload, lambda: display.go_detach_text(payload))
+        elif ns.json:
+            _problem(ns, 'Background process failed to start', 'START_FAILED', 'status')
         return code
     with _gateway(state) as gateway:
         try:
@@ -331,7 +350,16 @@ def _go(ns) -> int:
                                   materials=state.approved_materials)
         except KeyboardInterrupt:
             print(f"{PROG}: go was stopped", file=sys.stderr)
+            if ns.json:
+                _problem(ns, 'Stopped by operator', 'STOPPED', 'status')
             return 1
+    if code and ns.json:
+        from .planning import issue
+        reason = result.get('reason') or 'Run stopped'
+        exhausted = 'used up' in reason
+        result.update(ready=False, issues=[issue('BUDGET_EXHAUSTED' if exhausted else 'RUN_STOPPED',
+                      result.get('stopped_at') or 'go', reason, user=exhausted)],
+                      next_action='review_budget' if exhausted else 'status')
     _emit(ns, result, lambda: display.go_text(result, state.root))
     return code
 
@@ -413,6 +441,12 @@ def _new(ns) -> int:
 def _doctor(ns) -> int:
     path = project.find_site(ns.site, Path.cwd())
     rows = project.doctor(project.load_site(path), project_dir=Path.cwd(), model=ns.model)
+    if ns.json:
+        from .planning import issue
+        issues = [issue('SITE_INVALID', what, problem) for what, problem in rows if problem is not None]
+        _emit(ns, {'site': str(path), 'ready': not issues, 'issues': issues,
+                   'next_action': 'resolve_issues' if issues else 'plan'}, None)
+        return int(bool(issues))
     print(f"site file: {path}")
     for what, problem in rows:
         print(f"{'ok' if problem is None else 'PROBLEM'}  {what}" + (f": {problem}" if problem else ""))
@@ -422,6 +456,13 @@ def _doctor(ns) -> int:
 def _try(ns) -> int:
     from . import trial
     code, result = trial.run(ns)
+    if ns.json and code:
+        from .planning import issue
+        proposal = 'score' not in result
+        result.update(ready=False, issues=[issue('PLAN_CONFIRMATION_REQUIRED' if proposal else 'TRIAL_FAILED',
+                      'try', trial.describe(result), user=proposal)])
+        if not proposal:
+            result['next_action'] = 'review_trial'
     _emit(ns, result, lambda: trial.describe(result))
     return code
 
@@ -460,6 +501,10 @@ def _setup(ns) -> int:
     config = project.load_project(site_path=ns.site)
     site = project.load_site(project.find_site(ns.site, config.root))
     built, replaced = setup.setup(config, site)
+    if ns.json:
+        _emit(ns, {'site': str(site.path), 'scenario': str(built.root), 'replaced': replaced,
+                   'next_action': 'plan'}, None)
+        return 0
     print(f"site:     {site.path}")
     print(setup.describe(built, config, replaced))
     return 0
@@ -647,6 +692,9 @@ def main(argv=None) -> int:
             need_scenario = ns.cmd not in ("view", "export", "results") and ns.scenario is None
             if need_scenario or ns.state is None:
                 if not (Path(project.PROJECT_NAME).exists() or Path(project.PROJECT_NAME).is_symlink()):
+                    if ns.json and ns.cmd in OPERATOR:
+                        _problem(ns, 'No project.toml in current directory', 'PROJECT_REQUIRED', 'init')
+                        return 1
                     missing = [opt for opt, needed in (("--scenario", need_scenario),
                                                         ("--state", ns.state is None)) if needed]
                     parser.error("the following arguments are required: " + ", ".join(missing))
@@ -686,4 +734,6 @@ def main(argv=None) -> int:
         return ns.func(ns)
     except ERRORS + (OSError,) as e:
         print(f"{PROG}: {e}", file=sys.stderr)
+        if ns.json and ns.cmd in OPERATOR:
+            _problem(ns, str(e))
         return 1

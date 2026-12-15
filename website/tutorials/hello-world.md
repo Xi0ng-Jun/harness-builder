@@ -219,6 +219,8 @@ without_model = true         # 模板里是 false
 
 ## 5. 运行
 
+本例使用现有适配器和 `tiny` 判卷。先按[示例项目](/tutorials/quickstart)固定开发及题目镜像摘要。`hb-host plan --test` 验题通过后，核对样例和开销，执行 `hb-host go --detach`，通过 `hb-host results` 取回交付物。下面包含考试的例子须先单独预览 `hb-host plan --exam` 并确认。
+
 ```sh
 hb-host doctor --model
 hb-host setup

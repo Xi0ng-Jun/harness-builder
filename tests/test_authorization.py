@@ -50,6 +50,7 @@ def test_cli_overrides_need_their_own_plan(stub_dir, tmp_path, monkeypatch, caps
         assert changed['plan_id'] != original['plan_id']
         assert changed['evaluation_id'] == original['evaluation_id']
         assert cli.main([*base, cmd, *opts, '--accept-plan', original['plan_id']]) == 1
+        capsys.readouterr()
         assert not state.exists()
     assert preview('--task', 'p1', '--repeats', '3')['budget']['baseline']['runs'] == 3
     prior = preview('--materials', str(notes))

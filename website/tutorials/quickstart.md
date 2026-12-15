@@ -1,5 +1,7 @@
 # 教程 1：跑通示例项目
 
+已有业务项目时，从用户确认的评分标准开始：`hb-host init --rule grading/rules.md`，按 `hb-host plan` 补齐缺项，验题并确认后 `hb-host go --detach`，最后 `hb-host results`。下文的 `tiny` 已有判卷，展示更详细的检查步骤。它只用来验证流程。
+
 用自带的两道示例题把整个流程走一遍：建项目、检查、后台自动优化、考试、看报告、导出外挂。不需要写代码。
 
 - **前提**：已完成[安装和配置](/guide/installation)，`hb-host doctor --model <模型名>` 全部是 `ok`，装了 `dsh` 和 `claude-code` 两个运行包，当前终端里有模型密钥的环境变量。
@@ -101,11 +103,14 @@ next:     hb-host check
 - `time` 一行：每次做题最多给多长时间。这里两道示例题自己把时限定成了 120 秒，所以不会真的等两小时。
 - `exam` 一行：考试一共要跑几次。这里是交付版和原版各做一道题，共 2 次。
 
-之后只要改了 `project.toml`、`site.toml` 或题目，就再运行一次 `hb-host setup`。忘了的话，后面的命令会直接拒绝并提示你。
+正式运行前，在 `site.toml` 的开发镜像和两道示例题的 `environment/Dockerfile` 中，把可变标签换成对应的不可变镜像引用 `镜像名@sha256:实际摘要`。摘要由站点维护者核实。只写标签会返回 `IMAGE_NOT_PINNED`。`go` 会自行准备场景，独立阶段命令才需要重新 `setup`。
 
 ## 4. 后台运行
 
+先运行 `hb-host plan`，确认允许执行验题程序后运行 `hb-host plan --test`。核对评分规则、样例结果、划分、模型与各阶段上限。默认运行 `hb-host go --detach`，确认后停在交付。用 `hb-host results` 查看可用产物。只有另外同意使用考试题及对应额度时才执行下面的完整示例：
+
 ```sh
+hb-host plan --exam
 hb-host go --exam --detach
 ```
 

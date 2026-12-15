@@ -168,6 +168,8 @@ ok       practice  timing-slack-audit  reference 1  nop 0  replay 1  wrong 0  pr
 
 ## 5. 运行
 
+先固定站点和各任务的镜像摘要，执行 `hb-host plan --test`。使用已有交卷时，在 `[evaluation.checks.题号]` 里提供 `reference` 目录和 `score`。验题通过、用户确认后运行 `hb-host go --detach`，用 `hb-host results` 取回交付物。下面的考试例子仅在另行核对 `hb-host plan --exam` 并获授权时执行。
+
 ```sh
 hb-host go --exam --detach
 hb-host status
