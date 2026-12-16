@@ -7,7 +7,7 @@ import pytest
 
 from harness_builder.harbor.files.artifacts import collect, declared
 
-ALW_TASKS = Path('/home/wabiwabi/silicon-notebook/external/AnalogLayoutWorld/repo/tasks')
+ALW_TASKS = Path(os.getenv('HB_ALW_TASKS', str(Path(__file__).resolve().parents[1] / 'external/AnalogLayoutWorld/repo/tasks')))
 
 
 @pytest.mark.parametrize('entries', [

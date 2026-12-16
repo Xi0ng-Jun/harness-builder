@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import window
 from .gateway import CAP_KEYS, secret_envs
 
 CONFIG_NAME = "scenario.json"
@@ -212,6 +213,11 @@ def call(argv: tuple[str, ...] | list[str], *, cwd: Path, env: dict[str, str], l
     t0 = time.monotonic()
     timed_out = False
     with open(out_path, "wb") as out, open(err_path, "wb") as err:
+        left = window.remaining_seconds()
+        if left == 0:
+            raise ScenarioError('TIME_LIMIT: project time expired')
+        if left is not None:
+            timeout = left if timeout is None else min(timeout, left)
         try:
             proc = subprocess.Popen(list(argv), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                     stdout=out, stderr=err, start_new_session=True)
@@ -226,7 +232,8 @@ def call(argv: tuple[str, ...] | list[str], *, cwd: Path, env: dict[str, str], l
             timed_out = True
             _signal_group(proc.pid, signal.SIGTERM)
             try:
-                proc.wait(timeout=KILL_GRACE_SECONDS)
+                left = window.remaining_seconds()
+                proc.wait(timeout=KILL_GRACE_SECONDS if left is None else min(KILL_GRACE_SECONDS, left))
             except subprocess.TimeoutExpired:
                 pass
         finally:

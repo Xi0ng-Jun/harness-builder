@@ -18,7 +18,7 @@ workdir = "/work"
 # timeout_sec = 1800
 '''
 
-DOCKERFILE = '''FROM python:3.12-bookworm
+DOCKERFILE = f'''FROM {project.PYTHON_IMAGE}
 WORKDIR /work
 
 # TODO: 用 COPY 把公开输入放进 /work（与 instruction.md 一致），并安装运行依赖。

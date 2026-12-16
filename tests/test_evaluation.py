@@ -111,6 +111,36 @@ def test_interruption_and_damaged_evidence_fail_closed(qualifying, capsys, monke
     def interrupt(*args, **kwargs):
         raise KeyboardInterrupt
     monkeypatch.setattr(tasks_check, '_run', interrupt)
-    with pytest.raises(KeyboardInterrupt):
-        cli.main(['--site', str(site), 'plan', '--test'])
-    assert not read_plan(site, capsys, code=1)['ready']
+    assert cli.main(['--site', str(site), 'plan', '--test']) == 130
+    output = capsys.readouterr()
+    assert '1/1 example-practice' in output.err
+    assert 'interrupted' in output.out and 'Traceback' not in output.err
+    pending = read_plan(site, capsys, code=1)
+    assert not pending['ready'] and not pending['launch_ready']
+    assert pending['issues'][0]['code'] == 'VALIDATION_INCOMPLETE'
+    assert 'validation' not in pending
+
+
+def test_interrupted_plan_reports_progress_without_disclosing_private_logs(qualifying, capsys, monkeypatch):
+    root, site = qualifying
+
+    def interrupt(config, dest, row, *args):
+        folder = dest / row['id'] / 'replay'
+        folder.mkdir(parents=True)
+        (folder / 'score.log').write_text('private log data')
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(tasks_check, '_run', interrupt)
+    result = read_plan(site, capsys, '--test', code=130)
+    assert not result['ready'] and not result['launch_ready']
+    assert result['issues'][0]['code'] == 'VALIDATION_INTERRUPTED'
+    assert 'private log data' not in json.dumps(result)
+    assert 'validation' not in result
+    progress = result['validation_progress']
+    assert progress['last_task'] == 'example-practice' and progress['last_step'] == 'replay'
+    assert progress['reported'] == 0 and progress['total'] == 1
+    assert Path(progress['directory']).parent == root / 'task-check'
+    before = tree_hash(root)
+    pending = read_plan(site, capsys, code=1)
+    assert pending['validation_progress'] == progress
+    assert tree_hash(root) == before

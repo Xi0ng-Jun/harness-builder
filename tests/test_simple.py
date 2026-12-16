@@ -73,6 +73,10 @@ def test_stage_and_execute(signoff, tmp_path, monkeypatch):
     staged = simple.stage(signoff, tmp_path / 'stage')
     config = project.load_project(staged / 'project.toml')
     site = project.load_site(staged / 'site.toml')
+    task = staged / 'tasks/a'
+    assert tomllib.loads((task / 'task.toml').read_text())['environment'] == {
+        'docker_image': site.developer['image'], 'workdir': '/work'}
+    assert [p.name for p in (task / 'environment').iterdir()] == ['value']
     scene, _ = setup.setup(config, site, qualification=True)
     assert tree_hash(signoff) == before
     for folder in [scene.initial_harness, scene.root / 'practice', staged / 'runtime']:
@@ -124,6 +128,13 @@ def test_link_to_private_file(signoff, tmp_path):
         simple.stage(signoff, tmp_path / 'stage')
 
 
+@pytest.mark.parametrize('name', ['Dockerfile', 'docker-compose.yaml'])
+def test_input_cannot_turn_into_build_instructions(signoff, name):
+    (signoff / 'cases/a/input' / name).write_text('FROM scratch')
+    with pytest.raises(ConfigError, match='reserved Harbor'):
+        simple.layout_for(signoff)
+
+
 def test_staging_does_not_change_identity(signoff, tmp_path):
     before = tree_hash(tmp_path)
     direct = planning.preview(signoff, None)
@@ -164,6 +175,30 @@ def test_original_project_qualifies_with_private_evidence(signoff, tmp_path):
     assert tested['validation']['covered'] == ['a']
     assert planning.preview(signoff, None) == tested
     assert not (signoff / 'state').exists() and not (signoff / 'scenario').exists()
+
+
+def test_interrupted_file_program_keeps_progress_but_cannot_launch(signoff, monkeypatch, capsys):
+    from harness_builder import cli, tasks_check
+
+    def interrupt(config, dest, row, *args):
+        folder = dest / row['id']
+        (folder / 'version').mkdir(parents=True)
+        (folder / 'result.json').write_text('{"passed": true}')
+        raise KeyboardInterrupt
+
+    monkeypatch.chdir(signoff)
+    monkeypatch.setattr(tasks_check, '_run', interrupt)
+    for args, code in [(['--test'], 130), ([], 1)]:
+        assert cli.main(['--json', 'plan', *args]) == code
+        output = capsys.readouterr()
+        assert not output.err
+        result = json.loads(output.out)
+        progress = result['validation_progress']
+        assert Path(progress['directory']).parent == signoff / 'task-check'
+        assert progress['reported'] == progress['total'] == 1
+        assert progress['last_step'] == 'version'
+        assert not result['launch_ready'] and not result['ready'] and 'validation' not in result
+    assert not (signoff / 'state').exists()
 
 
 def test_original_project_go_uses_generated_snapshot(signoff, tmp_path, monkeypatch, capsys):

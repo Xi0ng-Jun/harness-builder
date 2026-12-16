@@ -119,8 +119,9 @@ def test_import_refuses_drift(archive, edit_config, change, capsys):
 def test_server_preparation(tmp_path, stub_dir, edit_config, monkeypatch):
     old = tmp_path / 'old'
     old.mkdir()
+    monkeypatch.setattr(alw, 'MODEL_SHA256', hashlib.sha256(b'fixture-model').hexdigest())
     def change(c):
-        c['models']['solver'] = alw.MODEL
+        c['models']['solver'] = 'fixture-model'
         c['solver_settings'] = {'reasoning_effort': 'max'}
         c['limits'].update(run_seconds=11700, run_budget=None, parallel_runs=4)
         c['score'] = {'file': alw.METRICS, 'key': 'score'}

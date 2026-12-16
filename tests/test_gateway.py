@@ -42,6 +42,15 @@ def usage_of(gw, key):
 
 # --- forwarding and metering ---------------------------------------------------------------
 
+def test_deadline_refuses_forwarding_while_workers_stop(make_gateway, monkeypatch):
+    gw = make_gateway()
+    key = gw.issue('worker', 'dev', 'stub-solver')
+    monkeypatch.setattr('harness_builder.window.remaining_seconds', lambda: 0)
+    status, data = call(gw, key)
+    assert status == 403 and b'project time expired' in data
+    assert gw.close(key)['requests'] == 0
+
+
 def test_forwards_with_the_upstream_key_only(make_gateway, stub_model):
     gw = make_gateway()
     key = gw.issue("run-1", "dev", "stub-solver")

@@ -33,7 +33,10 @@ def grade(tests: Path, work: Path):
         env = {'PATH': os.defpath + ':/usr/local/bin', 'HB_CASE_DIR': str(case),
                'HB_SUBMISSION_DIR': str(submitted), 'PYTHONDONTWRITEBYTECODE': '1'}
         try:
-            proc = subprocess.run(settings['command'], cwd=tests / 'grading', env=env,
+            command = settings['command']
+            if command == ['python3', 'score.py', '{label}', '{submission}']:
+                command = ['python3', 'score.py', str(case / 'label'), str(submitted / artifact)]
+            proc = subprocess.run(command, cwd=tests / 'grading', env=env,
                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
         finally:
             for folder in (case, submitted):

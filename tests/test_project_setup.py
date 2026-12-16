@@ -31,7 +31,7 @@ def test_tiny_first_use_offline(tmp_path, monkeypatch, capsys):
     assert not (tmp_path / 'blank/tasks').exists() and 'example-practice' not in blank
     assert 'practice = []' in blank and 'exam = []' in blank
     site_text = (tmp_path / 'blank/site.toml').read_text()
-    assert '<做题模型名>' in blank and 'image = "python:3.12-bookworm"' in site_text
+    assert '<做题模型名>' in blank and tomllib.loads(site_text)['developer']['image'] == project.PYTHON_IMAGE
     assert 'hb-host product install' in site_text
     assert cli.main(['new', 'tutorial', '--example', 'tiny']) == 0
     assert cli.main(['new', 'tutorial', '--example', 'tiny']) == 1
@@ -119,7 +119,7 @@ def test_project_and_runtime_reached_through_links(tmp_path, monkeypatch, capsys
         (tmp_path / f'{name}-link').symlink_to(real)
     site = (project / 'site.toml').read_text()
     for placeholder, value in [('<模型服务地址>', 'https://example.invalid'),
-                               ('image = "python:3.12-bookworm"', 'image = "example-image"'),
+                               (tomllib.loads(site)['developer']['image'], 'example-image'),
                                ('<DSH 运行包文件夹>', '../../dsh-link'),
                                ('<Claude Code 运行包文件夹>', str(tmp_path / 'claude-code-link'))]:
         site = site.replace(placeholder, value)

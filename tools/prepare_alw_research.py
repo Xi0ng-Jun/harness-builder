@@ -22,7 +22,7 @@ ALW = 'd5236c886fefb5f5cedb0c755f3b3a949f1f2423'
 IMAGE = 'sha256:74c0ef7ebc645070b9e25a46cb715e74b82b958d6eea61ecbab1d18276d4dd03'
 SPLIT = '33a3762d6d73688bb10415c58d7ab78eca258b286fd242e759933b1fe37cdec4'
 V0 = 'dabd6037dc1fcbe106124f95e0f4ef0f066f9fd0bae94a398f5566ba887bab8b'
-MODEL = 'ExternalAPI-Physical-Design-deepseek-v4-1-flash-volcengine-public'
+MODEL_SHA256 = '15e4d914b9f96e214d6187f91fda86a9eed8668e1a758c9f9cfd7d23f1b2c3f6'
 # digest({task: [final_valid_run_id, official_score, layout_gds_sha256]})
 RESULTS = 'e46fc80b274cda7fc55232b07a37c5a77df202963f03d9d1f868cfd677723ee8'
 REFERENCE = 'sky130-adb-ota-5t-gain40-pm60-noise50uv-pvt-layout'
@@ -143,7 +143,8 @@ def prepare(old, dest):
     require(split_lock.split_hash(split_lock.split_of(scene)) == SPLIT and tree_hash(scene.initial_harness) == V0,
             'Practice split or initial DSH harness changed')
     model = scene.models['solver']
-    require(model == MODEL and scene.solver_settings == {'reasoning_effort': 'max'} and
+    require(hashlib.sha256(model.encode()).hexdigest() == MODEL_SHA256 and
+            scene.solver_settings == {'reasoning_effort': 'max'} and
             scene.limits['run_seconds'] == 11700 and not scene.limits['run_budget'] and
             scene.limits['parallel_runs'] == 4, 'Solver conditions changed')
     with TemporaryDirectory(dir=dest.parent) as tmp:

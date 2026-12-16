@@ -209,13 +209,9 @@ settings = {}                # 模板里是 { reasoning_effort = "high" }，必�
 model = "<开发模型名>"       # 改成你的模型名
 hours = 1                    # 模板里是 24
 requests = 300               # 模板里是 6000
-
-[exam]
-without_model = true         # 模板里是 false
 ```
 
-- `settings` 要和 `product.json` 里声明的一致。不改的话 `doctor` 会报 `reasoning_effort is not a setting of helloworld; helloworld accepts no settings`。
-- `without_model = true` 会在考试时多加一组对照：用交付的外挂，但不许它调用模型。如果这组对照也能得分，说明外挂是把答案写死了，而不是让模型做得更好。
+`settings` 要和 `product.json` 里声明的一致。不改的话 `doctor` 会报 `reasoning_effort is not a setting of helloworld; helloworld accepts no settings`。
 
 ## 5. 运行
 
@@ -246,7 +242,7 @@ hb-host status
 
 1. **基线**：原始提示词只说“认真解题”，模型直接回答 `25`，没有 `<file>` 标记，`hello.py` 什么也没写，判卷得 0 分。
 2. **开发**：开发 agent 读了 `MANIFEST.md` 和这次运行的日志，改 `prompt.txt` 让模型用 `<file path="/work/answer">` 输出，试跑得到 1 分，然后交付。
-3. **考试**：在它没见过的排序题上，交付版能写出 `/work/answer`，原版不能；不许调用模型的对照组得 0 分。
+3. **考试**：在它没见过的排序题上，交付版能写出 `/work/answer`，原版不能。
 
 结束后（`hb-host status` 第一行变成 `in use: no`）：
 
@@ -262,7 +258,6 @@ hb-host export ./my-hello-harness
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | delivered | v1 | 允许 | 1.0 | +1.0 | 1.0 | 4.8s | 1 | 312 |
 | baseline | v0 | 允许 | 0.0 | — | 0.0 | 3.9s | 1 | 240 |
-| delivered-without-model | v1 | 禁用 | 0.0 | 0 | 0.0 | 1.2s | 0 | 0 |
 ```
 
 `my-hello-harness/harness/prompt.txt` 就是改好的提示词，可以直接拿回去用。

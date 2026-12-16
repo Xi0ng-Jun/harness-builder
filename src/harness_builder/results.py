@@ -124,7 +124,10 @@ def describe(result):
     if result['output']:
         lines.append(f"Delivery: {result['output']}/harness")
         if program := result.get('program'):
-            if program['harness_args']:
+            if program.get('mode') == 'paired':
+                prompt = Path(program['harness']) / program['editable'][0]
+                lines.append(f"{program['entry']}: use {prompt} as the prompt. Restore the original path to roll back.")
+            elif program['harness_args']:
                 lines.append(f"{program['entry']}: replace {{harness}} in argv positions {program['harness_args']} "
                              f"with {program['harness']}. Roll back by restoring the original arguments.")
             lines.append(f"Integration: {result['output']}/README.md")

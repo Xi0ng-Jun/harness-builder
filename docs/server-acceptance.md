@@ -1,5 +1,42 @@
 # 服务器验收
 
+## 首次接入业务程序（推荐）
+
+从单独的 Git 克隆运行。已有 Python 3.12+、Docker、Compose、Harbor 0.24.x、固定 Python 镜像和 Claude Code 运行包时，可直接验收新版源码：
+
+```sh
+python3 tools/verify_program.py --runtime-dir /path/to/runtimes
+```
+
+路径指向 `claude-code/` 的上级目录，使用默认运行包路径时可省略参数。脚本不安装、升级或调用模型，不继承旧站点和模型变量。它在 `~/hb-accept.*` 创建单独站点和工单项目，从接入起限时 30 分钟，只验四道示例题。成功会输出 `PASS: 4/4` 和耗时。目录仅供核查，不能直接用于正式实验。
+
+## 手动验收并准备后续实验
+
+不要在已有实验目录中升级工具或重建环境。以下示例使用独立的工具和站点目录，允许下载，要求已有 Docker、Compose、Harbor 和模型环境变量。
+
+```sh
+lab=$(mktemp -d "$HOME/hb-accept.XXXXXXXX")
+export HB_HOME="$lab/tool" HB_BIN_DIR="$lab/bin"
+export PATH="$HB_BIN_DIR:$PATH"
+unset HB_SITE
+repo=$PWD
+cd "$lab"
+"$repo/install.sh" --local "$repo"
+hb-host prepare --local --product claude-code --runtime-dir "$lab/runtimes" --install --pull-image
+export HB_SITE="$lab/site.toml"
+hb-host doctor
+hb-host new support --example tickets
+cd support
+hb-host connect --apply --time-limit 30m
+time hb-host plan --test
+```
+
+此分步验收需要预装 Harbor 0.24.x。使用已有运行包时，可将上面的 `prepare` 换成 `hb-host prepare --local --product claude-code --runtime-dir DIR --apply`。确认模型名，错例回车，输入 `1 0 0` 并确认。四题均应有空提交、正确重放、错误和启动记录。记录实际耗时；中断时先用 `hb-host --json plan` 读进度。检查原始文件未改动、无 `state/`、无模型调用。重新验证必须使用原时限，不能复制验题记录。委托测试另开独立目录和时钟，向 Agent 提供相同目标与权限，先读 `hb-host guide`，由它自行操作。
+
+正式运行前另行取得用户批准的当前计划 ID。允许后 `hb-host go --accept-plan ID`，再用 `hb-host results` 检查版本、导出提示词和回退路径；不自动开考。下方为传统 Harbor 题库单独验收流程。
+
+## 内置产品验收
+
 目的：在普通同事的 Linux x86_64（或 WSL2）+ Docker + Harbor 0.24.0 环境下，使用公开镜像与内置安装命令从零走通 `tiny` 示例项目与真实开发/做题通路。
 
 约定：
@@ -105,13 +142,11 @@ docker image inspect python:3.12-bookworm --format '{{index .RepoDigests 0}}'
 
 ## 5. 跑通 `tiny` 教学项目
 
-创建 `tiny` 项目，把 `project.toml` 中的 `<做题模型名>` 和 `<开发模型名>` 替换为你的可用模型名。设置获准的开发时间、开发请求数和单次上限。仅修改新建的示例项目，将两题 Dockerfile 的 FROM 固定为上述镜像：
+创建 `tiny` 项目，把 `project.toml` 中的 `<做题模型名>` 和 `<开发模型名>` 替换为你的可用模型名。设置获准的开发时间、开发请求数和单次上限。新版示例已经使用固定镜像摘要，无需替换 Dockerfile：
 
 ```sh
 hb-host new hb-tiny --example tiny
 cd hb-tiny
-img=$(docker image inspect python:3.12-bookworm --format '{{index .RepoDigests 0}}')
-test -n "$img" && sed -i "s|^FROM python:3.12-bookworm$|FROM $img|" tasks/example-*/environment/Dockerfile
 hb-host doctor
 hb-host init
 hb-host plan

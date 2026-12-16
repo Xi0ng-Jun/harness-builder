@@ -64,7 +64,7 @@ def _package_version() -> str:
     try:
         return importlib.metadata.version("harness-builder")
     except importlib.metadata.PackageNotFoundError:
-        return "0.1.0"
+        return "0.2.0"
 
 
 def _scenario_solver_info(ledger: Ledger) -> tuple[str | None, str | None]:
@@ -128,7 +128,10 @@ def _export_readme(
         lines.extend(['', '## 接回原程序', '',
                       f"原程序：`{program['entry']}`，预期输出：`{program['artifact']}`。",
                       '可改范围：' + '、'.join(f'`{p}`' for p in program['editable']) + '。'])
-        if program['harness_args']:
+        if program.get('mode') == 'paired':
+            lines.extend(['', f"保留原程序和输入输出参数，只把提示词路径改为 `{harness_dir / program['editable'][0]}`。",
+                          '先在独立工作目录用公开输入试跑。'])
+        elif program['harness_args']:
             positions = ', '.join(str(i) for i in program['harness_args'])
             lines.extend(['', f'保留原启动方式，把 `agent.command` 第 {positions} 个参数中的 '
                           f'`{{harness}}` 替换为 `{harness_dir}`（程序名为第 0 个参数）。',

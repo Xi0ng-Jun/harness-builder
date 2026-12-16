@@ -208,10 +208,14 @@ def resolve(config: project.Project, site: project.Site, *, target: str, layout=
                    initial_harness=inputs['harness'], checks=list(checks),
                    next_action='test_evaluation')
     validation, reason = qualification.read(config, grading, inputs)
-    if validation is not None:
+    if reason == 'VALIDATION_INCOMPLETE':
+        summary['validation_progress'] = validation
+    elif validation is not None:
         summary['validation'] = validation
     if reason:
         message = {'VALIDATION_REQUIRED': 'Run hb-host plan --test.',
+                   'VALIDATION_INCOMPLETE': 'Validation is in progress or was interrupted. '
+                       'Check the original process and remaining time before retrying --test.',
                    'VALIDATION_COVERAGE': 'Include a sample for every distinct verifier.',
                    'VALIDATION_FAILED': 'Check the failed step and expected scores.'}.get(
                        reason, 'Validation evidence is incomplete or damaged. Run hb-host plan --test.')
@@ -231,6 +235,9 @@ def preview(root: Path, site: Path | None, *, exam: bool = False, test: bool = F
         found = project.find_site(site, root, required=False)
         if data.get('format') == 2:
             from . import trial
+            if data.get('mode') == 'paired':
+                from . import simple
+                return simple.resolve_plan(root, site, exam=exam, test=test, options=options).summary
             trial.check_exam(root, data.get('tasks', {}))
             draft = intake.assess(root, data, site)
             if draft['issues']:
@@ -249,7 +256,7 @@ def preview(root: Path, site: Path | None, *, exam: bool = False, test: bool = F
         target = 'exam' if exam else 'deliver'
         plan = scoped(resolve(config, machine, target=target), options)
         if test and plan.inputs:
-            qualification.run(config, machine, plan.inputs)
+            qualification.run(config, machine, plan.inputs, on_task=getattr(options, 'on_task', None))
             return preview(root, site, exam=exam, options=options)
         return plan.summary
     except (ConfigError, OSError) as e:
@@ -300,6 +307,8 @@ def describe(plan: dict) -> str:
                 if plan['not_selected']:
                     lines.append('Outside validation sample: ' + ', '.join(plan['not_selected']))
     if 'budget' in plan:
+        if plan.get('deadline'):
+            lines.append('Project stop time (UTC, including validation and approval): ' + plan['deadline'])
         if 'scope' in plan:
             scope = plan['scope']
             lines.append(f"Sandbox: {scope['sandbox']}; tasks: {scope['tasks'] or 'all practice'}; "
@@ -314,7 +323,14 @@ def describe(plan: dict) -> str:
             lines.append(f"{label}: {b[key]['runs']} runs, at most {b[key]['max_runs']} with retries")
     if imported := plan.get('baseline_import'):
         lines.append(f"Reused baseline: {len(imported['runs'])} valid v0 runs; archive {imported['sha256']}")
+    if progress := plan.get('validation_progress'):
+        lines.append(f"Validation reports: {progress['reported']}/{progress['total']} (not verified)")
+        if progress['last_task']:
+            lines.append(f"Last task: {progress['last_task']}; last step: {progress['last_step'] or 'starting'}")
+        lines.append(f"Evidence: {progress['directory']}")
     if validation := plan.get('validation'):
+        if validation.get('resumed'):
+            lines.append('Resumed verified tasks: ' + ', '.join(validation['resumed']))
         lines.append(f"Validated: {len(validation['covered'])}; untested: " +
                      (', '.join(validation['untested']) or 'none'))
         for row in validation['tasks']:

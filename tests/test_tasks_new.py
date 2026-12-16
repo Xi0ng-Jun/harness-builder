@@ -32,7 +32,7 @@ def test_tasks_new_inside_fresh_project_and_static_check(tmp_path, monkeypatch, 
     assert 'agent' not in parsed
 
     dockerfile = (task_dir / 'environment/Dockerfile').read_text(encoding='utf-8')
-    assert 'FROM python:3.12-bookworm' in dockerfile
+    assert f'FROM {project.PYTHON_IMAGE}' in dockerfile
     assert 'WORKDIR /work' in dockerfile
 
     solve = task_dir / 'solution/solve.sh'

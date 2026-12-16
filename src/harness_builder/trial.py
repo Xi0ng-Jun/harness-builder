@@ -72,6 +72,8 @@ def check_exam(root, tasks):
 
 def _proposal(root, site, tid, state=None):
     path, raw, digest = project._read(root / project.PROJECT_NAME)
+    if raw.get('mode') == 'paired':
+        raise ConfigError('For paired programs, use plan --test before go, not try.')
     tasks = raw.get('tasks', {})
     if not isinstance(tasks, dict) or 'path' not in tasks or not isinstance(tasks.get('groups', {}), dict):
         raise ConfigError('Provide local cases and explicit group information')

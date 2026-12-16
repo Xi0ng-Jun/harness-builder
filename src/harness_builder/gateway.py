@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from . import window
 from .ledger import now
 
 TOKEN_COUNTERS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
@@ -455,6 +456,8 @@ class Gateway:
                 return None, (401, "authentication_error", "unknown or revoked key", None)
             c.inflight += 1  # until _account
             self._inflight += 1
+            if window.remaining_seconds() == 0:
+                return c, (403, 'permission_error', 'project time expired', 'budget')
             if method != "GET":
                 model = req.get("model") if isinstance(req, dict) else None
                 if model != c.model:

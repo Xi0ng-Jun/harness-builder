@@ -1,6 +1,6 @@
 # 教程 1：跑通示例项目
 
-已有业务项目时，从用户确认的评分标准开始：`hb-host init --rule grading/rules.md`。这里的 `tiny` 已有固定判卷，只用来验证流程。
+已有业务程序请直接[接入程序](./connect)，不要先创建模板。这里的 `tiny` 演示的是使用 DSH 和 Claude Code 两种内置产品的 Harbor 流程。
 
 ## 第一次使用
 
@@ -166,7 +166,7 @@ hb-host status
 tail -n 20 state/go.log
 ```
 
-`status` 第一行 `in use:` 是当前正在做什么；变成 `no` 就是全部结束了。下面是那次实测结束后的输出（那次多开了一组“不许调用模型”的对照，这里略去它那一行）：
+`status` 第一行 `in use:` 是当前正在做什么；变成 `no` 就是全部结束了。下面摘录了那次实测结束后的输出：
 
 ```text
 in use:      no

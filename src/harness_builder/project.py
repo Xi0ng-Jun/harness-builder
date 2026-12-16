@@ -823,7 +823,7 @@ upstream_key_env = "HB_UPSTREAM_KEY"
 
 [developer]
 # 开发沙盒用的 Docker 镜像，镜像里要有 python3
-image = "python:3.12-bookworm"
+image = "{image}"
 # 传给开发 agent 产品的额外参数，例如 ["--effort", "max"]；不需要就写 []
 args = []
 # 可选：python = "/usr/bin/python3"、memory = "16g"、cpus = 4、pids_limit = 1024
@@ -877,6 +877,7 @@ def new(name: str, *, example: str | None = None, site=None) -> tuple[Path, Path
         name=name, practice=show(ids[0]), exam=show(ids[1])), encoding='utf-8')
     if found is None:
         (root / SITE_NAME).write_text(SITE_EXAMPLE.format(
+            image=PYTHON_IMAGE,
             dsh=runtime.executable(runtime.built_in('dsh')),
             claude=runtime.executable(runtime.built_in('claude-code')),
             codex=runtime.executable(runtime.built_in('codex'))), encoding='utf-8')

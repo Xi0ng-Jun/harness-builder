@@ -4,6 +4,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shlex
+import shutil
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
@@ -23,6 +25,8 @@ def _publish(path, data):
 
 def run(ns):
     root = Path.cwd()
+    if ns.pull_image and not ns.install:
+        raise ConfigError('--pull-image requires --install (allows downloads).')
     if ns.local and (ns.site or os.environ.get('HB_SITE')):
         raise ConfigError('For --local, omit --site and unset HB_SITE first; both override local files.')
     local = root / project.SITE_NAME
@@ -37,7 +41,7 @@ def run(ns):
         settings = project.upstream_settings(site.models)
         if (ns.runtime_dir and any(dest != Path(ns.runtime_dir).expanduser().resolve() / name
                                    for name, dest in products.items()) or
-                ns.product and set(products) != set(ns.product) or
+                ns.product and not set(ns.product).issubset(products) or
                 ns.key_env and ns.key_env != settings['key_env'] or
                 ns.url_env and settings['url'] != '${' + ns.url_env + '}' or
                 ns.auth and (settings['auth_header'], settings['auth_prefix']) !=
@@ -52,7 +56,9 @@ def run(ns):
         base = (Path(ns.runtime_dir).expanduser() if ns.runtime_dir else
                 Path.home() / '.local/share/harness-builder/runtimes').resolve()
         products = {name: base / name for name in ns.product or ('dsh', 'claude-code')}
-        data = dict(harbor='harbor', reserve_seconds=20, stop_grace_seconds=10,
+        local_harbor = Path(sys.executable).with_name('harbor')
+        harbor = str(local_harbor) if not shutil.which('harbor') and local_harbor.is_file() else 'harbor'
+        data = dict(harbor=harbor, reserve_seconds=20, stop_grace_seconds=10,
                     models=dict(upstream_url='${' + url + '}', upstream_key_env=key, auth=ns.auth or 'x-api-key'),
                     developer=dict(image=image, args=[]),
                     products={name: {'path': str(dest)} for name, dest in products.items()})
@@ -62,6 +68,8 @@ def run(ns):
         issues.append(planning.issue('IMAGE_NOT_PINNED', 'developer.image',
                       f'Pin the developer image in {path} to image@sha256:digest.'))
     for name, dest in products.items():
+        if ns.product and name not in ns.product:
+            continue
         problem = runtime.problem(dest, site.descriptions[name] if found else runtime.built_in(name))
         state = 'reuse'
         if problem:
@@ -76,6 +84,12 @@ def run(ns):
     created = False
     command = None
     action = 'resolve_issues'
+    if ns.pull_image and not issues:
+        if subprocess.run(['docker', 'image', 'inspect', image], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode:
+            print(f'Preparing {image} ...', file=sys.stderr, flush=True)
+            if subprocess.run(['docker', 'pull', image], stdout=sys.stderr).returncode:
+                raise ConfigError('IMAGE_UNAVAILABLE: prepare the pinned image on this Docker host and retry.')
     if not found and not issues:
         if ns.install or (ns.apply and not missing):
             for row in rows:
@@ -103,6 +117,8 @@ def run(ns):
                 'Download missing runtimes and create site.toml.' if missing else 'Register existing runtimes.', user=True))
     if not issues:
         action = 'plan' if (root / project.PROJECT_NAME).is_file() else 'init'
+        if action == 'init' and (ns.product == ['claude-code'] or set(products) == {'claude-code'}):
+            action = 'connect'
         command = ['hb-host', *(['--site', str(path)] if ns.site else []), action]
     return dict(site=str(path), created=created, ready=not issues, issues=issues, next_action=action,
                 next_command=command, products=rows, developer_image=image,

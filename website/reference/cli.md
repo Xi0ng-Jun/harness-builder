@@ -23,6 +23,9 @@
 
 | 命令 | 作用 |
 |---|---|
+| `hb-host guide` | 输出受托操作手册；`--json guide` 读取 `guide` 字段 |
+| `hb-host new support --example tickets` | 创建模拟业务原件，不生成项目或启动实验 |
+| `hb-host connect` | 只读发现现成程序和分组。`--apply` 交互确认或由 `--json` 从标准输入读取完整 `draft`；可选 `--time-limit 30m` 从接入起计时，覆盖验题、等待和执行，到期退出 124 |
 | `hb-host prepare` | 只读预览。`--apply` 只登记已有运行包，`--install` 允许安装缺失的包；已有站点不覆盖。`--local` 使用项目目录，`--runtime-dir DIR` 指定产品目录的父文件夹 |
 | `hb-host init --example tiny --model NAME` | 当前空目录生成两道固定评分教学题。开发上限 5 分钟、40 请求；另有接入、基线和交付开销 |
 | `hb-host init --rule grading/rules.md` | 从用户的固定评分标准生成草稿。已有完整 Harbor 判卷可用 `init --agent dsh --tasks tasks`，不会覆盖已有项目 |
@@ -104,7 +107,7 @@ upstream_key_env = "HB_UPSTREAM_KEY"
 auth = "x-api-key"
 
 [developer]
-image = "python:3.12-bookworm"
+image = "python@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7"
 args = []
 
 [products.claude-code]
@@ -169,7 +172,6 @@ aggregate = "mean"
 failure_score = 0
 invalid_reruns = 1
 uses = 1
-without_model = false
 ```
 
 | 字段 | 含义 |
@@ -199,4 +201,3 @@ without_model = false
 | `[exam] failure_score` | 一次运行没得到分数时记几分 |
 | `[exam] invalid_reruns` | 无效的运行最多重做几次 |
 | `[exam] uses` | 这批考试题最多考几次 |
-| `[exam] without_model` | 是否加一组“交付的外挂、但不许调用模型”的对照 |

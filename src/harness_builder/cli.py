@@ -8,15 +8,15 @@ the host side is called ``hb-host`` so the two cannot be confused.
 
   prepare [--local] [--apply | --install]
                       preview a site, register existing runtimes or explicitly install missing ones
-  connect [--apply]   discover a file program; --apply asks for decisions (JSON: draft on stdin)
+  guide               show the host operator instructions
+  connect [--apply] [--time-limit 30m]   discover a file program; --apply asks for decisions (JSON: draft on stdin)
   init [--example tiny --model NAME | --rule FILE | --agent PRODUCT --tasks DIR]
                       create a project draft without executing discovered files
   plan [--test] [--exam | --until STAGE]
                       preview effective inputs and budgets; --test also validates scoring
                       privately. Confirm the exact plan with --accept-plan ID on formal commands.
-  new NAME [--example tiny]
-                      create a project folder with project.toml (and a site.toml template
-                      when no site file is found), optionally with two tutorial tasks
+  new NAME [--example tiny|tickets]
+                      create a project template, two tiny tasks, or raw ticket files for connect
   doctor [--model [NAME]]
                       check the site file and this machine; --model sends one tiny request
   setup               build (or rebuild) the current project's scenario directory
@@ -80,7 +80,7 @@ import sys
 from pathlib import Path
 
 from . import baseline, check, delivery, display, exam, go, product_install, project, report, runtime, setup
-from . import scenario as sc
+from . import scenario as sc, window
 from .develop import DevSession, SessionRefused, add_materials, make_sandbox
 from .gateway import Gateway, GatewayError
 from .harness_repo import HarnessError
@@ -94,7 +94,7 @@ from .state import Busy, State, holder, open_state, read_state
 PROG = "hb-host"
 REQUEST_LOG = "model-requests.jsonl"  # the model exit's request log, in the state directory
 NEEDS_CURRENT_SCENARIO = ("check", "baseline", "develop", "deliver", "exam", "go")
-OPERATOR = {'prepare', 'connect', 'new', 'init', 'plan', 'try', 'go', 'status', 'results', 'doctor', 'setup', 'study'}
+OPERATOR = {'guide', 'prepare', 'connect', 'new', 'init', 'plan', 'try', 'go', 'status', 'results', 'doctor', 'setup', 'study'}
 
 
 class Refused(Exception):
@@ -451,6 +451,17 @@ def _verify(ns) -> int:
 
 
 def _new(ns) -> int:
+    if ns.example == 'tickets':
+        import shutil
+        if not project.IDENTIFIER.fullmatch(ns.name) or Path(project.PROJECT_NAME).exists():
+            raise Refused('Choose a new directory name outside an existing project.')
+        root = Path.cwd() / ns.name
+        shutil.copytree(Path(__file__).parent / 'examples/tickets', root,
+                        ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        _emit(ns, dict(created=True, cwd=str(root), ready=False, next_action='connect',
+                       next_command=[PROG, 'connect']),
+              lambda: f'Created example business files. Next: cd {ns.name} && hb-host connect')
+        return 0
     root, site, template = project.new(ns.name, example=ns.example, site=ns.site)
     if ns.json:
         prefix = [PROG, *(['--site', str(site)] if ns.site else [])]
@@ -499,6 +510,14 @@ def _try(ns) -> int:
     return code
 
 
+def _guide(ns) -> int:
+    source = Path(__file__).resolve().parents[2] / 'skills/hb-operator/SKILL.md'
+    installed = Path(sys.prefix) / 'share/harness-builder/SKILL.md'
+    text = (source if source.is_file() else installed).read_text(encoding='utf-8')
+    _emit(ns, dict(guide=text, next_action='prepare'), lambda: text)
+    return 0
+
+
 def _prepare(ns) -> int:
     from . import prepare
     result = prepare.run(ns)
@@ -543,6 +562,31 @@ def _init(ns) -> int:
 
 
 def _plan(ns) -> int:
+    from . import planning, qualification
+    attempt = None
+
+    def on_task(dest, checks, index, tid):
+        nonlocal attempt
+        attempt = (dest, checks)
+        if not ns.json:
+            print(f'Validating {index}/{len(checks)} {tid} (no model calls)', file=sys.stderr, flush=True)
+
+    ns.on_task = on_task
+    try:
+        return _show_plan(ns)
+    except KeyboardInterrupt:
+        if not ns.test:
+            raise
+        issue = planning.issue('VALIDATION_INTERRUPTED', 'evaluation',
+                               'Validation interrupted. Check the remaining time before retrying.')
+        result = planning.incomplete([issue], launch_ready=False, next_action='plan')
+        if attempt:
+            result['validation_progress'] = qualification.progress(*attempt)
+        _emit(ns, result, lambda: planning.describe(result))
+        return 130
+
+
+def _show_plan(ns) -> int:
     from . import native_plan, planning
     if ns.scenario is not None:
         try:
@@ -663,17 +707,20 @@ def _parser() -> argparse.ArgumentParser:
     c = command('try', _try, 'authorize one public case without starting a formal experiment')
     c.add_argument('task')
     c.add_argument('--accept-plan', metavar='ID')
+    command('guide', _guide, 'read the instructions for a delegated operator')
     c = command('prepare', _prepare, 'preview machine setup; no writes or downloads by default')
     g = c.add_mutually_exclusive_group()
     g.add_argument('--apply', action='store_true', help='create site.toml using existing runtimes only')
     g.add_argument('--install', action='store_true', help='install missing runtimes with Docker/npm and create site.toml')
     c.add_argument('--local', action='store_true', help='use ./site.toml instead of the shared home site')
+    c.add_argument('--pull-image', action='store_true', help='with --install, fetch the pinned sandbox image if missing')
     c.add_argument('--runtime-dir', metavar='DIR', help='parent of runtime directories, one per product')
     c.add_argument('--product', action='append', choices=tuple(runtime.BUILT_IN), help='repeatable; defaults to dsh and claude-code')
     c.add_argument('--url-env', help='service URL variable name (default: ANTHROPIC_BASE_URL)')
     c.add_argument('--key-env', help='key variable name (default: ANTHROPIC_AUTH_TOKEN)')
     c.add_argument('--auth', choices=('x-api-key', 'bearer'))
     c = command('connect', _connect, 'inspect an existing single-output program without executing it')
+    c.add_argument('--time-limit', help='total window from connect --apply, including validation and approval (e.g. 30m)')
     c.add_argument('--apply', action='store_true', help='create project.toml interactively; with --json, read the confirmed draft object from stdin')
     c = command('init', _init, 'start a scoring-first draft without running project code')
     c.add_argument('--example', choices=('tiny',), help='create two scored tutorial tasks in the current directory')
@@ -690,7 +737,7 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument('--tasks', metavar='DIR', help='existing task or case directory')
     c = command("new", _new, "create a local project with example configuration")
     c.add_argument("name")
-    c.add_argument("--example", choices=("tiny",), help="include two synthetic Harbor tutorial tasks")
+    c.add_argument("--example", choices=('tiny', 'tickets'), help='tiny Harbor tasks or raw Python support tickets')
     c = command("doctor", _doctor, "check the site file and this machine")
     c.add_argument("--model", nargs="?", const="", default=None, metavar="NAME",
                    help="send one tiny request to test the model (default: project.toml models)")
@@ -817,7 +864,7 @@ def main(argv=None) -> int:
         for key in ("scenario", "state"):
             if getattr(ns, key) is not None:
                 setattr(ns, key, Path(getattr(ns, key)).resolve())
-        if ns.cmd not in ("prepare", "connect", "new", "doctor", "setup", "tasks", "product", "plan", "init", "try"):
+        if ns.cmd not in ('guide', "prepare", "connect", "new", "doctor", "setup", "tasks", "product", "plan", "init", "try"):
             need_scenario = ns.cmd not in ("view", "export", "results") and ns.scenario is None
             if need_scenario or ns.state is None:
                 if not (Path(project.PROJECT_NAME).exists() or Path(project.PROJECT_NAME).is_symlink()):
@@ -860,7 +907,18 @@ def main(argv=None) -> int:
                         )
                     setup.require_current(ns.project, project.load_site(
                         project.find_site(ns.site, ns.project.root)))
-        return ns.func(ns)
+        deadline = None
+        if (ns.cmd in ('go', 'baseline', 'develop', 'deliver', 'exam', 'check') or
+                (ns.cmd == 'plan' and ns.test)) and (getattr(ns, 'file_program', False) or
+                (ns.scenario is None and Path(project.PROJECT_NAME).is_file())):
+            _, raw, _ = project._read(project.PROJECT_NAME)
+            deadline = raw.get('deadline')
+        with window.enforce(deadline):
+            return ns.func(ns)
+    except window.Expired:
+        _problem(ns, 'TIME_LIMIT: Project time expired. Review progress before authorizing a new window.',
+                 action='review_budget')
+        return 124
     except ERRORS + (OSError,) as e:
         print(f"{PROG}: {e}", file=sys.stderr)
         if ns.json and ns.cmd in OPERATOR:

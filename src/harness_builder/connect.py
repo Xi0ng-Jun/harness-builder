@@ -10,7 +10,7 @@ from pathlib import Path
 import shlex
 import sys
 
-from . import intake, planning, project, runtime, simple, task_toml
+from . import intake, paired, planning, project, runtime, simple, task_toml, window
 from .project_paths import ConfigError
 
 RULE_EXTENSIONS = {'.md', '.txt', '.rst', '.json', '.toml', '.yaml', '.yml'}
@@ -23,6 +23,8 @@ def _children(folder):
 
 
 def discover(root, site):
+    if row := paired.discover(root, site):
+        return row
     source = root / 'runtime'
     programs = _children(source)
     if not source.is_symlink():
@@ -75,7 +77,9 @@ def discover(root, site):
 
 def describe(row, *, prompts=False):
     lines = []
-    if 'candidates' in row:
+    if 'contract' in row:
+        lines.append(paired.describe(row))
+    elif 'candidates' in row:
         lines.append('File program discovery (read only). Candidates, not approvals:')
         for key, values in dict(row['candidates'], cases=row['cases']).items():
             lines.append(f'  {key}: ' + (shlex.join(values) or 'none found'))
@@ -187,8 +191,12 @@ def _unique(pairs):
 
 
 def _validate(root, site, data):
+    if isinstance(data, dict) and data.get('mode') == 'paired':
+        text = task_toml.dump_toml(data)
+        plan, _ = simple.program_plan(root, site, data, sha256(text.encode()).hexdigest(), target='deliver')
+        return text if plan.inputs else None, plan.summary, None
     project._table(data, 'draft', {'format': int, 'name': str, 'agent': dict, 'developer': dict,
-                                  'tasks': dict, 'evaluation': dict})
+                                  'tasks': dict, 'evaluation': dict}, {'deadline': int})
     agent, tasks, _, grading = intake._sections(data)
     if data['format'] != 2 or 'runtime' not in agent:
         raise ConfigError('Send the completed format 2 file program draft, not the discovery response.')
@@ -225,6 +233,9 @@ def _validate(root, site, data):
 
 def run(ns):
     root = Path.cwd()
+    if ns.time_limit is not None and not ns.apply:
+        raise ConfigError('Use --time-limit when creating a project with connect --apply.')
+    deadline = window.start(ns.time_limit) if ns.time_limit is not None else None
     path = root / project.PROJECT_NAME
     prefix = ['hb-host', *(['--site', ns.site] if ns.site else [])]
     if path.exists() or path.is_symlink():
@@ -243,15 +254,23 @@ def run(ns):
             if sys.stdin.isatty():
                 raise ConfigError('Pass the confirmed draft as a JSON object on stdin.')
             data = json.load(sys.stdin, object_pairs_hook=_unique)
+            if isinstance(data, dict) and 'deadline' in data:
+                raise ConfigError('Do not set deadline in the draft. Use --time-limit on connect --apply.')
         else:
             if not sys.stdin.isatty():
                 raise ConfigError('Use --json connect --apply with a completed draft on stdin.')
-            data = _ask(row)
+            data = paired.ask(row) if 'contract' in row else _ask(row)
+        if deadline and isinstance(data, dict):
+            data['deadline'] = deadline
         text, summary, trial_id = _validate(root, ns.site, data)
+        if deadline and trial_id:
+            raise ConfigError('Time limits require a complete project, not a one-case trial.')
         if not text:
             return dict(summary, created=False)
         if not ns.json:
             print(text)
+            if deadline:
+                print('Stop time (UTC): ' + window.check(deadline))
             if input('Create project.toml only? [y/N] ').strip().lower() not in ('yes', 'y'):
                 return planning.incomplete([], stage='connect', created=False, next_action='cancelled')
     except (EOFError, KeyboardInterrupt):

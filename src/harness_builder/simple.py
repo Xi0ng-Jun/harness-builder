@@ -7,10 +7,11 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import shutil
+import time
 import tomllib
 from tempfile import TemporaryDirectory
 
-from . import evaluation, intake, planning, project, qualification, runtime, task_toml
+from . import evaluation, intake, planning, project, qualification, runtime, task_toml, window
 from .harness_repo import _file_hash
 from .project_paths import ConfigError, disjoint, check_materials, resolve
 from .simple_grader import grade
@@ -100,7 +101,8 @@ def _command(section):
 
 
 def _adapter(layout, source, command, editable):
-    layout.copy(source, Path('runtime'))
+    if source.is_dir():
+        layout.copy(source, Path('runtime'))
     product = Path('adapter')
     harness = product / 'harness'
     layout.write(harness / 'start', START, True)
@@ -145,6 +147,14 @@ def validate_candidate(scene, harness):
 def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None):
     layout = Layout()
     data = deepcopy(draft) if draft is not None else project._read(root / project.PROJECT_NAME)[1]
+    if 'deadline' in data:
+        window.check(data.pop('deadline'))
+    pairs = None
+    if data.get('mode') == 'paired':
+        from . import paired
+        if trial_id is not None:
+            raise ConfigError('For paired programs, use plan --test before go, not try.')
+        pairs, labels, wrong = paired.prepare(root, data, layout, _path)
     agent, tasks, _, grading = intake._sections(data)
     project._table(tasks, 'tasks', {'path': str, 'practice': list, 'exam': list}, {'groups': dict})
     project._table(agent, 'agent', {'runtime': str, 'command': list, 'editable': list, 'model': str},
@@ -158,27 +168,33 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None):
         grading['checks'] = {k: v for k, v in grading['checks'].items() if k == trial_id}
     else:
         split, _ = project._split(tasks, 'tasks')
-    source = _path(root, agent['runtime'])
+    source = _path(root, agent['runtime'], directory=not pairs)
     cases = _path(root, tasks['path'])
     rule = _path(root, grading['rule'], directory=False)
-    package = _path(root, 'grading')
+    package = rule if pairs else _path(root, 'grading')
     if not rule.is_relative_to(package) or not rule.read_bytes().strip():
         raise ConfigError('Provide the scoring rule in grading/')
     command = _command(agent)
-    if not os.access(_path(source, command[0], directory=False), os.X_OK):
+    if not pairs and not os.access(_path(source, command[0], directory=False), os.X_OK):
         raise ConfigError('The agent program must be executable')
     grader = _command(grading)
     if grader[0] != 'python3' or len(grader) < 2 or grader[1].startswith('-'):
         raise ConfigError('Use an offline python3 script in grading/')
-    _path(package, grader[1], directory=False)
+    if not pairs:
+        _path(package, grader[1], directory=False)
     artifact = grading['artifact']
     if not runtime.FILE_NAME.fullmatch(artifact):
         raise ConfigError('Declare a single output file name')
     if not grading['checks']:
         raise ConfigError('Supply known reference and wrong submissions')
-    reserved = [source, cases, package, root / 'private', root / '.hb', root / 'state',
+    fixed = [source, cases, package]
+    if pairs:
+        fixed.append(labels)
+        if wrong:
+            fixed.append(wrong)
+    reserved = [*fixed, root / 'private', root / '.hb', root / 'state', root / 'output',
                 root / 'scenario', root / 'task-check', root / 'site.toml', root / 'project.toml']
-    for index, path in enumerate(reserved[:3]):
+    for index, path in enumerate(fixed):
         for other in reserved[index + 1:]:
             disjoint(path, other, 'program inputs')
     editable = {}
@@ -193,7 +209,7 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None):
         raise ConfigError('Specify agent.editable')
     site_path = project.find_site(site, root)
     machine = project.load_site(site_path)
-    for path in [source, *editable.values()]:
+    for path in [*fixed, *editable.values()]:
         disjoint(path, site_path, 'site file and public inputs')
     material_paths = project._table(data.get('materials', {'paths': []}), 'materials', {'paths': list})['paths']
     paths = [resolve(root, m) for m in project._strings(material_paths, 'materials.paths')]
@@ -224,32 +240,49 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None):
     checks = {}
     seen = {}
     for tid in selected:
-        case = _path(cases, tid)
         target = Path('tasks') / tid
-        instruction = _path(case, 'instruction.md', directory=False)
-        inputs = _path(case, 'input')
-        if (inputs / artifact).exists():
-            raise ConfigError('The declared output must not exist in the public input')
-        text = instruction.read_text(encoding='utf-8')
+        if pairs:
+            inputs, label = pairs[tid]
+            text = f'Process input.txt for {tid} and write {artifact}.'
+        else:
+            case = _path(cases, tid)
+            inputs = _path(case, 'input')
+            if (inputs / artifact).exists():
+                raise ConfigError('The declared output must not exist in the public input')
+            text = _path(case, 'instruction.md', directory=False).read_text(encoding='utf-8')
         side = tid in split['practice']
         if not text.strip() or seen.setdefault(text, side) != side:
             raise ConfigError(f'{tid}: empty or shared practice and exam instruction')
         layout.write(target / 'instruction.md', text)
         layout.write(target / 'task.toml', task_toml.dump_toml({'schema_version': '1.4',
-               'artifacts': [f'/work/{artifact}'], 'environment': {'workdir': '/work'}}))
-        layout.write(target / 'environment/Dockerfile', f'FROM {image}\nWORKDIR /work\nCOPY input/ /work/\n')
-        layout.copy(inputs, target / 'environment/input')
+               'artifacts': [f'/work/{artifact}'], 'environment': {'workdir': '/work', 'docker_image': image}}))
+        # Harbor uploads loose environment files to the workdir on a fresh prebuilt container.
         tests = target / 'tests'
-        layout.copy(package, tests / 'grading')
-        if (case / 'private').is_dir():
-            layout.copy(case / 'private', tests / 'case')
+        if pairs:
+            layout.write(target / 'environment/input.txt', inputs)
+            layout.write(tests / 'grading/score.py', rule)
+            layout.write(tests / 'case/label', label)
         else:
-            layout.directories.add(tests / 'case')
+            if any(p.name.lower() in ('dockerfile', 'docker-compose.yaml') for p in inputs.iterdir()):
+                raise ConfigError(f'{tid}: reserved Harbor build file in public inputs')
+            layout.copy(inputs, target / 'environment')
+            layout.copy(package, tests / 'grading')
+            if (case / 'private').is_dir():
+                layout.copy(case / 'private', tests / 'case')
+            else:
+                layout.directories.add(tests / 'case')
         layout.write(tests / 'verify.py', Path(__file__).with_name('simple_grader.py'))
         layout.write(tests / 'grading.json', json.dumps({'command': grader, 'artifact': artifact}))
         layout.write(tests / 'test.sh', '#!/bin/sh\nexec python3 -I -B /tests/verify.py\n', True)
         sample = grading['checks'].get(tid)
         if sample is None:
+            continue
+        if pairs:
+            checks[tid] = dict(sample)
+            for key, content in [('reference', label), ('wrong', wrong or '{}')]:
+                out = Path('private') / tid / key / 'artifacts/work'
+                layout.write(out / artifact, content)
+                checks[tid][key] = f'private/{tid}/{key}'
             continue
         project._table(sample, f'checks.{tid}', {'reference': str, 'wrong': str,
                        'score': project.NUMBER, 'empty_score': project.NUMBER, 'wrong_score': project.NUMBER})
@@ -284,18 +317,33 @@ def program_plan(root, site, draft, digest, *, target, options=None, trial_id=No
     from . import trial
     layout, data, machine = layout_for(root, site, extra=getattr(options, 'materials', ()),
                                        draft=draft, trial_id=trial_id)
-    trial.check_exam(root, draft['tasks'])
+    if draft.get('mode') == 'paired':
+        if trial.read(root):
+            raise ConfigError('Do not reuse a trial directory for paired files. Verify an independent split.')
+    else:
+        trial.check_exam(root, draft['tasks'])
     path = root / project.PROJECT_NAME
     config = project.parse_project(path, data, digest, site_path=machine.path, generated=True, trial_id=trial_id)
     plan = planning.scoped(planning.resolve(config, machine, target=target, layout=layout), options)
+    if plan.inputs and 'deadline' in draft:
+        deadline = draft['deadline']
+        plan.inputs['deadline'] = deadline
+        plan.summary.update(deadline=window.check(deadline), plan_id=evaluation.digest(plan.inputs))
+        if deadline <= time.time():
+            plan.summary.update(ready=False, launch_ready=False, next_action='review_budget')
+            plan.summary['issues'].insert(0, planning.issue('TIME_LIMIT', 'deadline',
+                'Project time expired. Review results before starting a new experiment.', user=True))
     agent, grading = draft['agent'], draft['evaluation']
-    plan.summary['program'] = {'entry': str(Path(agent['runtime']) / agent['command'][0]),
+    paired = draft.get('mode') == 'paired'
+    plan.summary['program'] = {'entry': agent['runtime'] if paired else str(Path(agent['runtime']) / agent['command'][0]),
                                'editable': agent['editable'], 'artifact': grading['artifact'],
-                               'harness_args': [i for i, arg in enumerate(agent['command'])
+                               'harness_args': [1] if paired else [i for i, arg in enumerate(agent['command'])
                                                 if i and '{harness}' in arg]}
     plan.summary['split'] = config.split
+    if paired:
+        plan.summary['program']['mode'] = 'paired'
     if 'scoring' in plan.summary:
-        plan.summary['scoring'].update(rule=grading['rule'], grader='grading/' + grading['command'][1])
+        plan.summary['scoring'].update(rule=grading['rule'], grader=grading['rule'] if paired else 'grading/' + grading['command'][1])
     return plan, layout
 
 
@@ -312,6 +360,7 @@ def resolve_plan(root, site, *, exam, test, options):
             actual = planning.resolve(staged, local, target=target)
             if not actual.inputs or qualification.identity(actual.inputs) != qualification.identity(plan.inputs):
                 raise ConfigError('Generated tasks or products differ from the preview')
-            qualification.run(staged, local, actual.inputs, evidence_for=plan.project)
+            qualification.run(staged, local, actual.inputs, evidence_for=plan.project,
+                              on_task=getattr(options, 'on_task', None))
         return resolve_plan(root, site, exam=exam, test=False, options=options)
     return plan

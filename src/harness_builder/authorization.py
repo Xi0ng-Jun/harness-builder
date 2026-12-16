@@ -204,7 +204,8 @@ def start(ns) -> State:
     accepted = _confirm(ns, plan)
     if ns.cmd == 'go' and plan.summary.get('launch_issues'):
         raise ConfigError('MODEL_ENV_REQUIRED: ' + ' '.join(i['message'] for i in plan.summary['launch_issues']))
-    if not plan.summary['ready'] and plan.summary['issues'][0]['code'] == 'VALIDATION_REQUIRED':
+    if (not plan.summary['ready'] and plan.summary.get('program', {}).get('mode') != 'paired'
+            and plan.summary['issues'][0]['code'] == 'VALIDATION_REQUIRED'):
         plan = _resolve(ns, test=True)
     if not plan.summary['ready'] and plan.summary['issues']:
         issue = plan.summary['issues'][0]

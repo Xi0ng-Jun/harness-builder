@@ -119,9 +119,6 @@ requests = 200
 
 [limits]
 run_budget = { requests = 10 }             # 每次做题最多 10 次模型请求
-
-[exam]
-without_model = true                       # 加一组不许调用模型的对照
 ```
 
 注意 `samples/` 放在项目根目录，不在 `tasks/` 里，也不在 `materials/` 里。`materials/` 里的东西开发 agent 都能看到，错误答案放进去等于提示了答案的结构。
@@ -184,20 +181,18 @@ hb-host report
 hb-host view --out signoff-view.html
 ```
 
-报告开头的对比表形如下面这样，数字是示意：
+下面摘录了报告中交付版和基线的两行，数字是示意：
 
 ```text
 | 对象 | 版本 | 模型 | 汇总（mean） | 相对基线 | ir-drop-hotspot-exam | clock-skew-matrix-exam | 耗时 | 请求数 | Token |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | delivered | v3 | 允许 | 1.0 | +1.0 | 1.0 | 1.0 | 26.2s | 6 | 14820 |
 | baseline | v0 | 允许 | 0.0 | — | 0.0 | 0.0 | 7.4s | 2 | 3190 |
-| delivered-without-model | v3 | 禁用 | 0.0 | 0 | 0.0 | 0.0 | 2.1s | 0 | 0 |
 ```
 
-读这张表时看三件事：
+读这张表时看两件事：
 
 - `delivered` 比 `baseline` 高多少。这是在开发 agent 没见过的两道题上的差距。
-- `delivered-without-model` 是不是接近 0。如果它也很高，说明外挂是靠写死的脚本得分，而不是让模型做得更好。
 - 交付版多花了多少请求和 token。分数提高通常伴随着花费增加，是否划算由你判断。
 
 ## 6. 把外挂用回自己的程序

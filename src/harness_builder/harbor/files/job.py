@@ -53,7 +53,9 @@ def configure_job(site, task, out, name, agent, task_env, mounts, *, verify, art
         service['cpus'] = task_env['cpus']
     if 'memory_mb' in task_env:
         service['mem_limit'] = f"{int(task_env['memory_mb'])}m"
-    if site.get('build_args'):
+    if task_env.get('docker_image') and task_env.get('workdir') == '/work':
+        service['working_dir'] = '/work'
+    if site.get('build_args') and not task_env.get('docker_image'):
         service['build'] = {'args': site['build_args']}
     overlay = hb / 'compose.yaml'
     dump(overlay, {'services': {'main': service}})

@@ -3,21 +3,21 @@ layout: home
 hero:
   name: harness-builder
   text: 自动改进外挂<br>用没见过的题验证
-  tagline: 你提供题目和要优化的程序。它在断网沙盒里反复修改外挂并试跑，最后在保留的考试题上与原版对比，给出报告和可以直接使用的外挂文件夹。
+  tagline: 你确定评分标准，由开发 Agent 在隔离环境里修改、试跑并交付。你可以自己操作，也可以让 Agent 帮你接入。留出集考试需要另行确认。
   actions:
     - theme: brand
-      text: 教程 1：跑通示例项目
-      link: /tutorials/quickstart
+      text: 接入我的程序
+      link: /tutorials/connect
     - theme: alt
-      text: 它是什么、怎么工作
-      link: /guide/overview
+      text: 安装和配置
+      link: /guide/installation
 features:
   - title: 自动改，不用人盯
-    details: 一个开发 agent 在断网沙盒里读练习题的运行日志、修改外挂、再试跑，直到交付一个版本。一条命令后台跑完，中断后重跑同一条命令即可继续。
+    details: 开发 Agent 读练习日志、修改外挂、再试跑。你可以后台运行，查看进度、用量和交付路径。
   - title: 用没见过的题验证
     details: 考试题从不进入开发沙盒。交付的版本和原版在同样的模型、设置和预算下各做一遍考试题，报告里并排列出分数和花费。
   - title: 结果能带走
-    details: 导出的是一个普通文件夹，可以直接用在生产环境，也可以作为下一轮优化的起点。
+    details: 导出的是一个普通文件夹。保留原件，按交付说明切换、试用或回退。
 ---
 
 ## 外挂是什么
@@ -30,12 +30,18 @@ features:
 
 <WorkflowHeroDiagram initialStage="all" />
 
-## 安装
+## 交给自己的 Agent
 
-需要 Python 3.12 以上。真正运行还需要 Linux（或 WSL2）、Docker 和 Harbor 0.24，见[安装和配置](/guide/installation)。
+> 请用 https://github.com/Xi0ng-Jun/harness-builder 优化当前目录的程序。先读 `skills/hb-operator/SKILL.md`，已安装可运行 `hb-host guide`。保留现有评分、分组和原件，一次列出缺少的决定。联网安装、调用模型和考试分别等我批准。
+
+## 自己安装
+
+已有 Python 程序时，在 Linux（或 WSL2）上准备 Python 3.12+、Docker、Compose 和模型环境变量，见[安装和配置](/guide/installation)。以下命令允许联网下载，不调用模型。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Xi0ng-Jun/harness-builder/main/install.sh | sh
+git clone --depth 1 https://github.com/Xi0ng-Jun/harness-builder.git
+./harness-builder/install.sh --program
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
 ## 从哪里开始
