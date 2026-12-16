@@ -30,6 +30,7 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: '教程 1：跑通示例项目', link: '/tutorials/quickstart' },
+          { text: '直接接入已有文件程序', link: '/tutorials/connect' },
           { text: '教程 2：接入自己的程序', link: '/tutorials/hello-world' },
           { text: '教程 3：完整案例 signoff-bot', link: '/tutorials/custom-app' }
         ]

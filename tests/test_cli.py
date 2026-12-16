@@ -14,6 +14,7 @@ import harness_builder
 from harness_builder import cli, display
 from harness_builder.ledger import Ledger
 from harness_builder.state import holder
+from project_support import approved
 
 HERE = Path(__file__).parent
 SRC = str(Path(harness_builder.__file__).parent.parent)
@@ -27,7 +28,8 @@ def host(stub_dir, tmp_path, stub_model, monkeypatch, capsys):
 
     def host(*args):
         capsys.readouterr()
-        code = cli.main(["--scenario", str(stub_dir), "--state", str(tmp_path / "state"), *args])
+        code = cli.main(["--scenario", str(stub_dir), "--state", str(host.state),
+                         *approved(stub_dir, args, host.state)])
         out = capsys.readouterr()
         return code, out.out, out.err
     host.state = tmp_path / "state"
@@ -39,10 +41,10 @@ def test_whole_course_from_the_command_line(host, tmp_path):
     notes = tmp_path / "notes"
     notes.mkdir()
     (notes / "README.md").write_text("Answers are JSON objects.\n")
-    (host.state / "workspace").mkdir(parents=True)
-    shutil.copy(HERE / "stub_developer.py", host.state / "workspace" / "stub_developer.py")
-
     assert host("exam")[0] == 1 and host("deliver")[0] == 1  # nothing delivered yet
+    host.state = tmp_path / 'with-materials'
+    (host.state / 'workspace').mkdir(parents=True)
+    shutil.copy(HERE / 'stub_developer.py', host.state / 'workspace' / 'stub_developer.py')
     code, _, err = host("develop", "--sandbox", "local", "--materials", str(notes))
     log = json.loads((host.state / "workspace" / "dev-log.json").read_text())
     assert code == 0 and all(s["ok"] for s in log), err + json.dumps(
@@ -151,12 +153,13 @@ def test_stop_ends_a_running_session(host, edit_config):
     edit_config(lambda c: c["developer"].update(command=["sleep", "60"]))
     env = dict(os.environ, PYTHONPATH=SRC)
     argv = [sys.executable, "-m", "harness_builder", "--scenario", str(host.scenario),
-            "--state", str(host.state), "develop", "--sandbox", "local"]
+            "--state", str(host.state), *approved(host.scenario, ['develop', '--sandbox', 'local'])]
     p = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          text=True)
     try:
         deadline = time.monotonic() + 30
-        while holder(host.state) is None and p.poll() is None and time.monotonic() < deadline:
+        while ((holder(host.state) or {}).get('what') != 'development session'
+               and p.poll() is None and time.monotonic() < deadline):
             time.sleep(0.1)
         assert holder(host.state) == {"what": "development session", "pid": p.pid}, \
             p.stderr.read() if p.poll() is not None else "not started"
@@ -203,10 +206,11 @@ def test_scenario_and_state_given_through_links(host, tmp_path, edit_config):
     (links / "scenario").symlink_to(host.scenario)
     (links / "data").symlink_to(tmp_path)  # the state does not exist yet
     code = cli.main(["--scenario", str(links / "scenario"), "--state", str(links / "data/state"),
-                     "baseline", "--task", "p1"])
+                     *approved(host.scenario, ['baseline', '--task', 'p1'])])
     assert code == 0 and host.state.is_dir()
     ledger = Ledger(host.state / "ledger")
-    assert ledger.last("scenario")["data"]["path"] == str(host.scenario.resolve())
+    assert ledger.last('evaluation_frozen')['data']['source'] == str(host.scenario.resolve())
+    assert ledger.last('scenario')['data']['path'] == str(host.state / 'frozen/scenario')
     run = ledger.last("run_finished")["data"]
     assert run["score_result"]["exit_code"] == 0
 
@@ -245,24 +249,24 @@ def test_status_plain_text_fresh_baseline_and_problems(host, tmp_path):
     lines = out.splitlines()
     assert code == 0 and len(lines) <= 25
     assert all(len(line) <= 100 for line in lines)
-    assert "in use:      no" in out
-    assert "0 session(s), time 0s / 10m, requests 0 / unlimited" in out
-    assert "0 run(s) (0 baseline), 1 version(s) saved, last designated: none" in out
-    assert "delivery:    none" in out
-    assert "exams:       none" in out
-
-    assert host("baseline", "--task", "p1")[0] == 0
-    code, out, _ = host("status")
-    lines = out.splitlines()
-    assert code == 0 and len(lines) <= 25
-    assert all(len(line) <= 100 for line in lines)
-    assert "0 run(s) (1 baseline)" in out
+    assert 'Not started' in out and not host.state.exists()
 
     f = tmp_path / "note.txt"
     f.write_text("hello")
     code, mat_out, _ = host("add-material", str(f), "--note", "first note")
     assert code == 0 and "material 0001-note.txt:" in mat_out and "note:     first note" in mat_out
     assert all(len(line) <= 100 for line in mat_out.splitlines())
+    assert host("baseline", "--task", "p1")[0] == 0
+    code, out, _ = host("status")
+    lines = out.splitlines()
+    assert code == 0 and len(lines) <= 25
+    assert all(len(line) <= 100 for line in lines)
+    assert "0 run(s) (1 baseline)" in out
+    assert "in use:      no" in out
+    assert "0 session(s), time 0s / 10m, requests 0 / unlimited" in out
+    assert "1 version(s) saved, last designated: none" in out
+    assert "delivery:    none" in out
+    assert "exams:       none" in out
 
     stored = host.state / "materials" / "0001-note.txt" / "note.txt"
     os.chmod(stored.parent, 0o755)

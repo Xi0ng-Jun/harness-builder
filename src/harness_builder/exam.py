@@ -108,12 +108,14 @@ def _open_sitting(state: State) -> dict | None:
     return unfinished[-1] if unfinished else None
 
 
-def _begin(state: State) -> dict:
+def _begin(state: State, *, common=None) -> dict:
     """Check that a new exam may start, fix the compared objects, record the start."""
     scenario, ledger = state.scenario, state.ledger
     held, uses = len(sittings(ledger)), scenario.exam_settings["uses"]
     if held >= uses:
         _refuse(state, f"the exam tasks may be used for {uses} exam(s); {held} already on record")
+    if common is not None:
+        return ledger.append('exam_started', **common)['data']
     passed = delivery.accepted(state)
     if passed is None:
         _refuse(state, "the version delivered last has not passed a delivery check")
@@ -161,15 +163,28 @@ def _outcome(state: State, runner: Runner, record: dict) -> tuple[str, float | N
     return "no_score", None
 
 
-def run(state: State, gateway) -> dict:
+def run(state: State, gateway, *, common=None) -> dict:
     """Hold the exam, or continue the one that was interrupted; return its closing record."""
     with exclusive(state.root, "exam"):
+        if state.revalidate:
+            state.revalidate()
         ledger = state.ledger
+        if ledger.last('study_round'):
+            raise ExamRefused('Study rounds cannot start or resume their own exam')
+        registered = ledger.last('study_registered')
+        if registered or common is not None:
+            approval = ledger.last('study_exam_approved')
+            if not registered or not common or not approval or approval['data']['start'] != common:
+                raise ExamRefused('Common exam requires the sealed study approval')
+            if ledger.last('exam_finished') or ledger.last('exam_closed'):
+                raise ExamRefused('Common exam has already ended')
         sitting = _open_sitting(state)
         if sitting is None:
-            start, runs = _begin(state), []
+            start, runs = _begin(state, common=common), []
         else:
             start, runs = sitting["start"]["data"], [e["data"] for e in sitting["runs"]]
+            if common and common != start:
+                raise ExamRefused('Cannot change a common exam in progress')
             if ledger.last("scenario")["data"]["hash"] != start["scenario_hash"]:
                 _refuse(state, f"the scenario directory changed since exam {start['exam']} "
                                "began, so its remaining runs would not be held under the same "

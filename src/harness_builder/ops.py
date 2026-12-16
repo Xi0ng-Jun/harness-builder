@@ -1,4 +1,4 @@
-"""Serve the developer agent's requests (the five operations, plus status).
+"""Serve the developer agent's requests using the selected method's tools.
 
 The sandbox's ``hb`` command drops ``requests/<id>.json``; this server takes it,
 handles it in its own thread, and writes ``responses/<id>.json`` (read-only for the
@@ -13,8 +13,13 @@ import re
 import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from statistics import median
+from uuid import uuid4
 from pathlib import Path
 
+from . import evidence, method
 from .harness_repo import HarnessError
 from .materials import MaterialsError, Materials
 from .runs import Runner, RunRefused
@@ -51,7 +56,7 @@ def _small_files(d: Path) -> dict:
 class OpsServer:
     def __init__(self, *, runner: Runner, materials: Materials,
                  requests: Path, responses: Path, workspace: Path, view: dict,
-                 parallel_runs: int, status_extra=None):
+                 parallel_runs: int, status_extra=None, tools=None):
         self.runner = runner
         self.state = runner.state
         self.ledger = runner.ledger
@@ -60,6 +65,10 @@ class OpsServer:
         self.workspace = Path(workspace).resolve()
         self.view = view  # sandbox-side paths: records, versions, materials, workspace
         self.slots = threading.Semaphore(parallel_runs)
+        self.parallel_runs = parallel_runs
+        self._lock = threading.Lock()
+        self._running = 0
+        self.tools = frozenset(method.load('default')['tools'] if tools is None else tools)
         self.status_extra = status_extra or (lambda: {})
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
@@ -69,6 +78,8 @@ class OpsServer:
     def start(self) -> "OpsServer":
         self.requests.mkdir(parents=True, exist_ok=True)
         self.responses.mkdir(parents=True, exist_ok=True)
+        if 'run-many' in self.tools:
+            self.reconcile()
         self._loop = threading.Thread(target=self._poll, daemon=True)
         self._loop.start()
         return self
@@ -117,18 +128,22 @@ class OpsServer:
         try:
             if req is None:
                 raise OpError("request is not JSON of the form {op, args}")
-            handler = getattr(self, f"_op_{op}", None) if isinstance(op, str) else None
-            if handler is None:
+            handler = (self._batch if op == 'run-many' else
+                       getattr(self, f"_op_{op}", None) if isinstance(op, str) else None)
+            if handler is None or op not in self.tools:
                 raise OpError(f"unknown operation {op!r}")
-            reply.update(ok=True, result=handler(args))
+            reply.update(ok=True, result=handler(rid, args) if op == 'run-many' else handler(args))
         except (OpError, RunRefused, HarnessError, MaterialsError, ScenarioError) as e:
             reply.update(ok=False, error=str(e))
         except Exception as e:  # report, do not take the server down
-            reply.update(ok=False, error=f"internal error: {e!r}")
+            reply.update(ok=False, error='internal error; consult the host log')
             traceback.print_exc()
         self.ledger.append("op_done", id=rid, op=op, ok=reply["ok"],
                            error=reply.get("error"))
-        tmp = self.responses / f".tmp-{rid}"
+        self._respond(rid, reply)
+
+    def _respond(self, rid, reply):
+        tmp = self.responses / f".tmp-{uuid4().hex}"
         tmp.write_text(json.dumps(reply, indent=1))
         os.replace(tmp, self.responses / f"{rid}.json")
 
@@ -164,12 +179,144 @@ class OpsServer:
         return "/".join([self.view[kind].rstrip("/"), *parts])
 
     # -- operations ------------------------------------------------------------------------
+    @contextmanager
+    def _slot(self):
+        with self.slots:
+            with self._lock:
+                self._running += 1
+            try:
+                yield
+            finally:
+                with self._lock:
+                    self._running -= 1
+
+    def _finish_batch(self, batch, children):
+        result = {**batch, 'children': children}
+        self.ledger.append('batch_done', **result)
+        return result
+
+    def _child_receipt(self, child):
+        self._respond(child['id'], {'id': child['id'], 'op': 'run',
+                      'ok': child['status'] == 'finished', 'result': child})
+
+    def reconcile(self):
+        queued, done, progress = {}, {}, {}
+        for event in self.ledger.entries():
+            row = event['data']
+            if event['kind'] == 'batch_queued':
+                queued[row['id']] = row
+            elif event['kind'] == 'batch_done':
+                done[row['id']] = row
+            elif event['kind'] == 'batch_child':
+                progress[row['id']] = row
+        for rid, batch in queued.items():
+            if rid in done:
+                result = done[rid]
+            else:
+                children = []
+                for item in batch['children']:
+                    child = dict(progress.get(item['id'], item))
+                    if 'status' not in child:
+                        child.update(status='not_started', reason='session interrupted before start')
+                    elif child['status'] == 'started':
+                        child.update(status='needs_review', reason='session interrupted during run')
+                    children.append(child)
+                result = self._finish_batch(batch, children)
+            for child in result['children']:
+                if not (self.responses / (child['id'] + '.json')).is_file():
+                    self._child_receipt(child)
+            if not (self.responses / f'{rid}.json').is_file():
+                self._respond(rid, {'id': rid, 'op': 'run-many', 'ok': True, 'result': result})
+
+    def _batch(self, rid, args):
+        tasks = args.get('tasks')
+        if (not isinstance(tasks, list) or not tasks or not all(isinstance(t, str) and t in self.runner.tasks
+                for t in tasks) or len(set(tasks)) != len(tasks) or set(args) != {'tasks','version'}):
+            raise OpError('Provide a saved version and a nonempty list of distinct practice tasks')
+        version = self._saved(args)
+        digest = self.state.repo.get(version)['hash']
+        with self._lock:
+            for event in reversed(self.ledger.entries()):
+                data = event['data']
+                if event['kind'] not in ('batch_done','batch_queued') or data['id'] != rid:
+                    continue
+                if event['kind'] == 'batch_done' and data['hash'] == digest and tasks == [
+                        r['task'] for r in data['children']]:
+                    return data
+                raise OpError('Batch request already recorded')
+            children = [{'task': tid, 'id': 'child-' + uuid4().hex} for tid in tasks]
+            batch = self.ledger.append('batch_queued', id=rid, version=version, hash=digest,
+                                       children=children)['data']
+
+        def run(child):
+            row = dict(child, batch=rid)
+            with self._slot():
+                if self._stop.is_set():
+                    row.update(status='not_started', reason='session stopped')
+                else:
+                    self.ledger.append('batch_child', **row, status='started')
+                    try:
+                        if not self.state.repo.verify(version) or self.state.repo.get(version)['hash'] != digest:
+                            raise RunRefused('Saved version changed')
+                        record = self.runner.run(row['task'], version)
+                        row.update(status='finished', run=record['run'], verdict=record['invalid']['verdict'],
+                                   path=self._view('records', 'runs', record['run']))
+                        if evidence.eligible(dict(record, status='finished')):
+                            row['score'] = record.get('score')
+                    except RunRefused:
+                        row.update(status='refused', reason='run unavailable or development budget reached')
+                    except Exception:
+                        row.update(status='needs_review', reason='run interrupted')
+                self.ledger.append('batch_child', **row)
+                self._child_receipt(row)
+            return row
+
+        with ThreadPoolExecutor(max_workers=min(len(tasks), self.parallel_runs)) as pool:
+            return self._finish_batch(batch, list(pool.map(run, children)))
+
+    def _saved(self, args, key='version'):
+        value = args.get(key)
+        if not isinstance(value, str) or not re.fullmatch('v[0-9]+', value):
+            raise OpError('Expected a saved version')
+        if not self.state.repo.verify(value):
+            raise OpError('Version content does not match its recorded hash')
+        return value
+
+    def _history(self):
+        return [r for r in evidence.history(self.ledger.entries()) if r['task'] in self.runner.tasks]
+
+    def _op_history(self, args):
+        task = args.get('task')
+        if not isinstance(task, str) or task not in self.runner.tasks:
+            raise OpError('Unknown practice task')
+        version = self._saved(args) if args.get('version') is not None else None
+        offset, limit = args.get('offset', 0), args.get('limit', 20)
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
+            raise OpError('Use offset >= 0 and limit 1..100')
+        matches = [r for r in self._history() if r['task'] == task and (not version or r['version'] == version)]
+        fields = ('run', 'version', 'task', 'pool', 'status', 'score', 'condition_id', 'run_seconds', 'shortened', 'imported')
+        rows = [{**{k:r.get(k) for k in fields}, 'path': self._view('records','runs',r['run']),
+                 'verdict': r.get('invalid', {}).get('verdict')} for r in matches[offset:offset+limit]]
+        return {'rows': rows, 'next_offset': offset+limit if offset+limit < len(matches) else None}
+
+    def _op_compare(self, args):
+        return evidence.compare(self._history(), self._saved(args, 'left'), self._saved(args, 'right'))
+
+    def _op_diff(self, args):
+        paths = [self.state.repo.path(self._saved(args, k)) for k in ('left','right')]
+        return evidence.diff(*paths)
+
+    def _op_restore(self, args):
+        if not isinstance(args.get('to'), str):
+            raise OpError('Specify a new workspace path')
+        return self.state.repo.restore(self._saved(args), self.workspace, args['to'])
+
     def _op_run(self, args) -> dict:
         task = self._task(args)
         seconds = args.get("seconds")
         self.runner.run_limit(seconds)  # refuse a bad time limit before storing a version
         version = self._version(args)
-        with self.slots:
+        with self._slot():
             record = self.runner.run(task, version, seconds=seconds)
         d = self.runner.run_dir(record["run"])
         return {"record": record, "run_dir": self._view("records", "runs", record["run"]),
@@ -178,7 +325,7 @@ class OpsServer:
     def _op_score(self, args) -> dict:
         task = self._task(args)
         product = self._host_path(args.get("product"))
-        with self.slots:
+        with self._slot():
             record = self.runner.score(task, product)
         d = self.runner.score_dir(record["score"])
         return {"record": record,
@@ -206,13 +353,31 @@ class OpsServer:
         if not (self.state.repo.path(version) / "MANIFEST.md").is_file():
             raise OpError(f"{version} has no MANIFEST.md; a delivery needs one")
         meta = self.state.repo.get(version)
+        reply = {"version": version, "hash": meta["hash"]}
+        if 'compare' in self.tools:
+            comparison = evidence.compare(self._history(), 'v0', version)
+            reply.update(common=comparison['common'], regressions=comparison['regressions'],
+                         unverified=sorted(set(self.runner.tasks) - set(comparison['tasks'])))
         self.ledger.append("delivery_designated", version=version, hash=meta["hash"])
-        return {"version": version, "hash": meta["hash"]}
+        return reply
 
     def _op_status(self, args) -> dict:
         gw = self.runner.gateway
         caps = self.state.scenario.limits["dev_budget"]
         used = gw.pool_usage(self.runner.pool) if gw else {}
+        inflight = gw.pool_inflight(self.runner.pool) if gw else 0
+        with self._lock:
+            free = self.parallel_runs - self._running
+        limits = self.state.scenario.limits
+        condition = evidence.conditions(self.state, limits['run_seconds']).get('condition_id')
+        sample = [r for r in self._history() if condition and r.get('condition_id') == condition
+                  and r['status'] == 'finished']
+        estimate = {'samples': len(sample)}
+        if sample:
+            estimate.update(median_requests=median((r.get('usage') or {}).get('requests', 0) for r in sample),
+                            median_seconds=median(r['run_result']['seconds'] for r in sample),
+                            invalid=sum(not evidence.eligible(r) for r in sample),
+                            failures=sum(r['run_result']['exit_code'] != 0 or r.get('score') is None for r in sample))
         delivered = self.ledger.last("delivery_designated")
         checks = []
         for e in self.ledger.entries("delivery_checked"):
@@ -224,8 +389,11 @@ class OpsServer:
             "run_seconds": self.state.scenario.limits["run_seconds"],
             "solver_settings": dict(self.state.scenario.solver_settings),
             "versions": self.state.repo.versions(),
-            "budget": {"caps": caps, "used": used,
-                       "remaining": {k: cap - used.get(k, 0) for k, cap in caps.items()}},
+            'slots': {'total': self.parallel_runs, 'free': free}, 'estimate': estimate,
+            'per_run': {'seconds': limits['run_seconds'], **(limits['run_budget'] or {})},
+            "budget": {"caps": caps, "used": used, 'in_flight': inflight,
+                       "remaining": {k: max(0, cap - used.get(k, 0) - (inflight if k == 'requests' else 0))
+                                     for k, cap in (caps or {}).items()}},
             "materials": [self._view("materials", m["material"])
                           for m in self.materials.entries()],
             # runs of v0 the researcher made before development started, if any

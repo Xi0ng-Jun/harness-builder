@@ -92,7 +92,7 @@ EOF
 printf '17\n8\n' > "$task/environment/counts.txt"
 
 cat > "$task/environment/Dockerfile" <<'EOF'
-FROM python:3.12-bookworm
+FROM python@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7
 WORKDIR /work
 COPY counts.txt /work/counts.txt
 EOF
@@ -219,7 +219,7 @@ timeout_sec = 1800                    # 可选：这道题自己的做题时限�
 这个文件夹是构建做题镜像的上下文。把公开的输入放进来，用 `COPY` 放到题面里写的路径。
 
 ```dockerfile
-FROM python:3.12-bookworm
+FROM python@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7
 WORKDIR /work
 COPY input.csv /work/input.csv
 ```
@@ -327,7 +327,7 @@ groups = { ota-cap1 = "ota", ota-cap2 = "ota" }
 
 材料：
 1. 题号：<例如 amp-gain-01>，放在 <practice 或 exam> 一侧
-2. 基础镜像：<例如 python:3.12-bookworm>
+2. 基础镜像：<使用已核实的 image@sha256:摘要>
 3. 公开的输入文件：<路径>
 4. 任务和格式要求：<做题者要做什么；输入在容器的哪个路径；结果写到哪个绝对路径；字段和格式>
 5. 正确结果文件：<路径>

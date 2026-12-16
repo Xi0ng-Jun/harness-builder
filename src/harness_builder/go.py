@@ -21,7 +21,8 @@ GO_LOCK = GO_NAME
 LOG_NAME = "go.log"
 TARGETS = ("baseline", "develop", "deliver", "exam")
 DETACH_TIMEOUT = 30.0
-VALUE_OPTS = frozenset({"--site", "--scenario", "--state", "--until", "--sandbox", "--materials"})
+VALUE_OPTS = frozenset({"--site", "--scenario", "--state", "--until", "--sandbox", "--materials",
+                        "--accept-plan"})
 
 
 def _on_term(signum, frame):
@@ -104,7 +105,12 @@ def run(
                             }
                         )
                 json_path, text_path = report.write(state)
+                from . import results
+                output = results.publish(state, state.root.parent / 'output')
+                if not output and delivery.accepted(state):
+                    _note(progress, 'Delivery retained. Export failed; retry with hb-host export DIR.')
                 payload = {
+                    'output': str(output) if output else None,
                     "target": target,
                     "reached": reached,
                     "stopped_at": stopped_at,
@@ -144,6 +150,10 @@ def run(
                 or ledger.last("exam_started") is not None
             ):
                 steps.append({"step": "baseline", "skipped": True, "result": None})
+            elif imported := ledger.last('baseline_imported'):
+                runs = imported['data']['runs']
+                _note(progress, f'hb-host go: reusing {len(runs)} approved baseline runs')
+                steps.append({'step': 'baseline', 'skipped': True, 'result': {'reused': len(runs)}})
             else:
                 _note(progress, "hb-host go: running baseline...")
                 base_res = baseline.run(state, gateway)
@@ -166,20 +176,24 @@ def run(
                 if target in ("deliver", "exam"):
                     steps.append({"step": "deliver", "skipped": True, "result": accepted})
             else:
-                add_materials(state, materials)
+                add_materials(state, materials, note='frozen plan')
                 sessions: list[dict] = []
                 checks: list[dict] = []
-                invalid_counts: dict[int, int] = {}
                 reruns = state.scenario.exam_settings["invalid_reruns"]
                 dev_sandbox = None
                 stop_info: tuple[str, str] | None = None
 
                 while True:
-                    dstate, named, _mine = _delivery_state(state)
+                    dstate, named, mine = _delivery_state(state)
                     if dstate == "accepted":
                         break
                     if dstate == "pending":
                         if target == "develop":
+                            break
+                        invalid_count = sum(row['outcome'] == 'invalid' for row in mine)
+                        if invalid_count >= 1 + reruns:
+                            stop_info = ('deliver', f"delivery check {named['data']['version']} returned invalid "
+                                                    f"{invalid_count} time(s)")
                             break
                         _note(
                             progress,
@@ -190,15 +204,6 @@ def run(
                         if deliv_res["outcome"] == "passed":
                             break
                         if deliv_res["outcome"] == "invalid":
-                            seq = named["seq"]
-                            invalid_counts[seq] = invalid_counts.get(seq, 0) + 1
-                            if invalid_counts[seq] >= 1 + reruns:
-                                stop_info = (
-                                    "deliver",
-                                    f"delivery check {deliv_res['version']} returned invalid "
-                                    f"{invalid_counts[seq]} time(s)",
-                                )
-                                break
                             continue
                         # outcome == "failed": loop back to development
                         _note(
@@ -264,6 +269,8 @@ def run(
                 return finish(True)
 
             # 4. Exam (once only)
+            from . import results
+            results.publish(state, state.root.parent / 'output')
             all_sittings = exam.sittings(ledger)
             open_sits = [s for s in all_sittings if s["end"] is None]
             ended = [s for s in all_sittings if s["end"] is not None]

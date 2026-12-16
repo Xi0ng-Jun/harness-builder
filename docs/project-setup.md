@@ -1,5 +1,7 @@
 # 从配置组装场景
 
+本页是已有 Harbor 题目的手动配置参考。普通 Python 程序先看[接入业务程序](../website/tutorials/connect.md)，无需手写配置、题目或执行 `setup`。受托 Agent 先运行 `hb-host guide`。
+
 一个项目由两份文件描述：`project.toml` 是这次实验的选择（题目、模型、预算、考试），`site.toml` 是这台服务器的情况（Harbor、模型服务、开发沙盒镜像、各产品的运行包）。`hb-host setup` 把两者变成核心读取的场景目录 `scenario/`。
 
 ## 步骤
@@ -11,9 +13,10 @@ cd my-project
 # 把每道题放到 tasks/<题号>/，参考资料放到 materials/
 hb-host tasks check
 hb-host doctor
-hb-host setup
-hb-host tasks check --run
-hb-host check
+hb-host plan --test
+# 核对验题结果和预算，明确同意调用模型后：
+hb-host go --detach
+hb-host results
 ```
 
 `tasks check` 只读题目，几秒钟，说出每道题能否接入；`tasks check --run` 在 `setup` 之后把每道题在 Harbor 里跑一遍，不调用模型，见 `task-preflight.md`。模板里每组键上面都有说明和例子。所有值都要写明，没有隐含的默认值；`<...>` 是待填的占位，两个题号列表起初是空的。`hb-host new 名字 --example tiny` 另带两道教学题，见项目里的 `README.md`。
@@ -62,7 +65,7 @@ adapter = "/data/hb-products/my-agent"   # 产品描述文件夹
 
 给内置产品写 `adapter`，就用给出的文件夹代替内置的，例如想试一个改过的启动器而不重装软件包。没有 `adapter` 的一节必须是内置产品。开发 agent 一侧也受 `adapter` 影响：内置的 `claude-code`、`dsh` 和 `codex` 都已支持作为开发 agent；站点用 `adapter` 接入的产品，只要其 `product.json` 里声明了 `"developer"` 启动器，也可以在 `[developer] product` 中选用。
 
-开发 agent 在 `[developer]` 里配置：`image` 是开发沙盒的 Docker 镜像（示例默认公开镜像为 `"python:3.12-bookworm"`），`args` 是传给开发 agent 产品的额外参数（例如 `claude-code` 可传 `["--effort", "max"]`，`dsh` 只接受 `[]` 或 `["--effort", "high"|"max"]`，`codex` 只接受 `[]` 或 `["--effort", "low"|"medium"|"high"|"xhigh"]`，不需要就写 `[]`）；可选 `python`、`memory`、`cpus`、`pids_limit`。
+开发 agent 在 `[developer]` 里配置：`image` 是开发沙盒的 Docker 镜像（用 `hb-host prepare` 生成固定摘要，不能只填可变标签），`args` 是传给开发 agent 产品的额外参数（例如 `claude-code` 可传 `["--effort", "max"]`，`dsh` 只接受 `[]` 或 `["--effort", "high"|"max"]`，`codex` 只接受 `[]` 或 `["--effort", "low"|"medium"|"high"|"xhigh"]`，不需要就写 `[]`）；可选 `python`、`memory`、`cpus`、`pids_limit`。
 
 密钥不写进任何文件：`[models] upstream_key_env` 只写存放密钥的环境变量名。`[models]` 支持可选 `auth = "x-api-key"`（默认）或 `auth = "bearer"`（对应 OpenAI 式 `Authorization: Bearer ...`，使用 `codex` 连 OpenAI Responses `/v1/responses` 上游时通常设为此项；不能与 `upstream_auth_header` / `upstream_auth_prefix` 同时写；非标准认证头仍可直接写那两个底层键）。如果开发 agent 要单独使用另一套上游服务或认证方式，可在 `[models]` 中增设可选的 `developer_upstream_url`、`developer_upstream_key_env`、`developer_auth = "x-api-key" | "bearer"`（或成对的 `developer_upstream_auth_header` / `developer_upstream_auth_prefix`）；未写时 `url` 与 `key_env` 各自回退到做题侧，`auth_header`/`auth_prefix` 成对回退（显式写 `developer_auth = "x-api-key"` 会覆盖做题侧的 `bearer`）。模型出口按凭据角色分别转发并在所有子命令/沙盒中隐藏两侧密钥环境变量；配置独立上游或不同产品协议时，`hb-host doctor --model` 也会分别按产品的 `api` 格式探测做题与开发上游。可选 `gateway_wait_share_max`（0 到 1 之间）仅在运行超时（`timed_out = true`）时检查模型等待时间占比。
 

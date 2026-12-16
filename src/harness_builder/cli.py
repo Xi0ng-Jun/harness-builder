@@ -6,9 +6,17 @@
 The name ``hb`` is the developer agent's command inside the sandbox (client.py);
 the host side is called ``hb-host`` so the two cannot be confused.
 
-  new NAME [--example tiny]
-                      create a project folder with project.toml (and a site.toml template
-                      when no site file is found), optionally with two tutorial tasks
+  prepare [--local] [--apply | --install]
+                      preview a site, register existing runtimes or explicitly install missing ones
+  guide               show the host operator instructions
+  connect [--apply] [--time-limit 30m]   discover a file program; --apply asks for decisions (JSON: draft on stdin)
+  init [--example tiny --model NAME | --rule FILE | --agent PRODUCT --tasks DIR]
+                      create a project draft without executing discovered files
+  plan [--test] [--exam | --until STAGE]
+                      preview effective inputs and budgets; --test also validates scoring
+                      privately. Confirm the exact plan with --accept-plan ID on formal commands.
+  new NAME [--example tiny|tickets]
+                      create a project template, two tiny tasks, or raw ticket files for connect
   doctor [--model [NAME]]
                       check the site file and this machine; --model sends one tiny request
   setup               build (or rebuild) the current project's scenario directory
@@ -63,6 +71,8 @@ environment variable HB_SITE, site.toml in the project folder,
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext, redirect_stderr
+import io
 import json
 import os
 import signal
@@ -70,7 +80,7 @@ import sys
 from pathlib import Path
 
 from . import baseline, check, delivery, display, exam, go, product_install, project, report, runtime, setup
-from . import scenario as sc
+from . import scenario as sc, window
 from .develop import DevSession, SessionRefused, add_materials, make_sandbox
 from .gateway import Gateway, GatewayError
 from .harness_repo import HarnessError
@@ -79,11 +89,12 @@ from .materials import Materials, MaterialsError
 from .project_paths import check_materials
 from .runs import RunRefused
 from .split_lock import SplitChanged
-from .state import Busy, State, holder, open_state
+from .state import Busy, State, holder, open_state, read_state
 
 PROG = "hb-host"
 REQUEST_LOG = "model-requests.jsonl"  # the model exit's request log, in the state directory
 NEEDS_CURRENT_SCENARIO = ("check", "baseline", "develop", "deliver", "exam", "go")
+OPERATOR = {'guide', 'prepare', 'connect', 'new', 'init', 'plan', 'try', 'go', 'status', 'results', 'doctor', 'setup', 'study'}
 
 
 class Refused(Exception):
@@ -97,6 +108,20 @@ ERRORS = (Refused, sc.ScenarioError, SplitChanged, LedgerError, GatewayError, Se
 
 
 def _open(ns) -> State:
+    if (ns.state / 'ledger/ledger.jsonl').exists():
+        from .ledger import Ledger
+        ledger = Ledger(ns.state / 'ledger')
+        if ledger.last('study_registered') or ledger.last('study_round'):
+            raise Refused('Use the study entry point for this state')
+    if ns.cmd in ('baseline', 'develop', 'deliver', 'exam', 'go') and not getattr(ns, 'close', False):
+        from . import authorization
+        return authorization.start(ns)
+    if (ns.state / 'frozen').exists():
+        if ns.cmd == 'add-material':
+            raise Refused('Plan frozen; new materials are no longer accepted')
+        if ns.cmd == 'limits' and ns.changes:
+            raise Refused('Plan frozen; edit the source development limits and approve a new plan')
+        return read_state(ns.state, sc.load(ns.state / 'frozen/scenario'))
     scenario = sc.load(ns.scenario)
     try:
         return open_state(ns.state, scenario)
@@ -118,7 +143,27 @@ def _before_exam(state: State, what: str) -> None:
 
 
 def _emit(ns, obj, render) -> None:
+    if ns.json and ns.cmd in OPERATOR:
+        obj = {'schema_version': 1, 'stage': ns.cmd, 'ready': True, 'issues': [],
+               'next_action': 'status' if obj.get('detached') else 'results', **obj}
     print(json.dumps(obj, indent=1) if ns.json else render())
+
+
+def _problem(ns, message, code='REQUEST_REFUSED', action='resolve_issues'):
+    from .planning import issue
+    tag = message.partition(':')[0]
+    if tag.isupper() and tag.replace('_', '').isalnum():
+        code = tag
+    if code == 'PLAN_CHANGED':
+        action = 'plan'
+    elif code == 'PLAN_CONFIRMATION_REQUIRED':
+        action = 'confirm_plan'
+    elif code == 'MODEL_ENV_REQUIRED':
+        action = 'configure_model'
+    elif code == 'PROJECT_EXISTS':
+        action = 'plan'
+    _emit(ns, {'ready': False, 'issues': [issue(code, ns.cmd, message, user=action in
+          ('confirm_plan', 'plan', 'review_budget', 'configure_model'))], 'next_action': action}, lambda: message)
 
 
 def _on_term(signum, frame):
@@ -135,12 +180,11 @@ def _check_materials(ns, paths, where):
 
 def _develop(ns) -> int:
     _check_materials(ns, ns.materials, "--materials")
-    ns.materials = [*(ns.project.materials if ns.project else ()), *ns.materials]
     state = _open(ns)
     _before_exam(state, "its development cannot continue")
     with _gateway(state) as gateway:
         session = DevSession(state, gateway, make_sandbox(state.scenario, ns.sandbox))
-        add_materials(state, ns.materials)
+        add_materials(state, state.approved_materials, note='frozen plan')
         try:
             previous = signal.signal(signal.SIGTERM, _on_term)
         except ValueError:  # not in the main thread
@@ -241,8 +285,42 @@ def _stop(ns) -> int:
     return 0
 
 
+def _history(ns):
+    frozen = ns.state / 'frozen/scenario'
+    path = frozen if frozen.is_dir() else ns.scenario
+    if path is None:
+        from .ledger import Ledger
+        ledger = Ledger(ns.state / 'ledger')
+        ledger.check()
+        record = ledger.last('scenario')
+        if not record:
+            raise Refused('Missing scenario history')
+        path = record['data']['path']
+    return read_state(ns.state, sc.load(path))
+
+
+def _results(ns):
+    from . import results
+    if not (ns.state / 'ledger/ledger.jsonl').is_file():
+        _emit(ns, {'schema_version': 1, 'stage': 'not_started', 'next_action': 'plan'},
+              lambda: 'Not started. Preview with hb-host plan.')
+        return 0
+    payload = results.summary(_history(ns))
+    _emit(ns, payload, lambda: results.describe(payload))
+    return 0
+
+
 def _status(ns) -> int:
-    state = _open(ns)
+    if ns.scenario == ns.state or ns.scenario in ns.state.parents:
+        raise Refused('state must not be inside the scenario directory')
+    if not (ns.state / 'ledger/ledger.jsonl').exists():
+        if ns.project is None:
+            sc.load(ns.scenario)
+        _emit(ns, {'stage': 'not_started', 'next_action': 'plan', 'in_use': None,
+                   'go': None, 'exams': [], 'delivery': {'delivered': None}},
+              lambda: 'Not started. Preview with hb-host plan.')
+        return 0
+    state = _history(ns)
     r = report.build(state)
     delivered = r["delivery"]["delivered"]
     payload = {"in_use": holder(state.root),
@@ -255,6 +333,10 @@ def _status(ns) -> int:
                "exams": [{k: x[k] for k in ("exam", "status", "objects", "results")}
                          for x in r["exams"]],
                "exams_refused": r["exams_refused"]}
+    from . import results
+    summary = results.summary(state, r)
+    payload.update({k: summary[k] for k in ('stage', 'candidate', 'last_activity', 'practice',
+                   'remaining_after_settled_usage', 'output', 'next_action')})
     _emit(ns, payload, lambda: display.status_text(
         r, in_use=payload["in_use"], versions=len(state.repo.versions()),
         state_root=state.root, go=payload["go"]))
@@ -273,30 +355,46 @@ def _go(ns) -> int:
         code, payload = go.detach(state.root, ns._argv, target=target)
         if payload is not None:
             _emit(ns, payload, lambda: display.go_detach_text(payload))
+        elif ns.json:
+            _problem(ns, 'Background process failed to start', 'START_FAILED', 'status')
         return code
     with _gateway(state) as gateway:
         try:
             code, result = go.run(state, gateway, target=target, sandbox=ns.sandbox,
-                                  materials=all_materials)
+                                  materials=state.approved_materials)
         except KeyboardInterrupt:
             print(f"{PROG}: go was stopped", file=sys.stderr)
+            if ns.json:
+                _problem(ns, 'Stopped by operator', 'STOPPED', 'status')
             return 1
+    if code and ns.json:
+        from .planning import issue
+        reason = result.get('reason') or 'Run stopped'
+        exhausted = 'used up' in reason
+        result.update(ready=False, issues=[issue('BUDGET_EXHAUSTED' if exhausted else 'RUN_STOPPED',
+                      result.get('stopped_at') or 'go', reason, user=exhausted)],
+                      next_action='review_budget' if exhausted else 'status')
     _emit(ns, result, lambda: display.go_text(result, state.root))
     return code
 
 
 def _deliver(ns) -> int:
+    from . import results
     state = _open(ns)
     with _gateway(state) as gateway:
         record = delivery.check(state, gateway, task=ns.task)
+    if record['outcome'] == 'passed' and not results.publish(state, state.root.parent / 'output'):
+        print('Delivery retained. Retry with hb-host export DIR.', file=sys.stderr)
     _emit(ns, record, lambda: display.deliver_text(record, state.root))
     return 0 if record["outcome"] == "passed" else 1
 
 
 def _exam(ns) -> int:
+    from . import results
     state = _open(ns)
     if ns.close:
         record = exam.close(state)
+        results.publish(state, state.root.parent / 'output')
         _emit(ns, record, lambda: display.exam_text(record, closed=True))
         return 0
     with _gateway(state) as gateway:
@@ -306,6 +404,7 @@ def _exam(ns) -> int:
             print(f"{PROG}: the exam was interrupted; run 'exam' again to continue it",
                   file=sys.stderr)
             return 1
+    results.publish(state, state.root.parent / 'output')
     _emit(ns, record, lambda: display.exam_text(record, closed=False))
     return 0
 
@@ -327,25 +426,49 @@ def _export(ns) -> int:
 
 
 def _report(ns) -> int:
-    json_path, text_path = report.write(_open(ns))
+    json_path, text_path = report.write(_history(ns))
     print(text_path.read_text())
     print(f"{PROG}: written to {text_path} and {json_path}", file=sys.stderr)
     return 0
 
 
 def _verify(ns) -> int:
-    state = _open(ns)  # a ledger that does not verify stops here
+    state = _history(ns)
     problems = {"ledger": state.ledger.verify(),
-                "materials": _materials(state).verify(),
+                "materials": Materials(state.root / 'materials', state.ledger, create=False).verify(),
                 "harness_versions": [f"{v['version']}: does not match its recorded hash"
                                      for v in state.repo.versions()
                                      if not state.repo.verify(v["version"])]}
+    plan = state.ledger.last('plan_accepted')
+    if plan and (imported := plan['data']['inputs'].get('baseline_import')):
+        from . import baseline_import
+        try:
+            baseline_import.install(state, imported, verify_only=True)
+        except (project.ConfigError, OSError) as exc:
+            problems['baseline_import'] = [str(exc)]
     _emit(ns, problems, lambda: display.verify_text(problems))
     return 1 if any(problems.values()) else 0
 
 
 def _new(ns) -> int:
+    if ns.example == 'tickets':
+        import shutil
+        if not project.IDENTIFIER.fullmatch(ns.name) or Path(project.PROJECT_NAME).exists():
+            raise Refused('Choose a new directory name outside an existing project.')
+        root = Path.cwd() / ns.name
+        shutil.copytree(Path(__file__).parent / 'examples/tickets', root,
+                        ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        _emit(ns, dict(created=True, cwd=str(root), ready=False, next_action='connect',
+                       next_command=[PROG, 'connect']),
+              lambda: f'Created example business files. Next: cd {ns.name} && hb-host connect')
+        return 0
     root, site, template = project.new(ns.name, example=ns.example, site=ns.site)
+    if ns.json:
+        prefix = [PROG, *(['--site', str(site)] if ns.site else [])]
+        _emit(ns, dict(created=True, project=str(root), site=str(site), site_template=template,
+                       ready=False, next_action='complete_project', next_command=[*prefix, 'plan'],
+                       cwd=str(root)), None)
+        return 0
     print(f"project: {root}")
     if template:
         print(f"site:    {site} (a template: fill it in; or put one site file for this machine "
@@ -354,24 +477,157 @@ def _new(ns) -> int:
         print(f"site:    {site} (found; the project uses it)")
     files = "project.toml and site.toml" if template else "project.toml"
     tasks = "" if ns.example else "put each task in tasks/<task id>/, "
-    print(f"next:    cd {ns.name}; fill in {files}, {tasks}then run hb-host doctor and "
-          "hb-host setup")
+    print(f"next:    cd {ns.name}; fill in {files}, {tasks}then run hb-host plan")
     return 0
 
 
 def _doctor(ns) -> int:
     path = project.find_site(ns.site, Path.cwd())
     rows = project.doctor(project.load_site(path), project_dir=Path.cwd(), model=ns.model)
+    if ns.json:
+        from .planning import issue
+        issues = [issue('SITE_INVALID', what, problem) for what, problem in rows if problem is not None]
+        _emit(ns, {'site': str(path), 'ready': not issues, 'issues': issues,
+                   'next_action': 'resolve_issues' if issues else 'plan'}, None)
+        return int(bool(issues))
     print(f"site file: {path}")
     for what, problem in rows:
         print(f"{'ok' if problem is None else 'PROBLEM'}  {what}" + (f": {problem}" if problem else ""))
     return 1 if any(problem for _, problem in rows) else 0
 
 
+def _try(ns) -> int:
+    from . import trial
+    code, result = trial.run(ns)
+    if ns.json and code:
+        from .planning import issue
+        proposal = 'score' not in result
+        result.update(ready=False, issues=[issue('PLAN_CONFIRMATION_REQUIRED' if proposal else 'TRIAL_FAILED',
+                      'try', trial.describe(result), user=proposal)])
+        if not proposal:
+            result['next_action'] = 'review_trial'
+    _emit(ns, result, lambda: trial.describe(result))
+    return code
+
+
+def _guide(ns) -> int:
+    source = Path(__file__).resolve().parents[2] / 'skills/hb-operator/SKILL.md'
+    installed = Path(sys.prefix) / 'share/harness-builder/SKILL.md'
+    text = (source if source.is_file() else installed).read_text(encoding='utf-8')
+    _emit(ns, dict(guide=text, next_action='prepare'), lambda: text)
+    return 0
+
+
+def _prepare(ns) -> int:
+    from . import prepare
+    result = prepare.run(ns)
+    _emit(ns, result, lambda: prepare.describe(result))
+    return int(not result['ready'])
+
+
+def _connect(ns) -> int:
+    from . import connect
+    result = connect.run(ns)
+    _emit(ns, result, lambda: connect.describe(result))
+    return int(bool(result['issues']))
+
+
+def _init(ns) -> int:
+    from . import intake, planning
+    result = intake.initialize(Path.cwd(), rule=ns.rule, agent=ns.agent, tasks=ns.tasks, site=ns.site,
+        example=ns.example, model=ns.model, developer=ns.developer, developer_model=ns.developer_model,
+        method=ns.method, hours=ns.hours, requests=ns.requests, practice=ns.practice, exam=ns.exam)
+    result['project'] = str(Path.cwd())
+    if result['next_action'] != 'request_scoring_rule':
+        result['site'] = project.find_site(ns.site, Path.cwd(), required=False)
+        if result['site']:
+            result['site'] = str(result['site'])
+        prefix = [PROG, *(['--site', ns.site] if ns.site else [])]
+        if not result['site']:
+            result['next_command'] = [PROG, 'prepare']
+        elif not result['issues'] and result['created']:
+            result['next_command'] = [*prefix, 'plan', '--test']
+        else:
+            result['next_command'] = [*prefix, 'plan']
+    def describe():
+        if result['created']:
+            line = 'Created project.toml' + (' (draft).' if result['issues'] else '.')
+        elif result['next_action'] == 'request_scoring_rule':
+            line = 'No project created.'
+        else:
+            line = 'Kept existing project.toml. Different fields: ' + (', '.join(result['differences']) or 'none')
+        return line + '\n' + planning.describe(result)
+    _emit(ns, result, describe)
+    return int(result['next_action'] == 'request_scoring_rule')
+
+
+def _plan(ns) -> int:
+    from . import planning, qualification
+    attempt = None
+
+    def on_task(dest, checks, index, tid):
+        nonlocal attempt
+        attempt = (dest, checks)
+        if not ns.json:
+            print(f'Validating {index}/{len(checks)} {tid} (no model calls)', file=sys.stderr, flush=True)
+
+    ns.on_task = on_task
+    try:
+        return _show_plan(ns)
+    except KeyboardInterrupt:
+        if not ns.test:
+            raise
+        issue = planning.issue('VALIDATION_INTERRUPTED', 'evaluation',
+                               'Validation interrupted. Check the remaining time before retrying.')
+        result = planning.incomplete([issue], launch_ready=False, next_action='plan')
+        if attempt:
+            result['validation_progress'] = qualification.progress(*attempt)
+        _emit(ns, result, lambda: planning.describe(result))
+        return 130
+
+
+def _show_plan(ns) -> int:
+    from . import native_plan, planning
+    if ns.scenario is not None:
+        try:
+            plan = native_plan.resolve(sc.load(ns.scenario), target='exam' if ns.exam else 'deliver',
+                                       test=ns.test)
+            result = planning.scoped(plan, ns).summary
+        except ERRORS + (OSError, ValueError) as e:
+            result = planning.incomplete([planning.issue('CONFIG_INVALID', 'scenario', str(e))])
+    else:
+        result = planning.preview(Path.cwd(), ns.site, exam=ns.exam, test=ns.test, options=ns)
+    if result.get('plan_id') and result['next_action'] in ('test_evaluation', 'confirm_plan'):
+        prefix = [PROG]
+        for flag in ('site', 'scenario', 'state'):
+            if value := getattr(ns, flag):
+                prefix.extend(['--' + flag, str(value)])
+        scope = ['--exam'] if ns.exam else (['--until', ns.until] if ns.until else [])
+        if ns.sandbox != 'container':
+            scope.extend(['--sandbox', ns.sandbox])
+        for folder in ns.materials:
+            scope.extend(['--materials', folder])
+        for task in ns.task or []:
+            scope.extend(['--task', task])
+        if ns.repeats != 1:
+            scope.extend(['--repeats', str(ns.repeats)])
+        result['launch_ready'] = result['ready'] and not result.get('launch_issues')
+        if result['launch_ready'] and not ns.task and ns.repeats == 1 and (not ns.scenario or ns.state):
+            result['next_command'] = [*prefix, 'go', '--detach', *scope]
+        elif not result['ready'] and result['issues'][0]['code'] == 'VALIDATION_REQUIRED':
+            result['next_command'] = [*prefix, 'plan', '--test', *scope]
+    _emit(ns, result, lambda: planning.describe(result))
+    return int(not result['ready'] and (ns.test or result['issues'][0]['code'] != 'VALIDATION_REQUIRED'))
+
+
 def _setup(ns) -> int:
     config = project.load_project(site_path=ns.site)
     site = project.load_site(project.find_site(ns.site, config.root))
     built, replaced = setup.setup(config, site)
+    if ns.json:
+        _emit(ns, {'site': str(site.path), 'scenario': str(built.root), 'replaced': replaced,
+                   'next_action': 'plan'}, None)
+        return 0
     print(f"site:     {site.path}")
     print(setup.describe(built, config, replaced))
     return 0
@@ -417,6 +673,16 @@ def _product_install(ns) -> int:
     return 0
 
 
+def _study(ns):
+    from . import study
+    try:
+        row = study.execute(ns, _gateway)
+    except KeyboardInterrupt:
+        raise Refused('Study interrupted; resume the same approved action') from None
+    _emit(ns, row, lambda: json.dumps(row, indent=2, ensure_ascii=False))
+    return 0
+
+
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog=PROG, description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -432,13 +698,59 @@ def _parser() -> argparse.ArgumentParser:
         c.set_defaults(func=func)
         return c
 
+    c = command('study', _study, 'compare methods in isolated rounds and one shared exam')
+    c.add_argument('action', choices=('plan', 'run', 'seal', 'exam', 'results'))
+    c.add_argument('--pairs', type=int, default=1)
+    c.add_argument('--min-delta', type=float)
+    c.add_argument('--max-requests', type=int)
+    c.add_argument('--accept-plan', metavar='ID')
+    c = command('try', _try, 'authorize one public case without starting a formal experiment')
+    c.add_argument('task')
+    c.add_argument('--accept-plan', metavar='ID')
+    command('guide', _guide, 'read the instructions for a delegated operator')
+    c = command('prepare', _prepare, 'preview machine setup; no writes or downloads by default')
+    g = c.add_mutually_exclusive_group()
+    g.add_argument('--apply', action='store_true', help='create site.toml using existing runtimes only')
+    g.add_argument('--install', action='store_true', help='install missing runtimes with Docker/npm and create site.toml')
+    c.add_argument('--local', action='store_true', help='use ./site.toml instead of the shared home site')
+    c.add_argument('--pull-image', action='store_true', help='with --install, fetch the pinned sandbox image if missing')
+    c.add_argument('--runtime-dir', metavar='DIR', help='parent of runtime directories, one per product')
+    c.add_argument('--product', action='append', choices=tuple(runtime.BUILT_IN), help='repeatable; defaults to dsh and claude-code')
+    c.add_argument('--url-env', help='service URL variable name (default: ANTHROPIC_BASE_URL)')
+    c.add_argument('--key-env', help='key variable name (default: ANTHROPIC_AUTH_TOKEN)')
+    c.add_argument('--auth', choices=('x-api-key', 'bearer'))
+    c = command('connect', _connect, 'inspect an existing single-output program without executing it')
+    c.add_argument('--time-limit', help='total window from connect --apply, including validation and approval (e.g. 30m)')
+    c.add_argument('--apply', action='store_true', help='create project.toml interactively; with --json, read the confirmed draft object from stdin')
+    c = command('init', _init, 'start a scoring-first draft without running project code')
+    c.add_argument('--example', choices=('tiny',), help='create two scored tutorial tasks in the current directory')
+    c.add_argument('--model', help='solver model and default developer model')
+    c.add_argument('--developer-model', help='override developer model')
+    c.add_argument('--developer', help='developer product (default with --model: claude-code)')
+    c.add_argument('--method', choices=('default', 'research-v1'))
+    c.add_argument('--practice', action='append', metavar='ID', help='confirmed practice task (repeatable)')
+    c.add_argument('--exam', action='append', metavar='ID', help='reserve an exam task, not authorize an exam (repeatable)')
+    c.add_argument('--hours', type=float, help='development hours only')
+    c.add_argument('--requests', type=int, help='shared development requests')
+    c.add_argument('--rule', metavar='FILE', help='user-defined scoring standard')
+    c.add_argument('--agent', metavar='PRODUCT', help='registered solver product')
+    c.add_argument('--tasks', metavar='DIR', help='existing task or case directory')
     c = command("new", _new, "create a local project with example configuration")
     c.add_argument("name")
-    c.add_argument("--example", choices=("tiny",), help="include two synthetic Harbor tutorial tasks")
+    c.add_argument("--example", choices=('tiny', 'tickets'), help='tiny Harbor tasks or raw Python support tickets')
     c = command("doctor", _doctor, "check the site file and this machine")
     c.add_argument("--model", nargs="?", const="", default=None, metavar="NAME",
                    help="send one tiny request to test the model (default: project.toml models)")
     command("setup", _setup, "build or rebuild the current project's scenario")
+    c = command('plan', _plan, 'preview grading, inputs, scope and budgets without running the project')
+    g = c.add_mutually_exclusive_group()
+    g.add_argument('--exam', action='store_true', help='include the final exam in the proposed scope')
+    g.add_argument('--until', choices=('baseline', 'develop', 'deliver'))
+    c.add_argument('--sandbox', choices=('container', 'local'), default='container')
+    c.add_argument('--materials', action='append', default=[], metavar='DIR')
+    c.add_argument('--task', action='append', metavar='TASK')
+    c.add_argument('--repeats', type=int, default=1)
+    c.add_argument('--test', action='store_true', help='validate grading privately without model calls')
     c = sub.add_parser("product", help="manage built-in product runtime folders")
     product_sub = c.add_subparsers(dest="product_cmd", required=True)
     c = product_sub.add_parser("install", help="install a built-in product runtime folder")
@@ -496,6 +808,7 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("changes", nargs="*", metavar="KEY=JSON")
     command("stop", _stop, "stop the running go or development session")
     command("status", _status, "what is on record so far")
+    command('results', _results, 'inspect the delivery, comparable practice scores and measured usage')
     c = command("deliver", _deliver, "freeze the delivered version and try it once")
     c.add_argument("--task", help="the practice task of the trial (default: the first one)")
     c = command("exam", _exam, "hold the final exam")
@@ -521,13 +834,29 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("dir", metavar="DIR", help="destination directory (new or empty)")
     command("report", _report, "write and print the report")
     command("verify", _verify, "check ledger, materials and harness versions")
+    for name in ('baseline', 'develop', 'deliver', 'exam', 'go'):
+        sub.choices[name].add_argument('--accept-plan', metavar='ID',
+                                       help='confirm the exact proposed plan and its scope')
     return p
 
 
 def main(argv=None) -> int:
     parser = _parser()
-    ns = parser.parse_args(argv)
-    ns._argv = list(sys.argv[1:] if argv is None else argv)
+    args = list(sys.argv[1:] if argv is None else argv)
+    structured = '--json' in args
+    try:
+        # argparse echoes invalid arguments, which may include accidentally pasted credentials.
+        with redirect_stderr(io.StringIO()) if structured else nullcontext():
+            ns = parser.parse_args(args)
+    except SystemExit as exc:
+        if not structured or exc.code != 2:
+            raise
+        from . import planning
+        problem = planning.issue('USAGE_ERROR', 'argv', 'Check command options; put --json before the command.')
+        print(json.dumps(planning.incomplete([problem], stage='arguments', next_action='check_usage',
+                                             next_command=[PROG, '--help'])))
+        return 2
+    ns._argv = args
     ns.project = None
     try:
         # Real paths, as inside a project: the scenario's commands refuse what is reached
@@ -535,20 +864,41 @@ def main(argv=None) -> int:
         for key in ("scenario", "state"):
             if getattr(ns, key) is not None:
                 setattr(ns, key, Path(getattr(ns, key)).resolve())
-        if ns.cmd not in ("new", "doctor", "setup", "tasks", "product"):
-            need_scenario = ns.cmd not in ("view", "export") and ns.scenario is None
+        if ns.cmd not in ('guide', "prepare", "connect", "new", "doctor", "setup", "tasks", "product", "plan", "init", "try"):
+            need_scenario = ns.cmd not in ("view", "export", "results") and ns.scenario is None
             if need_scenario or ns.state is None:
                 if not (Path(project.PROJECT_NAME).exists() or Path(project.PROJECT_NAME).is_symlink()):
+                    if ns.json and ns.cmd in OPERATOR:
+                        _problem(ns, 'No project.toml in current directory', 'PROJECT_REQUIRED', 'init')
+                        return 1
                     missing = [opt for opt, needed in (("--scenario", need_scenario),
                                                         ("--state", ns.state is None)) if needed]
                     parser.error("the following arguments are required: " + ", ".join(missing))
-                ns.project = project.load_project(site_path=ns.site)
+                path, data, _ = project._read(project.PROJECT_NAME)
+                if ns.cmd in ('results', 'view', 'export', 'status', 'report', 'verify') and ns.scenario is None:
+                    state_name = data.get('state', 'state')
+                    if not project._is(state_name, str):
+                        raise Refused('Invalid project state path')
+                    ns.state = ns.state or (path.parent / Path(state_name).expanduser()).resolve()
+                    ns.scenario = path.parent / 'scenario'
+                    ns.project = path
+                    return ns.func(ns)
+                ns.file_program = (data.get('format') == 2 and isinstance(data.get('agent'), dict)
+                                   and 'runtime' in data['agent'])
+                if ns.file_program and ns.scenario is None:
+                    from . import simple
+                    plan = simple.resolve_plan(Path.cwd(), ns.site, exam=getattr(ns, 'exam', False),
+                                               test=False, options=ns)
+                    ns.project = plan.project
+                else:
+                    ns.project = project.load_project(site_path=ns.site)
                 if ns.state is None:
                     ns.state = ns.project.state
                 if need_scenario:
                     ns.scenario = ns.project.scenario
                 # What is run must match the configuration and the tasks it was built from.
                 if (ns.cmd in NEEDS_CURRENT_SCENARIO and ns.scenario == ns.project.scenario
+                        and ns.cmd != 'go' and not (ns.state / 'frozen').exists()
                         and not getattr(ns, "close", False)):
                     if not setup.is_generated(ns.project.scenario):
                         raise project.ConfigError(
@@ -557,7 +907,20 @@ def main(argv=None) -> int:
                         )
                     setup.require_current(ns.project, project.load_site(
                         project.find_site(ns.site, ns.project.root)))
-        return ns.func(ns)
+        deadline = None
+        if (ns.cmd in ('go', 'baseline', 'develop', 'deliver', 'exam', 'check') or
+                (ns.cmd == 'plan' and ns.test)) and (getattr(ns, 'file_program', False) or
+                (ns.scenario is None and Path(project.PROJECT_NAME).is_file())):
+            _, raw, _ = project._read(project.PROJECT_NAME)
+            deadline = raw.get('deadline')
+        with window.enforce(deadline):
+            return ns.func(ns)
+    except window.Expired:
+        _problem(ns, 'TIME_LIMIT: Project time expired. Review progress before authorizing a new window.',
+                 action='review_budget')
+        return 124
     except ERRORS + (OSError,) as e:
         print(f"{PROG}: {e}", file=sys.stderr)
+        if ns.json and ns.cmd in OPERATOR:
+            _problem(ns, str(e))
         return 1

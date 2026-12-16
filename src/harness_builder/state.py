@@ -16,10 +16,11 @@ import os
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from . import split_lock
 from .harness_repo import HarnessRepo, tree_hash
-from .ledger import Ledger
+from .ledger import Ledger, LedgerError
 from .scenario import Scenario
 
 
@@ -90,6 +91,19 @@ class State:
     scenario: Scenario
     ledger: Ledger
     repo: HarnessRepo
+    revalidate: Callable[[], None] | None = None
+    approved_materials: tuple[Path, ...] = ()
+
+
+def read_state(root: Path, scenario: Scenario) -> State:
+    """Use existing state without recording the current source as a historical input."""
+    if not (root / 'ledger/ledger.jsonl').is_file() or not (root / 'harness/versions').is_dir():
+        raise LedgerError(f'{root}: no complete experiment history')
+    ledger = Ledger(root / 'ledger')
+    ledger.check()
+    if not ledger.last('scenario') or not ledger.last('split_locked'):
+        raise LedgerError(f'{root}: incomplete scenario history')
+    return State(root, scenario, ledger, HarnessRepo(root / 'harness', ledger))
 
 
 def open_state(root: str | Path, scenario: Scenario) -> State:

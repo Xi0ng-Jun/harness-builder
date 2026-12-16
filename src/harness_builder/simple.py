@@ -1,0 +1,366 @@
+"""Translate a declared single-file program into the existing Harbor project format."""
+from __future__ import annotations
+
+from copy import deepcopy
+import json
+from hashlib import sha256
+import os
+from pathlib import Path
+import shutil
+import time
+import tomllib
+from tempfile import TemporaryDirectory
+
+from . import evaluation, intake, planning, project, qualification, runtime, task_toml, window
+from .harness_repo import _file_hash
+from .project_paths import ConfigError, disjoint, check_materials, resolve
+from .simple_grader import grade
+
+
+START = '#!/bin/sh\nexec python3 -I -B /opt/hb/launch.py\n'
+PRODUCT = 'hb-file-program'
+
+
+def _path(root, value, *, directory=True):
+    if not project._is(value, str) or '\0' in value:
+        raise ConfigError('Expected a project-relative path')
+    rel = Path(value)
+    path = root / rel
+    if (rel.is_absolute() or '..' in rel.parts or not rel.parts or path.resolve() != path
+            or not (path.is_dir() if directory else path.is_file())):
+        raise ConfigError(f'{value}: missing or unsafe path')
+    if directory and any(p.is_symlink() or not (p.is_file() or p.is_dir()) for p in path.rglob('*')):
+        raise ConfigError(f'{value}: use regular files and folders without links')
+    return path
+
+
+class Layout:
+    """A staged tree, keeping large files as source references until publication."""
+    def __init__(self):
+        self.files = {}
+        self.directories = set()
+
+    def write(self, path, content, executable=False):
+        self.directories.update(path.parents)
+        self.files[path] = (content, executable)
+
+    def copy(self, source, target):
+        if source.is_dir():
+            self.directories.update([target, *target.parents])
+            for child in source.iterdir():
+                if child.name not in ('__pycache__', '.git') and not child.name.endswith(('.pyc', '.pyo')):
+                    self.copy(child, target / child.name)
+        else:
+            self.write(target, source, bool(source.stat().st_mode & 0o111))
+
+    def digest(self, folder):
+        # Match harness_repo._tree_lines, including empty folders and executable bits.
+        folder = Path(folder)
+        h = sha256()
+        for path in sorted(self.directories.union(self.files), key=lambda p: p.parts):
+            if path == folder or not path.is_relative_to(folder):
+                continue
+            name = path.relative_to(folder).as_posix()
+            row = ['d', name]
+            if path in self.files:
+                data, executable = self.files[path]
+                if isinstance(data, Path):
+                    digest = _file_hash(data)
+                else:
+                    digest = sha256(data.encode()).hexdigest()
+                row = ['f', name, executable, digest]
+            h.update(json.dumps(row).encode() + b'\n')
+        return h.hexdigest()
+
+    def task_identity(self, tid):
+        task = Path('tasks') / tid
+        spec = tomllib.loads(self.files[task / 'task.toml'][0])
+        verifier = {'files': self.digest(task / 'tests'), 'config': {},
+                    'environment': spec['environment'], 'artifacts': spec['artifacts']}
+        return {'tree': self.digest(task), 'effective': evaluation.digest(spec),
+                'verifier': evaluation.digest(verifier)}
+
+    def publish(self, dest):
+        dest.mkdir(mode=0o700)
+        for folder in self.directories:
+            (dest / folder).mkdir(exist_ok=True, parents=True)
+        for path, (content, executable) in self.files.items():
+            target = dest / path
+            if isinstance(content, Path):
+                shutil.copyfile(content, target)
+            else:
+                target.write_text(content, encoding='utf-8')
+            target.chmod(0o755 if executable else 0o644)
+
+
+def _command(section):
+    args = section.get('command')
+    if not isinstance(args, list) or not args or not all(project._is(a, str) and '\0' not in a for a in args):
+        raise ConfigError('command must be a nonempty array of arguments')
+    return args
+
+
+def _adapter(layout, source, command, editable):
+    if source.is_dir():
+        layout.copy(source, Path('runtime'))
+    product = Path('adapter')
+    harness = product / 'harness'
+    layout.write(harness / 'start', START, True)
+    layout.write(harness / 'MANIFEST.md', 'File program. Editable paths: ' + ', '.join(editable) + '\n')
+    for name, path in editable.items():
+        layout.copy(path, harness / name)
+    descriptor = {'launcher': 'launch.py', 'harness': 'harness', 'settings': {},
+                  'version_command': [f'{runtime.PRODUCT_MOUNT}/{command[0]}', '--version'],
+                  'file_editable': list(editable)}
+    layout.write(product / 'product.json', json.dumps(descriptor))
+    layout.write(product / 'launch.py', f'''import os
+from pathlib import Path
+args = {command!r}
+args[0] = str(Path({runtime.PRODUCT_MOUNT!r}) / args[0])
+args = [arg.replace('{{harness}}', os.environ['HB_HARNESS']) for arg in args]
+os.execv(args[0], args)
+''')
+
+
+def validate_candidate(scene, harness):
+    path = scene.root / 'product.json'
+    if not path.is_file():
+        return
+    allowed = json.loads(path.read_bytes()).get('file_editable')
+    if allowed is None:
+        return
+    start = harness / 'start'
+    if start.is_symlink() or not start.is_file() or start.read_bytes() != START.encode():
+        raise ConfigError('File program launcher must not be replaced')
+    for entry in harness.rglob('*'):
+        rel = entry.relative_to(harness)
+        if entry.is_symlink():
+            raise ConfigError('Links in file program candidates are not allowed')
+        if rel.as_posix() in ('start', 'MANIFEST.md') and entry.is_file():
+            continue
+        if not any((entry.is_dir() and rel in Path(name).parents) or
+                   (name.endswith('/') and rel.is_relative_to(Path(name))) or
+                   (entry.is_file() and rel.as_posix() == name) for name in allowed):
+            raise ConfigError(f'Not an editable path: {rel}')
+
+
+def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None):
+    layout = Layout()
+    data = deepcopy(draft) if draft is not None else project._read(root / project.PROJECT_NAME)[1]
+    if 'deadline' in data:
+        window.check(data.pop('deadline'))
+    pairs = None
+    if data.get('mode') == 'paired':
+        from . import paired
+        if trial_id is not None:
+            raise ConfigError('For paired programs, use plan --test before go, not try.')
+        pairs, labels, wrong = paired.prepare(root, data, layout, _path)
+    agent, tasks, _, grading = intake._sections(data)
+    project._table(tasks, 'tasks', {'path': str, 'practice': list, 'exam': list}, {'groups': dict})
+    project._table(agent, 'agent', {'runtime': str, 'command': list, 'editable': list, 'model': str},
+                   {'hours_per_task': project.NUMBER})
+    project._table(grading, 'evaluation', {'rule': str, 'command': list, 'artifact': str, 'checks': dict})
+    if trial_id is not None:
+        if not project.IDENTIFIER.fullmatch(trial_id) or trial_id in tasks['exam']:
+            raise ConfigError('Expected a public case')
+        split = {'practice': [trial_id], 'exam': []}
+        tasks = {'path': tasks['path'], **split, 'groups': {trial_id: tasks.get('groups', {}).get(trial_id, trial_id)}}
+        grading['checks'] = {k: v for k, v in grading['checks'].items() if k == trial_id}
+    else:
+        split, _ = project._split(tasks, 'tasks')
+    source = _path(root, agent['runtime'], directory=not pairs)
+    cases = _path(root, tasks['path'])
+    rule = _path(root, grading['rule'], directory=False)
+    package = rule if pairs else _path(root, 'grading')
+    if not rule.is_relative_to(package) or not rule.read_bytes().strip():
+        raise ConfigError('Provide the scoring rule in grading/')
+    command = _command(agent)
+    if not pairs and not os.access(_path(source, command[0], directory=False), os.X_OK):
+        raise ConfigError('The agent program must be executable')
+    grader = _command(grading)
+    if grader[0] != 'python3' or len(grader) < 2 or grader[1].startswith('-'):
+        raise ConfigError('Use an offline python3 script in grading/')
+    if not pairs:
+        _path(package, grader[1], directory=False)
+    artifact = grading['artifact']
+    if not runtime.FILE_NAME.fullmatch(artifact):
+        raise ConfigError('Declare a single output file name')
+    if not grading['checks']:
+        raise ConfigError('Supply known reference and wrong submissions')
+    fixed = [source, cases, package]
+    if pairs:
+        fixed.append(labels)
+        if wrong:
+            fixed.append(wrong)
+    reserved = [*fixed, root / 'private', root / '.hb', root / 'state', root / 'output',
+                root / 'scenario', root / 'task-check', root / 'site.toml', root / 'project.toml']
+    for index, path in enumerate(fixed):
+        for other in reserved[index + 1:]:
+            disjoint(path, other, 'program inputs')
+    editable = {}
+    for name in project._strings(agent['editable'], 'agent.editable'):
+        path = _path(root, name, directory=name.endswith('/'))
+        if path.relative_to(root).parts[0] in ('start', 'MANIFEST.md'):
+            raise ConfigError('Reserved harness path')
+        for other in [*reserved, *editable.values()]:
+            disjoint(path, other, 'editable file')
+        editable[path.relative_to(root).as_posix() + ('/' if path.is_dir() else '')] = path
+    if not editable:
+        raise ConfigError('Specify agent.editable')
+    site_path = project.find_site(site, root)
+    machine = project.load_site(site_path)
+    for path in [*fixed, *editable.values()]:
+        disjoint(path, site_path, 'site file and public inputs')
+    material_paths = project._table(data.get('materials', {'paths': []}), 'materials', {'paths': list})['paths']
+    paths = [resolve(root, m) for m in project._strings(material_paths, 'materials.paths')]
+    keep = [('private or fixed inputs', p) for p in [*reserved, *editable.values(), site_path]]
+    check_materials([*paths, *extra], 'materials', keep)
+    for index, path in enumerate(paths):
+        if not path.is_dir() or any(p.is_symlink() for p in path.rglob('*')):
+            raise ConfigError('Materials must be directories without symbolic links')
+        layout.copy(path, Path('materials') / str(index) / path.name)
+    _, site_data, _ = project._read(site_path)
+    image = machine.developer['image']
+    if not evaluation.pinned(image):
+        raise ConfigError('Use an immutable Python image for this offline program')
+    if PRODUCT in machine.products:
+        raise ConfigError(f'{PRODUCT} is reserved for generated adapters')
+    for name, item in site_data['products'].items():
+        item['path'] = str(machine.products[name])
+        if 'adapter' in item:
+            item['adapter'] = str(machine.descriptions[name])
+    site_data['harbor'] = machine.harbor
+    site_data['products'][PRODUCT] = {'path': 'runtime', 'adapter': 'adapter'}
+    _adapter(layout, source, command, editable)
+    layout.write(Path('site.toml'), task_toml.dump_toml(site_data))
+    layout.write(Path('rules.md'), rule.read_text(encoding='utf-8'))
+    selected = [tid for ids in split.values() for tid in ids]
+    if set(grading['checks']) - set(selected):
+        raise ConfigError('Unknown task in evaluation.checks')
+    checks = {}
+    seen = {}
+    for tid in selected:
+        target = Path('tasks') / tid
+        if pairs:
+            inputs, label = pairs[tid]
+            text = f'Process input.txt for {tid} and write {artifact}.'
+        else:
+            case = _path(cases, tid)
+            inputs = _path(case, 'input')
+            if (inputs / artifact).exists():
+                raise ConfigError('The declared output must not exist in the public input')
+            text = _path(case, 'instruction.md', directory=False).read_text(encoding='utf-8')
+        side = tid in split['practice']
+        if not text.strip() or seen.setdefault(text, side) != side:
+            raise ConfigError(f'{tid}: empty or shared practice and exam instruction')
+        layout.write(target / 'instruction.md', text)
+        layout.write(target / 'task.toml', task_toml.dump_toml({'schema_version': '1.4',
+               'artifacts': [f'/work/{artifact}'], 'environment': {'workdir': '/work', 'docker_image': image}}))
+        # Harbor uploads loose environment files to the workdir on a fresh prebuilt container.
+        tests = target / 'tests'
+        if pairs:
+            layout.write(target / 'environment/input.txt', inputs)
+            layout.write(tests / 'grading/score.py', rule)
+            layout.write(tests / 'case/label', label)
+        else:
+            if any(p.name.lower() in ('dockerfile', 'docker-compose.yaml') for p in inputs.iterdir()):
+                raise ConfigError(f'{tid}: reserved Harbor build file in public inputs')
+            layout.copy(inputs, target / 'environment')
+            layout.copy(package, tests / 'grading')
+            if (case / 'private').is_dir():
+                layout.copy(case / 'private', tests / 'case')
+            else:
+                layout.directories.add(tests / 'case')
+        layout.write(tests / 'verify.py', Path(__file__).with_name('simple_grader.py'))
+        layout.write(tests / 'grading.json', json.dumps({'command': grader, 'artifact': artifact}))
+        layout.write(tests / 'test.sh', '#!/bin/sh\nexec python3 -I -B /tests/verify.py\n', True)
+        sample = grading['checks'].get(tid)
+        if sample is None:
+            continue
+        if pairs:
+            checks[tid] = dict(sample)
+            for key, content in [('reference', label), ('wrong', wrong or '{}')]:
+                out = Path('private') / tid / key / 'artifacts/work'
+                layout.write(out / artifact, content)
+                checks[tid][key] = f'private/{tid}/{key}'
+            continue
+        project._table(sample, f'checks.{tid}', {'reference': str, 'wrong': str,
+                       'score': project.NUMBER, 'empty_score': project.NUMBER, 'wrong_score': project.NUMBER})
+        checks[tid] = dict(sample)
+        for key in ('reference', 'wrong'):
+            folder = _path(root, sample[key])
+            if not folder.is_relative_to(root / 'private'):
+                raise ConfigError('Keep known submissions in private/')
+            sample_file = _path(folder, artifact, directory=False)
+            out = Path('private') / tid / key / 'artifacts/work'
+            layout.write(out / artifact, sample_file)
+            checks[tid][key] = f'private/{tid}/{key}'
+    data['agent'] = {'product': PRODUCT, 'model': agent['model'], 'hours_per_task': agent.get('hours_per_task', 2)}
+    data['tasks'] = {**tasks, 'path': 'tasks'}
+    data['evaluation'] = {'rule': 'rules.md', 'checks': checks, 'new_verifier': True}
+    data = intake.normalize(data)
+    published = dict(data, materials={'paths': [f'materials/{i}/{p.name}' for i, p in enumerate(paths)]})
+    layout.write(Path(project.PROJECT_NAME), task_toml.dump_toml(published))
+    return layout, data, machine
+
+
+def stage(root: Path, dest: Path, *, site=None) -> Path:
+    root, dest = root.resolve(), dest.absolute()
+    disjoint(root, dest.resolve(), 'staging and source')
+    layout, _, _ = layout_for(root, site)
+    layout.publish(dest)
+    return dest
+
+
+def program_plan(root, site, draft, digest, *, target, options=None, trial_id=None):
+    """The same static checks before and after project.toml is created."""
+    from . import trial
+    layout, data, machine = layout_for(root, site, extra=getattr(options, 'materials', ()),
+                                       draft=draft, trial_id=trial_id)
+    if draft.get('mode') == 'paired':
+        if trial.read(root):
+            raise ConfigError('Do not reuse a trial directory for paired files. Verify an independent split.')
+    else:
+        trial.check_exam(root, draft['tasks'])
+    path = root / project.PROJECT_NAME
+    config = project.parse_project(path, data, digest, site_path=machine.path, generated=True, trial_id=trial_id)
+    plan = planning.scoped(planning.resolve(config, machine, target=target, layout=layout), options)
+    if plan.inputs and 'deadline' in draft:
+        deadline = draft['deadline']
+        plan.inputs['deadline'] = deadline
+        plan.summary.update(deadline=window.check(deadline), plan_id=evaluation.digest(plan.inputs))
+        if deadline <= time.time():
+            plan.summary.update(ready=False, launch_ready=False, next_action='review_budget')
+            plan.summary['issues'].insert(0, planning.issue('TIME_LIMIT', 'deadline',
+                'Project time expired. Review results before starting a new experiment.', user=True))
+    agent, grading = draft['agent'], draft['evaluation']
+    paired = draft.get('mode') == 'paired'
+    plan.summary['program'] = {'entry': agent['runtime'] if paired else str(Path(agent['runtime']) / agent['command'][0]),
+                               'editable': agent['editable'], 'artifact': grading['artifact'],
+                               'harness_args': [1] if paired else [i for i, arg in enumerate(agent['command'])
+                                                if i and '{harness}' in arg]}
+    plan.summary['split'] = config.split
+    if paired:
+        plan.summary['program']['mode'] = 'paired'
+    if 'scoring' in plan.summary:
+        plan.summary['scoring'].update(rule=grading['rule'], grader=grading['rule'] if paired else 'grading/' + grading['command'][1])
+    return plan, layout
+
+
+def resolve_plan(root, site, *, exam, test, options):
+    _, draft, digest = project._read(root / project.PROJECT_NAME)
+    target = 'exam' if exam else 'deliver'
+    plan, layout = program_plan(root, site, draft, digest, target=target, options=options)
+    if test and plan.inputs:
+        with TemporaryDirectory(prefix='hb-files-') as tmp:
+            dest = Path(tmp) / 'project'
+            layout.publish(dest)
+            staged = project.load_project(dest / project.PROJECT_NAME, site_path=dest / 'site.toml')
+            local = project.load_site(dest / 'site.toml')
+            actual = planning.resolve(staged, local, target=target)
+            if not actual.inputs or qualification.identity(actual.inputs) != qualification.identity(plan.inputs):
+                raise ConfigError('Generated tasks or products differ from the preview')
+            qualification.run(staged, local, actual.inputs, evidence_for=plan.project,
+                              on_task=getattr(options, 'on_task', None))
+        return resolve_plan(root, site, exam=exam, test=False, options=options)
+    return plan

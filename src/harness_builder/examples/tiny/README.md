@@ -4,7 +4,13 @@
 
 如果没有安装软件包，把下面的 `hb-host` 换成 `PYTHONPATH=<克隆目录>/src python3 -m harness_builder`。全局选项（如 `--site`、`--json`）都放在**子命令前**。
 
-**现在就能离线做：**
+**用 `init --example tiny --model NAME` 创建的项目：**
+
+1. `hb-host prepare` 查看站点。没有站点时，经授权用 `hb-host prepare --install` 安装缺失运行包并登记；已有包可用 `hb-host prepare --runtime-dir /path/to/runtimes --apply`。默认模型地址和密钥从 `ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN` 读取。
+2. `hb-host plan --test` 实际验题，不访问模型；只想检查程序就停在这里。
+3. 确认后 `hb-host go --detach`，用 `hb-host status` 看进度，`hb-host results` 看候选和交付路径。默认不考试。开发上限 5 分钟、40 次请求，接入、基线、交付另计。
+
+**只读检查题目结构：**
 
 ```sh
 hb-host tasks check
@@ -12,7 +18,7 @@ hb-host tasks check
 
 预期两道题各一行 `ok`，最后一行 `2 tasks, 0 with problems`。它只读题目，不运行题目、不访问模型、不表示判卷已通过。
 
-**在配置好站点的机器上继续：** 先用 `hb-host product install claude-code <目录>`、`hb-host product install dsh <目录>`（以及按需 `hb-host product install codex <目录>`）准备内置运行包。如果 `hb-host new` 写了 `site.toml` 模板，把 `<...>` 换成这台机器的实际值（开发沙盒默认公开镜像 `python:3.12-bookworm`，`[models]` 可用 `auth = "x-api-key"` 或 `"bearer"`），或者删掉它、改用管理员准备的站点文件（`--site 路径`、环境变量 `HB_SITE` 或 `~/.config/harness-builder/site.toml`）。本机需要 x86_64 Linux 或 WSL2 环境、Docker、Harbor 0.24.0、题目基础镜像 `python:3.12-bookworm` 以及产品运行包文件夹（不承诺支持无 `python3` 或非 glibc 的题目镜像）。密钥只通过站点指定的环境变量提供，不要写进配置文件。在 `project.toml` 中把两个 `<...模型名>` 改为站点可用的模型；确认预算和时限适合本次练习。
+**可选的分步操作，不能接在正式开发之后：** `new` 创建的旧模板需要先补全 `site.toml`、固定开发镜像摘要、在 `project.toml` 指定模型并核对预算。可以使用管理员提供的 `--site 路径` 或 `HB_SITE`。不要把密钥写进配置。下面的 `check` 和 `baseline` 都会使用模型。
 
 ```sh
 hb-host doctor

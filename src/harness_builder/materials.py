@@ -28,9 +28,10 @@ def _slug(name: str) -> str:
 
 
 class Materials:
-    def __init__(self, root: str | Path, ledger: Ledger):
+    def __init__(self, root: str | Path, ledger: Ledger, *, create=True):
         self.root = Path(root)
-        self.root.mkdir(parents=True, exist_ok=True)
+        if create:
+            self.root.mkdir(parents=True, exist_ok=True)
         self.ledger = ledger
 
     def _new_dir(self, name: str) -> Path:
@@ -80,7 +81,7 @@ class Materials:
                 problems.append(f"{name}: missing")
             elif tree_hash(d) != digest:
                 problems.append(f"{name}: changed since it was added")
-        for d in self.root.iterdir():
+        for d in self.root.iterdir() if self.root.exists() else ():
             if d.name not in recorded:
                 problems.append(f"{d.name}: not on record")
         return problems

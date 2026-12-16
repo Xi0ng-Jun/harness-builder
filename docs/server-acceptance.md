@@ -1,12 +1,49 @@
 # 服务器验收
 
+## 首次接入业务程序（推荐）
+
+从单独的 Git 克隆运行。已有 Python 3.12+、Docker、Compose、Harbor 0.24.x、固定 Python 镜像和 Claude Code 运行包时，可直接验收新版源码：
+
+```sh
+python3 tools/verify_program.py --runtime-dir /path/to/runtimes
+```
+
+路径指向 `claude-code/` 的上级目录，使用默认运行包路径时可省略参数。脚本不安装、升级或调用模型，不继承旧站点和模型变量。它在 `~/hb-accept.*` 创建单独站点和工单项目，从接入起限时 30 分钟，只验四道示例题。成功会输出 `PASS: 4/4` 和耗时。目录仅供核查，不能直接用于正式实验。
+
+## 手动验收并准备后续实验
+
+不要在已有实验目录中升级工具或重建环境。以下示例使用独立的工具和站点目录，允许下载，要求已有 Docker、Compose、Harbor 和模型环境变量。
+
+```sh
+lab=$(mktemp -d "$HOME/hb-accept.XXXXXXXX")
+export HB_HOME="$lab/tool" HB_BIN_DIR="$lab/bin"
+export PATH="$HB_BIN_DIR:$PATH"
+unset HB_SITE
+repo=$PWD
+cd "$lab"
+"$repo/install.sh" --local "$repo"
+hb-host prepare --local --product claude-code --runtime-dir "$lab/runtimes" --install --pull-image
+export HB_SITE="$lab/site.toml"
+hb-host doctor
+hb-host new support --example tickets
+cd support
+hb-host connect --apply --time-limit 30m
+time hb-host plan --test
+```
+
+此分步验收需要预装 Harbor 0.24.x。使用已有运行包时，可将上面的 `prepare` 换成 `hb-host prepare --local --product claude-code --runtime-dir DIR --apply`。确认模型名，错例回车，输入 `1 0 0` 并确认。四题均应有空提交、正确重放、错误和启动记录。记录实际耗时；中断时先用 `hb-host --json plan` 读进度。检查原始文件未改动、无 `state/`、无模型调用。重新验证必须使用原时限，不能复制验题记录。委托测试另开独立目录和时钟，向 Agent 提供相同目标与权限，先读 `hb-host guide`，由它自行操作。
+
+正式运行前另行取得用户批准的当前计划 ID。允许后 `hb-host go --accept-plan ID`，再用 `hb-host results` 检查版本、导出提示词和回退路径；不自动开考。下方为传统 Harbor 题库单独验收流程。
+
+## 内置产品验收
+
 目的：在普通同事的 Linux x86_64（或 WSL2）+ Docker + Harbor 0.24.0 环境下，使用公开镜像与内置安装命令从零走通 `tiny` 示例项目与真实开发/做题通路。
 
 约定：
 
-- 每段命令不超过 600 字节；遇到某一步失败就停下来查看对应日志，不绕过去。
+- 由用户在评测服务器执行，文件只通过 Git 传递。每条命令单行、不超过 580 字节；遇到失败先查对应日志。不要打印凭据或代理变量。
 - 不将任何密钥写入文件，模型服务地址和密钥只通过环境变量（`${ANTHROPIC_BASE_URL}`、`ANTHROPIC_AUTH_TOKEN`）提供。
-- 不发起正式考试（仅走到 `baseline` / `develop` / `view` 验证通路）。
+- 默认只到私有验题，不请求真实模型。实际运行必须另行授权，默认只到交付，不发起正式考试。
 
 ## 1. 环境预检与 Docker 权限
 
@@ -42,14 +79,21 @@ docker tag gogost/gost@sha256:afc0137758ab4ce399d47a299f9abbacbf522b52a17e59cbb4
 
 ## 2. 克隆与安装
 
-通过 HTTPS 克隆仓库并安装 `hb-host`：
+通过 HTTPS 克隆仓库。先确认维护者已推送待验收的提交，在当前终端把 `HB_REVISION` 设为获准的完整提交号。不要用其他分支的安装结果替代验收：
 
 ```sh
-git clone -b main https://github.com/Xi0ng-Jun/harness-builder.git
+git clone https://github.com/Xi0ng-Jun/harness-builder.git
 cd harness-builder
+git switch --detach "${HB_REVISION:?missing revision}"
+test "$(git rev-parse HEAD)" = "$HB_REVISION"
 python3 -m venv .venv
 . .venv/bin/activate
-python3 -m pip install -e .
+python3 -m pip install setuptools wheel
+python3 tools/build_release.py dist-accept
+python3 -m zipfile -e dist-accept/*-offline.zip dist-accept/unpacked
+(cd dist-accept/unpacked && test "$(cat REVISION.txt)" = "$HB_REVISION" && sha256sum -c SHA256SUMS)
+python3 -m pip install --no-index --no-deps dist-accept/unpacked/*.whl
+hb-host --help
 ```
 
 ## 3. 准备内置产品运行包
@@ -80,7 +124,7 @@ upstream_key_env = "ANTHROPIC_AUTH_TOKEN"
 auth = "x-api-key"
 
 [developer]
-image = "python:3.12-bookworm"
+image = "python@sha256:<已核实的实际摘要>"
 args = []
 
 [products.dsh]
@@ -90,45 +134,51 @@ path = "~/hb-runtimes/dsh"
 path = "~/hb-runtimes/claude-code"
 ```
 
-在当前终端导出模型服务环境变量（仅驻留进程环境，不落盘）：
+确认本机拉取的镜像引用，并将实际值填入站点 `developer.image`。模型服务环境变量由站点私下提供，不贴到聊天或终端历史中。
 
 ```sh
-export ANTHROPIC_BASE_URL="https://your-model-gateway.example.com"
-export ANTHROPIC_AUTH_TOKEN="<你的密钥>"
+docker image inspect python:3.12-bookworm --format '{{index .RepoDigests 0}}'
 ```
 
 ## 5. 跑通 `tiny` 教学项目
 
-创建 `tiny` 项目，把 `project.toml` 中的 `<做题模型名>` 和 `<开发模型名>` 替换为你的可用模型名：
+创建 `tiny` 项目，把 `project.toml` 中的 `<做题模型名>` 和 `<开发模型名>` 替换为你的可用模型名。设置获准的开发时间、开发请求数和单次上限。新版示例已经使用固定镜像摘要，无需替换 Dockerfile：
 
 ```sh
 hb-host new hb-tiny --example tiny
 cd hb-tiny
-sed -i 's/<做题模型名>/your-solver-model/; s/<开发模型名>/your-dev-model/' project.toml
 hb-host doctor
-hb-host setup
+hb-host init
+hb-host plan
+hb-host plan
+test ! -e state
 ```
 
-执行静态检查与无模型 Harbor 试跑：
+两次计划编号须相同。明确允许执行判卷代码后，再做私有 Harbor 验题，核对参考、空交卷、重判及产品启动记录：
 
 ```sh
-hb-host tasks check
-hb-host tasks check --run
+hb-host plan --test
+test ! -e state
 ```
 
-执行单题接入检查（调用一次真实做题模型并运行开发沙盒探针）：
+**没有正式模型授权时停在这里。** 获批后核对计划编号、划分、判卷样例与上限，交互确认。只有 `status` 显示已结束才判断交付结果：
 
 ```sh
-hb-host --json check --task example-practice --fail-fast > check.json
-echo "rc=$?"
+hb-host go --detach
+hb-host status
+hb-host results
+hb-host verify
 ```
 
-执行一次基线并生成只读网页快照：
+检查交付目录、哈希和未考试状态。再分开验收下列项目，每项都要单独授权并新建状态：
 
-```sh
-hb-host baseline --task example-practice
-hb-host view --out tiny.html
-```
+- 通过 Git 取得 `demo/signoff-dogfood` 的 `3875487`，核对三道练习、两道保留题。先验已有适配器，再独立按 `skills/hb-operator/SKILL.md` 验普通程序生成入口。把 `--config-dir` 换成交付目录做公开案例，切回原目录，核对源程序与判卷未变。
+- 操作 Agent 只拿发行包、固定标准、案例与授权范围。记录首次有效试跑耗时、手写文件数、业务决定和工具引起的额外干预，不以脚本测试代替真实试用。
+- 单独选择 `[developer] method = "research-v1"`，中途 `hb-host stop`，等待退出后以相同计划接续。检查已完成记录、剩余用量、未保存候选和私有材料隔离。出现重复计费、泄露、未授权运行或源文件变化就停下排查。
+
+每次记录提交、ZIP 摘要、计划与评测编号、实验编号、方法、各阶段消耗、停止原因、交付哈希及接回与回退结果。未获批准的项目写「未验收」。`tiny` 不验证方法效果。
+
+成组比较不属于上述流程。另行批准后，在完成 `plan --test` 的项目中使用独立 `--state study-state`，依次调用 `study plan`、`study run --accept-plan 登记编号`、`study seal`。登记和运行使用相同的 `--pairs`、`--min-delta`、`--max-requests` 参数；后两者为事先约定的决策阈值，不替代项目硬上限。审阅封存清单后另行授权 `study exam --accept-plan 封存编号`，用 `study results` 查看报告。零交付不得开考。
 
 ## 6. 接入外部公开题集（以 Analog Design Bench 为例）
 

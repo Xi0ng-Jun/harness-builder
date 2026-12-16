@@ -1,6 +1,30 @@
 # 安装和配置
 
-一台机器只需要做一次，按顺序是五件事：确认环境、装 `hb-host`、装产品运行包、写站点文件、检查。做完后这台机器上的所有项目共用这套配置。
+## 快速安装：优化自己的程序
+
+先确认第 1 节的 Linux、Python、Docker 和 Compose 可用，配置 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN` 两个环境变量。默认使用 `x-api-key`。非默认认证或只能离线安装时，走下面的分步流程。
+
+```sh
+git clone --depth 1 https://github.com/Xi0ng-Jun/harness-builder.git
+./harness-builder/install.sh --program
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+此选项允许联网下载。脚本安装 `hb-host`，找不到 Harbor 时在工具环境安装 0.24.0，复用或准备固定 Python 镜像和 Claude Code 运行包，最后执行 `doctor`。只检查配置，不向模型发请求。站点已存在时不覆盖。提示缺少密钥或地址时，配置终端环境后运行 `hb-host doctor` 即可。接下来[接入程序](../tutorials/connect)，或让受托 Agent 执行 `hb-host guide`。
+
+## 分步准备：内置产品或已有站点
+
+一台机器通常只准备一次。确认环境并安装当前版本的 `hb-host` 后，优先用下面的命令自动准备站点。第 3、4 节是需要定制时的手动路径。
+
+```sh
+hb-host prepare            # 只读预览站点路径、运行包和将用到的镜像
+hb-host prepare --install  # 仅同意下载后执行；已安装的包会复用
+hb-host doctor             # 不带 --model，不访问模型服务
+```
+
+运行包是挂进容器的 Agent 可执行文件及依赖。默认目录 `~/.local/share/harness-builder/runtimes/`，每个产品一个子目录。Node 镜像只用于安装，Python 3.12 Bookworm 的固定摘要用于开发沙盒和教学题。首次安装可能需要较长时间；中断后重试同一命令即可复用已完成的包。默认站点写到 `~/.config/harness-builder/site.toml`，已有文件只检查，不改写。
+
+默认使用环境变量 `ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN` 和 `x-api-key`。创建时可用 `--url-env NAME --key-env NAME --auth bearer` 改成服务要求的变量名和认证方式，不能传密钥值。若只想复用现有运行包，在新项目目录运行 `hb-host prepare --local --runtime-dir /path/to/runtimes --apply`，不下载，只写当前目录的 `site.toml`。`--local` 与 `HB_SITE`、`--site` 冲突时会停止。
 
 ## 1. 确认环境
 
@@ -47,7 +71,7 @@ pipx install git+<仓库地址>
 hb-host --help
 ```
 
-卸载用同一个脚本加 `--uninstall`：
+卸载用同一个脚本加 `--uninstall`，只清理对应的工具环境和命令链接，保留站点和运行包。使用独立安装目录时，卸载也要指定原来的 `HB_HOME` 和 `HB_BIN_DIR`。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Xi0ng-Jun/harness-builder/main/install.sh | sh -s -- --uninstall
@@ -65,7 +89,7 @@ pipx install git+https://github.com/Xi0ng-Jun/harness-builder.git@main
 
 ```sh
 sha256sum -c SHA256SUMS.txt
-./install.sh --wheel ./harness_builder-0.1.0-py3-none-any.whl
+./install.sh --wheel ./harness_builder-0.2.0-py3-none-any.whl
 ```
 
 要改代码时用源码安装：
@@ -130,7 +154,7 @@ upstream_key_env = "HB_UPSTREAM_KEY"       # 存放密钥的环境变量名，�
 auth = "x-api-key"                         # Anthropic 式接口用 "x-api-key"，OpenAI 式用 "bearer"
 
 [developer]
-image = "python:3.12-bookworm"   # 开发沙盒的镜像，里面要有 python3
+image = "python@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7"
 args = []
 
 [products.claude-code]
@@ -153,10 +177,10 @@ export HB_UPSTREAM_KEY="你的密钥"
 ## 5. 检查 {#doctor}
 
 ```sh
-hb-host doctor --model <你的模型名>
+hb-host doctor
 ```
 
-`--model` 会向模型服务发一次很小的真实请求。全部正常时是这样：
+默认只检查配置。只有同意调用模型时才运行 `hb-host doctor --model 模型名` 发送一次真实请求，下面最后一行仅在该模式下出现：
 
 ```text
 site file: /home/you/.config/harness-builder/site.toml

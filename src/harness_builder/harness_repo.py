@@ -150,6 +150,50 @@ class HarnessRepo:
     def verify(self, version: str) -> bool:
         return tree_hash(self.path(version)) == self.get(version)["hash"]
 
+    def restore(self, version: str, workspace: Path, relative: str) -> dict:
+        rel = Path(relative)
+        if (rel.is_absolute() or not rel.parts or '..' in rel.parts or rel.parts[0] == 'harness'
+                or (workspace / rel).resolve() != workspace / rel):
+            raise HarnessError('Use a new workspace path outside harness/')
+        source = self.path(version)
+        meta = self.get(version)
+        if not self.verify(version):
+            raise HarnessError('Version content does not match its recorded hash')
+        if any(p.is_symlink() for p in source.rglob('*')):
+            raise HarnessError('Restore requires a version without links')
+        # Anchor every parent to an open directory, never follow a workspace link.
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        parent = os.open(workspace, flags)
+        try:
+            for part in rel.parts[:-1]:
+                try:
+                    os.mkdir(part, dir_fd=parent)
+                except FileExistsError:
+                    pass
+                child = os.open(part, flags, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            os.mkdir(rel.name, dir_fd=parent)
+            child = os.open(rel.name, flags, dir_fd=parent)
+            try:
+                dest = Path(f'/proc/self/fd/{child}/.')
+                for entry in source.iterdir():
+                    if entry.is_dir():
+                        shutil.copytree(entry, dest / entry.name, symlinks=True)
+                    else:
+                        shutil.copy2(entry, dest / entry.name, follow_symlinks=False)
+                make_user_writable(dest)
+                if tree_hash(dest) != meta['hash']:
+                    raise HarnessError('Restored content differs from the saved version')
+            finally:
+                os.close(child)
+        except OSError:
+            raise HarnessError('Restore needs a new writable directory without links') from None
+        finally:
+            os.close(parent)
+        return self.ledger.append('version_restored', version=version, hash=meta['hash'],
+                                  to=rel.as_posix())['data']
+
     def save(self, folder: str | Path, note: str = "") -> dict:
         """Store ``folder`` as a version (or find the identical stored one); return its record."""
         folder = Path(folder)

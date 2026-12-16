@@ -352,8 +352,10 @@ def status_text(
     last_des = designations[-1]["version"] if designations else "none"
     invalid_n = len(dev.get("invalid_runs") or ())
     invalid_part = f", {invalid_n} invalid" if invalid_n else ""
+    reused = dev.get('reused_baseline', {}).get('count', 0)
+    reuse_part = f", {reused} reused baseline" if reused else ""
     lines.extend(_wrap(
-        f"{dev['runs']['count']} run(s) ({dev['baseline_runs']['count']} baseline){invalid_part}, "
+        f"{dev['runs']['count']} run(s) ({dev['baseline_runs']['count']} baseline{reuse_part}){invalid_part}, "
         f"{versions} version(s) saved, last designated: {last_des}",
         indent="             ",
         subsequent="             ",
@@ -447,7 +449,7 @@ def verify_text(problems: dict) -> str:
     if not any(problems.values()):
         return "ok: ledger, materials, and harness versions verified"
     lines: list[str] = []
-    for key in ("ledger", "materials", "harness_versions"):
+    for key in ("ledger", "materials", "harness_versions", "baseline_import"):
         items = problems.get(key) or []
         if items:
             for item in items:

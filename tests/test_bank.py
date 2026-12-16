@@ -55,6 +55,15 @@ def uses(site):
     return bank.list_groups(site)['groups'][0]['uses']
 
 
+def test_plan_does_not_register_bank_use(study, capsys):
+    config, site = study
+    assert cli.main(['--site', str(site.path), '--json', 'plan']) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert not result['ready'] and result['tasks']['exam'] == 14
+    assert not (site.task_bank / bank.RECORD).exists()
+    assert not config.state.exists() and not config.scenario.exists()
+
+
 def test_setup_custom_practice_and_bank_exam(study, tmp_path):
     config, site = study
     assert len(set(config.split['exam'])) == 14

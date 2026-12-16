@@ -19,7 +19,8 @@ request at all, so the model exit refuses every call and counts it under
 commands are told (``HB_NO_MODEL``).
 
 Every run is scored, whatever its exit code. Whether a run is invalid is decided
-only by the scenario's invalid-run command. Nothing here reads the score.
+only by the scenario's invalid-run command. Frozen practice runs retain the numeric
+score alongside the raw scoring output for later comparison.
 Finished directories are made read-only.
 
 A run may be given a shorter time limit than ``limits.run_seconds``, never a longer
@@ -115,6 +116,12 @@ class Runner:
             harness = self.state.repo.path(version)
         elif tree_hash(harness) != meta["hash"]:
             raise RunRefused(f"{harness} is not a copy of {version}")
+        from . import evidence, simple
+        from .project_paths import ConfigError
+        try:
+            simple.validate_candidate(self.scenario, harness)
+        except ConfigError as e:
+            raise RunRefused(str(e)) from None
         if self.gateway is not None:
             over = self.gateway.pool_exceeded(self.pool)
             if over:
@@ -122,11 +129,13 @@ class Runner:
                 self.ledger.append("run_refused", area=self.area, task=task, version=version,
                                    reason=reason)
                 raise RunRefused(reason)
+        conditions = (evidence.conditions(self.state, run_seconds) if self.area == 'dev'
+                      and self.pool in ('dev', 'baseline') else {})
         d = self._new_dir("runs", "r")
         base = {"area": self.area, "pool": self.pool, "run": d.name, "task": task,
                 "version": version, "harness_hash": meta["hash"], "run_seconds": run_seconds,
                 "solver_settings": dict(self.scenario.solver_settings),
-                "model_allowed": model}
+                "model_allowed": model, **conditions}
         self.ledger.append("run_started", **base)
         limits = self.scenario.limits
         usage = None
@@ -154,6 +163,11 @@ class Runner:
             raise
         record = {**base, "run_result": result_dict(run), "score_result": result_dict(score),
                   "invalid": invalid, "usage": usage}
+        if conditions:
+            record['score'] = self.scenario.score_value(d / 'score') if score.exit_code == 0 and not score.timed_out else None
+            imported = self.ledger.last('baseline_imported')
+            if imported and (usage or {}).get('response_models') != imported['data']['response_models']:
+                record.update(condition_id=None, comparison_excluded='solver_response_model_changed')
         (d / "record.json").write_text(json.dumps(record, indent=1))
         make_read_only(d)
         self.ledger.append("run_finished", **record)

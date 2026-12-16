@@ -4,7 +4,7 @@ Every value is written out in the files; nothing about the experiment is a hidde
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import getpass
 from hashlib import sha256
 import json
@@ -17,7 +17,7 @@ import subprocess
 import tomllib
 from urllib.parse import urlsplit
 
-from . import runtime, scenario
+from . import method, runtime, scenario
 from .gateway import CAP_KEYS, ROLES, Gateway, GatewayError, expand_env, upstream_settings
 from .project_paths import ConfigError, check_materials, overlap, resolve
 
@@ -25,6 +25,8 @@ PROJECT_NAME = 'project.toml'
 SITE_NAME = 'site.toml'
 SITE_ENV = 'HB_SITE'
 HOME_SITE = Path('~/.config/harness-builder') / SITE_NAME
+# Python 3.12 Bookworm, shared by the bundled tasks and the default developer sandbox.
+PYTHON_IMAGE = 'python@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7'
 NUMBER = (int, float)
 IDENTIFIER = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
 ENV_VAR = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
@@ -154,6 +156,8 @@ class Project:
     sha256: str = ''
     proposed: str | None = None  # the named task set, if its split is only a proposal
     solver_harness: Path | None = None
+    developer_method: str = 'default'
+    evaluation: dict = field(default_factory=dict)
 
     def task_source(self, side: str, tid: str) -> Path:
         if tid not in self.split[side]:
@@ -181,6 +185,12 @@ class Project:
         rows = [('the task folder', self.task_root), ('the task check results', self.task_check)]
         if self.task_bank is not None:
             rows.append(('the shared task bank', self.task_bank))
+        if 'rule' in self.evaluation:
+            rows.append(('the grading rule', resolve(self.root, self.evaluation['rule'])))
+        for check in self.evaluation.get('checks', {}).values():
+            for key in ('reference', 'wrong'):
+                if key in check:
+                    rows.append((f'the {key} sample', resolve(self.root, check[key])))
         return rows
 
 
@@ -280,9 +290,17 @@ def _solver_settings(solver, accepted, label):
 
 def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
     path, data, digest = _read(path)
+    if 'format' in data:
+        from .intake import normalize
+        data = normalize(data)
+    return parse_project(path, data, digest, site_path=site_path)
+
+
+def parse_project(path, data, digest, *, site_path=None, generated=False, trial_id=None) -> Project:
     label = PROJECT_NAME
     _table(data, label, {'name': str, 'state': str, 'tasks': dict, 'materials': dict,
-                         'solver': dict, 'developer': dict, 'limits': dict, 'exam': dict})
+                         'solver': dict, 'developer': dict, 'limits': dict, 'exam': dict},
+           {'evaluation': dict})
     # A project of built-in products loads without a site file; a site may add products.
     found = find_site(site_path, path.parent, required='exam_group' in data['tasks'])
     site = found and load_site(found)
@@ -326,21 +344,40 @@ def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
         raise ConfigError(f'{tlabel}: named task sets require taskset; otherwise list task ids '
                           'as ["id", ...]')
     _table(tasks, tlabel, {'path': str, 'practice': list, 'exam': list}, TASK_OPTIONS)
-    split, groups = _split(tasks, tlabel)
+    if trial_id is not None:
+        if (not IDENTIFIER.fullmatch(trial_id) or tasks['practice'] != [trial_id] or tasks['exam']):
+            raise ConfigError('A trial must select a single public case')
+        split = {'practice': [trial_id], 'exam': []}
+        groups = {trial_id: tasks.get('groups', {}).get(trial_id, trial_id)}
+    else:
+        split, groups = _split(tasks, tlabel)
+    evaluation = _table(data.get('evaluation', {}), '[evaluation]', {},
+                        {'rule': str, 'checks': dict, 'new_verifier': bool})
+    for tid, check in evaluation.get('checks', {}).items():
+        if tid not in groups:
+            raise ConfigError(f'[evaluation.checks] unknown task: {tid}')
+        _table(check, f'[evaluation.checks.{tid}]', {},
+               {'score': NUMBER, 'empty_score': NUMBER, 'wrong_score': NUMBER,
+                'reference': str, 'wrong': str})
+        if 'wrong_score' in check and 'wrong' not in check:
+            raise ConfigError(f'[evaluation.checks.{tid}] wrong_score needs a wrong sample')
     materials = _table(data['materials'], f'{label} [materials]', {'paths': list})['paths']
     solver = _table(data['solver'], f'{label} [solver]',
                     {'product': str, 'model': str, 'hours_per_task': NUMBER, 'settings': dict},
                     {'harness': str})
     solver_harness = resolve(path.parent, solver['harness']) if 'harness' in solver else None
+    if solver['product'] == 'hb-file-program':
+        reference = 'saved_artifact'
     try:
-        described = runtime.descriptor(runtime.folder(solver['product'],
-                                                      site.descriptions if site else {}))
+        described = ({'settings': {}} if generated and solver['product'] == 'hb-file-program' else
+                     runtime.descriptor(runtime.folder(solver['product'], site.descriptions if site else {})))
     except ConfigError as e:
         raise ConfigError(f'{label} [solver] product = {show(solver["product"])}'
                           f'{f" (site file {site.path})" if site else " (no site file found)"}: '
                           f'{e}') from None
     dev = _table(data['developer'], f'{label} [developer]',
-                 {'product': str, 'model': str, 'hours': NUMBER, 'requests': int})
+                 {'product': str, 'model': str, 'hours': NUMBER, 'requests': int}, {'method': str})
+    selected = method.load(dev.get('method', 'default'))
     descriptions = site.descriptions if site else {}
     try:
         dev_where = runtime.folder(dev['product'], descriptions)
@@ -377,7 +414,8 @@ def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
                      _solver_settings(solver, described['settings'], f'{label} [solver]'), limits,
                      dict(exam, compare={'baseline': 'harness'}),
                      reference, manifest_sha256, exam_group, bank, exam_root, digest, proposed,
-                     solver_harness=solver_harness)
+                     solver_harness=solver_harness, developer_method=selected['name'],
+                     evaluation=evaluation)
     paths = [resolve(path.parent, m) for m in _strings(materials, f'{label} [materials] paths')]
     keep_apart = [*result.keep_apart(), ('the scenario directory', result.scenario),
                   ('the state directory', result.state)]
@@ -414,7 +452,7 @@ def load_site(path) -> Site:
                                   'expected "x-api-key" or "bearer"')
     for key_field in ('upstream_key_env', 'developer_upstream_key_env'):
         if key_field in models and not ENV_VAR.fullmatch(models[key_field]):
-            raise ConfigError(f'{label} [models] {key_field} = {show(models[key_field])}: '
+            raise ConfigError(f'{label} [models] {key_field}: '
                               'write the name of the environment variable that holds the key, '
                               'not the key itself')
     dev = _table(data['developer'], f'{label} [developer]', {'image': str},
@@ -453,10 +491,13 @@ def _url_problem(value, env, *, name='upstream_url') -> str | None:
         text = expand_env(value, env)
     except GatewayError as e:
         return str(e)
-    u = urlsplit(text)
-    if u.scheme not in ('http', 'https') or not u.hostname:
-        return f'{name} {show(text)} is not an http(s):// address'
-    return None
+    try:
+        u = urlsplit(text)
+        if u.scheme in ('http', 'https') and u.hostname and not u.username and not u.password:
+            return None
+    except ValueError:
+        pass
+    return f'{name} is not an http(s):// address without credentials'
 
 
 def _find_placeholders(value, prefix: str = '') -> list[tuple[str, str]]:
@@ -588,7 +629,7 @@ def doctor(site: Site, env=None, *, project_dir: Path | None = None,
                      dev_url and f'{dev_url}; correct [models] in {site.path}'))
     used_products: set[str] | None = None
     loaded_project: Project | None = None
-    has_project = False
+    has_project = file_program = False
     if project_dir is not None:
         proj_path = project_dir / PROJECT_NAME
         if proj_path.exists() or proj_path.is_symlink():
@@ -600,13 +641,20 @@ def doctor(site: Site, env=None, *, project_dir: Path | None = None,
                 if placeholders:
                     shown = ', '.join(f'{k} = {show(v)}' for k, v in placeholders)
                     proj_problems.append(f'replace <...> placeholder(s): {shown}')
-                used = [raw_data.get(sec, {}).get('product') for sec in ('solver', 'developer')
+                used = [raw_data.get(sec, {}).get('product') for sec in ('solver', 'agent', 'developer')
                         if isinstance(raw_data.get(sec), dict)
                         and isinstance(raw_data.get(sec, {}).get('product'), str)
                         and raw_data.get(sec, {}).get('product').strip()]
                 if used:
                     used_products = set(used)
-                loaded_project = load_project(proj_path, site_path=site.path)
+                file_program = (raw_data.get('format') == 2 and isinstance(raw_data.get('agent'), dict)
+                                and 'runtime' in raw_data['agent'])
+                if file_program:
+                    from . import simple
+                    loaded_project = simple.resolve_plan(proj_path.resolve().parent, site.path, exam=False,
+                                                         test=False, options=None).project
+                else:
+                    loaded_project = load_project(proj_path, site_path=site.path)
             except ConfigError as e:
                 proj_problems.append(str(e))
             rows.append((PROJECT_NAME, '; '.join(proj_problems) if proj_problems else None))
@@ -629,8 +677,9 @@ def doctor(site: Site, env=None, *, project_dir: Path | None = None,
         solver_api = 'messages'
         developer_api = 'messages'
         if loaded_project is not None:
-            solver_api = runtime.api_format(runtime.descriptor(
-                runtime.folder(loaded_project.solver_product, site.descriptions)))
+            if not file_program:
+                solver_api = runtime.api_format(runtime.descriptor(
+                    runtime.folder(loaded_project.solver_product, site.descriptions)))
             developer_api = runtime.api_format(runtime.descriptor(
                 runtime.folder(loaded_project.developer_product, site.descriptions)))
         if model != '':
@@ -744,7 +793,6 @@ failure_score = 0
 invalid_reruns = 1
 # 这些考试题最多考几次
 uses = 1
-# 是否加一组“交付的 harness、但不许调用模型”的对照：true 或 false
 without_model = false
 '''
 SITE_EXAMPLE = '''# 站点配置：描述这台服务器，每台机器写一次，多个项目共用。
@@ -775,7 +823,7 @@ upstream_key_env = "HB_UPSTREAM_KEY"
 
 [developer]
 # 开发沙盒用的 Docker 镜像，镜像里要有 python3
-image = "python:3.12-bookworm"
+image = "{image}"
 # 传给开发 agent 产品的额外参数，例如 ["--effort", "max"]；不需要就写 []
 args = []
 # 可选：python = "/usr/bin/python3"、memory = "16g"、cpus = 4、pids_limit = 1024
@@ -802,10 +850,22 @@ path = "<Claude Code 运行包文件夹>"
 '''
 
 
+def copy_tiny(root: Path):
+    source = Path(__file__).parent / 'examples' / 'tiny'
+    shutil.copytree(source / 'tasks', root / 'tasks')
+    for task in (root / 'tasks').iterdir():
+        for script in ('solution/solve.sh', 'tests/test.sh'):
+            (task / script).chmod(0o755)
+    with (root / 'README.md').open('xb') as out:
+        out.write((source / 'README.md').read_bytes())
+
+
 def new(name: str, *, example: str | None = None, site=None) -> tuple[Path, Path, bool]:
     """Create the project folder; (folder, the site file it will use, whether a template was written)."""
     if not IDENTIFIER.fullmatch(name):
         raise ConfigError(f'project name {show(name)}: use one name of letters, digits, ., _, -')
+    if (Path.cwd() / PROJECT_NAME).exists():
+        raise ConfigError('PROJECT_EXISTS: Already in a project. Run hb-host plan or change to its parent first.')
     found = find_site(site, required=False)
     root = Path.cwd() / name
     try:
@@ -817,15 +877,11 @@ def new(name: str, *, example: str | None = None, site=None) -> tuple[Path, Path
         name=name, practice=show(ids[0]), exam=show(ids[1])), encoding='utf-8')
     if found is None:
         (root / SITE_NAME).write_text(SITE_EXAMPLE.format(
+            image=PYTHON_IMAGE,
             dsh=runtime.executable(runtime.built_in('dsh')),
             claude=runtime.executable(runtime.built_in('claude-code')),
             codex=runtime.executable(runtime.built_in('codex'))), encoding='utf-8')
     (root / 'materials').mkdir()
     if example == 'tiny':
-        source = Path(__file__).parent / 'examples' / 'tiny'
-        shutil.copytree(source / 'tasks', root / 'tasks')
-        shutil.copyfile(source / 'README.md', root / 'README.md')
-        for task in (root / 'tasks').iterdir():
-            for script in ('solution/solve.sh', 'tests/test.sh'):
-                (task / script).chmod(0o755)
+        copy_tiny(root)
     return root, found or root / SITE_NAME, found is None

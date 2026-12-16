@@ -313,6 +313,8 @@ def build(state: State) -> dict:
 
     runs = of("run_finished")
     dev_runs, base_runs = asked("run_finished", False), asked("run_finished", True)
+    reused = [e for e in base_runs if e['data'].get('imported')]
+    base_runs = [e for e in base_runs if not e['data'].get('imported')]
     developer, dev_run_use = _usage(of("dev_session_finished")), _usage(
         dev_runs + asked("run_aborted", False))
     sessions = of("dev_session_finished")
@@ -320,7 +322,7 @@ def build(state: State) -> dict:
         "generated": now(),
         "ledger": {"entries": len(entries), "last_hash": entries[-1]["hash"] if entries else "",
                    "problems": ledger.verify()},
-        "materials_problems": Materials(state.root / "materials", ledger).verify(),
+        "materials_problems": Materials(state.root / "materials", ledger, create=False).verify(),
         "scenario": _scenario(of("scenario"), of("split_locked")[0]),
         "exams": [_exam(s, {(e["data"]["area"], e["data"]["run"]): e for e in runs})
                   for s in exam.sittings(ledger)],
@@ -338,6 +340,7 @@ def build(state: State) -> dict:
             "sessions": {**_count(sessions), "seconds": round(
                 sum(e["data"]["seconds"] for e in sessions), 3)},
             "baseline_runs": _count(base_runs),
+            "reused_baseline": _count(reused),
             "runs": _count(dev_runs),
             "runs_refused": _count(of("run_refused", DEV_AREA)),
             "runs_aborted": _count(asked("run_aborted", False)),

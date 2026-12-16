@@ -64,7 +64,7 @@ def _package_version() -> str:
     try:
         return importlib.metadata.version("harness-builder")
     except importlib.metadata.PackageNotFoundError:
-        return "0.1.0"
+        return "0.2.0"
 
 
 def _scenario_solver_info(ledger: Ledger) -> tuple[str | None, str | None]:
@@ -86,6 +86,15 @@ def _scenario_solver_info(ledger: Ledger) -> tuple[str | None, str | None]:
     return solver_product, solver_model
 
 
+def program_usage(ledger: Ledger, harness: Path) -> dict | None:
+    """Only describe the approved interface, never current source files or raw command arguments."""
+    frozen = ledger.last('evaluation_frozen')
+    program = frozen and frozen['data'].get('program')
+    if not program:
+        return None
+    return dict(program, harness=str(harness), rollback='restore_original_arguments')
+
+
 def _export_readme(
     *,
     target: Path,
@@ -96,6 +105,7 @@ def _export_readme(
     pkg_version: str,
     solver_product: str | None,
     solver_model: str | None,
+    program: dict | None = None,
 ) -> str:
     lines = [
         "# 已导出的交付外挂（Harness）",
@@ -114,6 +124,23 @@ def _export_readme(
         lines.append(f"- 来源做题产品：`{solver_product}`")
     if solver_model:
         lines.append(f"- 来源做题模型：`{solver_model}`")
+    if program:
+        lines.extend(['', '## 接回原程序', '',
+                      f"原程序：`{program['entry']}`，预期输出：`{program['artifact']}`。",
+                      '可改范围：' + '、'.join(f'`{p}`' for p in program['editable']) + '。'])
+        if program.get('mode') == 'paired':
+            lines.extend(['', f"保留原程序和输入输出参数，只把提示词路径改为 `{harness_dir / program['editable'][0]}`。",
+                          '先在独立工作目录用公开输入试跑。'])
+        elif program['harness_args']:
+            positions = ', '.join(str(i) for i in program['harness_args'])
+            lines.extend(['', f'保留原启动方式，把 `agent.command` 第 {positions} 个参数中的 '
+                          f'`{{harness}}` 替换为 `{harness_dir}`（程序名为第 0 个参数）。',
+                          '其他参数保持不变。先在独立工作目录用公开输入试跑，题面从标准输入传入。'])
+        else:
+            lines.append(f'原程序未声明配置参数，请先核对程序如何加载 `{harness_dir}`。')
+        lines.extend(['', '回退：恢复原启动参数和配置目录。不要覆盖原配置，也不要直接执行容器内的启动脚本。',
+                      '', '`tree_hash` 只覆盖 `harness/`，不包含本说明。', ''])
+        return '\n'.join(lines)
     lines += [
         "",
         "## 作为下一轮实验的初始外挂",
@@ -203,6 +230,7 @@ def export_accepted(state_root: str | Path, dest: str | Path) -> dict:
                 pkg_version=_package_version(),
                 solver_product=solver_product,
                 solver_model=solver_model,
+                program=program_usage(ledger, dst_harness),
             ),
             encoding="utf-8",
         )
@@ -246,6 +274,8 @@ def _folder_problems(state: State, version: str) -> tuple[list[str], str | None]
 def check(state: State, gateway, task: str | None = None) -> dict:
     """Freeze the delivered version and try it on one practice task; return the check's record."""
     with exclusive(state.root, "delivery check"):
+        if state.revalidate:
+            state.revalidate()
         ledger, scenario = state.ledger, state.scenario
         if ledger.last("exam_started") is not None:
             raise DeliveryError("an exam has been started in this state directory")

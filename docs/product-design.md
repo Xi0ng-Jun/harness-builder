@@ -56,7 +56,6 @@ paths = ["./materials"]
 
 [exam]
 repeats = 1
-without_model = true                        # 多考一个“交付版但不给模型”的对照
 ```
 
 服务器的事实（Harbor 路径、产品运行包目录、题库目录、网关地址和密钥的环境变量名）放在单独的 `site.toml`，一台服务器写一次，`doctor` 负责检查。

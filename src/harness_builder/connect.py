@@ -1,0 +1,284 @@
+"""Read-only discovery and explicit onboarding for a single-output program."""
+from __future__ import annotations
+
+from collections import Counter
+from hashlib import sha256
+import json
+import math
+import os
+from pathlib import Path
+import shlex
+import sys
+
+from . import intake, paired, planning, project, runtime, simple, task_toml, window
+from .project_paths import ConfigError
+
+RULE_EXTENSIONS = {'.md', '.txt', '.rst', '.json', '.toml', '.yaml', '.yml'}
+
+
+def _children(folder):
+    if folder.is_symlink() or not folder.is_dir():
+        return []
+    return sorted(p for p in folder.iterdir() if not p.is_symlink() and not p.name.startswith('.'))
+
+
+def discover(root, site):
+    if row := paired.discover(root, site):
+        return row
+    source = root / 'runtime'
+    programs = _children(source)
+    if not source.is_symlink():
+        programs += _children(source / 'bin')
+    grading = [p for p in _children(root / 'grading') if p.is_file()]
+    samples = [p for folder in _children(root / 'private') for p in _children(folder) if p.is_file()]
+    cases = [p.name for p in _children(root / 'cases') if project.IDENTIFIER.fullmatch(p.name)
+             and not (p / 'instruction.md').is_symlink() and (p / 'instruction.md').is_file()]
+    names = Counter(p.name for p in samples if runtime.FILE_NAME.fullmatch(p.name))
+    found = {'programs': [str(p.relative_to(source)) for p in programs if p.is_file() and os.access(p, os.X_OK)],
+             'rules': [str(p.relative_to(root)) for p in grading
+                       if p.suffix.lower() in RULE_EXTENSIONS and p.read_bytes().strip()],
+             'graders': [p.name for p in grading if p.suffix == '.py'],
+             'samples': [str(p.relative_to(root)) for p in samples],
+             'artifacts': sorted(name for name, count in names.items() if count >= 2),
+             'editable': [p.name + ('/' if p.is_dir() else '') for p in _children(root)
+                          if (p.name in ('plugins', 'prompts', 'config') and p.is_dir()) or
+                          (p.stem in ('config', 'prompt', 'settings') and p.is_file())]}
+    issues = []
+    if not found['rules']:
+        issues.append(planning.issue('SCORING_RULE_REQUIRED', 'evaluation.rule',
+                      'Provide the fixed user scoring standard in grading/ (e.g. rules.md).', user=True))
+    for key, field, hint in [('programs', 'agent.command', 'Add an executable in runtime/ or runtime/bin/.'),
+                             ('graders', 'evaluation.command', 'Add an offline Python grader in grading/.'),
+                             ('artifacts', 'evaluation.checks', 'Use the same output filename in two private/<name>/ sample folders.')]:
+        if not found[key]:
+            issues.append(planning.issue('PROGRAM_INPUT_REQUIRED', field, hint))
+    if not cases:
+        issues.append(planning.issue('TASKS_REQUIRED', 'tasks.path', 'Add cases/<id>/instruction.md and input/.'))
+    for tid in cases:
+        folder = root / 'cases' / tid / 'input'
+        if folder.is_symlink() or not folder.is_dir():
+            issues.append(planning.issue('INPUT_REQUIRED', f'cases/{tid}/input', 'Add a public input directory.'))
+    machine = project.find_site(site, root, required=False)
+    if not machine:
+        issues.append(planning.issue('SITE_REQUIRED', 'site.toml',
+                      'Preview the developer runtime with hb-host prepare --product claude-code.'))
+    data = intake.empty_project(root, tasks='cases', program=True)
+    data['agent']['model'] = ''
+    data['evaluation'].update(rule='', command=[], artifact='', checks={})
+    data['developer'].update(product='claude-code', model='')
+    action = 'confirm_inputs'
+    if issues:
+        action = 'request_scoring_rule' if not found['rules'] else 'complete_inputs'
+    return planning.incomplete(issues, stage='connect', created=False, cases=cases, candidates=found,
+        draft=data, site=str(machine) if machine else None, next_action=action,
+        sample_fields={'reference': '', 'wrong': '', 'score': None, 'wrong_score': None, 'empty_score': None},
+        requires_confirmation=['evaluation', 'agent.command', 'agent.editable', 'tasks', 'agent.model', 'developer'])
+
+
+def describe(row, *, prompts=False):
+    lines = []
+    if 'contract' in row:
+        lines.append(paired.describe(row))
+    elif 'candidates' in row:
+        lines.append('File program discovery (read only). Candidates, not approvals:')
+        for key, values in dict(row['candidates'], cases=row['cases']).items():
+            lines.append(f'  {key}: ' + (shlex.join(values) or 'none found'))
+        lines.append('Confirm the rule, commands, editable paths, split, sample scores, models and budget.')
+    elif row['created']:
+        lines.append('Created project.toml. No task or model has run.')
+    elif row['next_action'] == 'plan':
+        lines.append('Kept existing project.toml.')
+    else:
+        lines.append('No project created.')
+    if prompts:
+        return '\n'.join(lines)
+    if row.get('candidates') and row['issues']:
+        lines.extend(f"{i['code']} [{i['path']}]: {i['message']}" for i in row['issues'])
+        lines.append('Next: resolve the missing inputs above, then repeat connect.')
+    else:
+        lines.append(planning.describe(row))
+    return '\n'.join(lines)
+
+
+def _ask(row):
+    def ask(label, choices=(), *, parse=str, optional=False):
+        default = choices[0] if len(choices) == 1 else ''
+        while True:
+            value = input(label + (f' [{default}]' if default else '') + ': ').strip() or default
+            try:
+                answer = parse(value)
+                if optional or answer:
+                    return answer
+            except (ValueError, ConfigError) as e:
+                print(e)
+                continue
+            print('Required. Press Ctrl-C to cancel.')
+
+    def command(text):
+        args = shlex.split(text)
+        if not any('{harness}' in a for a in args[1:]):
+            raise ValueError('Specify the configuration directory using {harness}.')
+        simple._path(Path.cwd() / 'runtime', args[0], directory=False)
+        return args
+
+    def ids(text, allowed=None):
+        values = text.split()
+        choices = row['cases'] if allowed is None else allowed
+        if set(values) - set(choices) or len(set(values)) != len(values):
+            raise ValueError('Use distinct IDs from: ' + ', '.join(choices))
+        if allowed is None and len(values) == len(choices) > 1 and not tasks['practice']:
+            raise ValueError('Reserve an independent case for exam, or select just one public case for try.')
+        return values
+
+    def scores(text):
+        values = list(map(float, text.split()))
+        if len(values) != 3 or not all(map(math.isfinite, values)) or values[0] <= max(values[1:]):
+            raise ValueError('Enter three finite scores. Reference must beat both wrong and empty.')
+        return values
+
+    def sample(text):
+        folder = simple._path(Path.cwd(), text)
+        if not folder.is_relative_to(Path.cwd() / 'private'):
+            raise ValueError('Use a submission folder inside private/.')
+        simple._path(folder, grading['artifact'], directory=False)
+        return text
+
+    def artifact(text):
+        if text not in found['artifacts']:
+            raise ValueError('Use a single output filename present in both reference and wrong samples.')
+        return text
+
+    print(describe(row, prompts=True))
+    data, found = row['draft'], row['candidates']
+    agent, tasks, dev, grading = intake._sections(data)
+    grading['rule'] = ask('Fixed scoring rule', found['rules'])
+    grading['command'] = ask('Grader command in grading/', [shlex.join(['python3', p]) for p in found['graders']],
+                             parse=shlex.split)
+    grading['artifact'] = ask('Output filename', found['artifacts'], parse=artifact)
+    agent['command'] = ask('Command in runtime/ (include {harness} for the config directory)', parse=command)
+    agent['editable'] = ask('Editable paths only (space separated; end directories with /)', parse=shlex.split)
+    tasks['practice'] = ask('Public practice IDs (space separated)', parse=ids)
+    while True:
+        tasks['exam'] = ask('Reserved exam IDs (blank for one public trial only)', parse=ids,
+                            optional=len(tasks['practice']) == 1)
+        if not set(tasks['exam']).intersection(tasks['practice']):
+            break
+        print('Keep practice and exam cases separate.')
+    selected = tasks['practice'] + tasks['exam']
+    for tid in ask('Case IDs with known validation samples', parse=lambda text: ids(text, selected)):
+        ref = ask(f'{tid} reference folder (include private/)', parse=sample)
+        while True:
+            wrong = ask(f'{tid} wrong folder (include private/)', parse=sample)
+            if Path(ref) != Path(wrong):
+                break
+            print('Use a different submission for the wrong sample.')
+        good_score, bad_score, empty = ask(f'{tid} expected scores: reference wrong empty', parse=scores)
+        grading['checks'][tid] = dict(reference=ref, wrong=wrong, score=good_score, wrong_score=bad_score,
+                                     empty_score=empty)
+    agent['model'] = ask('Solver model')
+    dev['product'] = ask('Developer product', [dev['product']])
+    dev['model'] = ask('Developer model', [agent['model']])
+    dev['hours'] = ask('Development hours', [str(dev['hours'])], parse=float)
+    dev['requests'] = ask('Development requests', [str(dev['requests'])], parse=int)
+    return data
+
+
+def _unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ConfigError('Duplicate draft field; send each field only once.')
+    return obj
+
+
+def _validate(root, site, data):
+    if isinstance(data, dict) and data.get('mode') == 'paired':
+        text = task_toml.dump_toml(data)
+        plan, _ = simple.program_plan(root, site, data, sha256(text.encode()).hexdigest(), target='deliver')
+        return text if plan.inputs else None, plan.summary, None
+    project._table(data, 'draft', {'format': int, 'name': str, 'agent': dict, 'developer': dict,
+                                  'tasks': dict, 'evaluation': dict}, {'deadline': int})
+    agent, tasks, _, grading = intake._sections(data)
+    if data['format'] != 2 or 'runtime' not in agent:
+        raise ConfigError('Send the completed format 2 file program draft, not the discovery response.')
+    if not any('{harness}' in a for a in simple._command(agent)[1:]):
+        raise ConfigError('Include {harness} in agent.command where the program reads its configuration.')
+    if not grading.get('rule'):
+        raise ConfigError('SCORING_RULE_REQUIRED: confirm the user scoring rule in grading/.')
+    if issues := list(intake.sample_issues(grading)):
+        return None, planning.incomplete(issues, stage='connect'), None
+    for tid, check in grading['checks'].items():
+        if Path(check['reference']) == Path(check['wrong']):
+            raise ConfigError(f'{tid}: supply different reference and wrong submissions.')
+        if check['score'] <= max(check['wrong_score'], check['empty_score']):
+            problem = planning.issue('SAMPLE_SCORES_INVALID', f'evaluation.checks.{tid}',
+                                     'Reference must beat both wrong and empty. Confirm the scoring rule.', user=True)
+            return None, planning.incomplete([problem], stage='connect'), None
+    trial_id = None
+    if tasks.get('exam') == []:
+        ids = tasks.get('practice')
+        if not isinstance(ids, list) or len(ids) != 1 or not project._is(ids[0], str):
+            raise ConfigError('Reserve independent exam cases or select just one public practice case for try.')
+        trial_id = ids[0]
+        if set(tasks.get('groups', {})) - {trial_id}:
+            raise ConfigError('Only the selected trial case can have a group.')
+        if not isinstance(grading.get('checks'), dict) or set(grading['checks']) != {trial_id}:
+            raise ConfigError('Provide checks for the single public trial case only.')
+    text = task_toml.dump_toml(data)
+    plan, _ = simple.program_plan(root, site, data, sha256(text.encode()).hexdigest(),
+                                  target='try' if trial_id else 'deliver', trial_id=trial_id)
+    if not plan.inputs:
+        return None, plan.summary, trial_id
+    return text, plan.summary, trial_id
+
+
+def run(ns):
+    root = Path.cwd()
+    if ns.time_limit is not None and not ns.apply:
+        raise ConfigError('Use --time-limit when creating a project with connect --apply.')
+    deadline = window.start(ns.time_limit) if ns.time_limit is not None else None
+    path = root / project.PROJECT_NAME
+    prefix = ['hb-host', *(['--site', ns.site] if ns.site else [])]
+    if path.exists() or path.is_symlink():
+        if ns.apply or path.is_symlink():
+            raise ConfigError('PROJECT_EXISTS: connect never overwrites project.toml. Review it with plan.')
+        return planning.incomplete([], stage='connect', created=False, next_action='plan',
+                                   next_command=[*prefix, 'plan'])
+    if not ns.apply or not ns.json:
+        row = discover(root, ns.site)
+        if row['issues']:
+            return row
+        if not ns.apply:
+            return dict(row, next_command=[*prefix, 'connect', '--apply'])
+    try:
+        if ns.json:
+            if sys.stdin.isatty():
+                raise ConfigError('Pass the confirmed draft as a JSON object on stdin.')
+            data = json.load(sys.stdin, object_pairs_hook=_unique)
+            if isinstance(data, dict) and 'deadline' in data:
+                raise ConfigError('Do not set deadline in the draft. Use --time-limit on connect --apply.')
+        else:
+            if not sys.stdin.isatty():
+                raise ConfigError('Use --json connect --apply with a completed draft on stdin.')
+            data = paired.ask(row) if 'contract' in row else _ask(row)
+        if deadline and isinstance(data, dict):
+            data['deadline'] = deadline
+        text, summary, trial_id = _validate(root, ns.site, data)
+        if deadline and trial_id:
+            raise ConfigError('Time limits require a complete project, not a one-case trial.')
+        if not text:
+            return dict(summary, created=False)
+        if not ns.json:
+            print(text)
+            if deadline:
+                print('Stop time (UTC): ' + window.check(deadline))
+            if input('Create project.toml only? [y/N] ').strip().lower() not in ('yes', 'y'):
+                return planning.incomplete([], stage='connect', created=False, next_action='cancelled')
+    except (EOFError, KeyboardInterrupt):
+        raise ConfigError('Cancelled. No project created.') from None
+    except (TypeError, ValueError, OverflowError) as e:
+        raise ConfigError(f'Invalid draft: {e}') from None
+    with path.open('x', encoding='utf-8') as stream:
+        stream.write(text)
+    return planning.incomplete([], stage='connect', created=True, site=summary['site'],
+        next_action='confirm_trial' if trial_id else 'test_evaluation',
+        next_command=[*prefix, 'try', trial_id] if trial_id else [*prefix, 'plan', '--test'])

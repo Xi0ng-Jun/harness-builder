@@ -85,6 +85,9 @@ def _run(state: State, runner: Runner, task: str, seconds):
     ok = (_went_through(rec["run_result"]) and _went_through(rec["score_result"])
           and rec["invalid"]["verdict"] in ("valid", "no_condition")
           and (runner.gateway is None or usage.get("requests", 0) >= 1))
+    imported = state.ledger.last('baseline_imported')
+    if imported and usage.get('response_models') != imported['data']['response_models']:
+        return False, dict(facts, error='Solver response model differs from imported baseline')
     return ok, facts
 
 
@@ -142,6 +145,8 @@ def run(state: State, gateway, *, task: str | None = None, seconds: float | None
     ``sandbox`` is the sandbox to probe (step 5), or None to leave that step out.
     """
     with exclusive(state.root, "access check"):
+        if state.revalidate:
+            state.revalidate()
         scenario, ledger = state.scenario, state.ledger
         task = scenario.practice[0] if task is None else task
         if task not in scenario.practice:

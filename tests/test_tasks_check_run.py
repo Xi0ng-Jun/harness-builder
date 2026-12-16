@@ -7,7 +7,7 @@ import tomllib
 
 import pytest
 
-from test_project_setup import call, configured  # noqa: F401  (fixture)
+from project_support import call
 from test_tasks_check import stub_taskset, write_task
 
 # Stands in for the Harbor CLI; qualify.py, score.py and version_agent.py are the real

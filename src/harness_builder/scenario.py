@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import window
 from .gateway import CAP_KEYS, secret_envs
 
 CONFIG_NAME = "scenario.json"
@@ -32,6 +33,7 @@ LIMIT_KEYS = ("run_seconds", "score_seconds", "enter_seconds", "run_budget", "de
               "dev_seconds", "parallel_runs")
 DEVELOPER_OPTIONAL = {"image": str, "python": str, "memory": str, "cpus": (int, float),
                       "pids_limit": int, "product": str, "adapter": str,
+                      "method": str, "method_id": str,
                       "product_runtime": str, "product_runtime_sha256": str}
 MODEL_KEYS = {"solver": str, "developer": str, "upstream_url": str, "upstream_key_env": str}
 MODEL_OPTIONAL = {"upstream_auth_header": str, "upstream_auth_prefix": str,
@@ -211,6 +213,11 @@ def call(argv: tuple[str, ...] | list[str], *, cwd: Path, env: dict[str, str], l
     t0 = time.monotonic()
     timed_out = False
     with open(out_path, "wb") as out, open(err_path, "wb") as err:
+        left = window.remaining_seconds()
+        if left == 0:
+            raise ScenarioError('TIME_LIMIT: project time expired')
+        if left is not None:
+            timeout = left if timeout is None else min(timeout, left)
         try:
             proc = subprocess.Popen(list(argv), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                     stdout=out, stderr=err, start_new_session=True)
@@ -225,7 +232,8 @@ def call(argv: tuple[str, ...] | list[str], *, cwd: Path, env: dict[str, str], l
             timed_out = True
             _signal_group(proc.pid, signal.SIGTERM)
             try:
-                proc.wait(timeout=KILL_GRACE_SECONDS)
+                left = window.remaining_seconds()
+                proc.wait(timeout=KILL_GRACE_SECONDS if left is None else min(KILL_GRACE_SECONDS, left))
             except subprocess.TimeoutExpired:
                 pass
         finally:
@@ -236,7 +244,7 @@ def call(argv: tuple[str, ...] | list[str], *, cwd: Path, env: dict[str, str], l
                          round(time.monotonic() - t0, 3), out_path, err_path)
 
 
-def load(root: str | Path) -> Scenario:
+def load(root: str | Path, *, trial=False) -> Scenario:
     """Read and check ``root/scenario.json``. Raises ScenarioError on any mismatch."""
     root = Path(root).resolve()
     path = root / CONFIG_NAME
@@ -256,7 +264,10 @@ def load(root: str | Path) -> Scenario:
         raise ScenarioError(f"missing keys: {sorted(missing)}")
 
     tasks = _tasks(config["tasks"], root)
-    practice, exam = _split(config["split"], tasks)
+    if trial and len(tasks) == 1 and config['split'] == {'practice': list(tasks), 'exam': []}:
+        practice, exam = tuple(tasks), ()
+    else:
+        practice, exam = _split(config["split"], tasks)
     _no_shared_files(tasks, practice, exam, root)
     _score_spec(config["score"])
     return Scenario(root=root, config=config, tasks=tasks, practice=practice, exam=exam,

@@ -41,6 +41,8 @@ def attempts_by_slot(ledger) -> dict[tuple[str, int], list[dict]]:
 def run(state: State, gateway, *, tasks: list[str] | None = None, repeats: int = 1) -> dict:
     """Make (or continue) the baseline; return its runs and the places left without a valid one."""
     with exclusive(state.root, "baseline"):
+        if state.revalidate:
+            state.revalidate()
         scenario, ledger = state.scenario, state.ledger
         if ledger.last("dev_session_started") is not None:
             raise BaselineRefused("development has started; a baseline is made before it")

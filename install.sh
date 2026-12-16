@@ -18,6 +18,7 @@ HB_HOME="${HB_HOME:-$HOME/.local/share/harness-builder}"
 HB_BIN_DIR="${HB_BIN_DIR:-$HOME/.local/bin}"
 HB_PYTHON="${HB_PYTHON:-python3}"
 HB_ACTION="install"
+HB_PROGRAM=0
 HB_LOCAL_DIR=""
 SCRIPT_DIR=""
 CLI_LOCAL=0
@@ -50,6 +51,7 @@ harness-builder (hb-host) 一键安装脚本
   curl -fsSL https://raw.githubusercontent.com/Xi0ng-Jun/harness-builder/main/install.sh | sh
 
 选项:
+  --program               准备 Python 业务程序所需的 Harbor、镜像、开发运行包和站点（需要 Docker 和网络）
   --local [DIR]           从本地源码目录非可编辑安装（默认：当前脚本所在仓库或当前目录）
   --remote                强制从 GitHub 远端下载安装（即使在本地仓库目录内运行）
   --wheel <PATH_OR_URL>   指定本地 .whl 文件路径或 .whl 下载 URL（支持完全离线安装）
@@ -70,6 +72,10 @@ EOF
 parse_args() {
     while [ "$#" -gt 0 ]; do
         case "$1" in
+            --program)
+                HB_PROGRAM=1
+                shift
+                ;;
             --local)
                 CLI_LOCAL=1
                 if [ "$#" -ge 2 ]; then
@@ -180,17 +186,18 @@ do_uninstall() {
     fi
 
     bin_link="${HB_BIN_DIR%/}/hb-host"
-    if [ -d "$bin_link" ] && [ ! -L "$bin_link" ]; then
-        printf '错误：%s 是一个目录，拒绝删除。\n' "$bin_link" >&2
+    if [ -L "$HB_HOME" ] || [ -L "$HB_HOME/venv" ]; then
+        printf '错误：拒绝卸载链接指向的安装目录。\n' >&2
         exit 1
     fi
-    if [ -L "$bin_link" ] || [ -e "$bin_link" ]; then
+    if [ -L "$bin_link" ] && [ "$(readlink "$bin_link")" = "$HB_HOME/venv/bin/hb-host" ]; then
         rm -f "$bin_link"
     fi
-    if [ -L "$HB_HOME" ] || [ -e "$HB_HOME" ]; then
-        rm -rf "$HB_HOME"
+    if [ -f "$HB_HOME/venv/pyvenv.cfg" ] && [ -f "$HB_HOME/venv/bin/hb-host" ]; then
+        rm -rf "$HB_HOME/venv"
+        rmdir "$HB_HOME" 2>/dev/null || true
     fi
-    printf '已完成卸载：已清理 %s 与 %s。\n' "$bin_link" "$HB_HOME"
+    printf '已完成卸载检查。保留站点、运行包和其他安装。\n'
 }
 
 check_python() {
@@ -314,6 +321,10 @@ import os, pathlib, shutil, stat, sys
 src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 dst.mkdir(parents=True, exist_ok=True)
 shutil.copy2(src / "pyproject.toml", dst / "pyproject.toml")
+guide = src / "skills/hb-operator/SKILL.md"
+if guide.is_file():
+    (dst / "skills/hb-operator").mkdir(parents=True)
+    shutil.copy2(guide, dst / "skills/hb-operator/SKILL.md")
 readme = src / "README.md"
 if readme.is_file():
     shutil.copy2(readme, dst / "README.md")
@@ -476,7 +487,18 @@ main() {
         printf '错误：HB_HOME 路径无效：%s\n' "${HB_HOME:-<空>}" >&2
         exit 1
     fi
-    "$HB_PYTHON" -m venv --clear "$HB_HOME/venv" </dev/null
+    if [ "$HB_PROGRAM" -eq 1 ]; then
+        docker info >/dev/null || { printf '请先启动 Docker，并确认当前用户能运行 docker info。\n' >&2; exit 1; }
+        docker compose version >/dev/null || { printf '请先安装 Docker Compose。\n' >&2; exit 1; }
+    fi
+    existing="$HB_BIN_DIR/hb-host"
+    if [ -e "$existing" ] || [ -L "$existing" ]; then
+        if [ ! -L "$existing" ] || [ "$(readlink "$existing")" != "$HB_HOME/venv/bin/hb-host" ]; then
+            printf '错误：%s 已由其他安装使用。请指定独立的 HB_HOME 和 HB_BIN_DIR。\n' "$existing" >&2
+            exit 1
+        fi
+    fi
+    "$HB_PYTHON" -m venv "$HB_HOME/venv" </dev/null
     venv_py="$HB_HOME/venv/bin/python"
 
     if [ -n "$HB_WHEEL" ]; then
@@ -497,6 +519,15 @@ main() {
     ln -sf "$HB_HOME/venv/bin/hb-host" "$bin_link"
 
     "$bin_link" --help </dev/null >/dev/null
+
+    if [ "$HB_PROGRAM" -eq 1 ]; then
+        if ! command -v harbor >/dev/null 2>&1 && [ ! -x "$HB_HOME/venv/bin/harbor" ]; then
+            "$venv_py" -m pip install 'harbor==0.24.0' </dev/null
+        fi
+        "$bin_link" prepare --product claude-code --install --pull-image </dev/null
+        "$bin_link" doctor </dev/null || { printf '环境检查未通过。请根据上面的提示修正后运行 hb-host doctor，无需重新安装。\n' >&2; exit 1; }
+        printf '进入业务目录运行 hb-host connect；委托 Agent 可先运行 hb-host guide。\n'
+    fi
 
     printf '安装完成！hb-host 已安装到：%s\n' "$bin_link"
     printf '虚拟环境位置：%s/venv\n' "$HB_HOME"

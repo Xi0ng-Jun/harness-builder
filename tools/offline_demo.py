@@ -88,7 +88,35 @@ def harbor(args):
     service = read(hb/'compose.yaml')['services']['main']
     assert service['network_mode'] == 'none'
     mounts = {dst: (Path(src), mode) for src, dst, mode in (v.rsplit(':', 2) for v in service['volumes'])}
-    agent = job['agents'][0]['import_path']
+    agent = job['agents'][0].get('import_path')
+    phase = job['job_name'].split('-')[1]
+    if phase in ('oracle', 'nop', 'version', 'score'):
+        name = {'version':'hb-version', 'score':'hb-submission'}.get(phase, phase)
+        meta, reward = {}, 0
+        if phase == 'oracle':
+            answer = trial/'artifacts/answer'
+            answer.parent.mkdir()
+            command = (task/'solution/solve.sh').read_text().replace(SRC, 'answer')
+            sp.run(['sh', '-ec', command], cwd=answer.parent, check=True)
+            put(answer.parent/'manifest.json', [dict(source=SRC, destination='artifacts/answer', status='ok')])
+            reward = 1
+        elif phase == 'version':
+            binary = mounts['/opt/hb/product'][0]/'bin/dsh'
+            sp.run([binary, '--version'], check=True, timeout=5)
+            meta = {'python3':True, 'version_command':True, 'user':None}
+        elif phase == 'score':
+            score_tiny(task, hb, trial)
+            reward = read(trial/'result.json')['verifier_result']['rewards']['reward']
+            meta = {'restored':int(read(hb/'submission.json')[SRC] is not None)}
+        stats = dict(n_completed_trials=1, n_errored_trials=0, n_cancelled_trials=0,
+                     n_retries=0, n_running_trials=0, n_pending_trials=0)
+        put(trial.parent/'result.json', dict(finished_at='now', n_total_trials=1, stats=stats))
+        put(trial/'result.json', dict(task_id={'path':str(task)}, agent_info={'name':name},
+            finished_at='now', trial_name='trial', exception_info=None, agent_execution={'finished_at':'now'},
+            verifier={'finished_at':'now'}, verifier_result={'rewards':{'reward':reward}}, agent_result={'metadata':meta}))
+        put(hb/'isolation.json', dict.fromkeys(('network_none','not_privileged','required_mounts_readonly',
+                                               'only_expected_mounts'), True))
+        return
     assert job['verifier']['disable'] == (agent != 'score_agent:SubmissionAgent')
     if agent == 'enter_agent:CommandAgent':
         argv = read(hb/'argv.json'); assert argv == ['true']
@@ -124,6 +152,9 @@ def harbor(args):
 
 
 def solver(args):
+    if args == ['--version']:
+        print('offline fixture')
+        return
     bridge, fixed = Path(args[0]), read(Path(args[1]))
     req = {'model': fixed['model'], 'output_config': {'effort': fixed['settings']['reasoning_effort']},
            'messages': [{'role': 'user', 'content': sys.stdin.read()}]}
@@ -133,11 +164,8 @@ def solver(args):
         conn.request('POST', '/v1/messages', json.dumps(req), {'x-api-key': (bridge/'credential').read_text(),
                                                               'content-type': 'application/json'})
         resp = conn.getresponse()
-        if resp.status == 403:  # real no-model control: the gateway refuses the call
-            answer = ''
-        else:
-            assert resp.status == 200, resp.status
-            answer = json.load(resp)['content'][0]['text']
+        assert resp.status == 200, resp.status
+        answer = json.load(resp)['content'][0]['text']
         Path('answer').write_text(answer)
 
 
@@ -159,7 +187,8 @@ class Model(BaseHTTPRequestHandler):
 
 def developer(args):
     assert os.environ['HB_SANDBOX'] == 'local' and '--print' in args
-    assert 'MANIFEST.md' in sys.stdin.read()
+    brief = sys.stdin.read()
+    assert 'MANIFEST.md' in brief
     ws = Path(os.environ['HB_WORKSPACE']); harness = ws/'harness'
 
     def hb(*cmd):
@@ -172,6 +201,11 @@ def developer(args):
     assert status['practice_tasks'] == [PRACTICE] and [v['version'] for v in status['versions']] == ['v0']
     base, = status['baseline_runs']
     run = Path(base['run_dir'])
+    if 'hb run-many' in brief:
+        assert (ws/'research/progress.md').is_file()
+        assert hb('history', '--task', PRACTICE)['rows'][0]['score'] == 1
+        assert hb('deliver', '--version', 'v0')['version'] == 'v0'
+        return
     assert read(run/'score/score.json')['score'] == 0 and (run/'out/artifacts/work/answer').read_bytes() == b'25'
     # A real, task-independent repair: finish the generated answer with a newline.
     # The solver's workdir is /work, so the same start works on both tiny tasks.
@@ -206,7 +240,7 @@ def check_report(state, report, delivery, exam):
     result, = report['exams']
     assert result['status'] == 'finished' and result['tasks'] == [EXAM]
     assert record(result['results_record'], 'exam_finished') == exam and result['results'] == exam['results']
-    expected = {'baseline': ('v0', 0), 'delivered': ('v1', 1), 'delivered-without-model': ('v1', 0)}
+    expected = {'baseline': ('v0', 0), 'delivered': ('v1', 1)}
     assert {o['name']: o['version'] for o in result['objects']} == {k: v for k, (v, _) in expected.items()}
     for name, (version, score) in expected.items():
         repeat, = result['scores'][name][EXAM]; attempt, = repeat['attempts']
@@ -215,9 +249,7 @@ def check_report(state, report, delivery, exam):
         assert actual['score'] == attempt['score'] == repeat['counts'] == result['results'][name]['aggregate'] == score
         assert read(state/attempt['run']/'score/score.json')['score'] == score
         usage = read(state/attempt['run']/'usage.json')
-        assert usage['requests'] == (name != 'delivered-without-model')
-        if name == 'delivered-without-model':
-            assert usage['refused']['budget'] == 1
+        assert usage['requests'] == 1
     return ledger
 
 
@@ -257,43 +289,56 @@ def demo(wheel, output):
             raise RuntimeError(f'{name}: exit {p.returncode}\n{p.stdout.decode()}\n{p.stderr.decode()}')
         return p.stdout.decode().strip() if text else json.loads(p.stdout)
 
-    host('new', 'my-project', '--example', 'tiny', text=True)
-    # Enable the optional no-model control BEFORE setup/split lock; never modify state or staged scenario.
-    path = project/'project.toml'; raw = path.read_text(); assert raw.count('without_model = false') == 1
-    raw = raw.replace('<做题模型名>', 'offline-solver').replace('<开发模型名>', 'offline-developer')
-    path.write_text(raw.replace('without_model = false', 'without_model = true'))
+    project.mkdir()
+    scripts = {'dsh': ('dsh', wrapper(script, 'solver')), 'claude-code': ('claude', wrapper(script, 'developer'))}
+    for name, (entry, body) in scripts.items():
+        binary = root/'runtimes'/name/'bin'/entry
+        binary.parent.mkdir(parents=True); binary.write_text(body); binary.chmod(0o755)
+    rc, preview, _ = host('prepare', '--local', '--runtime-dir', '../runtimes', check_rc=False)
+    assert rc == 1 and not (project/'site.toml').exists()
+    prepared = host(*json.loads(preview)['next_command'][1:])
+    assert prepared['created'] and all(p['action'] == 'reuse' for p in prepared['products'])
+    draft = host('init', '--example', 'tiny', '--model', 'offline-solver', '--developer-model', 'offline-developer')
+    assert draft['created'] and not draft['issues']
+    path = project/'project.toml'
     project_bytes = path.read_bytes(); config = tomllib.loads(path.read_text()); tasks = project/config['tasks']['path']
     original = tree(tasks)
     assert config['tasks']['practice'] == [PRACTICE] and config['tasks']['exam'] == [EXAM]
     pre = host('tasks', 'check', text=True).splitlines()
     assert pre == [f'ok       practice  {PRACTICE}', f'ok       exam      {EXAM}', '2 tasks, 0 with problems'], pre
-    path = project/'site.toml'; site = path.read_text(); data = tomllib.loads(site)
+    path = project/'site.toml'
     with ThreadingHTTPServer(('127.0.0.1', 0), Model) as srv:
         srv.answers = {(tasks/t/'instruction.md').read_text(): answer for t, answer in
                        [(PRACTICE, '25'), (EXAM, 'apple,banana,cherry')]}
         srv.calls = []; threading.Thread(target=srv.serve_forever, daemon=True).start()
-        site = site.replace(data['models']['upstream_url'], f'http://127.0.0.1:{srv.server_port}')
-        env[data['models']['upstream_key_env']] = KEY
-        site = site.replace(data['developer']['image'], 'offline-unused-image')
-        scripts = {'dsh': ('dsh', wrapper(script, 'solver')), 'claude-code': ('claude', wrapper(script, 'developer'))}
-        for name, spec in data['products'].items():
-            entry, body = scripts[name]; binary = project/'runtimes'/name/'bin'/entry
-            binary.parent.mkdir(parents=True); binary.write_text(body); binary.chmod(0o755)
-            site = site.replace(spec['path'], f'runtimes/{name}', 1)
-        path.write_text(site)
+        env.update(ANTHROPIC_BASE_URL=f'http://127.0.0.1:{srv.server_port}', ANTHROPIC_AUTH_TOKEN=KEY)
+        assert KEY not in path.read_text() and KEY not in str(prepared)
         doctor = host('doctor', text=True); assert 'PROBLEM' not in doctor, doctor
-        setup = host('setup', text=True); scene, state = project/'scenario', project/config['state']
+        setup = host('setup', text=True); scene, state = project/'scenario', project/config.get('state', 'state')
         assert f'scenario: {scene} (new)' in setup and f'state:    {state}' in setup and not state.exists()
         staged = tree(scene)
+        preview = host('plan')
+        assert preview['method'] == 'default' and not preview['ready'] and not state.exists()
+        plan = host(*draft['next_command'][1:])
+        assert plan['next_command'] == ['hb-host', 'go', '--detach'] and not plan['launch_issues']
+        assert plan['ready'] and plan['plan_id'] == preview['plan_id'] and not srv.calls
+        for args, expected in [((), 'PLAN_CONFIRMATION_REQUIRED'), (('--accept-plan','stale'), 'PLAN_CHANGED')]:
+            rc, raw, _ = host('go', *args, check_rc=False)
+            assert rc == 1 and json.loads(raw)['issues'][0]['code'] == expected and not srv.calls
         check = host('check','--sandbox','none'); steps = {s['step']:s for s in check['steps']}
         assert list(steps) == ['enter','score_empty','run_initial','score_again'] and all(s['ok'] for s in steps.values())
         assert check['ok'] and check['task'] == PRACTICE and [steps[s]['score'] for s in list(steps)[1:]] == [0,0,0]
         assert steps['run_initial']['invalid']['verdict'] == 'valid' and steps['run_initial']['model']['requests'] == 1
-        base = host('baseline'); row, = base['runs']
+        base = host('baseline', '--accept-plan', plan['plan_id']); row, = base['runs']
         assert not base['without_valid_run'] and (row['version'],row['task'],row['invalid']) == ('v0',PRACTICE,'valid')
-        session = host('develop', '--sandbox', 'local'); assert session['agent_result']['exit_code'] == 0
-        delivery = host('deliver'); assert delivery['version'] == 'v1' and delivery['outcome'] == 'passed'
-        exam = host('exam'); assert not exam['changed_since_start']
+        local = host('plan', '--sandbox', 'local')
+        session = host('develop', '--sandbox', 'local', '--accept-plan', local['plan_id'])
+        assert session['agent_result']['exit_code'] == 0
+        delivery = host('deliver', '--accept-plan', plan['plan_id'])
+        assert delivery['version'] == 'v1' and delivery['outcome'] == 'passed'
+        assert host('results')['exams'] == []
+        exam_plan = host('plan', '--exam')
+        exam = host('exam', '--accept-plan', exam_plan['plan_id']); assert not exam['changed_since_start']
         assert not any(host('verify').values())
         markdown = host('report', text=True); report_dir = state/'report'; md = report_dir/'report.md'
         assert markdown == md.read_text().strip()
@@ -305,7 +350,6 @@ def demo(wheel, output):
         comp_by_obj = {r['object']: r for r in comp['rows']}
         assert comp_by_obj['delivered']['delta_text'] == '+1.0'
         assert comp_by_obj['baseline']['delta_text'] == '—'
-        assert comp_by_obj['delivered-without-model']['delta_text'] == '0'
         ledger = check_report(state, rep_json, delivery, exam)
         before = ledger.read_bytes(); head = (ledger.parent/'head.json').read_bytes()
         view = Path(host('view',text=True)); html = view.read_text()
@@ -335,29 +379,37 @@ def demo(wheel, output):
         p2_raw = p2_raw.replace('<做题模型名>', 'offline-solver').replace('<开发模型名>', 'offline-developer')
         p2_raw = p2_raw.replace('settings = { reasoning_effort = "high" }',
                                 'settings = { reasoning_effort = "high" }\nharness = "../round1-export/harness"')
-        p2_toml.write_text(p2_raw)
+        p2_toml.write_text(p2_raw.replace('[developer]', '[developer]\nmethod = "research-v1"'))
         site_flag = ('--site', str(path))
         host(*site_flag, 'setup', text=True, cwd=project2)
         s2_json = read(project2/'scenario/site.json')
         assert s2_json['initial_harness_source'] == str((export_dir/'harness').resolve())
         assert s2_json['initial_harness_sha256'] == delivery['hash']
-        go_r2 = host(*site_flag, 'go', '--until', 'baseline', '--sandbox', 'local', cwd=project2)
+        args = ('--until', 'baseline', '--sandbox', 'local')
+        second = host(*site_flag, 'plan', '--test', *args, cwd=project2)
+        assert second['method'] == 'research-v1' and second['ready']
+        go_r2 = host(*site_flag, 'go', *args, '--accept-plan', second['plan_id'], cwd=project2)
         assert go_r2['reached'] is True
         r2_base_step = next(s for s in go_r2['steps'] if s['step'] == 'baseline')
         r2_run = r2_base_step['result']['runs'][0]['run']
         assert read(project2/'state/dev/runs'/r2_run/'score/score.json')['score'] == 1
+        second = host(*site_flag, 'plan', '--sandbox', 'local', cwd=project2)
+        session = host(*site_flag, 'develop', '--sandbox', 'local', '--accept-plan', second['plan_id'], cwd=project2)
+        assert session['agent_result']['exit_code'] == 0
+        assert host(*site_flag, 'results', cwd=project2)['candidate'] == 'v0'
         with (export_dir/'harness/MANIFEST.md').open('a', encoding='utf-8') as f:
             f.write('\nround2 stale edit\n')
-        rc, _, err = host(*site_flag, 'check', '--sandbox', 'none', text=True, cwd=project2, check_rc=False)
-        assert rc == 1 and 'setup' in err
+        rc, _, err = host(*site_flag, 'go', '--sandbox', 'local', '--accept-plan', second['plan_id'],
+                          text=True, cwd=project2, check_rc=False)
+        assert rc == 1 and 'PLAN_CHANGED' in err
 
         prompts = Counter(req['messages'][0]['content'] for req in srv.calls)
         assert prompts == {(tasks/PRACTICE/'instruction.md').read_text(): 6, (tasks/EXAM/'instruction.md').read_text(): 2}
-        assert all(r['model'] == config['solver']['model'] and r['output_config']['effort'] == 'high' for r in srv.calls)
+        assert all(r['model'] == config['agent']['model'] and r['output_config']['effort'] == 'high' for r in srv.calls)
         srv.shutdown()
     assert tree(scene) == staged and tree(tasks) == original and (project/'project.toml').read_bytes() == project_bytes
     assert (home/'docker.jsonl').stat().st_size > 0
-    print('PASS: practice v0=0 → v1=1; tiny exam: baseline=0, delivered=1, without-model=0; ledger verified.')
+    print('PASS: default and research-v1; stale approval rejected; tiny baseline=0, delivered=1; ledger verified.')
     print(f'Project: {project}\nHTML: {view}\nReport: {md}\nJSON: {report_dir / "report.json"}\nLedger: {ledger}')
 
 

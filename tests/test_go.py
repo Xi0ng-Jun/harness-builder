@@ -17,6 +17,7 @@ from harness_builder import baseline, cli, display, exam, go
 from harness_builder.ledger import Ledger
 from harness_builder.state import exclusive, holder, open_state
 from harness_builder import scenario as sc
+from project_support import approved
 
 HERE = Path(__file__).parent
 SRC = str(Path(harness_builder.__file__).parent.parent)
@@ -33,7 +34,8 @@ def host(stub_dir, tmp_path, stub_model, monkeypatch, capsys):
 
     def run_host(*args):
         capsys.readouterr()
-        code = cli.main(["--scenario", str(stub_dir), "--state", str(tmp_path / "state"), *args])
+        code = cli.main(["--scenario", str(stub_dir), "--state", str(run_host.state),
+                         *approved(stub_dir, args, run_host.state)])
         out = capsys.readouterr()
         return code, out.out, out.err
 
@@ -96,6 +98,7 @@ def test_full_pipeline_go_exam_sandbox_local(host, tmp_path):
 
 
 def test_default_stops_before_exam_and_until_stages(host, tmp_path, edit_config):
+    _set_dev_script(edit_config, tmp_path / 'dev_deliver.py')
     # 1. --until baseline stops after baseline without starting development.
     code, out, _ = host("--json", "go", "--until", "baseline", "--sandbox", "local")
     assert code == 0
@@ -220,6 +223,7 @@ def test_tight_loop_zero_requests_timed_out_and_unbounded_guards(host, tmp_path,
     assert len(res["steps"][2]["result"]["sessions"]) == 1
 
     # 2. Unbounded config (dev_seconds=None, dev_budget=None) refuses before starting session.
+    host.state = tmp_path / 'unbounded'
     edit_config(lambda c: c["limits"].update(dev_seconds=None, dev_budget=None))
     code, out, _ = host("--json", "go", "--sandbox", "local")
     assert code == 1
@@ -228,6 +232,7 @@ def test_tight_loop_zero_requests_timed_out_and_unbounded_guards(host, tmp_path,
     assert res["steps"][2]["skipped"] is True
 
     # 3. Timed-out session stops immediately without relaunch.
+    host.state = tmp_path / 'timeout'
     edit_config(lambda c: c["limits"].update(dev_seconds=0.3, dev_budget=None))
     sleep_script = _write_dev_script(tmp_path / "dev_sleep.py", "import time\ntime.sleep(5)\n")
     _set_dev_script(edit_config, sleep_script)
@@ -315,6 +320,8 @@ subprocess.check_call(["hb", "deliver"])
     assert res["stopped_at"] == "deliver" and "invalid" in res["reason"]
     # 1 initial try + 1 invalid_reruns = 2 delivery_checked entries.
     assert len(Ledger(host.state / "ledger").entries("delivery_checked")) == 2
+    assert host('--json', 'go', '--sandbox', 'local')[0] == 1
+    assert len(Ledger(host.state / 'ledger').entries('delivery_checked')) == 2
     rendered = display.go_text(res, host.state)
     assert "FAILED" in rendered and "stopped at: deliver" in rendered
     assert all(len(line) <= 100 for line in rendered.splitlines())
@@ -454,7 +461,7 @@ def test_check_failure_stops_go_and_writes_report(host):
     assert Path(res["report"]["text"]).is_file()
 
 
-def test_needs_current_scenario_refuses_stale_go_and_detach(tmp_path, monkeypatch, capsys):
+def test_go_and_detach_do_not_reuse_stale_setup_to_bypass_preflight(tmp_path, monkeypatch, capsys):
     from tests.test_project_setup import SITE, fill, make_runtime, make_task
     from harness_builder import runtime
 
@@ -476,12 +483,12 @@ def test_needs_current_scenario_refuses_stale_go_and_detach(tmp_path, monkeypatc
     assert cli.main(["--site", str(site), "setup"]) == 0
     capsys.readouterr()
 
-    # Edit project.toml without re-running setup -> go and go --detach both refuse!
+    # The current sources fail preflight even though an old setup directory exists.
     cfg = root / "project.toml"
     cfg.write_text(cfg.read_text().replace("score_seconds = 1800", "score_seconds = 900"))
     for extra in ([], ["--detach"]):
         assert cli.main(["--site", str(site), "go", "--sandbox", "local", *extra]) == 1
-        assert "run hb-host setup again" in capsys.readouterr().err
+        assert 'IMAGE_NOT_PINNED' in capsys.readouterr().err
         assert not (root / "state" / "go.log").exists()
 
 
@@ -530,8 +537,8 @@ def _wait_for_process_exit(pid: int, timeout: float = 15.0) -> bool:
 
 def test_detach_status_and_stop_during_dev_session(host, edit_config, monkeypatch):
     # Pre-complete check and baseline so detached go enters sleep dev session quickly.
-    assert host("go", "--until", "baseline", "--sandbox", "local")[0] == 0
     edit_config(lambda c: c["developer"].update(command=["sleep", "60"]))
+    assert host("go", "--until", "baseline", "--sandbox", "local")[0] == 0
     monkeypatch.chdir(host.state.parent)
 
     code, out, err = host("--json", "go", "--detach", "--sandbox", "local")
@@ -547,7 +554,7 @@ def test_detach_status_and_stop_during_dev_session(host, edit_config, monkeypatc
 
         # Wait until dev session inside detached go acquires busy.lock.
         deadline = time.monotonic() + 15.0
-        while holder(host.state) is None and time.monotonic() < deadline:
+        while (holder(host.state) or {}).get('what') != 'development session' and time.monotonic() < deadline:
             time.sleep(0.05)
         assert holder(host.state, go.GO_LOCK) == {"what": "go", "pid": pid}
         assert holder(host.state) == {"what": "development session", "pid": pid}
@@ -605,7 +612,7 @@ def test_detach_stop_between_steps_and_failure_tail(host, edit_config):
     pid = json.loads(out)["pid"]
     try:
         deadline = time.monotonic() + 15.0
-        while holder(host.state) is None and time.monotonic() < deadline:
+        while (holder(host.state) or {}).get('what') != 'baseline' and time.monotonic() < deadline:
             time.sleep(0.05)
         assert holder(host.state, go.GO_LOCK) == {"what": "go", "pid": pid}
         assert holder(host.state)["what"] == "baseline"
@@ -684,7 +691,7 @@ def test_go_lock_blocks_standalone_commands_and_setup_between_steps(
     assert holder(host.state, go.GO_LOCK) is None
 
     # Also verify hb-host setup refuses when go.lock is held by another PID and busy.lock is unheld.
-    from tests.test_project_setup import SITE, fill, make_runtime, make_task
+    from project_support import SITE, fill, make_runtime, make_task
     from harness_builder import runtime
 
     proj_parent = tmp_path / "proj_parent"

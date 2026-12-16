@@ -19,6 +19,7 @@ def built_wheel(tmp_path_factory: pytest.TempPathFactory) -> Path:
     pkg_src = build_root / "pkg_src"
     pkg_src.mkdir()
     shutil.copy2(ROOT / "pyproject.toml", pkg_src / "pyproject.toml")
+    shutil.copytree(ROOT / 'skills', pkg_src / 'skills')
     shutil.copytree(
         ROOT / "src",
         pkg_src / "src",
@@ -124,6 +125,48 @@ def test_install_script_rejects_unknown_flag_and_missing_value(tmp_path: Path) -
     )
     assert missing_val.returncode == 2
     assert "--wheel" in missing_val.stderr
+
+
+def test_program_install_reuses_existing_tools_and_ships_guide(tmp_path, built_wheel):
+    from project_support import make_runtime
+    env, _, hb_bin, home = _isolated_env(tmp_path, include_bin_in_path=True)
+    hb_bin.mkdir(parents=True, exist_ok=True)
+    env.update(ANTHROPIC_BASE_URL='https://example.invalid', ANTHROPIC_AUTH_TOKEN='private-canary')
+    for name, script in [('docker', 'case "$1" in info|compose|image) exit 0;; *) exit 9;; esac'),
+                         ('harbor', 'echo 0.24.0')]:
+        binary = hb_bin / name
+        binary.write_text('#!/bin/sh\n' + script + '\n')
+        binary.chmod(0o755)
+    make_runtime(home / '.local/share/harness-builder/runtimes/claude-code', 'claude-code')
+
+    def run(*args):
+        proc = subprocess.run(args, cwd=tmp_path, env=env, text=True, capture_output=True, timeout=60)
+        assert proc.returncode == 0, (proc.stdout, proc.stderr)
+        assert 'private-canary' not in proc.stdout + proc.stderr
+        return proc.stdout
+
+    run(INSTALL_SH, '--program', '--wheel', built_wheel)
+    cli = hb_bin / 'hb-host'
+    assert 'hb-host --json' in run(cli, 'guide')
+    run(cli, 'new', 'support', '--example', 'tickets')
+    assert (tmp_path / 'support/answers/holdout/H01.json').is_file()
+    assert (tmp_path / 'support/notes/经验.txt').is_file()
+    assert not (tmp_path / 'support/project.toml').exists()
+
+
+def test_install_and_uninstall_preserve_other_installations(tmp_path, built_wheel):
+    env, home, folder, _ = _isolated_env(tmp_path)
+    folder.mkdir()
+    previous = folder / 'hb-host'
+    previous.write_text('previous installation')
+    package = home / 'runtimes/claude-code/entry'
+    package.parent.mkdir(parents=True)
+    package.write_text('existing runtime')
+    result = subprocess.run([INSTALL_SH, '--wheel', built_wheel], env=env, capture_output=True, text=True)
+    assert result.returncode and 'HB_BIN_DIR' in result.stderr
+    subprocess.run([INSTALL_SH, '--uninstall'], env=env, check=True)
+    assert previous.read_text() == 'previous installation'
+    assert package.read_text() == 'existing runtime'
 
 
 def test_install_script_wheel_install_cli_and_uninstall(

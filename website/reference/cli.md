@@ -19,6 +19,28 @@
 
 ## 命令
 
+### 日常流程
+
+| 命令 | 作用 |
+|---|---|
+| `hb-host guide` | 输出受托操作手册；`--json guide` 读取 `guide` 字段 |
+| `hb-host new support --example tickets` | 创建模拟业务原件，不生成项目或启动实验 |
+| `hb-host connect` | 只读发现现成程序和分组。`--apply` 交互确认或由 `--json` 从标准输入读取完整 `draft`；可选 `--time-limit 30m` 从接入起计时，覆盖验题、等待和执行，到期退出 124 |
+| `hb-host prepare` | 只读预览。`--apply` 只登记已有运行包，`--install` 允许安装缺失的包；已有站点不覆盖。`--local` 使用项目目录，`--runtime-dir DIR` 指定产品目录的父文件夹 |
+| `hb-host init --example tiny --model NAME` | 当前空目录生成两道固定评分教学题。开发上限 5 分钟、40 请求；另有接入、基线和交付开销 |
+| `hb-host init --rule grading/rules.md` | 从用户的固定评分标准生成草稿。已有完整 Harbor 判卷可用 `init --agent dsh --tasks tasks`，不会覆盖已有项目 |
+| `hb-host plan` | 只读检查缺项，预览评分、划分、方法、范围、资源上限和计划编号 |
+| `hb-host plan --test` | 执行私有验题，不消耗模型额度。检查已知交卷、空交卷、重判及产品启动，核对错误样例 |
+| `hb-host try 题号` | 单次试用公开案例，另行确认。执行前登记曝光，关联案例不能再用于盲测 |
+| `hb-host go --detach` | 确认计划后自动准备和运行，默认停在交付。已批准的非交互执行用 `--accept-plan ID` |
+| `hb-host results` | 只读查看当前候选、练习证据、用量、交付目录和考试状态 |
+
+`init` 可用 `--model` 同时指定两端模型，`--developer-model` 单独指定开发模型，`--developer` 选择开发产品，`--method research-v1` 选择研究方法。`--hours` 和 `--requests` 只限开发阶段。对已有 Harbor 题集，重复 `--practice ID` 和 `--exam ID` 登记确认过的划分，不会自动开考。
+
+`--json` 放在子命令前。以上命令及 `status` 的业务响应都包含 `schema_version`、`stage`、`ready`、`issues`、`next_action`。`next_command` 是可选的参数数组，不带 `--json`，不能视作执行授权。计划的 `launch_issues` 列出缺失的本地模型环境，`launch_ready` 不代表服务已经实测。`PLAN_CHANGED` 不能沿用旧批准，`SCORING_RULE_REQUIRED` 要向用户询问，`BUDGET_EXHAUSTED` 不自动追加额度。`plan --exam` 和默认 `plan` 的编号不同，必须分别确认。改变沙盒、材料、目标阶段等选项时也要按相同选项预览。
+
+`[developer] method` 默认是 `"default"`。显式选择 `"research-v1"` 可用练习历史、版本比较、还原、批量试跑和跨会话研究快照。冻结后换方法需新实验。离线发行包里的 `skills/hb-operator/SKILL.md` 只供主机操作者使用。
+
 ### 准备
 
 | 命令 | 作用 |
@@ -42,7 +64,7 @@
 
 ### 运行
 
-下面的命令启动前会核对配置和题目是否在上次 `setup` 之后改过，改过就拒绝。
+独立阶段命令在首次冻结前要求 `setup`；日常入口 `go` 自行准备。冻结后会复核输入和快照，不允许在同一实验内替换判卷。
 
 | 命令 | 作用 |
 |---|---|
@@ -85,7 +107,7 @@ upstream_key_env = "HB_UPSTREAM_KEY"
 auth = "x-api-key"
 
 [developer]
-image = "python:3.12-bookworm"
+image = "python@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7"
 args = []
 
 [products.claude-code]
@@ -150,7 +172,6 @@ aggregate = "mean"
 failure_score = 0
 invalid_reruns = 1
 uses = 1
-without_model = false
 ```
 
 | 字段 | 含义 |
@@ -180,4 +201,3 @@ without_model = false
 | `[exam] failure_score` | 一次运行没得到分数时记几分 |
 | `[exam] invalid_reruns` | 无效的运行最多重做几次 |
 | `[exam] uses` | 这批考试题最多考几次 |
-| `[exam] without_model` | 是否加一组“交付的外挂、但不许调用模型”的对照 |

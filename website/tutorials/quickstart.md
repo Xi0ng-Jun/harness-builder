@@ -1,5 +1,36 @@
 # 教程 1：跑通示例项目
 
+已有业务程序请直接[接入程序](./connect)，不要先创建模板。这里的 `tiny` 演示的是使用 DSH 和 Claude Code 两种内置产品的 Harbor 流程。
+
+## 第一次使用
+
+完成[安装和配置](/guide/installation)的环境和 CLI 安装后，在空目录运行 `hb-host prepare`，查看实际站点和运行包。新机器确认允许联网后运行 `hb-host prepare --install`。若已有 `dsh/` 和 `claude-code/` 且想隔离旧站点，改用 `hb-host prepare --local --runtime-dir /path/to/runtimes --apply`。已有可用站点就跳过这一步。
+
+```sh
+hb-host init --example tiny --model MODEL
+hb-host plan --test
+```
+
+把 `MODEL` 换成模型服务里的名称，两端共用。不同模型加 `--developer-model NAME`。默认方法 `default`，选择研究方法加 `--method research-v1`。不需要改 Dockerfile、执行 `setup` 或再次建子目录。
+
+`plan --test` 可能构建镜像，但不调用模型。检查两题各自的 `reference 1.0`、`nop 0.0`、`replay 1.0` 和 `product ok`。只想验证判卷和程序启动，就停在这里。想在公开题上付费试一次，可以用 `hb-host try example-practice`，它不启动开发，也不替代正式基线。
+
+## 授权运行
+
+确认模型环境变量、题目划分和预算，再执行：
+
+```sh
+hb-host go --detach
+hb-host status
+hb-host results
+```
+
+交互确认后才开始访问模型。开发最多 5 分钟或 40 次请求；每次做题最多 3 分钟或 10 次请求。准备镜像、接入检查、基线、判卷、交付另计，没有整轮 10 分钟的保证。小预算可能用尽而未交付。`results` 显示交付路径时可取回 `harness/`；未提名不会把最后一个版本当成交付。另行查看 `hb-host plan --exam` 并授权 `hb-host go --exam --detach` 后才开考。
+
+::: details 旧版 new 模板和分步操作参考（不要接在上述命令后执行）
+
+旧模板使用不同预算。使用当前版的正式执行门槛时须先固定站点开发镜像摘要并通过 `plan --test`；旧安装生成的题目 Dockerfile 也要固定 `FROM` 摘要。以下历史运行耗时和请求数不对应新版 tiny。
+
 用自带的两道示例题把整个流程走一遍：建项目、检查、后台自动优化、考试、看报告、导出外挂。不需要写代码。
 
 - **前提**：已完成[安装和配置](/guide/installation)，`hb-host doctor --model <模型名>` 全部是 `ok`，装了 `dsh` 和 `claude-code` 两个运行包，当前终端里有模型密钥的环境变量。
@@ -101,11 +132,14 @@ next:     hb-host check
 - `time` 一行：每次做题最多给多长时间。这里两道示例题自己把时限定成了 120 秒，所以不会真的等两小时。
 - `exam` 一行：考试一共要跑几次。这里是交付版和原版各做一道题，共 2 次。
 
-之后只要改了 `project.toml`、`site.toml` 或题目，就再运行一次 `hb-host setup`。忘了的话，后面的命令会直接拒绝并提示你。
+正式运行前，在 `site.toml` 的开发镜像和两道示例题的 `environment/Dockerfile` 中，把可变标签换成对应的不可变镜像引用 `镜像名@sha256:实际摘要`。摘要由站点维护者核实。只写标签会返回 `IMAGE_NOT_PINNED`。`go` 会自行准备场景，独立阶段命令才需要重新 `setup`。
 
 ## 4. 后台运行
 
+先运行 `hb-host plan`，确认允许执行验题程序后运行 `hb-host plan --test`。核对评分规则、样例结果、划分、模型与各阶段上限。默认运行 `hb-host go --detach`，确认后停在交付。用 `hb-host results` 查看可用产物。只有另外同意使用考试题及对应额度时才执行下面的完整示例：
+
 ```sh
+hb-host plan --exam
 hb-host go --exam --detach
 ```
 
@@ -132,7 +166,7 @@ hb-host status
 tail -n 20 state/go.log
 ```
 
-`status` 第一行 `in use:` 是当前正在做什么；变成 `no` 就是全部结束了。下面是那次实测结束后的输出（那次多开了一组“不许调用模型”的对照，这里略去它那一行）：
+`status` 第一行 `in use:` 是当前正在做什么；变成 `no` 就是全部结束了。下面摘录了那次实测结束后的输出：
 
 ```text
 in use:      no
@@ -203,6 +237,8 @@ next:    set [solver] harness in the next project's project.toml, or see README.
 ```
 
 `out/harness/` 就是交付的外挂，一个可以随意复制的普通文件夹。`out/README.md` 写着它的版本、哈希、来自哪个产品和模型，以及怎么单独运行它。
+
+:::
 
 ## 接下来
 

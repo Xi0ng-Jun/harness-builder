@@ -15,83 +15,9 @@ from harness_builder.develop import copy_practice_tasks, make_sandbox, DevSessio
 from harness_builder.harness_repo import tree_hash
 from harness_builder.ledger import Ledger
 from harness_builder.sandbox import Layout, install_bin
-from harness_builder.state import exclusive
+from harness_builder.state import exclusive, open_state
 
-SITE = '''harbor = "/usr/bin/true"
-reserve_seconds = 20
-stop_grace_seconds = 10
-gateway_wait_share_max = 0.9
-
-[models]
-upstream_url = "https://example.invalid"
-upstream_key_env = "HB_UPSTREAM_KEY"
-
-[developer]
-image = "example-developer-image"
-args = []
-
-[products.dsh]
-path = "study/runtimes/dsh"
-
-[products.claude-code]
-path = "study/runtimes/claude-code"
-'''
-
-
-@pytest.fixture(autouse=True)
-def _isolate_docker_socket(tmp_path, monkeypatch):
-    monkeypatch.setenv('DOCKER_HOST', f'unix://{tmp_path / "no-docker.sock"}')
-
-
-def make_runtime(folder: Path, name: str) -> Path:
-    entry = folder / runtime.executable(runtime.built_in(name))
-    entry.parent.mkdir(parents=True)
-    entry.write_text('#!/bin/sh\nexit 99\n')
-    entry.chmod(0o755)
-    return entry
-
-
-def make_task(root: Path, tid: str, prompt: str) -> Path:
-    task = root / tid
-    task.mkdir(parents=True)
-    (task / 'instruction.md').write_text(prompt)
-    (task / 'task.toml').write_text('artifacts = ["/out/report"]\n')
-    for part in ('solution', 'tests', 'environment'):
-        (task / part).mkdir()
-        (task / part / 'canary').write_text(f'{tid} {part}')
-    return task
-
-
-def fill(project_toml: Path, practice='["example-practice"]', exam='["example-exam"]'):
-    text = project_toml.read_text()
-    project_toml.write_text(text.replace('practice = []', f'practice = {practice}', 1)
-                            .replace('exam = []', f'exam = {exam}', 1)
-                            .replace('<做题模型名>', 'solver-model', 1)
-                            .replace('<开发模型名>', 'developer-model', 1))
-
-
-@pytest.fixture
-def configured(tmp_path, monkeypatch, capsys):
-    """A project 'study' with two tasks and a site file outside it (given with --site)."""
-    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
-    monkeypatch.delenv('HB_SITE', raising=False)
-    monkeypatch.chdir(tmp_path)
-    site = tmp_path / 'standalone.toml'
-    site.write_text(SITE)
-    assert cli.main(['--site', str(site), 'new', 'study']) == 0
-    capsys.readouterr()
-    root = tmp_path / 'study'
-    monkeypatch.chdir(root)
-    for name in runtime.BUILT_IN:
-        make_runtime(root / 'runtimes' / name, name)
-    fill(root / 'project.toml')
-    make_task(root / 'tasks', 'example-practice', 'practice')
-    make_task(root / 'tasks', 'example-exam', 'exam')
-    return root, site
-
-
-def call(site, *args):
-    return cli.main(['--site', str(site), *args])
+from project_support import SITE, call, fill, make_runtime, make_task
 
 
 def test_tiny_first_use_offline(tmp_path, monkeypatch, capsys):
@@ -105,7 +31,7 @@ def test_tiny_first_use_offline(tmp_path, monkeypatch, capsys):
     assert not (tmp_path / 'blank/tasks').exists() and 'example-practice' not in blank
     assert 'practice = []' in blank and 'exam = []' in blank
     site_text = (tmp_path / 'blank/site.toml').read_text()
-    assert '<做题模型名>' in blank and 'image = "python:3.12-bookworm"' in site_text
+    assert '<做题模型名>' in blank and tomllib.loads(site_text)['developer']['image'] == project.PYTHON_IMAGE
     assert 'hb-host product install' in site_text
     assert cli.main(['new', 'tutorial', '--example', 'tiny']) == 0
     assert cli.main(['new', 'tutorial', '--example', 'tiny']) == 1
@@ -170,6 +96,8 @@ def test_setup_builds_a_scenario_the_core_loads(configured, capsys, tmp_path, mo
     assert [p.relative_to(scene).as_posix() for p in scene.rglob('*')
             if 'example-exam' in p.parts and p.parts[len(scene.parts)] != 'tasks'] == []
     assert cli.main(['status']) == 0
+    assert not (root / 'state').exists()
+    open_state(root / 'state', s)
     assert cli.main(['view', '--out', 'view.html']) == 0 and (root / 'view.html').is_file()
 
 
@@ -191,7 +119,7 @@ def test_project_and_runtime_reached_through_links(tmp_path, monkeypatch, capsys
         (tmp_path / f'{name}-link').symlink_to(real)
     site = (project / 'site.toml').read_text()
     for placeholder, value in [('<模型服务地址>', 'https://example.invalid'),
-                               ('image = "python:3.12-bookworm"', 'image = "example-image"'),
+                               (tomllib.loads(site)['developer']['image'], 'example-image'),
                                ('<DSH 运行包文件夹>', '../../dsh-link'),
                                ('<Claude Code 运行包文件夹>', str(tmp_path / 'claude-code-link'))]:
         site = site.replace(placeholder, value)
@@ -270,7 +198,7 @@ def test_site_lookup_order(tmp_path, monkeypatch, capsys):
 def test_setup_again_after_a_changed_limit(configured, capsys):
     root, site = configured
     assert call(site, 'setup') == 0
-    assert cli.main(['status']) == 0  # opens the state
+    open_state(root / 'state', scenario.load(root / 'scenario'))
     config = root / 'project.toml'
     config.write_text(config.read_text().replace('score_seconds = 1800', 'score_seconds = 45'))
     capsys.readouterr()
@@ -279,7 +207,8 @@ def test_setup_again_after_a_changed_limit(configured, capsys):
     assert not [p for p in root.iterdir() if p.name.startswith('.hb-setup-')]
     assert cli.main(['status']) == 0
     records = Ledger(root / 'state/ledger').entries('scenario')
-    assert [r['data']['config']['limits']['score_seconds'] for r in records] == [1800, 45]
+    assert [r['data']['config']['limits']['score_seconds'] for r in records] == [1800]
+    assert scenario.load(root / 'scenario').limits['score_seconds'] == 45
 
 
 def test_setup_again_after_moving_a_task_is_refused(configured, capsys):
@@ -289,7 +218,7 @@ def test_setup_again_after_moving_a_task_is_refused(configured, capsys):
     (root / 'project.toml').write_text(fill_text.replace(
         'practice = ["example-practice"]', 'practice = ["example-practice", "example-extra"]'))
     assert call(site, 'setup') == 0
-    assert cli.main(['status']) == 0
+    open_state(root / 'state', scenario.load(root / 'scenario'))
     (root / 'project.toml').write_text(fill_text.replace(
         'exam = ["example-exam"]', 'exam = ["example-exam", "example-extra"]'))
     before = (root / 'scenario/scenario.json').read_text()
@@ -304,7 +233,7 @@ def test_setup_again_after_moving_a_task_is_refused(configured, capsys):
 def test_setup_waits_for_whatever_holds_the_state(configured, capsys):
     root, site = configured
     assert call(site, 'setup') == 0
-    assert cli.main(['status']) == 0
+    open_state(root / 'state', scenario.load(root / 'scenario'))
     capsys.readouterr()
     with exclusive(root / 'state', 'development session'):
         assert call(site, 'setup') == 1
@@ -1304,7 +1233,8 @@ def test_dsh_as_developer_product_and_custom_developer_adapter_e2e(configured, t
     class State:
         def __init__(self, sc):
             self.root = tmp_path / 'custom-state'
-            self.ledger = None
+            from harness_builder.ledger import Ledger
+            self.ledger = Ledger(self.root / 'ledger')
             self.scenario = sc
 
             class Repo:
