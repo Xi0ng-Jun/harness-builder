@@ -29,6 +29,15 @@ RESULTS = 'e46fc80b274cda7fc55232b07a37c5a77df202963f03d9d1f868cfd677723ee8'
 REFERENCE = 'sky130-adb-ota-5t-gain40-pm60-noise50uv-pvt-layout'
 METRICS = 'verify/verifier/evaluation/metrics.json'
 
+# Only copy up files that need new permission bits. The pinned dependency tree
+# is large; do not follow its symlinks or make ordinary source files executable.
+DSH_PERMISSIONS = [
+    '(', '-type', 'd', '!', '-perm', '-055',
+    '-o', '-type', 'f', '!', '-perm', '-044',
+    '-o', '-type', 'f', '-perm', '/111', '!', '-perm', '-011', ')',
+    '-exec', 'chmod', 'a+rX', '{}', '+',
+]
+
 
 def require(ok, reason):
     if not ok:
@@ -69,14 +78,59 @@ def check_environment(site, dev):
                                              dev['image']], text=True).strip()
 
 
+def developer_image(user):
+    # Derive from the local image ID, without a registry, build context or host
+    # mounts. Only this disposable permission-fix step runs as container root.
+    def docker(*args):
+        return subprocess.check_output(['docker', *args], text=True, timeout=300).strip()
+
+    cid = docker('create', '--pull=never', '--network', 'none', '--no-healthcheck', '--user', '0:0',
+                 '--entrypoint', 'find', IMAGE, '/opt/hb-dsh', *DSH_PERMISSIONS)
+    require(re.fullmatch('[0-9a-f]{64}', cid), 'Unexpected Docker container ID')
+    tag = f'hb-alw-dev:{cid[:16]}'
+    try:
+        docker('start', '-a', cid)
+        require(docker('inspect', '--format', '{{.State.Status}} {{.State.ExitCode}}', cid) == 'exited 0',
+                'Cannot prepare DSH developer permissions')
+        image = docker('commit', '--change', f'USER {user}', '--change', 'ENTRYPOINT ["/bin/sh"]',
+                       '--change', 'CMD ["-i"]', cid, tag)
+    finally:
+        docker('rm', '-fv', cid)
+    require(re.fullmatch('sha256:[0-9a-f]{64}', image) and image != IMAGE and
+            docker('image', 'inspect', '--format', '{{.Id}}', image) == image,
+            'Cannot pin the local DSH developer image')
+    return image, tag
+
+
+def probe_dsh(root, python, user, image):
+    command = ['docker', 'run', '--rm', '--pull=never', '--network', 'none', '--user', user,
+               '--mount', f'type=bind,src={root / "harness"},dst=/stock,readonly',
+               '-e', 'HB_HARNESS=/stock', '-e', 'HOME=/tmp', '-e', 'DSH_TELEMETRY_DISABLED=1',
+               '-w', '/tmp', '--entrypoint', 'sh', image, '-ec',
+               '"$1" -B -V >&2\n/opt/hb-dsh/bin/dsh-from-snapshot --version\n'
+               'exec /opt/hb-dsh/bin/dsh-from-snapshot headless --help', 'probe', python]
+    try:
+        output = subprocess.check_output(command, text=True, stderr=subprocess.PIPE, timeout=120)
+    except subprocess.CalledProcessError as exc:
+        raise ConfigError(f'DSH developer probe failed as {user} in {image}: {exc.stderr[-2000:]}') from exc
+    version, _, help_text = output.partition('\n')
+    require(version.strip() == '0.2.2-rc.3', 'Unexpected DSH snapshot version: ' + version)
+    require('--approval-policy' in help_text, 'Expected DSH headless help')
+    print(f'Developer: DSH {version} headless OK as {user}, {image}', flush=True)
+
+
 def check_dsh(root, python):
     require((root / 'harness/product/packages').is_dir(), 'Expected original DSH source in v0')
-    command = ['docker', 'run', '--rm', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
-               '--mount', f'type=bind,src={root / "harness"},dst=/stock,readonly',
-               '-e', 'HB_HARNESS=/stock', '-e', 'HOME=/tmp', '--entrypoint', 'sh', IMAGE,
-               '-ec', '"$1" -B -V >&2\nexec /opt/hb-dsh/bin/dsh-from-snapshot --version', 'probe', python]
-    version = subprocess.check_output(command, text=True, timeout=120).strip()
-    require(version == '0.2.2-rc.3', 'Unexpected DSH snapshot runtime: ' + version)
+    require(os.getuid() != 0, 'Start the ALW experiment as a non-root user')
+    user = f'{os.getuid()}:{os.getgid()}'
+    print(f'Preparing local developer image for {user} (offline)...', flush=True)
+    image, tag = developer_image(user)
+    try:
+        probe_dsh(root, python, user, image)
+    except (ConfigError, OSError, subprocess.SubprocessError):
+        subprocess.run(['docker', 'image', 'rm', tag], stdout=subprocess.DEVNULL, check=False)
+        raise
+    return image
 
 
 def configure_v2(root, cfg, site):
@@ -98,7 +152,7 @@ def configure_v2(root, cfg, site):
     cfg['exam'].update(compare={}, without_model=False, repeats=1, uses=1)
     cfg['limits'].update(dev_seconds=20*3600, dev_budget=None, run_budget=None)
     dev = cfg['developer']
-    check_dsh(root, dev['python'])
+    image = check_dsh(root, dev['python'])
     adapter = root / 'developer'
     adapter.mkdir()
     for name in ('product.json', 'launch.py', 'developer.py'):
@@ -109,7 +163,7 @@ def configure_v2(root, cfg, site):
 export PATH="$PATH:/opt/analog-layout/python/bin:/opt/analog-layout/tools/bin:/opt/analog-layout/agent/bin:/opt/hb-dsh/bin"
 export PYTHONPATH=/opt/analog-layout/pdks/sky130/python NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
 exec "$HB_PYTHON" -B "$HB_BIN/developer/developer.py" --effort max'''
-    dev.update(image=IMAGE, product='dsh', adapter='developer', method='research-v2',
+    dev.update(image=image, product='dsh', adapter='developer', method='research-v2',
                method_id=method.load('research-v2')['method_id'], command=['sh', '-c', command],
                delivery_check='static')
 
