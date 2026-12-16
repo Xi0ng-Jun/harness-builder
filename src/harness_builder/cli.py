@@ -8,6 +8,7 @@ the host side is called ``hb-host`` so the two cannot be confused.
 
   prepare [--local] [--apply | --install]
                       preview a site, register existing runtimes or explicitly install missing ones
+  connect [--apply]   discover a file program; --apply asks for decisions (JSON: draft on stdin)
   init [--example tiny --model NAME | --rule FILE | --agent PRODUCT --tasks DIR]
                       create a project draft without executing discovered files
   plan [--test] [--exam | --until STAGE]
@@ -93,7 +94,7 @@ from .state import Busy, State, holder, open_state, read_state
 PROG = "hb-host"
 REQUEST_LOG = "model-requests.jsonl"  # the model exit's request log, in the state directory
 NEEDS_CURRENT_SCENARIO = ("check", "baseline", "develop", "deliver", "exam", "go")
-OPERATOR = {'prepare', 'new', 'init', 'plan', 'try', 'go', 'status', 'results', 'doctor', 'setup', 'study'}
+OPERATOR = {'prepare', 'connect', 'new', 'init', 'plan', 'try', 'go', 'status', 'results', 'doctor', 'setup', 'study'}
 
 
 class Refused(Exception):
@@ -505,6 +506,13 @@ def _prepare(ns) -> int:
     return int(not result['ready'])
 
 
+def _connect(ns) -> int:
+    from . import connect
+    result = connect.run(ns)
+    _emit(ns, result, lambda: connect.describe(result))
+    return int(bool(result['issues']))
+
+
 def _init(ns) -> int:
     from . import intake, planning
     result = intake.initialize(Path.cwd(), rule=ns.rule, agent=ns.agent, tasks=ns.tasks, site=ns.site,
@@ -665,6 +673,8 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument('--url-env', help='service URL variable name (default: ANTHROPIC_BASE_URL)')
     c.add_argument('--key-env', help='key variable name (default: ANTHROPIC_AUTH_TOKEN)')
     c.add_argument('--auth', choices=('x-api-key', 'bearer'))
+    c = command('connect', _connect, 'inspect an existing single-output program without executing it')
+    c.add_argument('--apply', action='store_true', help='create project.toml interactively; with --json, read the confirmed draft object from stdin')
     c = command('init', _init, 'start a scoring-first draft without running project code')
     c.add_argument('--example', choices=('tiny',), help='create two scored tutorial tasks in the current directory')
     c.add_argument('--model', help='solver model and default developer model')
@@ -807,7 +817,7 @@ def main(argv=None) -> int:
         for key in ("scenario", "state"):
             if getattr(ns, key) is not None:
                 setattr(ns, key, Path(getattr(ns, key)).resolve())
-        if ns.cmd not in ("prepare", "new", "doctor", "setup", "tasks", "product", "plan", "init", "try"):
+        if ns.cmd not in ("prepare", "connect", "new", "doctor", "setup", "tasks", "product", "plan", "init", "try"):
             need_scenario = ns.cmd not in ("view", "export", "results") and ns.scenario is None
             if need_scenario or ns.state is None:
                 if not (Path(project.PROJECT_NAME).exists() or Path(project.PROJECT_NAME).is_symlink()):

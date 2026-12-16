@@ -629,7 +629,7 @@ def doctor(site: Site, env=None, *, project_dir: Path | None = None,
                      dev_url and f'{dev_url}; correct [models] in {site.path}'))
     used_products: set[str] | None = None
     loaded_project: Project | None = None
-    has_project = False
+    has_project = file_program = False
     if project_dir is not None:
         proj_path = project_dir / PROJECT_NAME
         if proj_path.exists() or proj_path.is_symlink():
@@ -647,7 +647,14 @@ def doctor(site: Site, env=None, *, project_dir: Path | None = None,
                         and raw_data.get(sec, {}).get('product').strip()]
                 if used:
                     used_products = set(used)
-                loaded_project = load_project(proj_path, site_path=site.path)
+                file_program = (raw_data.get('format') == 2 and isinstance(raw_data.get('agent'), dict)
+                                and 'runtime' in raw_data['agent'])
+                if file_program:
+                    from . import simple
+                    loaded_project = simple.resolve_plan(proj_path.resolve().parent, site.path, exam=False,
+                                                         test=False, options=None).project
+                else:
+                    loaded_project = load_project(proj_path, site_path=site.path)
             except ConfigError as e:
                 proj_problems.append(str(e))
             rows.append((PROJECT_NAME, '; '.join(proj_problems) if proj_problems else None))
@@ -670,8 +677,9 @@ def doctor(site: Site, env=None, *, project_dir: Path | None = None,
         solver_api = 'messages'
         developer_api = 'messages'
         if loaded_project is not None:
-            solver_api = runtime.api_format(runtime.descriptor(
-                runtime.folder(loaded_project.solver_product, site.descriptions)))
+            if not file_program:
+                solver_api = runtime.api_format(runtime.descriptor(
+                    runtime.folder(loaded_project.solver_product, site.descriptions)))
             developer_api = runtime.api_format(runtime.descriptor(
                 runtime.folder(loaded_project.developer_product, site.descriptions)))
         if model != '':

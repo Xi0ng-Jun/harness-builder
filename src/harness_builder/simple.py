@@ -1,6 +1,7 @@
 """Translate a declared single-file program into the existing Harbor project format."""
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 from hashlib import sha256
 import os
@@ -141,9 +142,9 @@ def validate_candidate(scene, harness):
             raise ConfigError(f'Not an editable path: {rel}')
 
 
-def layout_for(root: Path, site=None, *, extra=(), trial_id=None):
+def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None):
     layout = Layout()
-    _, data, _ = project._read(root / project.PROJECT_NAME)
+    data = deepcopy(draft) if draft is not None else project._read(root / project.PROJECT_NAME)[1]
     agent, tasks, _, grading = intake._sections(data)
     project._table(tasks, 'tasks', {'path': str, 'practice': list, 'exam': list}, {'groups': dict})
     project._table(agent, 'agent', {'runtime': str, 'command': list, 'editable': list, 'model': str},
@@ -278,14 +279,30 @@ def stage(root: Path, dest: Path, *, site=None) -> Path:
     return dest
 
 
-def resolve_plan(root, site, *, exam, test, options):
+def program_plan(root, site, draft, digest, *, target, options=None, trial_id=None):
+    """The same static checks before and after project.toml is created."""
     from . import trial
-    trial.check_exam(root, project._read(root / project.PROJECT_NAME)[1]['tasks'])
-    layout, data, machine = layout_for(root, site, extra=getattr(options, 'materials', ()))
+    layout, data, machine = layout_for(root, site, extra=getattr(options, 'materials', ()),
+                                       draft=draft, trial_id=trial_id)
+    trial.check_exam(root, draft['tasks'])
     path = root / project.PROJECT_NAME
-    config = project.parse_project(path, data, _file_hash(path), site_path=machine.path, generated=True)
-    target = 'exam' if exam else 'deliver'
+    config = project.parse_project(path, data, digest, site_path=machine.path, generated=True, trial_id=trial_id)
     plan = planning.scoped(planning.resolve(config, machine, target=target, layout=layout), options)
+    agent, grading = draft['agent'], draft['evaluation']
+    plan.summary['program'] = {'entry': str(Path(agent['runtime']) / agent['command'][0]),
+                               'editable': agent['editable'], 'artifact': grading['artifact'],
+                               'harness_args': [i for i, arg in enumerate(agent['command'])
+                                                if i and '{harness}' in arg]}
+    plan.summary['split'] = config.split
+    if 'scoring' in plan.summary:
+        plan.summary['scoring'].update(rule=grading['rule'], grader='grading/' + grading['command'][1])
+    return plan, layout
+
+
+def resolve_plan(root, site, *, exam, test, options):
+    _, draft, digest = project._read(root / project.PROJECT_NAME)
+    target = 'exam' if exam else 'deliver'
+    plan, layout = program_plan(root, site, draft, digest, target=target, options=options)
     if test and plan.inputs:
         with TemporaryDirectory(prefix='hb-files-') as tmp:
             dest = Path(tmp) / 'project'
@@ -295,6 +312,6 @@ def resolve_plan(root, site, *, exam, test, options):
             actual = planning.resolve(staged, local, target=target)
             if not actual.inputs or qualification.identity(actual.inputs) != qualification.identity(plan.inputs):
                 raise ConfigError('Generated tasks or products differ from the preview')
-            qualification.run(staged, local, actual.inputs, evidence_for=config)
+            qualification.run(staged, local, actual.inputs, evidence_for=plan.project)
         return resolve_plan(root, site, exam=exam, test=False, options=options)
     return plan

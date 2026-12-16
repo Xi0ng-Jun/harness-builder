@@ -42,7 +42,16 @@ hb-host results            # 随时查看进度、用量、候选与交付路径
 
 示例开发最多 5 分钟或 40 次请求，先到为止。接入检查、基线、交付验收另计，**不是整轮 5 分钟**。已交付不等于已提分。另行确认 `hb-host plan --exam` 后才用 `hb-host go --exam --detach` 开考。
 
-已有业务规则：`hb-host init --rule grading/rules.md` 建草稿。已有 Harbor 基准：`hb-host init --agent dsh --model MODEL --tasks ./tasks --practice a --exam b`，按实际分组重复指定题号。`hb-host plan` 只读列出缺项。委托操作 Agent 时使用[主机操作手册](skills/hb-operator/SKILL.md)，不要把私有验题资料给开发 Agent。
+## 接入已有业务
+
+| 手上已有 | 在业务目录从这里开始 |
+|---|---|
+| 只有固定评分规则 | 让操作 Agent 按[主机操作手册](skills/hb-operator/SKILL.md)整理案例和实现判卷。先确认规则和样例，不必提前建项目。 |
+| 读题后输出一个文件的程序 | `hb-host connect` 只读检查，[按提示接入](website/tutorials/connect.md)用 `hb-host connect --apply`，无需手写 TOML 或 Harbor 适配器。 |
+| Harbor 题库与判卷 | `hb-host init --agent dsh --model MODEL --tasks ./tasks --practice a --exam b`，可重复指定题号。 |
+| 已有 `project.toml` | `hb-host plan` 只读检查原项目。不要再次建项目或把私有验题资料给开发 Agent。 |
+
+准备完成后用 `hb-host plan --test` 验题。先核对样例实测、未覆盖项及预算，再决定是否授权 `go`。
 
 考试后报告开头的对比表：
 

@@ -98,7 +98,9 @@ def summary(state, data=None):
     if not state.ledger.last('evaluation_frozen') and not done:
         action = 'review_history'
     imported = state.ledger.last('baseline_imported')
+    program = delivery.program_usage(state.ledger, path / 'harness') if output else None
     return {'schema_version': 1, 'experiment': identity, 'stage': stage, 'candidate': candidate,
+            **({'program': program} if program else {}),
             'baseline_import': imported['data'] if imported else None,
             'last_activity': {k: entries[-1][k] for k in ('seq', 'time', 'kind')},
             'remaining_after_settled_usage': balance, 'practice': pair, 'output': output,
@@ -121,6 +123,11 @@ def describe(result):
         lines.append('Unverified: ' + (', '.join(pair['unverified']) or 'none'))
     if result['output']:
         lines.append(f"Delivery: {result['output']}/harness")
+        if program := result.get('program'):
+            if program['harness_args']:
+                lines.append(f"{program['entry']}: replace {{harness}} in argv positions {program['harness_args']} "
+                             f"with {program['harness']}. Roll back by restoring the original arguments.")
+            lines.append(f"Integration: {result['output']}/README.md")
     if result['exams']:
         lines.append(f"Exam: {result['exams'][-1]['results']}")
     lines.append('Next: ' + ('hb-host export DIR' if result['next_action'] == 'export' else result['next_action']))

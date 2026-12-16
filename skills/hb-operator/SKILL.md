@@ -13,8 +13,17 @@ description: 在主机上受托接入 Harness Builder，核对固定评分规则
 
 `next_command` 是建议的参数数组，不是授权。先检查 `issues`、`launch_issues`、`requires_user`、作用目录和行为，再在 `hb-host` 后插入 `--json`，不要拼成 Shell 字符串。预览缺项可返回 1。`plan` 的 `ready` 说明验题状态，`launch_ready` 还检查本地模型环境变量，不证明服务可达。遇到 `MODEL_ENV_REQUIRED` 由用户配置环境后重新预览，禁止代填密钥。不要直接执行 `next_command` 中的付费或联网操作。
 
-1. `hb-host --json init --rule grading/rules.md` 建草稿；已有项目用 `hb-host --json init`，不会覆盖原文件。`SCORING_RULE_REQUIRED` 必须由用户回答。`hb-host --json plan` 只读，按 `issues[].path` 补缺。站点可用 `hb-host --json doctor` 检查，不加 `--model`。既有 Harbor 判卷可用 `init --agent dsh --model MODEL --tasks tasks --practice a --exam b`，分组必须经确认，`--exam b` 只保留题目。只有用户要求体验示例时才在空目录运行 `init --example tiny --model MODEL`，不能拿示例判卷代替业务标准。
-2. 有明确规则且获委托时可实现判卷，给出正确、边界、空和错误样例及各自预期。普通程序在 `project.toml` 使用如下结构（路径相对项目，程序入口相对 runtime，判卷入口相对规则所在目录）：
+## 选择入口
+
+- 已有 `project.toml`：运行 `hb-host --json plan`，按 `issues[].path` 补缺。已有草稿先取得修改同意，不删除重建。站点可用 `hb-host --json doctor` 检查，不加 `--model`。
+- 已有 Harbor 判卷：可用 `hb-host --json init --agent dsh --model MODEL --tasks tasks --practice a --exam b`，分组必须经确认，`--exam b` 只保留题目。只有明确要求体验示例时才在空目录运行 `init --example tiny --model MODEL`。
+- 只有规则：`SCORING_RULE_REQUIRED` 必须由用户回答。获委托后可以把现有规则整理成文件，准备案例、判卷和样例；没有自有程序可采用已有产品和 Harbor 题。给用户看规则到评分实现的对应关系和边界行为。没有独立考试案例时不能复制练习题凑数。
+- 已有单文件输出程序：直接走下文 `connect`，不要先 `init`。多文件输出、自定义镜像或联网判卷不适用，改用 Harbor 项目。
+
+## 普通程序接入
+
+1. 在项目根运行 `hb-host --json connect`，只读。检查 `cases`、`candidates`、`issues`。常规布局是 `runtime/bin/程序`、`grading/rules.md`、`grading/grade.py`、`cases/<id>/instruction.md` 和 `input/`、`private/<样例名>/<输出文件>`。文件名只是线索，不执行发现的文件。不要读取考试题面来决定分组。
+2. 补齐返回的 `draft`。一次向用户核实未明确的决定：固定规则与评分实现、样例及预期、程序参数与可改范围、题目分组和关联关系、模型与预算。不要填写凭据。`evaluation.checks` 以题号为键，每项按 `sample_fields` 填写；空、错分必须低于正确分，不默认 1/0。下面是填写后的结构示例（仅供核对，命令入口分别相对 `runtime/` 和 `grading/`）：
 
 ```toml
 format = 2
@@ -45,9 +54,20 @@ hours = 1
 requests = 100
 ```
 
-3. 替换示例模型、额度和题号，确认独立划分。每题含 `instruction.md`、公开 `input/` 和私有 `private/`。程序支持 `--version`，从 stdin 读题，在工作目录生成约定文件。判卷读 `HB_CASE_DIR`、`HB_SUBMISSION_DIR`，只输出 `{"score": 数值}`。按站点固定镜像摘要。开发方法默认 `default`，仅按委托指定 `method = "research-v1"`。
-4. 获准执行本地验题后运行 `hb-host --json plan --test`。把样例、预期与实测、覆盖缺口、评分方向和聚合方式返回用户。失败时保留失败记录，修工程问题后重验，不改标准或删除反例。只有用户确认评分实现、划分、计划编号、产品、模型、各阶段上限和范围后才执行。单题 `hb-host --json try a` 另需一次性确认；这会使该题及关联案例失去盲测资格。
-5. `hb-host --json go --detach --accept-plan 已批准编号` 默认只到交付。`PLAN_CHANGED` 重新预览并等待批准；`BUDGET_EXHAUSTED` 报告余额，禁止加额。后台启动成功不代表交付成功。用 `hb-host --json status` 跟踪，结束后用 `hb-host --json results`，不要自动循环重启失败的任务。
-6. 报告候选、共同覆盖、回退、未验证项、实际费用和 `output`。交付后用 `output` 下的 `harness/` 替换原 `--config-dir` 参数试跑公开案例，切回原目录即可回退，不覆盖原配置。未考试要明说。考试须另行授权 `plan --exam` 的完整范围和新编号；未授权即停止。
+3. 程序支持 `--version`，从 stdin 读题，在工作目录生成约定文件。离线判卷读 `HB_CASE_DIR`（题下 `private/`）和 `HB_SUBMISSION_DIR`，只输出 `{"score": 数值}`。目录以 `/` 结尾。有关联题时在 `tasks.groups` 将题号映射到同一组，禁止跨组泄漏。开发方法默认 `default`，仅按委托指定 `research-v1`。
+4. 获准创建配置后执行 `hb-host --json connect --apply`，把**补齐的 draft 对象本身**序列化为 JSON 传入 stdin，不是整个响应，不是 TOML。检查 `created`，此时 `ready=false` 是正常的。`PROJECT_EXISTS` 时回到 `plan`，勿覆盖。可用 Python 标准库传值：
+
+```python
+result = subprocess.run(["hb-host", "--json", "connect", "--apply"],
+                        input=json.dumps(draft), text=True, capture_output=True)
+reply = json.loads(result.stdout)
+```
+
+## 验题与交付
+
+1. 只有一个公开案例时，`practice` 填这一题，`exam` 留空数组。`hb-host --json try a` 只返回一次性提案，获准后才加 `--accept-plan ID`。试跑会使该题及关联案例失去盲测资格，不是正式验题或正式实验。
+2. 获准执行本地验题后运行 `hb-host --json plan --test`。把 `check_samples` 的预期与 `validation.tasks` 的实测、覆盖缺口、评分方向和聚合方式返回用户。失败时保留记录，不改标准或删除反例。确认 `launch_ready`，让用户核实 `program`、`split`、产品、模型、各阶段上限、范围和 `plan_id`。开发预算不包含接入检查、基线、交付和考试。
+3. `hb-host --json go --detach --accept-plan 已批准编号` 默认只到交付。`PLAN_CHANGED` 重新预览并等待批准；`BUDGET_EXHAUSTED` 报告余额，禁止加额。后台启动成功不代表交付成功。用 `hb-host --json status` 跟踪，结束后用 `hb-host --json results`，不要自动循环重启失败的任务。
+4. 报告候选、共同覆盖、回退、未验证项、实际用量和 `output`。普通程序按 `program.harness_args` 定位原命令参数（从 0 计），用 `program.harness` 替换其中的 `{harness}`。仅在获准后用公开案例试跑；恢复原参数即可回退，不覆盖原配置。未考试要明说。考试须另行授权 `plan --exam` 的完整范围和新编号；未授权即停止。
 
 记录首次有效试跑耗时、手写文件数、业务决定和工具导致的额外人工干预次数。此手册不是开发会话的提示词。

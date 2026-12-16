@@ -1,4 +1,4 @@
-"""Static, non-executing intake. Only init may create project.toml."""
+"""Static, non-executing intake shared by init, connect and plan."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -23,11 +23,31 @@ def inspect(root: Path) -> dict:
         _, data, _ = project._read(path)
         return {'existing': True, 'format': data.get('format', 1), 'data': data}
     tasks = 'cases' if (root / 'cases').is_dir() else 'tasks'
-    agent = {'runtime': 'runtime', 'command': [], 'editable': []} if (root / 'runtime').is_dir() else {}
+    return {'existing': False, 'format': 2,
+            'data': empty_project(root, tasks=tasks, program=(root / 'runtime').is_dir())}
+
+
+def empty_project(root, *, tasks, program):
+    agent = {'runtime': 'runtime', 'command': [], 'editable': []} if program else {}
     name = root.name if project.IDENTIFIER.fullmatch(root.name) else 'experiment'
-    return {'existing': False, 'format': 2, 'data': {
-        'format': 2, 'name': name, 'agent': agent, 'tasks': {'path': tasks, 'practice': [], 'exam': []},
-        'evaluation': {}, 'developer': {'method': 'default', 'hours': 0.75, 'requests': 200}}}
+    return {'format': 2, 'name': name, 'agent': agent, 'tasks': {'path': tasks, 'practice': [], 'exam': []},
+            'evaluation': {}, 'developer': {'method': 'default', 'hours': 0.75, 'requests': 200}}
+
+
+def sample_issues(grading):
+    checks = grading.get('checks')
+    if not isinstance(checks, dict) or not checks:
+        yield planning.issue('SAMPLES_REQUIRED', 'evaluation.checks',
+            'Provide known reference and wrong submissions with expected reference, wrong and empty scores.', user=True)
+        return
+    for tid, check in checks.items():
+        prefix = f'evaluation.checks.{tid}'
+        for key in ('reference', 'wrong', 'score', 'wrong_score', 'empty_score'):
+            kind = str if key in ('reference', 'wrong') else project.NUMBER
+            if not isinstance(check, dict) or not project._is(check.get(key), kind):
+                yield planning.issue('SAMPLE_FIELD_REQUIRED', f'{prefix}.{key}',
+                    'Specify a private sample folder.' if kind is str else 'Confirm the expected numeric score.',
+                    user=kind is not str)
 
 
 def _sections(data):
@@ -63,6 +83,7 @@ def assess(root: Path, data: dict, site=None) -> dict:
     if not tasks.get('practice') or not tasks.get('exam'):
         need('SPLIT_REQUIRED', 'tasks', 'Confirm separate practice and exam groups before scoring.', user=True)
     if 'runtime' in agent:
+        issues.extend(sample_issues(grading))
         for key, section in [('agent.command', agent), ('agent.editable', agent),
                              ('evaluation.command', grading), ('evaluation.artifact', grading)]:
             if not section.get(key.split('.')[1]):

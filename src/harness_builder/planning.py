@@ -278,8 +278,15 @@ def describe(plan: dict) -> str:
                       f"Tasks: {plan['tasks']['practice']} practice, {plan['tasks']['exam']} exam",
                       f"Developer: {plan['developer']} / {plan['models']['developer']} / {plan['method']}",
                       f"Solver: {plan['solver']} / {plan['models']['solver']}"])
+    if program := plan.get('program'):
+        lines.extend([f"Program: {program['entry']} -> {program['artifact']}",
+                      'Editable: ' + ', '.join(program['editable']),
+                      'Practice: ' + ', '.join(plan['split']['practice']),
+                      'Reserved exam: ' + (', '.join(plan['split']['exam']) or 'none')])
     if 'scoring' in plan:
         scoring = plan['scoring']
+        if 'grader' in scoring:
+            lines.append('Grader: ' + scoring['grader'])
         lines.extend([f"Scoring: {scoring['rule']}, higher is better, {scoring['aggregate']}, "
                       f"missing score = {scoring['failure_score']}",
                       f"Evaluation: {plan['evaluation_id']}", f"Plan: {plan['plan_id']}"])

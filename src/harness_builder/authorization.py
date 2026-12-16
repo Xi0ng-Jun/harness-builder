@@ -171,6 +171,7 @@ def _start(ns, plan: planning.Plan) -> State:
             release = 'source'
         ledger.append('evaluation_frozen', evaluation_id=plan.inputs['evaluation_id'],
                       hb_version=release,
+                      **({'program': plan.summary['program']} if 'program' in plan.summary else {}),
                       method_id=plan.inputs['method_id'], snapshot_hash=tree_hash(frozen),
                       protocol=method.load(plan.summary['method'])['protocol'],
                       developer_command=scene.developer['command'], source=str(ns.scenario))
