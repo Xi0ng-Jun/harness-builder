@@ -1,8 +1,10 @@
 """Host-side intake, separate from the solver and developer sessions."""
+from contextlib import suppress
 import os
 from pathlib import Path
 import subprocess
 import sys
+import termios
 from tempfile import TemporaryDirectory
 import time
 from urllib.parse import urlsplit
@@ -58,6 +60,36 @@ def inspect(root, site):
                    'model, limits and authorization'], deadline=window.intake_deadline())
 
 
+def _interactive(args, env, deadline):
+    # The child shares the shell's tty and open file descriptions. A timeout
+    # kills it without letting its UI restore raw mode or mouse reporting.
+    attrs = termios.tcgetattr(0) if os.isatty(0) else None
+    blocking = {fd: os.get_blocking(fd) for fd in (0, 1, 2) if os.isatty(fd)}
+    clean = False
+    try:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            raise window.Expired
+        result = subprocess.run(args, env=env, timeout=remaining)
+        clean = result.returncode == 0
+        return result.returncode
+    except subprocess.TimeoutExpired:
+        raise window.Expired from None
+    finally:
+        for fd, previous in blocking.items():
+            with suppress(OSError):
+                os.set_blocking(fd, previous)
+        if not clean and 1 in blocking and env.get('TERM') != 'dumb':
+            with suppress(OSError):
+                os.write(1, b'\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l'
+                            b'\x1b[?2004l\x1b[?2026l\x1b[?1049l\x1b[0m\x1b[?25h\r\n')
+        if attrs is not None:
+            with suppress(termios.error, OSError):
+                termios.tcsetattr(0, termios.TCSANOW, attrs)
+                if not clean:
+                    termios.tcflush(0, termios.TCIFLUSH)
+
+
 def launch(ns):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise ConfigError('Use start in a terminal, or hb-host --json start for an external operator.')
@@ -83,6 +115,7 @@ def launch(ns):
     deadline = window.start(ns.time_limit)
     print(f'Host intake: {Path.cwd()}\nSite: {path}\nAgent: {binary}\nService: {urlsplit(url).hostname} / {model}')
     print(f'Up to {ns.requests} intake requests. Stop by {window.check(deadline)} (including handoff).')
+    print('Manual permissions: stay available for prompts. Waiting counts toward the time limit.')
     print('Use only in a trusted directory. This is an interactive host agent, not a sandbox.\n'
           'It can read project files, send context to the service and request local changes. No experiment authorized.')
     if input('Trust this project and site, and authorize intake model calls? [y/N] ').strip().lower() not in ('yes', 'y'):
@@ -106,10 +139,11 @@ in the original terminal. Show the project path, remaining time, exact next comm
         args = [str(binary), '--bare', '--model', model, '--permission-mode', 'default', '--setting-sources', 'user',
                 '--append-system-prompt', instructions, 'Intake request: ' + request]
         try:
-            result = subprocess.run(args, env=env, timeout=max(0, deadline - time.time()))
-        except subprocess.TimeoutExpired:
-            raise window.Expired from None
+            return _interactive(args, env, deadline)
+        except window.Expired:
+            print('Intake timed out. Review progress with hb-host plan.' if Path(project.PROJECT_NAME).is_file()
+                  else 'Intake timed out. No project.toml here. Review local files before starting again.')
+            raise
         finally:
             usage = proxy.close(token, wait=0)
             print(f"Intake requests: {usage['requests']}. No run or exam authorized by start.")
-    return result.returncode
