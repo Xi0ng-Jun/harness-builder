@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -eu
+root="$(cd "$(dirname "$0")/.." && pwd -P)"
+clock="$root/.deadline"
+now=$(date +%s)
+if [[ ${1-} == start ]]; then
+    if (set -C; printf '%s\n' "$((now + 1800))" > "$clock") 2>/dev/null; then
+        echo 'Both arms share one 30-minute clock.'
+    fi
+    shift
+fi
+if [[ ! -f $clock ]]; then
+    echo 'Not started. Use lab-time start once for both arms.' >&2
+    exit 1
+fi
+left=$(( $(<"$clock") - now ))
+if (( left <= 0 )); then
+    echo 'Time expired; do not start another run.' >&2
+    exit 124
+fi
+if (( $# == 0 )); then
+    printf '%dm %02ds left\n' "$((left / 60))" "$((left % 60))"
+    exit 0
+fi
+for arg in "$@"; do
+    case "$arg" in
+        --det*|--ex*|exam) echo 'Foreground only; no exam.' >&2; exit 2 ;;
+    esac
+done
+if (( left <= 20 )); then
+    echo 'Only cleanup time remains.' >&2
+    exit 124
+fi
+exec timeout --signal=INT --kill-after=15s "$((left - 20))s" "$root/.venv/bin/hb-host" "$@"

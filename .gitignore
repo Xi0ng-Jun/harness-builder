@@ -1,0 +1,7 @@
+/.venv/
+/manual/
+/delegated/
+/site.toml
+/.lab-model
+/.deadline
+__pycache__/

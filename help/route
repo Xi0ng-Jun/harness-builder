@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+if [ "${1:-}" = --version ]; then
+    echo 'support-router 1.0'
+    exit 0
+fi
+export SUPPORT_BASE_URL="$HB_MODEL_URL" SUPPORT_KEY="$HB_MODEL_KEY" SUPPORT_MODEL="$HB_MODEL"
+exec python3 -B "$(dirname "$0")/route.py" "$1/prompt.txt" ticket.txt result.json
