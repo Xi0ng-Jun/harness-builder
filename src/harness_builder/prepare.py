@@ -39,7 +39,8 @@ def run(ns):
         image = site.developer['image']
         products = site.products
         settings = project.upstream_settings(site.models)
-        if (ns.runtime_dir and any(dest != Path(ns.runtime_dir).expanduser().resolve() / name
+        if (ns.model and ns.model != site.default_model or
+                ns.runtime_dir and any(dest != Path(ns.runtime_dir).expanduser().resolve() / name
                                    for name, dest in products.items()) or
                 ns.product and not set(ns.product).issubset(products) or
                 ns.key_env and ns.key_env != settings['key_env'] or
@@ -62,6 +63,8 @@ def run(ns):
                     models=dict(upstream_url='${' + url + '}', upstream_key_env=key, auth=ns.auth or 'x-api-key'),
                     developer=dict(image=image, args=[]),
                     products={name: {'path': str(dest)} for name, dest in products.items()})
+        if ns.model:
+            data['default_model'] = ns.model
     models = site.models if found else data['models']
     issues, rows, missing = [], [], []
     if not evaluation.pinned(image):
@@ -107,7 +110,7 @@ def run(ns):
             args = ['prepare']
             if ns.local:
                 args.append('--local')
-            for flag in ('runtime_dir', 'key_env', 'url_env', 'auth'):
+            for flag in ('runtime_dir', 'key_env', 'url_env', 'auth', 'model'):
                 if value := getattr(ns, flag):
                     args.extend(['--' + flag.replace('_', '-'), value])
             for product in ns.product or []:
@@ -121,6 +124,7 @@ def run(ns):
             action = 'connect'
         command = ['hb-host', *(['--site', str(path)] if ns.site else []), action]
     return dict(site=str(path), created=created, ready=not issues, issues=issues, next_action=action,
+                default_model=site.default_model if found else ns.model,
                 next_command=command, products=rows, developer_image=image,
                 installer_image=product_install.NODE_IMAGE if missing else None,
                 key_env=models['upstream_key_env'], key_configured=bool(os.getenv(models['upstream_key_env'])),
@@ -139,6 +143,8 @@ def describe(result):
     lines.append(f"Model key ${result['key_env']}: {'configured' if result['key_configured'] else 'missing'}; "
                  f"{address}: {'configured' if result['url_configured'] else 'missing or invalid'} (not probed)")
     lines.extend(i['message'] for i in result['issues'])
+    if result.get('default_model'):
+        lines.append('Guided setup model: ' + result['default_model'])
     if result['next_command']:
         lines.append('Next: ' + shlex.join(result['next_command']))
     return '\n'.join(lines)

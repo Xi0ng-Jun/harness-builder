@@ -237,6 +237,7 @@ class Site:
     adapter: dict
     task_bank: Path | None = None
     sha256: str = ''
+    default_model: str | None = None
 
 
 def _split(tasks, label):
@@ -428,7 +429,7 @@ def load_site(path) -> Site:
     label = str(path)
     _table(data, label, {'harbor': str, 'reserve_seconds': NUMBER, 'stop_grace_seconds': NUMBER,
                          'models': dict, 'developer': dict, 'products': dict},
-           {'task_bank': str, 'gateway_wait_share_max': NUMBER})
+                         {'task_bank': str, 'gateway_wait_share_max': NUMBER, 'default_model': str})
     models = dict(_table(data['models'], f'{label} [models]',
                          {'upstream_url': str, 'upstream_key_env': str},
                          {**scenario.MODEL_OPTIONAL, 'auth': str, 'developer_auth': str},
@@ -483,7 +484,7 @@ def load_site(path) -> Site:
     if '/' in harbor:
         harbor = os.path.normpath(path.parent / Path(harbor).expanduser())
     bank = resolve(path.parent, data['task_bank']) if 'task_bank' in data else None
-    return Site(path, harbor, products, descriptions, models, dev, adapter, bank, digest)
+    return Site(path, harbor, products, descriptions, models, dev, adapter, bank, digest, data.get('default_model'))
 
 
 def _url_problem(value, env, *, name='upstream_url') -> str | None:

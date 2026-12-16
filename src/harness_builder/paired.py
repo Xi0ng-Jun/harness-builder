@@ -148,9 +148,11 @@ def ask(row):
     if not agent['editable']:
         agent['editable'] = [choose('Editable path', candidates['editable'])]
     print(describe(row))
+    default = project.load_site(row['site']).default_model if row.get('site') else None
+    prompt = f'Model for both roles [{default}]: ' if default else 'Model for both roles: '
     model = ''
     while not model:
-        model = input('Model for both roles: ').strip()
+        model = input(prompt).strip() or default
     data['agent']['model'] = data['developer']['model'] = model
     grade['wrong'] = input(f"Wrong submission (file or directory by ID) [{grade['wrong']}]: ").strip() or grade['wrong']
     while True:

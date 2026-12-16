@@ -137,7 +137,8 @@ def test_program_install_reuses_existing_tools_and_ships_guide(tmp_path, built_w
         binary = hb_bin / name
         binary.write_text('#!/bin/sh\n' + script + '\n')
         binary.chmod(0o755)
-    make_runtime(home / '.local/share/harness-builder/runtimes/claude-code', 'claude-code')
+    packages = home / 'previous runtimes'
+    make_runtime(packages / 'claude-code', 'claude-code')
 
     def run(*args):
         proc = subprocess.run(args, cwd=tmp_path, env=env, text=True, capture_output=True, timeout=60)
@@ -145,7 +146,8 @@ def test_program_install_reuses_existing_tools_and_ships_guide(tmp_path, built_w
         assert 'private-canary' not in proc.stdout + proc.stderr
         return proc.stdout
 
-    run(INSTALL_SH, '--program', '--wheel', built_wheel)
+    output = run(INSTALL_SH, '--program', '--wheel', built_wheel, '--runtime-dir', packages, '--model', 'my-model')
+    assert 'my-model' in output and str(packages) in output
     cli = hb_bin / 'hb-host'
     assert 'hb-host --json' in run(cli, 'guide')
     run(cli, 'new', 'support', '--example', 'tickets')

@@ -8,7 +8,8 @@ the host side is called ``hb-host`` so the two cannot be confused.
 
   prepare [--local] [--apply | --install]
                       preview a site, register existing runtimes or explicitly install missing ones
-  start               open an intake agent (--json: read-only inventory for your own agent)
+  start               guided file-project setup (--json: read-only inventory; --interactive: host agent)
+  optimize            validate and launch a separate experiment (--resume ID to continue)
   guide               show the host operator instructions
   connect [--apply] [--time-limit 30m]   discover a file program; --apply asks for decisions (JSON: draft on stdin)
   init [--example tiny --model NAME | --rule FILE | --agent PRODUCT --tasks DIR]
@@ -95,7 +96,7 @@ from .state import Busy, State, holder, open_state, read_state
 PROG = "hb-host"
 REQUEST_LOG = "model-requests.jsonl"  # the model exit's request log, in the state directory
 NEEDS_CURRENT_SCENARIO = ("check", "baseline", "develop", "deliver", "exam", "go")
-OPERATOR = {'start', 'guide', 'prepare', 'connect', 'new', 'init', 'plan', 'try', 'go', 'status', 'results', 'doctor', 'setup', 'study'}
+OPERATOR = {'start', 'guide', 'prepare', 'connect', 'new', 'init', 'plan', 'try', 'go', 'status', 'results', 'doctor', 'setup', 'study', 'optimize'}
 
 
 class Refused(Exception):
@@ -114,6 +115,8 @@ def _open(ns) -> State:
         ledger = Ledger(ns.state / 'ledger')
         if ledger.last('study_registered') or ledger.last('study_round'):
             raise Refused('Use the study entry point for this state')
+        if ledger.last('experiment_started') and not getattr(ns, 'experiment', None) and ns.cmd != 'stop':
+            raise Refused('Use hb-host optimize --resume ID for this experiment; standalone stages are disabled.')
     if ns.cmd in ('baseline', 'develop', 'deliver', 'exam', 'go') and not getattr(ns, 'close', False):
         from . import authorization
         return authorization.start(ns)
@@ -301,7 +304,12 @@ def _history(ns):
 
 
 def _results(ns):
-    from . import results
+    from . import experiments, results
+    if ns.list:
+        rows = experiments.listing()
+        _emit(ns, {'experiments': rows}, lambda: '\n'.join(
+            f"{r['id']}  {r['stage']}  {r['deadline']}" for r in rows) or 'No optimize experiments yet.')
+        return 0
     if not (ns.state / 'ledger/ledger.jsonl').is_file():
         _emit(ns, {'schema_version': 1, 'stage': 'not_started', 'next_action': 'plan'},
               lambda: 'Not started. Preview with hb-host plan.')
@@ -336,7 +344,7 @@ def _status(ns) -> int:
                "exams_refused": r["exams_refused"]}
     from . import results
     summary = results.summary(state, r)
-    payload.update({k: summary[k] for k in ('stage', 'candidate', 'last_activity', 'practice',
+    payload.update({k: summary[k] for k in ('stage', 'candidate', 'last_activity', 'practice', 'baseline', 'outcome',
                    'remaining_after_settled_usage', 'output', 'next_action')})
     _emit(ns, payload, lambda: display.status_text(
         r, in_use=payload["in_use"], versions=len(state.repo.versions()),
@@ -355,6 +363,9 @@ def _go(ns) -> int:
     if ns.detach:
         code, payload = go.detach(state.root, ns._argv, target=target)
         if payload is not None:
+            if getattr(ns, 'experiment', None):
+                payload['experiment'] = ns.experiment
+                payload['deadline'] = window.check(ns.stop_at)
             _emit(ns, payload, lambda: display.go_detach_text(payload))
         elif ns.json:
             _problem(ns, 'Background process failed to start', 'START_FAILED', 'status')
@@ -375,6 +386,8 @@ def _go(ns) -> int:
         result.update(ready=False, issues=[issue('BUDGET_EXHAUSTED' if exhausted else 'RUN_STOPPED',
                       result.get('stopped_at') or 'go', reason, user=exhausted)],
                       next_action='review_budget' if exhausted else 'status')
+    if getattr(ns, 'experiment', None):
+        result.update(experiment=ns.experiment, deadline=window.check(ns.stop_at))
     _emit(ns, result, lambda: display.go_text(result, state.root))
     return code
 
@@ -517,8 +530,14 @@ def _start(ns) -> int:
         _emit(ns, assist.inspect(Path.cwd(), ns.site), None)
         return 0
     try:
-        return assist.launch(ns)
+        if ns.interactive:
+            if ns.prepare_only or ns.brief or ns.solver_model or ns.developer_model:
+                raise Refused('These guided options cannot be combined with --interactive.')
+            return assist.launch(ns)
+        from . import guided
+        return guided.start(ns)
     except (KeyboardInterrupt, EOFError):
+        print('Stopped. Run hb-host start again to review the existing project and continue validation.')
         return 130
 
 
@@ -726,11 +745,24 @@ def _parser() -> argparse.ArgumentParser:
     c = command('try', _try, 'authorize one public case without starting a formal experiment')
     c.add_argument('task')
     c.add_argument('--accept-plan', metavar='ID')
-    c = command('start', _start, 'interactive host intake; --json only lists candidates for an external agent')
+    c = command('start', _start, 'guided setup; --json only lists candidates for an external agent')
+    c.add_argument('--interactive', action='store_true', help='open the original interactive Claude Code host session')
+    c.add_argument('--brief', help='approved .md or .txt description in this directory (default: README.md)')
+    c.add_argument('--prepare-only', action='store_true', help='stop after validation; do not offer to launch')
+    c.add_argument('--solver-model', help='override the solver model for a new guided project')
+    c.add_argument('--developer-model', help='override the developer model for a new guided project')
     c.add_argument('request', nargs='?', help='describe your project and constraints; never include keys')
-    c.add_argument('--model', help='intake model (default: $HB_INTAKE_MODEL, $ANTHROPIC_MODEL or prompt)')
-    c.add_argument('--time-limit', default='30m', help='intake and new file-project window (default: 30m)')
-    c.add_argument('--requests', type=int, default=40, help='intake model request limit (default: 40)')
+    c.add_argument('--model', help='intake model (default: $HB_INTAKE_MODEL, $ANTHROPIC_MODEL, site or prompt)')
+    c.add_argument('--time-limit', default='30m', help='optimization after approval; --interactive: legacy shared window')
+    c.add_argument('--requests', type=int, help='intake requests (guided: 2, interactive: 40)')
+    from . import experiments
+    c = command('optimize', experiments.run, 'new file-project experiment; --json previews before approval')
+    c.add_argument('--time-limit', help='total after approval, e.g. 30m (default); separate from preparation')
+    c.add_argument('--development-time', help='optional shorter development cap within this window')
+    c.add_argument('--resume', metavar='ID', help='continue with the original deadline and settled usage')
+    c.add_argument('--foreground', action='store_true', help='stay in this terminal instead of detaching')
+    c.add_argument('--test', action='store_true', help='validate missing evidence before asking for approval')
+    c.add_argument('--accept-plan', metavar='ID', help='authorize only this exact optimization')
     command('guide', _guide, 'read the instructions for a delegated operator')
     c = command('prepare', _prepare, 'preview machine setup; no writes or downloads by default')
     g = c.add_mutually_exclusive_group()
@@ -741,6 +773,7 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument('--runtime-dir', metavar='DIR', help='parent of runtime directories, one per product')
     c.add_argument('--product', action='append', choices=tuple(runtime.BUILT_IN), help='repeatable; defaults to dsh and claude-code')
     c.add_argument('--url-env', help='service URL variable name (default: ANTHROPIC_BASE_URL)')
+    c.add_argument('--model', help='default model name on a new site (no credentials)')
     c.add_argument('--key-env', help='key variable name (default: ANTHROPIC_AUTH_TOKEN)')
     c.add_argument('--auth', choices=('x-api-key', 'bearer'))
     c = command('connect', _connect, 'inspect an existing single-output program without executing it')
@@ -843,7 +876,10 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("changes", nargs="*", metavar="KEY=JSON")
     command("stop", _stop, "stop the running go or development session")
     command("status", _status, "what is on record so far")
-    command('results', _results, 'inspect the delivery, comparable practice scores and measured usage')
+    c = command('results', _results, 'inspect the latest experiment, scores and measured usage')
+    c.add_argument('--list', action='store_true', help='list optimization experiments')
+    for name in ('results', 'status', 'stop'):
+        sub.choices[name].add_argument('number', nargs='?', help='optimization experiment ID (default: latest)')
     c = command("deliver", _deliver, "freeze the delivered version and try it once")
     c.add_argument("--task", help="the practice task of the trial (default: the first one)")
     c = command("exam", _exam, "hold the final exam")
@@ -869,6 +905,8 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("dir", metavar="DIR", help="destination directory (new or empty)")
     command("report", _report, "write and print the report")
     command("verify", _verify, "check ledger, materials and harness versions")
+    for name in ('export', 'report', 'view', 'verify'):
+        sub.choices[name].add_argument('--experiment', dest='number', metavar='ID', help='default: latest experiment')
     for name in ('baseline', 'develop', 'deliver', 'exam', 'go'):
         sub.choices[name].add_argument('--accept-plan', metavar='ID',
                                        help='confirm the exact proposed plan and its scope')
@@ -906,6 +944,22 @@ def main(argv=None) -> int:
                            or ns.cmd == 'start' and not ns.json or ns.cmd == 'try' and (not ns.json or ns.accept_plan)
                            or ns.cmd == 'doctor' and ns.model is not None or ns.cmd == 'plan' and ns.exam):
             raise Refused('INTAKE_ONLY: return to the original terminal for separate authorization.')
+        if ns.cmd == 'optimize':
+            return ns.func(ns)
+        if ns.cmd == 'results' and ns.list and (ns.number or ns.state or ns.scenario):
+            raise Refused('Use results --list without a number, --scenario or --state.')
+        if ns.cmd in ('results', 'status', 'stop', 'view', 'export', 'report', 'verify') and not (ns.state or ns.scenario):
+            from . import experiments
+            if ns.cmd == 'results' and ns.list:
+                return _results(ns)
+            ns.state = experiments.select(ns.number)
+            if ns.state:
+                ns.scenario = ns.state / 'frozen/scenario'
+                if ns.cmd in ('results', 'status') and experiments.show_preparation(ns):
+                    return 0
+                return ns.func(ns)
+        elif getattr(ns, 'number', None):
+            raise Refused('Use either an experiment number or explicit --state/--scenario, not both.')
         if ns.cmd not in ('start', 'guide', "prepare", "connect", "new", "doctor", "setup", "tasks", "product", "plan", "init", "try"):
             need_scenario = ns.cmd not in ("view", "export", "results") and ns.scenario is None
             if need_scenario or ns.state is None:
@@ -961,6 +1015,11 @@ def main(argv=None) -> int:
         _problem(ns, 'TIME_LIMIT: Project time expired. Review progress before authorizing a new window.',
                  action='review_budget')
         return 124
+    except (KeyboardInterrupt, EOFError):
+        if ns.cmd not in ('optimize', 'start'):
+            raise
+        _problem(ns, 'Interrupted. Rerun to review prepared inputs and completed checks.', 'STOPPED')
+        return 130
     except ERRORS + (OSError,) as e:
         print(f"{PROG}: {e}", file=sys.stderr)
         if ns.json and ns.cmd in OPERATOR:

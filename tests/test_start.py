@@ -54,7 +54,7 @@ def test_start_is_a_separate_interactive_session(signoff, monkeypatch, capsys):
     monkeypatch.setattr('subprocess.run', run)
     answers = iter(['no', 'yes'])
     monkeypatch.setattr('builtins.input', lambda *_: next(answers))
-    args = ['start', '--time-limit', '10m', 'prepare search']
+    args = ['start', '--interactive', '--time-limit', '10m', 'prepare search']
     assert cli.main(args) == 0 and not seen
     assert cli.main(args) == 0 and len(seen) == 1
     assert not Path(seen[0]).exists() and 'private-canary' not in capsys.readouterr().out
@@ -93,7 +93,7 @@ raise SystemExit(2)
     try:
         before = termios.tcgetattr(slave)
         command = [sys.executable, '-c', 'from harness_builder.cli import main; raise SystemExit(main())',
-                   'start', '--model', 'test', '--time-limit', '2s']
+                   'start', '--interactive', '--model', 'test', '--time-limit', '2s']
         with subprocess.Popen(command, cwd=signoff, env=env, stdin=slave, stdout=slave, stderr=slave) as proc:
             os.write(master, b'y\n')
             try:

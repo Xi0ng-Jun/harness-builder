@@ -225,8 +225,8 @@ def test_running_worker_bounded_by_project_window(tmp_path, monkeypatch):
         scenario.call(['not-executed'], **options)
 
 
-@pytest.mark.parametrize('individual', [True, False])
-def test_end_to_end(tickets, operator, monkeypatch, tmp_path, individual):
+@pytest.mark.parametrize('individual,numbered', [(True, False), (False, False), (True, True)])
+def test_end_to_end(tickets, operator, monkeypatch, tmp_path, individual, numbered):
     install_stub(tmp_path)
     monkeypatch.setattr(cli, '_gateway', lambda _: nullcontext())
     monkeypatch.setattr(go.check, 'sandbox_probe', lambda *_: (True, {}))
@@ -269,9 +269,15 @@ pathlib.Path(sys.argv[3]).write_text('{}')
         if individual:
             draft['materials']['paths'] = [str(next(Path('notes').iterdir()))]
     create(operator, monkeypatch, material, options=['--time-limit', '30m'])
-    plan = operator('plan', '--test')
-    operator('go', '--accept-plan', plan['plan_id'])
+    plan = operator('optimize' if numbered else 'plan', '--test')
+    launch = ['optimize', '--foreground'] if numbered else ['go']
+    operator(*launch, '--accept-plan', plan['plan_id'])
     result = operator('results')
     assert result['stage'] == 'delivered' and not result['exams']
+    if numbered:
+        assert operator('results', '--list')['experiments'][0]['stage'] == 'delivered'
+        assert operator('optimize', '--resume', '000001', code=1)['issues'][0]['code'] == 'ALREADY_DELIVERED'
+        assert cli.main(['export', 'copy', '--experiment', '000001']) == 0
+        assert (Path('copy') / 'harness/prompt.txt').read_text() == 'candidate'
     assert (Path(result['output']) / 'harness/prompt.txt').read_text() == 'candidate'
     assert Path('prompt.txt').read_text() != 'candidate'

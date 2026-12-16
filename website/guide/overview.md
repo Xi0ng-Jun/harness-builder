@@ -10,7 +10,7 @@
 |---|---|
 | 外挂（harness） | 一个文件夹，里面是模型以外决定“怎么做题”的东西：提示词、工具、配置、脚本。它有一个可执行的入口 `start`。优化的对象就是它。 |
 | 做题产品 | 真正去做题的程序。可以是内置的 `dsh`、`claude-code`、`codex`，也可以是你自己写的调用模型的脚本。 |
-| 操作 Agent | 可选。在主机上帮你接入业务和核对计划。可用自己的 Agent，或用 `hb-host start` 启动接入会话。评分标准由你提供。 |
+| 操作 Agent | 可选。帮你接入业务和核对计划。可委托自己的 Agent，或用 `hb-host start` 获取配置建议。评分标准由你提供。 |
 | 开发 agent | 负责修改外挂的 agent。它在断网沙盒里工作，能读练习题和运行日志，能发起试跑。同样从 `dsh`、`claude-code`、`codex` 里选。 |
 | 练习题 | 开发 agent 能看到、能反复试跑的题。 |
 | 考试题 | 开发 agent 始终看不到的题，只在最后考试时用一次。 |
@@ -35,7 +35,7 @@
 | 考试 | `hb-host exam` | 交付版和原版在考试题上各做一遍，同样的模型、设置和预算。 |
 | 报告 | `hb-host report` | 汇总分数和花费。`hb-host view` 生成网页，`hb-host export` 导出外挂。 |
 
-平时不需要一条条敲。验题通过后，`hb-host go --detach` 交互确认并运行到交付，用 `hb-host results` 取回结果。核对 `hb-host plan --exam` 并另行授权后才使用 `hb-host go --exam`。
+普通文件程序使用 `hb-host start`，已有配置直接 `hb-host optimize`，批准后在后台运行到交付。用 `hb-host results` 取回结果。Harbor 项目或需要考试时走原有 `plan` 和 `go` 流程，核对 `hb-host plan --exam` 并另行授权后才使用 `hb-host go --exam`。
 
 ## 开始前要准备什么
 
@@ -48,7 +48,7 @@
 可以先用默认值的：
 
 - 开发 agent：模板默认用 `claude-code`。
-- 预算和时限：`plan` 区分开发额度和各阶段开销。文件程序可在 `connect --apply` 时指定 `--time-limit`，内置接入会话内创建的文件项目也受 `start` 的截止时间约束。
+- 预算和时限：`optimize --time-limit 30m` 从确认正式计划起计时。需要从接入起计时的文件项目用 `connect --apply --time-limit 30m` 和原有 `plan`、`go` 流程。
 - 材料：可以先不放。
 
 ## 结果为什么可信

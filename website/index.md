@@ -44,7 +44,7 @@ git clone --depth 1 https://github.com/Xi0ng-Jun/harness-builder.git
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-进入可信的业务目录，用 `hb-host start --model MODEL` 邀请接入 Agent 整理项目。确认后它在主机上运行，会向模型服务发送上下文。也可以用 `hb-host connect` 手动检查，不调用模型。两条路径都从[你确认的固定评分规则](/tutorials/connect)出发。
+进入业务目录，用 `hb-host start` 按[你确认的固定评分规则](/tutorials/connect)接入。授权后模型建议配置，工具负责验题。已有配置可直接 `hb-host optimize`，正式授权后才计时；`hb-host results` 查看结果。也可以用 `hb-host connect` 手动接入。
 
 ## 从哪里开始
 

@@ -90,6 +90,11 @@ def _interactive(args, env, deadline):
                     termios.tcflush(0, termios.TCIFLUSH)
 
 
+def intake_model(ns, machine):
+    return (ns.model or os.getenv('HB_INTAKE_MODEL') or os.getenv('ANTHROPIC_MODEL') or
+            machine.default_model or input('Intake model: ').strip())
+
+
 def launch(ns):
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise ConfigError('Use start in a terminal, or hb-host --json start for an external operator.')
@@ -109,7 +114,9 @@ def launch(ns):
         raise ConfigError(problem)
     url = expand_env(cfg['url'])
     proxy = Gateway(upstream_url=url, upstream_key=key, auth_header=cfg['auth_header'], auth_prefix=cfg['auth_prefix'])
-    model = ns.model or os.getenv('HB_INTAKE_MODEL') or os.getenv('ANTHROPIC_MODEL') or input('Intake model: ').strip()
+    model = intake_model(ns, machine)
+    if ns.requests is None:
+        ns.requests = 40
     if not model.strip() or ns.requests < 1:
         raise ConfigError('Specify a model and a positive intake request limit.')
     deadline = window.start(ns.time_limit)

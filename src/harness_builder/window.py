@@ -21,11 +21,14 @@ class Expired(BaseException):
     """Unwind the active subprocess and sandbox cleanup handlers, not a trial failure."""
 
 
-def start(value):
+def duration(value):
     if not re.fullmatch(r'[1-9][0-9]{0,6}[smh]', value):
         raise ConfigError('Use --time-limit 30m, 2h or 90s.')
-    seconds = int(value[:-1]) * {'s': 1, 'm': 60, 'h': 3600}[value[-1]]
-    return int(time.time()) + seconds
+    return int(value[:-1]) * {'s': 1, 'm': 60, 'h': 3600}[value[-1]]
+
+
+def start(value):
+    return int(time.time()) + duration(value)
 
 
 def check(value):

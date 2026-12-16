@@ -528,6 +528,8 @@ def go_detach_text(result: dict) -> str:
         subsequent="        ",
     )
     lines.extend(_path_lines("log", result["log"]))
+    if exp := result.get('experiment'):
+        lines.append(f"Experiment {exp['id']} stops by {result['deadline']}. See hb-host results {exp['id']}.")
     return "\n".join(lines)
 
 

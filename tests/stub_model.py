@@ -36,6 +36,7 @@ class StubModel:
         self.received = []
         self.fail_status = None
         self.reply_model = None
+        self.reply_text = 'ok'
         self.delay = 0
         self._server = None
 
@@ -100,7 +101,7 @@ class _Handler(BaseHTTPRequestHandler):
         stream = bool(body.get("stream"))
         if self.path == "/v1/messages":
             msg = {"type": "message", "model": model, "role": "assistant",
-                   "content": [{"type": "text", "text": "ok"}]}
+                   "content": [{"type": "text", "text": self.stub.reply_text}]}
             if not stream:
                 self._send(200, dict(msg, usage=ANTHROPIC_USAGE))
                 return

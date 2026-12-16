@@ -19,6 +19,8 @@ HB_BIN_DIR="${HB_BIN_DIR:-$HOME/.local/bin}"
 HB_PYTHON="${HB_PYTHON:-python3}"
 HB_ACTION="install"
 HB_PROGRAM=0
+PROGRAM_MODEL=""
+RUNTIME_DIR=""
 HB_LOCAL_DIR=""
 SCRIPT_DIR=""
 CLI_LOCAL=0
@@ -52,6 +54,8 @@ harness-builder (hb-host) 一键安装脚本
 
 选项:
   --program               准备 Python 业务程序所需的 Harbor、镜像、开发运行包和站点（需要 Docker 和网络）
+  --model NAME            新站点的默认接入模型名（配合 --program，不填密钥）
+  --runtime-dir DIR       复用 DIR/claude-code 运行包（配合 --program）
   --local [DIR]           从本地源码目录非可编辑安装（默认：当前脚本所在仓库或当前目录）
   --remote                强制从 GitHub 远端下载安装（即使在本地仓库目录内运行）
   --wheel <PATH_OR_URL>   指定本地 .whl 文件路径或 .whl 下载 URL（支持完全离线安装）
@@ -75,6 +79,13 @@ parse_args() {
             --program)
                 HB_PROGRAM=1
                 shift
+                ;;
+            --model|--runtime-dir)
+                case "${2:-}" in
+                    ''|-*) printf '错误：%s 需要一个参数。\n' "$1" >&2; exit 2 ;;
+                esac
+                if [ "$1" = --model ]; then PROGRAM_MODEL="$2"; else RUNTIME_DIR="$2"; fi
+                shift 2
                 ;;
             --local)
                 CLI_LOCAL=1
@@ -396,6 +407,10 @@ main() {
     fi
 
     parse_args "$@"
+    if [ -n "$PROGRAM_MODEL$RUNTIME_DIR" ] && [ "$HB_PROGRAM" -ne 1 ]; then
+        printf '错误：--model 和 --runtime-dir 只能与 --program 一起使用。\n' >&2
+        exit 2
+    fi
     HB_HOME="$(strip_trailing_slashes "$HB_HOME")"
     HB_BIN_DIR="$(strip_trailing_slashes "$HB_BIN_DIR")"
 
@@ -524,7 +539,10 @@ main() {
         if ! command -v harbor >/dev/null 2>&1 && [ ! -x "$HB_HOME/venv/bin/harbor" ]; then
             "$venv_py" -m pip install 'harbor==0.24.0' </dev/null
         fi
-        "$bin_link" prepare --product claude-code --install --pull-image </dev/null
+        set -- prepare --product claude-code --install --pull-image
+        if [ -n "$PROGRAM_MODEL" ]; then set -- "$@" --model "$PROGRAM_MODEL"; fi
+        if [ -n "$RUNTIME_DIR" ]; then set -- "$@" --runtime-dir "$RUNTIME_DIR"; fi
+        "$bin_link" "$@" </dev/null
         "$bin_link" doctor </dev/null || { printf '环境检查未通过。请根据上面的提示修正后运行 hb-host doctor，无需重新安装。\n' >&2; exit 1; }
         printf '进入可信业务目录：hb-host start 启动接入助手（确认后调用模型），hb-host connect 手动检查，已有 Agent 先读 hb-host guide。\n'
     fi

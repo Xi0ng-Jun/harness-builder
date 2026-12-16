@@ -12,7 +12,7 @@
 
 把仓库地址和这句话交给能操作你机器的 Agent：
 
-> 请用 https://github.com/Xi0ng-Jun/harness-builder 帮我优化当前目录里的程序。先读 `skills/hb-operator/SKILL.md`，已安装就用 `hb-host guide` 和 `hb-host --json start`。请处理安装、模型服务配置和适配，保留原评分、分组和原件。只问我缺失的决定。联网安装、模型调用和开考分别等我批准。
+> 请用 https://github.com/Xi0ng-Jun/harness-builder 帮我优化当前目录里的程序。先读 `skills/hb-operator/SKILL.md`，已安装就用 `hb-host guide` 和 `hb-host --json start`。请处理安装、模型服务配置和适配，保留原评分、分组和原件。正式优化最多 30 分钟。只问我缺失的决定。联网安装、模型调用和开考分别等我批准。
 
 ### 没有操作 Agent，或想自己操作
 
@@ -26,26 +26,29 @@ export PATH="$HOME/.local/bin:$PATH"
 
 进入可信的业务目录。没有现成数据时，用 `hb-host new support --example tickets` 和 `cd support` 创建四道模拟工单。共享服务器已有旧实验时，先看[隔离验收](docs/server-acceptance.md)，无需升级原安装。
 
-**让工具带你接入**：使用已登记的 Claude Code 与兼容 Messages 的开发模型服务。确认目录、服务和预算后才调用接入模型。
+**让工具带你接入**：在业务目录运行下面的命令。可以在安装时用 `--program --model MODEL` 记住模型名，或在首次接入时输入。
 
 ```sh
-hb-host start --model MODEL --time-limit 30m '按现有评分和分组帮我接入，先验一道公开题。'
+hb-host start --time-limit 30m '沿用现有评分和分组，只改提示词。'
+hb-host results
 ```
 
-接入 Agent 在主机上工作，不是沙盒，会将必要上下文发给模型服务。`start` 默认最多 40 次接入请求，新建的文件项目共用同一截止时间。接入会话不授权正式实验。退出后在原终端用 `hb-host plan` 核对，按提示补齐验题再决定是否启动。
+1. 确认发送范围。接入模型只收到需求、补答、列出的文件名和选定说明（默认 `README.md`），默认最多 2 次请求。请先确认说明中没有答案和凭据。它只建议如何接线，不操作终端。已有 `project.toml` 会跳过接入模型。
+2. 核对程序、可改文件、评分和分组。确认后才创建配置并在隔离容器中验题。只想准备项目，加 `--prepare-only`。
+3. 单独确认正式计划，才开始计时并在后台运行。30 分钟包含准备运行环境、接入检查、基线、开发和交付，不含上面的接入、验题和等待确认。超时可能没有交付，不自动开考。
 
 **自己接入**：对于成对文件或逐条独立评分的 CSV、JSONL，可以不启动接入 Agent。以下为成对文件流程：
 
 ```sh
 hb-host connect                     # 只读检查程序、评分、分组和材料
-hb-host connect --apply --time-limit 30m
-hb-host plan --test-one D01         # 可选，换成自己的公开题号；后续可续验
-hb-host plan --test                 # 隔离验题，不调用做题和开发模型
-hb-host go --detach                 # 验题通过后，核对并确认当前计划
-hb-host results                     # 查看进度、实际分数和交付目录
+hb-host connect --apply             # 核对后创建可复用配置
+hb-host optimize --time-limit 30m   # 缺验题时先询问，正式运行再单独确认
+hb-host results                     # 查看原版分数、开发试跑、停止原因和交付目录
 ```
 
-工单示例填模型、回车选择已有的 `wrong.json`、输入预期分数 `1 0 0`，核对后输入 `yes`。真实项目用自己的同格式错误样例和预期分数。手动流程的 30 分钟从 `connect --apply` 开始，包含验题、等待授权和运行；到期停止，不保证一定交付。**交付并不代表提分**。其他参数、表格和恢复流程见[接入业务程序](website/tutorials/connect.md)。
+工单示例填模型、回车选择 `wrong.json`、输入预期分数 `1 0 0`，核对后输入 `yes`。真实项目用自己的同格式错误样例和预期分数。**交付并不代表提分**。
+
+**已有文件项目？** 直接运行 `hb-host optimize`。每次新授权产生独立编号，不修改原配置和旧时限。`hb-host results --list` 列出各轮；`hb-host results 000001` 查指定轮；`hb-host optimize --resume 000001` 只用剩余预算继续。想看原有 `go` 实验用 `hb-host --state state results`。更多布局、预算与恢复见[业务接入教程](website/tutorials/connect.md)。
 
 ## 工作方式
 
@@ -94,9 +97,9 @@ hb-host results            # 随时查看进度、用量、候选与交付路径
 | 只有固定评分规则 | 让操作 Agent 按[主机操作手册](skills/hb-operator/SKILL.md)整理案例和实现判卷。先确认规则和样例，不必提前建项目。 |
 | 读题后输出一个文件的程序 | `hb-host connect` 只读检查，[按提示接入](website/tutorials/connect.md)用 `hb-host connect --apply`，无需手写 TOML 或 Harbor 适配器。 |
 | Harbor 题库与判卷 | `hb-host init --agent dsh --model MODEL --tasks ./tasks --practice a --exam b`，可重复指定题号。 |
-| 已有 `project.toml` | `hb-host plan` 只读检查原项目。不要再次建项目或把私有验题资料给开发 Agent。 |
+| 已有 `project.toml` | 文件程序用 `hb-host optimize` 开新一轮；Harbor 项目用 `hb-host plan` 检查原计划。无需重建项目。 |
 
-准备完成后用 `hb-host plan --test` 验题。先核对样例实测、未覆盖项及预算，再决定是否授权 `go`。
+下方考试报告示例适用于原有 `plan`、`go` 流程。编号实验 `optimize` 只到交付，不支持在该编号上开考。
 
 考试后报告开头的对比表：
 

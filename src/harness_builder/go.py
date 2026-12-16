@@ -88,6 +88,8 @@ def run(
                 stopped_at: str | None = None,
                 reason: str | None = None,
             ) -> tuple[int, dict]:
+                ledger.append('workflow_finished', target=target, reached=reached, stopped_at=stopped_at,
+                              reason=reason)
                 if reached and target != "exam":
                     open_sits = [s for s in exam.sittings(ledger) if s["end"] is None]
                     if open_sits:
