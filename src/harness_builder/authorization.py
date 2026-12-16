@@ -80,7 +80,7 @@ def _snapshot(ns, plan: planning.Plan, frozen: Path) -> None:
             # Rebuild from the approved sources, not from arbitrary edited setup outputs.
             source, site = plan.project, plan.site
             if getattr(ns, 'file_program', False):
-                layout, _, _ = simple.layout_for(source.root, ns.site)
+                layout, _, _ = simple.layout_for(source.root, ns.site, experiment=plan.inputs.get('experiment'))
                 folder = Path(tmp) / 'program'
                 layout.publish(folder)
                 site = project.load_site(folder / 'site.toml')

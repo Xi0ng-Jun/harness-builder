@@ -2,7 +2,11 @@
 
 先用 `hb-host results`。它不会启动试跑或补判。未提名不会自动选最后保存的版本；交付通过仅表示在干净环境能运行。练习变化只比较双方都有同条件有效整跑的题，留意共同覆盖、回退和未验证项。没有考试时不能据此宣称未见题提高。
 
-`go` 通过交付后自动写出 `output/实验编号/harness/`、说明和报告。用这个目录替换程序原有的 `--config-dir` 参数，在公开案例上核对后再采用；恢复原参数即可切回。自动导出失败不撤销交付，可用 `hb-host export 新目录` 重试。
+`Baseline` 是有合格记录的原版练习题等权均分，括号内是覆盖数。`Development runs` 是已完成的开发试跑数，`separate grading calls` 是单独判卷数。即使原版两题都得了 1 分，若试跑为 0、没有提名和交付，也只能说没有验证出改进。`Stopped` 提示停止原因，`Next` 提示是否可续跑。
+
+`hb-host results --list` 列出编号实验，默认查看最新一轮；`hb-host results 000001` 查看指定轮。编号实验的状态和输出在 `.hb/experiments/000001/` 下。`report`、`view`、`export`、`verify` 可加 `--experiment 000001`。查看旧 `go` 实验用 `hb-host --state state results`。
+
+通过交付后自动写出 `output/实验摘要前缀/harness/`、说明和报告。用这个目录替换程序原有的 `--config-dir` 参数，在公开案例上核对后再采用；恢复原参数即可切回。自动导出失败不撤销交付，可用 `hb-host export 新目录` 重试。
 
 三个命令，都只读状态文件夹，运行过程中也可以随时用：
 

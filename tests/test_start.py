@@ -1,7 +1,13 @@
 import json
+import os
 from pathlib import Path
+import select
+import subprocess
 import sys
+import termios
 import time
+
+import pytest
 
 from harness_builder import cli
 from test_operator_flow import operator
@@ -48,7 +54,7 @@ def test_start_is_a_separate_interactive_session(signoff, monkeypatch, capsys):
     monkeypatch.setattr('subprocess.run', run)
     answers = iter(['no', 'yes'])
     monkeypatch.setattr('builtins.input', lambda *_: next(answers))
-    args = ['start', '--time-limit', '10m', 'prepare search']
+    args = ['start', '--interactive', '--time-limit', '10m', 'prepare search']
     assert cli.main(args) == 0 and not seen
     assert cli.main(args) == 0 and len(seen) == 1
     assert not Path(seen[0]).exists() and 'private-canary' not in capsys.readouterr().out
@@ -64,6 +70,51 @@ def test_inventory_reports_only_service_status(signoff, operator, monkeypatch):
     assert not status['model_service']['probed']
     monkeypatch.setenv('HB_INTAKE_DEADLINE', str(int(time.time()) + 100))
     assert operator('start')['model_service'] == {'probed': False, 'check_in_original_terminal': True}
+
+
+@pytest.mark.parametrize('stop, expected', [('timeout', 124), ('error', 2), ('normal', 0)])
+def test_start_returns_a_usable_terminal(signoff, stop, expected):
+    client = signoff / 'dev/bin/claude'
+    client.write_text(f'''#!/usr/bin/env python3
+import os, tty, time
+print('session started', flush=True)
+if {stop!r} == 'normal':
+    raise SystemExit(0)
+tty.setraw(0)
+os.set_blocking(0, False)
+os.write(1, b'\\x1b[?1049h\\x1b[?1003h\\x1b[?1006h\\x1b[?25l')
+if {stop!r} == 'timeout':
+    time.sleep(30)
+raise SystemExit(2)
+''')
+    env = dict(os.environ, HB_UPSTREAM_KEY='test-only', HB_SITE=str(signoff / 'site.toml'),
+               PYTHONPATH=str(Path(__file__).resolve().parents[1] / 'src'), TERM='xterm')
+    master, slave = os.openpty()
+    try:
+        before = termios.tcgetattr(slave)
+        command = [sys.executable, '-c', 'from harness_builder.cli import main; raise SystemExit(main())',
+                   'start', '--interactive', '--model', 'test', '--time-limit', '2s']
+        with subprocess.Popen(command, cwd=signoff, env=env, stdin=slave, stdout=slave, stderr=slave) as proc:
+            os.write(master, b'y\n')
+            try:
+                code = proc.wait(timeout=8)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        os.set_blocking(master, False)
+        output = bytearray()
+        while select.select([master], [], [], 0)[0]:
+            output.extend(os.read(master, 4096))
+        assert code == expected and b'session started' in output, output
+        assert termios.tcgetattr(slave) == before and os.get_blocking(slave)
+        if stop == 'normal':
+            assert b'\x1b[?1049l' not in output
+        else:
+            for mode in (b'?1003l', b'?1006l', b'?1049l', b'?25h'):
+                assert output.index(b'\x1b[' + mode) < output.index(b'Intake requests:')
+    finally:
+        os.close(master)
+        os.close(slave)
 
 
 def test_intake_budget_and_authorization(operator, monkeypatch, tmp_path):

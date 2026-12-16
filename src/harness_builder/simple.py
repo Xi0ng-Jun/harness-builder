@@ -144,11 +144,14 @@ def validate_candidate(scene, harness):
             raise ConfigError(f'Not an editable path: {rel}')
 
 
-def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None):
+def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None, experiment=None):
     layout = Layout()
     data = deepcopy(draft) if draft is not None else project._read(root / project.PROJECT_NAME)[1]
     if 'deadline' in data:
         window.check(data.pop('deadline'))
+    if experiment:
+        _, _, dev, _ = intake._sections(data)
+        dev['hours'] = experiment['development_seconds'] / 3600
     pairs = labels = None
     if data.get('mode') == 'paired':
         from . import paired
@@ -324,13 +327,17 @@ def stage(root: Path, dest: Path, *, site=None) -> Path:
 def program_plan(root, site, draft, digest, *, target, options=None, trial_id=None):
     """The same static checks before and after project.toml is created."""
     from . import trial
+    experiment = getattr(options, 'experiment', None)
     layout, data, machine = layout_for(root, site, extra=getattr(options, 'materials', ()),
-                                       draft=draft, trial_id=trial_id)
+                                       draft=draft, trial_id=trial_id, experiment=experiment)
     trial.check_exam(root, draft['tasks'])
     path = root / project.PROJECT_NAME
     config = project.parse_project(path, data, digest, site_path=machine.path, generated=True, trial_id=trial_id)
     plan = planning.scoped(planning.resolve(config, machine, target=target, layout=layout), options)
-    if plan.inputs and 'deadline' in draft:
+    if plan.inputs and experiment:
+        plan.inputs['experiment'] = experiment
+        plan.summary.update(experiment=experiment, plan_id=evaluation.digest(plan.inputs))
+    elif plan.inputs and 'deadline' in draft:
         deadline = draft['deadline']
         plan.inputs['deadline'] = deadline
         plan.summary.update(deadline=window.check(deadline), plan_id=evaluation.digest(plan.inputs))

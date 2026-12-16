@@ -313,7 +313,7 @@ def describe(plan: dict) -> str:
                       f"missing score = {scoring['failure_score']}",
                       f"Evaluation: {plan['evaluation_id']}", f"Plan: {plan['plan_id']}"])
         if 'check_samples' in plan:
-            lines.append(f"Score field: {scoring['field']}")
+            lines.append(f"Score field: {plan.get('program', {}).get('score_field', scoring['field'])}")
             if not plan.get('validation'):
                 lines.append(f"Validation sample: {len(plan['check_samples'])} tasks (no model calls)")
                 for tid, sample in plan['check_samples'].items():
@@ -322,6 +322,10 @@ def describe(plan: dict) -> str:
                 if plan['not_selected']:
                     lines.append('Outside validation sample: ' + ', '.join(plan['not_selected']))
     if 'budget' in plan:
+        if exp := plan.get('experiment'):
+            lines.append(f"Experiment {exp['id']}: {exp['seconds']}s after approval, including all stages.")
+            if plan.get('resume_until'):
+                lines.append('Resume until: ' + plan['resume_until'])
         if plan.get('deadline'):
             lines.append('Project stop time (UTC, including validation and approval): ' + plan['deadline'])
             if info := plan.get('window'):

@@ -24,13 +24,17 @@
 | 命令 | 作用 |
 |---|---|
 | `hb-host guide` | 输出受托操作手册；`--json guide` 读取 `guide` 字段 |
-| `hb-host start [说明]` | 主机上的交互接入会话，需先确认模型调用。`--model NAME`、`--requests 40`、`--time-limit 30m`。仅新建文件项目继承接入截止时间 |
+| `hb-host start [说明]` | 接入向导，确认发送范围后请求映射建议，默认最多 2 次。`--brief FILE`、`--model NAME`、`--requests N`、`--developer-model NAME`、`--solver-model NAME`。`--prepare-only` 止于验题；已有配置跳过接入模型 |
+| `hb-host start --interactive` | 旧版主机 Claude Code 会话，默认 40 次接入请求。`--time-limit 30m` 由会话和新建文件项目共享 |
+| `hb-host optimize [--time-limit 30m]` | 文件程序独立编号实验，批准后计时，默认后台运行到交付。开发时间上限默认等于本轮总时间，`--development-time 10m` 可缩短；`--foreground` 在前台运行 |
+| `hb-host --json optimize [--test]` | 默认仅预览，`--test` 可补验。`launch_ready=true` 且获得批准后，保持预算参数并加 `--accept-plan ID` 启动 |
+| `hb-host optimize --resume 000001` | 原计划、原截止时间和剩余额度，不接受新时限。JSON 仍需明确批准 |
 | `hb-host --json start` | 仅返回顶层候选文件、模型服务配置状态和建议操作；不会打开会话或调用模型 |
 | `hb-host new support --example tickets` | 创建模拟业务原件，不生成项目或启动实验 |
 | `hb-host connect` | 只读发现现成程序和分组。`--apply` 交互确认或由 `--json` 从标准输入读取完整 `draft`；可选 `--time-limit 30m` 从接入起计时，覆盖验题、等待和执行，到期退出 124 |
 | `hb-host --json connect --check` | 从标准输入检查完整草稿，不写盘，也可用于已有配置的修订预览 |
 | `hb-host connect --table FILE --per-case` | 逐行独立计分的 CSV 或 JSONL；两份表加 `--reserved-table FILE`。[列映射示例](/tutorials/connect) |
-| `hb-host prepare` | 只读预览。`--apply` 只登记已有运行包，`--install` 允许安装缺失的包；已有站点不覆盖。`--local` 使用项目目录，`--runtime-dir DIR` 指定产品目录的父文件夹 |
+| `hb-host prepare` | 只读预览。`--apply` 只登记已有运行包，`--install` 允许安装缺失的包；已有站点不覆盖。`--local` 使用项目目录，`--runtime-dir DIR` 指定产品目录的父文件夹，`--model NAME` 在新站点记住模型名 |
 | `hb-host init --example tiny --model NAME` | 当前空目录生成两道固定评分教学题。开发上限 5 分钟、40 请求；另有接入、基线和交付开销 |
 | `hb-host init --rule grading/rules.md` | 从用户的固定评分标准生成草稿。已有完整 Harbor 判卷可用 `init --agent dsh --tasks tasks`，不会覆盖已有项目 |
 | `hb-host plan` | 只读检查缺项，预览评分、划分、方法、范围、资源上限和计划编号 |
@@ -38,7 +42,9 @@
 | `hb-host plan --test` | 执行私有验题，不消耗模型额度。检查已知交卷、空交卷、重判及产品启动，核对错误样例 |
 | `hb-host try 题号` | 单次试用公开案例，另行确认。文件程序最多 180 秒、3 次请求，原预算更低则从低。执行前登记曝光，关联案例不能再用于盲测 |
 | `hb-host go --detach` | 确认计划后自动准备和运行，默认停在交付。已批准的非交互执行用 `--accept-plan ID` |
-| `hb-host results` | 只读查看当前候选、练习证据、用量、交付目录和考试状态 |
+| `hb-host results [编号]` | 查看原版实测、开发试跑、单独判卷、停止原因、用量和交付。`results --list` 列出编号实验 |
+
+`results`、`status`、`stop` 可以加六位编号；`export`、`view`、`verify`、`report` 用 `--experiment 编号`。默认选最新编号，没有时使用原有状态。用 `hb-host --state state results` 指定旧实验。`optimize` 不接收 `--state` 或 `--exam`，不能用 `go`、`check` 等单独阶段操作编号实验。需要考试的工作请使用原有 `plan` 和 `go` 流程。
 
 `init` 可用 `--model` 同时指定两端模型，`--developer-model` 单独指定开发模型，`--developer` 选择开发产品，`--method research-v1` 选择研究方法。`--hours` 和 `--requests` 只限开发阶段。对已有 Harbor 题集，重复 `--practice ID` 和 `--exam ID` 登记确认过的划分，不会自动开考。
 

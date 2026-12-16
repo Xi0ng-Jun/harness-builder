@@ -92,7 +92,7 @@ path = "cli"
     if not child:
         os.chdir(root)
         fcntl.ioctl(1, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 140, 0, 0))
-        os.execve(sys.executable, [sys.executable, '-B', '-m', 'harness_builder', 'start', '--model',
+        os.execve(sys.executable, [sys.executable, '-B', '-m', 'harness_builder', 'start', '--interactive', '--model',
                                    'hb-local-test', '--time-limit', '45s', 'local-smoke'], env)
     until = time.monotonic() + 12
     output = plain = ''

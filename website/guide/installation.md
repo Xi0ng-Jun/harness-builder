@@ -16,9 +16,9 @@ export PATH="$HOME/.local/bin:$PATH"
 
 已有自己的操作 Agent？让它先运行 `hb-host --json start` 和 `hb-host guide`。它能检查两端服务的变量名和配置状态、登记运行包、映射程序里的模型变量。密钥由你在原终端或站点环境中配置，不交给聊天，不写进项目。`doctor` 不会探测模型；`doctor --model MODEL` 会发送真实请求，需要另行同意。
 
-没有现成操作 Agent？先完成上面的安装和站点配置。在可信业务目录运行 `hb-host start --model MODEL`，复用站点内的 Claude Code 和开发侧服务，要求兼容 Messages 接口。省略模型名时依次读取 `HB_INTAKE_MODEL`、`ANTHROPIC_MODEL`，否则询问。接入模型只用于辅助操作，与之后的开发、做题模型可不同。
+没有现成操作 Agent？新站点可用 `./install.sh --program --model MODEL` 记住模型名，有现成运行包再加 `--runtime-dir /path/to/runtimes`（其中包含 `claude-code/`）。已有站点不必重装；配置不同时工具拒绝覆盖。进入可信业务目录运行 `hb-host start`。接入使用开发侧 Messages 服务，按 `--model`、`HB_INTAKE_MODEL`、`ANTHROPIC_MODEL`、站点 `default_model` 的顺序选模型，均无则询问。新项目可用 `--developer-model`、`--solver-model` 分别指定开发和做题模型，默认与接入模型同名。
 
-确认前检查目录、站点、运行包、服务主机名和模型。会话使用临时配置，Claude Code 可能再次询问主题、临时 API key 和目录信任。拒绝时可退出后使用 `hb-host connect`。接入 Agent 运行在主机，不是安全沙盒；仅在可信目录使用，检查每次工具授权。不要让它查看密钥或私有判卷数据。退出后在原终端继续。
+默认接入只请求结构化配置建议，不启动 Claude Code 终端。授权前检查服务主机名、模型、文件名和将要发送的说明。可用 `--brief 业务说明.md` 指定一份不含凭据和答案的说明，或用 `connect` 完全手动接入。开发阶段仍需要 Claude Code 运行包。只有显式 `start --interactive` 才打开原来的主机交互会话，需要现场处理工具授权，仅在可信目录使用。
 
 ## 分步准备：内置产品或已有站点
 
@@ -97,7 +97,7 @@ pipx install git+https://github.com/Xi0ng-Jun/harness-builder.git@main
 
 ```sh
 sha256sum -c SHA256SUMS.txt
-./install.sh --wheel ./harness_builder-0.3.0-py3-none-any.whl
+./install.sh --wheel ./harness_builder-0.4.0-py3-none-any.whl
 ```
 
 要改代码时用源码安装：

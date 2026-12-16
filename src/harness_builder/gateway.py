@@ -307,8 +307,9 @@ class Gateway:
             text = text.replace(key, "***")
         return text
 
-    def ask(self, model: str, upstream: str = "solver", api: str = "messages") -> tuple[int, str]:
-        """Send one minimal request to check upstream connectivity, auth, and API wire format."""
+    def ask(self, model: str, upstream: str = "solver", api: str = "messages", *,
+            prompt: str | None = None) -> tuple[int, str]:
+        """Send one host request: a minimal connectivity probe or a guided intake prompt."""
         if upstream not in ROLES:
             raise ValueError(f"unknown upstream role {upstream!r}; expected one of {ROLES}")
         if api not in ("messages", "responses"):
@@ -332,8 +333,8 @@ class Gateway:
             headers["anthropic-version"] = "2023-06-01"
             body = json.dumps({
                 "model": model,
-                "max_tokens": 1,
-                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 1 if prompt is None else 4096,
+                "messages": [{"role": "user", "content": "hi" if prompt is None else prompt}],
             }).encode("utf-8")
         conn = self._connect(up)
         try:

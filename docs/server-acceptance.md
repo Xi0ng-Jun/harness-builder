@@ -1,6 +1,25 @@
 # 服务器验收
 
-## 首次接入业务程序（推荐）
+## 0.4.0：已有项目只读复核
+
+在共享服务器用独立目录从 GitHub 取工具。原来的站点、模型环境、运行包、业务目录都不必重建。将下面的 `old` 改为旧站点所在目录，在同一终端执行。安装不带 `--program`，不触碰旧站点和全局安装。后两条 `--json` 只预览，不执行容器或调用模型。
+
+```sh
+old="$HOME/path-to-previous-lab"
+lab=$(mktemp -d "$HOME/hb-v04.XXXXXXXX")
+git clone --depth 1 -b main https://github.com/Xi0ng-Jun/harness-builder.git "$lab/repo"
+export HB_HOME="$lab/tool" HB_BIN_DIR="$lab/bin" HB_SITE="$old/site.toml"
+export PATH="$HB_BIN_DIR:$PATH"
+"$lab/repo/install.sh" --local
+cd "$old/warehouse-run"
+hb-host --state state results
+hb-host --json results --list
+hb-host --json optimize --time-limit 30m
+```
+
+旧轮仍应显示两条基线、开发超时、无交付。新计划使用独立编号，不延长旧项目的截止时间。需要验题时会返回 1，获准后可执行 `hb-host --json optimize --test --time-limit 30m` 补验。仅在明确决定开新一轮时运行 `hb-host optimize --time-limit 30m`，确认前核对有效开发时间上限、请求上限与单题限制。`hb-host results` 之后默认查看最新编号。原版在所有开发题上已达已知上限时，先讨论案例是否有区分度，不据此自动改题或开考。
+
+## 独立验题（无需模型）
 
 从单独的 Git 克隆运行。已有 Python 3.12+、Docker、Compose、Harbor 0.24.x、固定 Python 镜像和 Claude Code 运行包时，可直接验收新版源码：
 
@@ -27,14 +46,14 @@ export HB_SITE="$lab/site.toml"
 hb-host doctor
 hb-host new support --example tickets
 cd support
-hb-host connect --apply --time-limit 30m
+hb-host connect --apply
 time hb-host plan --test-one D01
-time hb-host plan --test
+time hb-host --json optimize --test --time-limit 30m
 ```
 
-此分步验收需要预装 Harbor 0.24.x。使用已有运行包时，可将上面的 `prepare` 换成 `hb-host prepare --local --product claude-code --runtime-dir DIR --apply`。确认模型名，错例回车，输入 `1 0 0` 并确认。四题均应有空提交、正确重放、错误和启动记录。记录实际耗时；中断时先用 `hb-host --json plan` 读进度。检查原始文件未改动、无 `state/`、无模型调用。重新验证必须使用原时限，不能复制验题记录。委托测试另开独立目录和时钟，向 Agent 提供相同目标与权限，先读 `hb-host guide`，由它自行操作。
+此分步验收需要预装 Harbor 0.24.x。使用已有运行包时，可将上面的 `prepare` 换成 `hb-host prepare --local --product claude-code --runtime-dir DIR --apply`。确认模型名，错例回车，输入 `1 0 0` 并确认。四题均应有空提交、正确重放、错误和启动记录。记录实际耗时；中断时先用 `hb-host --json optimize` 读进度。检查原始文件未改动、无编号实验、无模型调用。不要复制验题记录。委托测试另开独立目录和时钟，向 Agent 提供相同目标与权限，先读 `hb-host guide`，由它自行操作。
 
-正式运行前另行取得用户批准的当前计划 ID。允许后 `hb-host go --accept-plan ID`，再用 `hb-host results` 检查版本、导出提示词和回退路径；不自动开考。
+正式运行前另行取得用户批准的当前计划 ID。允许后 `hb-host optimize --time-limit 30m --accept-plan ID`，再用 `hb-host results` 检查版本、导出提示词和回退路径；不自动开考。
 
 ## 非示例业务与委托接入
 
@@ -42,7 +61,9 @@ time hb-host plan --test
 
 - 手动：`hb-host connect`，用自己的错例、分组、模型和时限创建配置。核对第一条公开题的得分和原业务是否相同。
 - 外部委托：只给仓库、原始目录、评分标准、授权范围和时限。要求从 `hb-host guide` 与 `hb-host --json start` 自行开始，不提供适配答案。不要让它使用或回显上游密钥值。
-- 内置接入：确认开发侧服务支持 Messages。在可信业务目录运行 `hb-host start --model MODEL --time-limit 30m`。此步骤会**调用接入模型**，需单独同意。检查会话是否按时交接，回原终端复核计划、剩余时间和模型配置。不要启动嵌套接入会话。
+- 内置接入：确认开发侧服务支持 Messages。在可信业务目录运行 `hb-host start --model MODEL --prepare-only`。检查发送的说明和文件名，确认后会**调用接入模型**。核对两条原始命令、分组、字段与可改范围。验题完成后检查没有创建正式实验，再次执行不应增加接入请求或重复有效验题。
+
+仅在单独测试旧入口 `start --interactive` 时需要现场处理 Claude Code 权限，等待期间也计时。超时后应能正常输入和滚动。旧版若出现乱码或鼠标滚动被识别成命令，先另开 SSH 终端，恢复原 `HB_SITE` 和工具路径，进入原业务目录。先看 `git status --short`，如已有 `project.toml`，运行 `hb-host plan`（不加 `--test`）检查进度。不要重置已有时限或直接重跑。
 
 记录安装时间、首次有效验题耗时、用户补答次数、适配代码量、未验证项和中断恢复情况。验题不代表原程序已成功调用模型。需要实际跑一题时，单独批准 `hb-host try 公开题号`，该题不再有盲测资格。不得以旧版耗时承诺新版本性能。
 
