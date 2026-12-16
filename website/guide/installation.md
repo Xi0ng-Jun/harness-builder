@@ -12,6 +12,14 @@ export PATH="$HOME/.local/bin:$PATH"
 
 此选项允许联网下载。脚本安装 `hb-host`，找不到 Harbor 时在工具环境安装 0.24.0，复用或准备固定 Python 镜像和 Claude Code 运行包，最后执行 `doctor`。只检查配置，不向模型发请求。站点已存在时不覆盖。提示缺少密钥或地址时，配置终端环境后运行 `hb-host doctor` 即可。接下来[接入程序](../tutorials/connect)，或让受托 Agent 执行 `hb-host guide`。
 
+## 谁来配模型服务
+
+已有自己的操作 Agent？让它先运行 `hb-host --json start` 和 `hb-host guide`。它能检查两端服务的变量名和配置状态、登记运行包、映射程序里的模型变量。密钥由你在原终端或站点环境中配置，不交给聊天，不写进项目。`doctor` 不会探测模型；`doctor --model MODEL` 会发送真实请求，需要另行同意。
+
+没有现成操作 Agent？先完成上面的安装和站点配置。在可信业务目录运行 `hb-host start --model MODEL`，复用站点内的 Claude Code 和开发侧服务，要求兼容 Messages 接口。省略模型名时依次读取 `HB_INTAKE_MODEL`、`ANTHROPIC_MODEL`，否则询问。接入模型只用于辅助操作，与之后的开发、做题模型可不同。
+
+确认前检查目录、站点、运行包、服务主机名和模型。会话使用临时配置，Claude Code 可能再次询问主题、临时 API key 和目录信任。拒绝时可退出后使用 `hb-host connect`。接入 Agent 运行在主机，不是安全沙盒；仅在可信目录使用，检查每次工具授权。不要让它查看密钥或私有判卷数据。退出后在原终端继续。
+
 ## 分步准备：内置产品或已有站点
 
 一台机器通常只准备一次。确认环境并安装当前版本的 `hb-host` 后，优先用下面的命令自动准备站点。第 3、4 节是需要定制时的手动路径。
@@ -89,7 +97,7 @@ pipx install git+https://github.com/Xi0ng-Jun/harness-builder.git@main
 
 ```sh
 sha256sum -c SHA256SUMS.txt
-./install.sh --wheel ./harness_builder-0.2.0-py3-none-any.whl
+./install.sh --wheel ./harness_builder-0.3.0-py3-none-any.whl
 ```
 
 要改代码时用源码安装：

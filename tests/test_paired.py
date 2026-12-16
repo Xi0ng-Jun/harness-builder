@@ -133,7 +133,7 @@ def test_paired_refuses_bad_inputs(tickets, operator, monkeypatch, case):
 def install_stub(tmp_path):
     harbor = tmp_path / 'harbor'
     stub = (HARBOR.replace('inputs/work/answer', 'inputs/work/result.json')
-            .replace("answer == 'correct'", "json.loads(answer) != {}")
+            .replace("answer == 'correct'", "json.loads(answer).get('queue') in ('PAY','ORD','LOG','INV')")
             .replace('else 0.75', 'else 1').replace('score = 0.25', 'score = 0')
             .replace("default_user = 'worker'", 'default_user = None')
             .replace("args[-1] == 'worker'", "args[-1] == ''")
@@ -225,7 +225,8 @@ def test_running_worker_bounded_by_project_window(tmp_path, monkeypatch):
         scenario.call(['not-executed'], **options)
 
 
-def test_end_to_end(tickets, operator, monkeypatch, tmp_path):
+@pytest.mark.parametrize('individual', [True, False])
+def test_end_to_end(tickets, operator, monkeypatch, tmp_path, individual):
     install_stub(tmp_path)
     monkeypatch.setattr(cli, '_gateway', lambda _: nullcontext())
     monkeypatch.setattr(go.check, 'sandbox_probe', lambda *_: (True, {}))
@@ -264,7 +265,10 @@ pathlib.Path(sys.argv[3]).write_text('{}')
 
     monkeypatch.setattr(scenario.Scenario, '_call', call)
     monkeypatch.setattr(go.DevSession, 'run', develop)
-    create(operator, monkeypatch, options=['--time-limit', '30m'])
+    def material(draft):
+        if individual:
+            draft['materials']['paths'] = [str(next(Path('notes').iterdir()))]
+    create(operator, monkeypatch, material, options=['--time-limit', '30m'])
     plan = operator('plan', '--test')
     operator('go', '--accept-plan', plan['plan_id'])
     result = operator('results')

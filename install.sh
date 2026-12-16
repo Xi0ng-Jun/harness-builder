@@ -526,7 +526,7 @@ main() {
         fi
         "$bin_link" prepare --product claude-code --install --pull-image </dev/null
         "$bin_link" doctor </dev/null || { printf '环境检查未通过。请根据上面的提示修正后运行 hb-host doctor，无需重新安装。\n' >&2; exit 1; }
-        printf '进入业务目录运行 hb-host connect；委托 Agent 可先运行 hb-host guide。\n'
+        printf '进入可信业务目录：hb-host start 启动接入助手（确认后调用模型），hb-host connect 手动检查，已有 Agent 先读 hb-host guide。\n'
     fi
 
     printf '安装完成！hb-host 已安装到：%s\n' "$bin_link"

@@ -1,5 +1,7 @@
 # 题目检查 `hb-host tasks check`
 
+本页针对原有 Harbor 题目。通过 `connect` 接入的文件程序请用 `hb-host plan --test-one 公开题号` 先验证一条，再用 `hb-host plan --test` 继续完整验题。单题记录不是正式启动许可。
+
 在花模型额度之前，逐题查一遍：这道题能不能用。在含 `project.toml` 的项目目录运行：
 
 ```sh

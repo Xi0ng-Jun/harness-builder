@@ -1,6 +1,6 @@
 # 从配置组装场景
 
-本页是已有 Harbor 题目的手动配置参考。普通 Python 程序先看[接入业务程序](../website/tutorials/connect.md)，无需手写配置、题目或执行 `setup`。受托 Agent 先运行 `hb-host guide`。
+本页是已有 Harbor 题目的手动配置参考。普通 Python 程序先看[接入业务程序](../website/tutorials/connect.md)，无需手写配置、题目或执行 `setup`。外部操作 Agent 先运行 `hb-host guide` 和只读的 `hb-host --json start`。要在可信目录启动工具内置的接入会话，请用 `hb-host start`，确认后会调用模型。
 
 一个项目由两份文件描述：`project.toml` 是这次实验的选择（题目、模型、预算、考试），`site.toml` 是这台服务器的情况（Harbor、模型服务、开发沙盒镜像、各产品的运行包）。`hb-host setup` 把两者变成核心读取的场景目录 `scenario/`。
 

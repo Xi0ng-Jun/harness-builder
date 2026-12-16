@@ -8,7 +8,7 @@
 python3 tools/verify_program.py --runtime-dir /path/to/runtimes
 ```
 
-路径指向 `claude-code/` 的上级目录，使用默认运行包路径时可省略参数。脚本不安装、升级或调用模型，不继承旧站点和模型变量。它在 `~/hb-accept.*` 创建单独站点和工单项目，从接入起限时 30 分钟，只验四道示例题。成功会输出 `PASS: 4/4` 和耗时。目录仅供核查，不能直接用于正式实验。
+路径指向 `claude-code/` 的上级目录，使用默认运行包路径时可省略参数。脚本不安装、升级或调用模型，不继承旧站点和模型变量。它在 `~/hb-accept.*` 创建单独站点和工单项目，从接入起限时 30 分钟。先报告第一题检查耗时，再验其余三题，确认复用了第一题记录后输出 `PASS: 4/4` 和总耗时。目录仅供核查，不能直接用于正式实验。这个检查不能代替真实业务验收。
 
 ## 手动验收并准备后续实验
 
@@ -28,12 +28,23 @@ hb-host doctor
 hb-host new support --example tickets
 cd support
 hb-host connect --apply --time-limit 30m
+time hb-host plan --test-one D01
 time hb-host plan --test
 ```
 
 此分步验收需要预装 Harbor 0.24.x。使用已有运行包时，可将上面的 `prepare` 换成 `hb-host prepare --local --product claude-code --runtime-dir DIR --apply`。确认模型名，错例回车，输入 `1 0 0` 并确认。四题均应有空提交、正确重放、错误和启动记录。记录实际耗时；中断时先用 `hb-host --json plan` 读进度。检查原始文件未改动、无 `state/`、无模型调用。重新验证必须使用原时限，不能复制验题记录。委托测试另开独立目录和时钟，向 Agent 提供相同目标与权限，先读 `hb-host guide`，由它自行操作。
 
-正式运行前另行取得用户批准的当前计划 ID。允许后 `hb-host go --accept-plan ID`，再用 `hb-host results` 检查版本、导出提示词和回退路径；不自动开考。下方为传统 Harbor 题库单独验收流程。
+正式运行前另行取得用户批准的当前计划 ID。允许后 `hb-host go --accept-plan ID`，再用 `hb-host results` 检查版本、导出提示词和回退路径；不自动开考。
+
+## 非示例业务与委托接入
+
+选择未参与实现的业务，保留原文件命名和原来的两条调用命令。至少包含一种变化：命名参数、单份经验文档、两份 JSONL、非默认分数字段或只有一个公开案例。用独立目录和独立时钟分别测试，不共享 `project.toml`、时限或验题记录。部署前可先看[本地评估](assessments/first-use/README.md)。
+
+- 手动：`hb-host connect`，用自己的错例、分组、模型和时限创建配置。核对第一条公开题的得分和原业务是否相同。
+- 外部委托：只给仓库、原始目录、评分标准、授权范围和时限。要求从 `hb-host guide` 与 `hb-host --json start` 自行开始，不提供适配答案。不要让它使用或回显上游密钥值。
+- 内置接入：确认开发侧服务支持 Messages。在可信业务目录运行 `hb-host start --model MODEL --time-limit 30m`。此步骤会**调用接入模型**，需单独同意。检查会话是否按时交接，回原终端复核计划、剩余时间和模型配置。不要启动嵌套接入会话。
+
+记录安装时间、首次有效验题耗时、用户补答次数、适配代码量、未验证项和中断恢复情况。验题不代表原程序已成功调用模型。需要实际跑一题时，单独批准 `hb-host try 公开题号`，该题不再有盲测资格。不得以旧版耗时承诺新版本性能。
 
 ## 内置产品验收
 

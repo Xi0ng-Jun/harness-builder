@@ -110,7 +110,11 @@ def _snapshot(ns, plan: planning.Plan, frozen: Path) -> None:
             setup._json(dest / scenario.CONFIG_NAME, cfg)
         for index, source in enumerate(plan.folders):
             copy = stage / 'materials' / f'{index:06d}' / source.name
-            shutil.copytree(source, copy, symlinks=True, ignore=shutil.ignore_patterns('__pycache__'))
+            if source.is_file():
+                copy.mkdir(parents=True)
+                shutil.copy2(source, copy / source.name)
+            else:
+                shutil.copytree(source, copy, symlinks=True, ignore=shutil.ignore_patterns('__pycache__'))
             if tree_hash(copy) != plan.inputs['material_files'][index]['hash']:
                 raise ConfigError('Materials changed during approval')
         selected = method.load(plan.summary['method'])

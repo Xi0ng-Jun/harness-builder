@@ -288,12 +288,12 @@ def _solver_settings(solver, accepted, label):
     return result
 
 
-def load_project(path=PROJECT_NAME, *, site_path=None) -> Project:
+def load_project(path=PROJECT_NAME, *, site_path=None, trial_id=None) -> Project:
     path, data, digest = _read(path)
     if 'format' in data:
         from .intake import normalize
         data = normalize(data)
-    return parse_project(path, data, digest, site_path=site_path)
+    return parse_project(path, data, digest, site_path=site_path, trial_id=trial_id)
 
 
 def parse_project(path, data, digest, *, site_path=None, generated=False, trial_id=None) -> Project:

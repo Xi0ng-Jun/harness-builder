@@ -4,13 +4,17 @@
 
 `harness-builder`（命令 `hb-host`）让一个 agent 在隔离沙盒里替你改进外挂。你提供固定的评分标准，工具保留原版，交付新版本和运行记录。是否在留出集上考试由你单独决定。
 
-## 交给 Agent
+## 从自己的业务开始
+
+**你必须确定什么算好。** 可以只有一份固定评分规则，其他材料由操作 Agent 协助整理。它可以按规则实现判卷，不能替你定指标、权重或失败分。正式运行仍需可执行的评分、案例和独立分组。只有一条公开案例也能先验题或单独试跑。
+
+### 已有自己的 Agent
 
 把仓库地址和这句话交给能操作你机器的 Agent：
 
-> 请用 https://github.com/Xi0ng-Jun/harness-builder 自动优化当前目录里的程序。先读仓库的 `skills/hb-operator/SKILL.md`，已安装可用 `hb-host guide`。按现有评分和分组接入，保留原件，不向开发者提供留出数据。把需要我决定的事项一次列出。联网安装、调用模型和开考分别征得同意。交付时告诉我测到了什么、怎么使用和回退。
+> 请用 https://github.com/Xi0ng-Jun/harness-builder 帮我优化当前目录里的程序。先读 `skills/hb-operator/SKILL.md`，已安装就用 `hb-host guide` 和 `hb-host --json start`。请处理安装、模型服务配置和适配，保留原评分、分组和原件。只问我缺失的决定。联网安装、模型调用和开考分别等我批准。
 
-## 自己操作已有 Python 程序
+### 没有操作 Agent，或想自己操作
 
 需要 Linux x86_64（或 WSL2）、Python 3.12+、可用的 Docker 和 Compose。默认模型服务从 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN` 读取。请在终端安全配置，不要把密钥写进项目或聊天。以下安装选项允许下载 Harbor、固定镜像和 Claude Code 开发运行包，不调用模型。
 
@@ -20,17 +24,28 @@ git clone --depth 1 https://github.com/Xi0ng-Jun/harness-builder.git
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-进入你的业务目录；没有现成数据时，用 `hb-host new support --example tickets` 和 `cd support` 创建四道模拟工单。共享服务器已有旧实验时，先看[隔离验收](docs/server-acceptance.md)，无需升级原安装。
+进入可信的业务目录。没有现成数据时，用 `hb-host new support --example tickets` 和 `cd support` 创建四道模拟工单。共享服务器已有旧实验时，先看[隔离验收](docs/server-acceptance.md)，无需升级原安装。
+
+**让工具带你接入**：使用已登记的 Claude Code 与兼容 Messages 的开发模型服务。确认目录、服务和预算后才调用接入模型。
+
+```sh
+hb-host start --model MODEL --time-limit 30m '按现有评分和分组帮我接入，先验一道公开题。'
+```
+
+接入 Agent 在主机上工作，不是沙盒，会将必要上下文发给模型服务。`start` 默认最多 40 次接入请求，新建的文件项目共用同一截止时间。接入会话不授权正式实验。退出后在原终端用 `hb-host plan` 核对，按提示补齐验题再决定是否启动。
+
+**自己接入**：对于成对文件或逐条独立评分的 CSV、JSONL，可以不启动接入 Agent。以下为成对文件流程：
 
 ```sh
 hb-host connect                     # 只读检查程序、评分、分组和材料
 hb-host connect --apply --time-limit 30m
+hb-host plan --test-one D01         # 可选，换成自己的公开题号；后续可续验
 hb-host plan --test                 # 隔离验题，不调用做题和开发模型
 hb-host go --detach                 # 验题通过后，核对并确认当前计划
 hb-host results                     # 查看进度、实际分数和交付目录
 ```
 
-工单示例只需要填模型、错例文件（回车使用 `{}`）、预期分数 `1 0 0`，核对后输入 `yes`。这些分数只适用于示例。30 分钟从 `connect --apply` 开始，包含验题、等待授权和运行；到期停止，不保证一定交付。省略该参数则只使用各阶段预算。**交付并不代表提分**。支持的两条 Python 命令、其他布局与恢复流程见[接入业务程序](website/tutorials/connect.md)。
+工单示例填模型、回车选择已有的 `wrong.json`、输入预期分数 `1 0 0`，核对后输入 `yes`。真实项目用自己的同格式错误样例和预期分数。手动流程的 30 分钟从 `connect --apply` 开始，包含验题、等待授权和运行；到期停止，不保证一定交付。**交付并不代表提分**。其他参数、表格和恢复流程见[接入业务程序](website/tutorials/connect.md)。
 
 ## 工作方式
 
@@ -113,4 +128,5 @@ hb-host results            # 随时查看进度、用量、候选与交付路径
 - `website/`：文档站的源文件。本地预览：`cd website && npm install && npm run docs:dev`。
 - `docs/`：设计文档（`method-design.md`、`product-design.md`）和接口说明（`scenario-interface.md`、`harbor-adapter.md`），写给要改这个工具的人。
 - `tools/offline_demo.py`：不需要 Docker 和模型服务的全流程自测，`python3 tools/offline_demo.py <wheel 文件>`。
+- [首次使用评估](docs/assessments/first-use/README.md)：非工单场景的本地复现方法、测试结果和适用边界。
 - 测试：`PYTHONPATH=src python3 -m pytest -q tests`。

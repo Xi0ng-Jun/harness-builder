@@ -42,13 +42,19 @@ def main():
     draft = json.loads(run(*cli, '--json', 'connect', cwd=project))['draft']
     draft['agent']['model'] = draft['developer']['model'] = 'validation-only'
     draft['evaluation']['scores'] = [1, 0, 0]  # Fixed by the bundled tickets, not an inferred default.
+    run(*cli, '--json', 'connect', '--check', cwd=project, data=draft)
     run(*cli, '--json', 'connect', '--apply', '--time-limit', '30m', cwd=project, data=draft)
     try:
+        sample = json.loads(run(*cli, '--json', 'plan', '--test-one', 'D01', cwd=project))
+        if sample['ready'] or sample['launch_ready'] or not sample['sample']['passed']:
+            raise SystemExit('Unexpected one-case validation result.')
+        print(f'First public grading check: {time.monotonic() - start:.1f}s', flush=True)
         print(run(*cli, 'plan', '--test', cwd=project))
     finally:
         print(f'Connect + validation: {time.monotonic() - start:.1f}s', flush=True)
     preview = json.loads(run(*cli, '--json', 'plan', cwd=project))
     if (not preview['ready'] or preview['launch_ready'] or (project / 'state').exists() or
+            preview['validation'].get('resumed') != ['D01'] or
             set(preview['validation']['covered']) != {'D01', 'D02', 'H01', 'H02'}):
         raise SystemExit('Unexpected coverage or experiment state; inspect the retained directory.')
     print('PASS: 4/4 tickets validated. No model or formal experiment started.')

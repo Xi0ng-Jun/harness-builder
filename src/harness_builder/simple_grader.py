@@ -14,6 +14,12 @@ def _score(pairs):
     return dict(pairs)
 
 
+def _unique(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError('ambiguous duplicate score or detail field')
+    return dict(pairs)
+
+
 def grade(tests: Path, work: Path):
     settings = json.loads((tests / 'grading.json').read_bytes())
     artifact = settings['artifact']
@@ -34,15 +40,17 @@ def grade(tests: Path, work: Path):
                'HB_SUBMISSION_DIR': str(submitted), 'PYTHONDONTWRITEBYTECODE': '1'}
         try:
             command = settings['command']
-            if command == ['python3', 'score.py', '{label}', '{submission}']:
-                command = ['python3', 'score.py', str(case / 'label'), str(submitted / artifact)]
+            if 'field' in settings or command == ['python3', 'score.py', '{label}', '{submission}']:
+                paths = {'{label}': str(case / 'label'), '{submission}': str(submitted / artifact)}
+                command = [paths.get(a, a) for a in command]
             proc = subprocess.run(command, cwd=tests / 'grading', env=env,
                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
         finally:
             for folder in (case, submitted):
                 folder.chmod(0o755)
-        row = json.loads(proc.stdout, object_pairs_hook=_score)
-    value = row.get('score') if isinstance(row, dict) else None
+        field = settings.get('field')
+        row = json.loads(proc.stdout, object_pairs_hook=_unique if field else _score)
+    value = row if field == '$' else row.get(field or 'score') if isinstance(row, dict) else None
     if type(value) not in (int, float) or (type(value) is float and not math.isfinite(value)):
         raise ValueError('expected a finite numeric score')
     return value

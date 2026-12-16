@@ -149,17 +149,16 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None):
     data = deepcopy(draft) if draft is not None else project._read(root / project.PROJECT_NAME)[1]
     if 'deadline' in data:
         window.check(data.pop('deadline'))
-    pairs = None
+    pairs = labels = None
     if data.get('mode') == 'paired':
         from . import paired
-        if trial_id is not None:
-            raise ConfigError('For paired programs, use plan --test before go, not try.')
-        pairs, labels, wrong = paired.prepare(root, data, layout, _path)
+        pairs, labels, wrong, dependencies = paired.prepare(root, data, layout, _path, trial_id)
     agent, tasks, _, grading = intake._sections(data)
     project._table(tasks, 'tasks', {'path': str, 'practice': list, 'exam': list}, {'groups': dict})
     project._table(agent, 'agent', {'runtime': str, 'command': list, 'editable': list, 'model': str},
                    {'hours_per_task': project.NUMBER})
-    project._table(grading, 'evaluation', {'rule': str, 'command': list, 'artifact': str, 'checks': dict})
+    project._table(grading, 'evaluation', {'rule': str, 'command': list, 'artifact': str, 'checks': dict},
+                   {'field': str} if pairs else None)
     if trial_id is not None:
         if not project.IDENTIFIER.fullmatch(trial_id) or trial_id in tasks['exam']:
             raise ConfigError('Expected a public case')
@@ -169,7 +168,7 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None):
     else:
         split, _ = project._split(tasks, 'tasks')
     source = _path(root, agent['runtime'], directory=not pairs)
-    cases = _path(root, tasks['path'])
+    cases = _path(root, tasks['path'], directory=not pairs or labels is not None)
     rule = _path(root, grading['rule'], directory=False)
     package = rule if pairs else _path(root, 'grading')
     if not rule.is_relative_to(package) or not rule.read_bytes().strip():
@@ -189,9 +188,9 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None):
         raise ConfigError('Supply known reference and wrong submissions')
     fixed = [source, cases, package]
     if pairs:
-        fixed.append(labels)
-        if wrong:
-            fixed.append(wrong)
+        fixed.extend([wrong, *dependencies])
+        if labels is not None:
+            fixed.append(labels)
     reserved = [*fixed, root / 'private', root / '.hb', root / 'state', root / 'output',
                 root / 'scenario', root / 'task-check', root / 'site.toml', root / 'project.toml']
     for index, path in enumerate(fixed):
@@ -216,9 +215,10 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None):
     keep = [('private or fixed inputs', p) for p in [*reserved, *editable.values(), site_path]]
     check_materials([*paths, *extra], 'materials', keep)
     for index, path in enumerate(paths):
-        if not path.is_dir() or any(p.is_symlink() for p in path.rglob('*')):
-            raise ConfigError('Materials must be directories without symbolic links')
-        layout.copy(path, Path('materials') / str(index) / path.name)
+        if not (path.is_dir() or path.is_file()) or any(p.is_symlink() for p in path.rglob('*')):
+            raise ConfigError('Materials must be files or directories without symbolic links')
+        target = Path('materials') / str(index) / path.name
+        layout.copy(path, target / path.name if path.is_file() else target)
     _, site_data, _ = project._read(site_path)
     image = machine.developer['image']
     if not evaluation.pinned(image):
@@ -242,7 +242,7 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None):
     for tid in selected:
         target = Path('tasks') / tid
         if pairs:
-            inputs, label = pairs[tid]
+            inputs, label, incorrect = pairs[tid]
             text = f'Process input.txt for {tid} and write {artifact}.'
         else:
             case = _path(cases, tid)
@@ -272,14 +272,17 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None):
             else:
                 layout.directories.add(tests / 'case')
         layout.write(tests / 'verify.py', Path(__file__).with_name('simple_grader.py'))
-        layout.write(tests / 'grading.json', json.dumps({'command': grader, 'artifact': artifact}))
+        settings = {'command': grader, 'artifact': artifact}
+        if pairs:
+            settings['field'] = grading.get('field', '')
+        layout.write(tests / 'grading.json', json.dumps(settings))
         layout.write(tests / 'test.sh', '#!/bin/sh\nexec python3 -I -B /tests/verify.py\n', True)
         sample = grading['checks'].get(tid)
         if sample is None:
             continue
         if pairs:
             checks[tid] = dict(sample)
-            for key, content in [('reference', label), ('wrong', wrong or '{}')]:
+            for key, content in [('reference', label), ('wrong', incorrect)]:
                 out = Path('private') / tid / key / 'artifacts/work'
                 layout.write(out / artifact, content)
                 checks[tid][key] = f'private/{tid}/{key}'
@@ -299,6 +302,12 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None):
     data['tasks'] = {**tasks, 'path': 'tasks'}
     data['evaluation'] = {'rule': 'rules.md', 'checks': checks, 'new_verifier': True}
     data = intake.normalize(data)
+    if trial_id:
+        if not isinstance(data['limits']['run_budget'], dict) or type(data['limits']['run_budget'].get('requests', 3)) is not int:
+            raise ConfigError('Use a positive request count for limits.run_budget.requests.')
+        data['solver']['hours_per_task'] = min(data['solver']['hours_per_task'], .05)
+        budget = data['limits']['run_budget']
+        budget['requests'] = min(budget.get('requests', 3), 3)
     published = dict(data, materials={'paths': [f'materials/{i}/{p.name}' for i, p in enumerate(paths)]})
     layout.write(Path(project.PROJECT_NAME), task_toml.dump_toml(published))
     return layout, data, machine
@@ -317,11 +326,7 @@ def program_plan(root, site, draft, digest, *, target, options=None, trial_id=No
     from . import trial
     layout, data, machine = layout_for(root, site, extra=getattr(options, 'materials', ()),
                                        draft=draft, trial_id=trial_id)
-    if draft.get('mode') == 'paired':
-        if trial.read(root):
-            raise ConfigError('Do not reuse a trial directory for paired files. Verify an independent split.')
-    else:
-        trial.check_exam(root, draft['tasks'])
+    trial.check_exam(root, draft['tasks'])
     path = root / project.PROJECT_NAME
     config = project.parse_project(path, data, digest, site_path=machine.path, generated=True, trial_id=trial_id)
     plan = planning.scoped(planning.resolve(config, machine, target=target, layout=layout), options)
@@ -329,6 +334,11 @@ def program_plan(root, site, draft, digest, *, target, options=None, trial_id=No
         deadline = draft['deadline']
         plan.inputs['deadline'] = deadline
         plan.summary.update(deadline=window.check(deadline), plan_id=evaluation.digest(plan.inputs))
+        remaining = max(0, int(deadline - time.time()))
+        cases = len(plan.inputs['checks'])
+        plan.summary['window'] = dict(remaining_seconds=remaining, validation_cases=cases,
+                                      estimated_duration_seconds=None,
+                                      seconds_per_case_if_only_validation=remaining // cases if cases else None)
         if deadline <= time.time():
             plan.summary.update(ready=False, launch_ready=False, next_action='review_budget')
             plan.summary['issues'].insert(0, planning.issue('TIME_LIMIT', 'deadline',
@@ -342,6 +352,11 @@ def program_plan(root, site, draft, digest, *, target, options=None, trial_id=No
     plan.summary['split'] = config.split
     if paired:
         plan.summary['program']['mode'] = 'paired'
+        if 'args' in agent:
+            plan.summary['program'].update(args=agent['args'], harness_args=[i for i, a in enumerate(agent['args'], 1)
+                if a in ('{harness}', '{prompt}')])
+        plan.summary['program']['dependencies'] = agent.get('files', [])
+        plan.summary['program']['score_field'] = grading.get('field', 'score')
     if 'scoring' in plan.summary:
         plan.summary['scoring'].update(rule=grading['rule'], grader=grading['rule'] if paired else 'grading/' + grading['command'][1])
     return plan, layout
@@ -349,18 +364,35 @@ def program_plan(root, site, draft, digest, *, target, options=None, trial_id=No
 
 def resolve_plan(root, site, *, exam, test, options):
     _, draft, digest = project._read(root / project.PROJECT_NAME)
-    target = 'exam' if exam else 'deliver'
-    plan, layout = program_plan(root, site, draft, digest, target=target, options=options)
+    only = getattr(options, 'test_one', None)
+    trial_id = None
+    if only is not None:
+        _, tasks, _, _ = intake._sections(draft)
+        if not isinstance(tasks.get('practice'), list) or only not in tasks['practice']:
+            raise ConfigError('Choose a public practice case, never a reserved case.')
+        if tasks.get('exam') == [] and tasks['practice'] == [only]:
+            trial_id = only
+    target = 'try' if trial_id else 'exam' if exam else 'deliver'
+    plan, layout = program_plan(root, site, draft, digest, target=target, options=options, trial_id=trial_id)
     if test and plan.inputs:
         with TemporaryDirectory(prefix='hb-files-') as tmp:
             dest = Path(tmp) / 'project'
             layout.publish(dest)
-            staged = project.load_project(dest / project.PROJECT_NAME, site_path=dest / 'site.toml')
+            staged = project.load_project(dest / project.PROJECT_NAME, site_path=dest / 'site.toml', trial_id=trial_id)
             local = project.load_site(dest / 'site.toml')
             actual = planning.resolve(staged, local, target=target)
             if not actual.inputs or qualification.identity(actual.inputs) != qualification.identity(plan.inputs):
                 raise ConfigError('Generated tasks or products differ from the preview')
-            qualification.run(staged, local, actual.inputs, evidence_for=plan.project,
-                              on_task=getattr(options, 'on_task', None))
-        return resolve_plan(root, site, exam=exam, test=False, options=options)
+            sample = qualification.run(staged, local, actual.inputs, evidence_for=plan.project,
+                                       on_task=getattr(options, 'on_task', None), only=only)
+        updated = resolve_plan(root, site, exam=exam, test=False, options=options)
+        if only is not None:
+            if updated.inputs != plan.inputs:
+                raise ConfigError('Inputs changed during validation; check the new plan.')
+            passed = sample.get('passed') is True
+            issues = [] if passed else [planning.issue('VALIDATION_FAILED', only, 'Check the failed step and expected scores.')]
+            action = 'confirm_trial' if trial_id else 'test_evaluation'
+            updated.summary.update(ready=False, launch_ready=False, sample=sample, issues=issues,
+                                   next_action=action if passed else 'resolve_issues')
+        return updated
     return plan
