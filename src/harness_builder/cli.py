@@ -8,11 +8,12 @@ the host side is called ``hb-host`` so the two cannot be confused.
 
   prepare [--local] [--apply | --install]
                       preview a site, register existing runtimes or explicitly install missing ones
+  start               open an intake agent (--json: read-only inventory for your own agent)
   guide               show the host operator instructions
   connect [--apply] [--time-limit 30m]   discover a file program; --apply asks for decisions (JSON: draft on stdin)
   init [--example tiny --model NAME | --rule FILE | --agent PRODUCT --tasks DIR]
                       create a project draft without executing discovered files
-  plan [--test] [--exam | --until STAGE]
+  plan [--test | --test-one TASK] [--exam | --until STAGE]
                       preview effective inputs and budgets; --test also validates scoring
                       privately. Confirm the exact plan with --accept-plan ID on formal commands.
   new NAME [--example tiny|tickets]
@@ -94,7 +95,7 @@ from .state import Busy, State, holder, open_state, read_state
 PROG = "hb-host"
 REQUEST_LOG = "model-requests.jsonl"  # the model exit's request log, in the state directory
 NEEDS_CURRENT_SCENARIO = ("check", "baseline", "develop", "deliver", "exam", "go")
-OPERATOR = {'guide', 'prepare', 'connect', 'new', 'init', 'plan', 'try', 'go', 'status', 'results', 'doctor', 'setup', 'study'}
+OPERATOR = {'start', 'guide', 'prepare', 'connect', 'new', 'init', 'plan', 'try', 'go', 'status', 'results', 'doctor', 'setup', 'study'}
 
 
 class Refused(Exception):
@@ -345,8 +346,8 @@ def _status(ns) -> int:
 
 def _go(ns) -> int:
     _check_materials(ns, ns.materials, "--materials")
-    all_materials = [*(ns.project.materials if ns.project else ()), *ns.materials]
-    for folder in all_materials:
+    # Declared program materials can include files. Approval stages them as directories.
+    for folder in ns.materials:
         if not Path(folder).is_dir():
             raise Refused(f"{folder}: not a directory")
     state = _open(ns)
@@ -510,10 +511,20 @@ def _try(ns) -> int:
     return code
 
 
+def _start(ns) -> int:
+    from . import assist
+    if ns.json:
+        _emit(ns, assist.inspect(Path.cwd(), ns.site), None)
+        return 0
+    try:
+        return assist.launch(ns)
+    except (KeyboardInterrupt, EOFError):
+        return 130
+
+
 def _guide(ns) -> int:
-    source = Path(__file__).resolve().parents[2] / 'skills/hb-operator/SKILL.md'
-    installed = Path(sys.prefix) / 'share/harness-builder/SKILL.md'
-    text = (source if source.is_file() else installed).read_text(encoding='utf-8')
+    from . import assist
+    text = assist.guide()
     _emit(ns, dict(guide=text, next_action='prepare'), lambda: text)
     return 0
 
@@ -569,7 +580,8 @@ def _plan(ns) -> int:
         nonlocal attempt
         attempt = (dest, checks)
         if not ns.json:
-            print(f'Validating {index}/{len(checks)} {tid} (no model calls)', file=sys.stderr, flush=True)
+            count = '1/1' if ns.test_one else f'{index}/{len(checks)}'
+            print(f'Validating {count} {tid} (no model calls)', file=sys.stderr, flush=True)
 
     ns.on_task = on_task
     try:
@@ -588,6 +600,8 @@ def _plan(ns) -> int:
 
 def _show_plan(ns) -> int:
     from . import native_plan, planning
+    if ns.test_one is not None and (not ns.test_one or ns.scenario or ns.exam or ns.task or ns.repeats != 1):
+        raise Refused('Use --test-one with a public file-program case only.')
     if ns.scenario is not None:
         try:
             plan = native_plan.resolve(sc.load(ns.scenario), target='exam' if ns.exam else 'deliver',
@@ -597,7 +611,7 @@ def _show_plan(ns) -> int:
             result = planning.incomplete([planning.issue('CONFIG_INVALID', 'scenario', str(e))])
     else:
         result = planning.preview(Path.cwd(), ns.site, exam=ns.exam, test=ns.test, options=ns)
-    if result.get('plan_id') and result['next_action'] in ('test_evaluation', 'confirm_plan'):
+    if result.get('plan_id') and result['next_action'] in ('test_evaluation', 'confirm_plan', 'confirm_trial'):
         prefix = [PROG]
         for flag in ('site', 'scenario', 'state'):
             if value := getattr(ns, flag):
@@ -614,9 +628,14 @@ def _show_plan(ns) -> int:
         result['launch_ready'] = result['ready'] and not result.get('launch_issues')
         if result['launch_ready'] and not ns.task and ns.repeats == 1 and (not ns.scenario or ns.state):
             result['next_command'] = [*prefix, 'go', '--detach', *scope]
+        elif result.get('sample') and result['sample'].get('passed'):
+            step = ['try', ns.test_one] if not result['split']['exam'] else ['plan', '--test', *scope]
+            result['next_command'] = [*prefix, *step]
         elif not result['ready'] and result['issues'][0]['code'] == 'VALIDATION_REQUIRED':
             result['next_command'] = [*prefix, 'plan', '--test', *scope]
     _emit(ns, result, lambda: planning.describe(result))
+    if 'sample' in result:
+        return int(not result['sample'].get('passed'))
     return int(not result['ready'] and (ns.test or result['issues'][0]['code'] != 'VALIDATION_REQUIRED'))
 
 
@@ -707,6 +726,11 @@ def _parser() -> argparse.ArgumentParser:
     c = command('try', _try, 'authorize one public case without starting a formal experiment')
     c.add_argument('task')
     c.add_argument('--accept-plan', metavar='ID')
+    c = command('start', _start, 'interactive host intake; --json only lists candidates for an external agent')
+    c.add_argument('request', nargs='?', help='describe your project and constraints; never include keys')
+    c.add_argument('--model', help='intake model (default: $HB_INTAKE_MODEL, $ANTHROPIC_MODEL or prompt)')
+    c.add_argument('--time-limit', default='30m', help='intake and new file-project window (default: 30m)')
+    c.add_argument('--requests', type=int, default=40, help='intake model request limit (default: 40)')
     command('guide', _guide, 'read the instructions for a delegated operator')
     c = command('prepare', _prepare, 'preview machine setup; no writes or downloads by default')
     g = c.add_mutually_exclusive_group()
@@ -721,7 +745,16 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument('--auth', choices=('x-api-key', 'bearer'))
     c = command('connect', _connect, 'inspect an existing single-output program without executing it')
     c.add_argument('--time-limit', help='total window from connect --apply, including validation and approval (e.g. 30m)')
-    c.add_argument('--apply', action='store_true', help='create project.toml interactively; with --json, read the confirmed draft object from stdin')
+    mode = c.add_mutually_exclusive_group()
+    mode.add_argument('--apply', action='store_true', help='create project.toml interactively; with --json, read the confirmed draft object from stdin')
+    mode.add_argument('--check', action='store_true', help='validate the JSON draft on stdin without creating a project')
+    c.add_argument('--table', help='CSV/JSONL for independent cases (never a batch metric)')
+    c.add_argument('--reserved-table', help='second file containing only reserved rows, instead of a split column')
+    c.add_argument('--per-case', action='store_true', help='confirm separate row scores with equal-weight mean')
+    for column in ('input', 'label', 'id', 'split'):
+        c.add_argument(f'--{column}-field', default=column, help=f'table column (default: {column})')
+    c.add_argument('--practice-value', default='dev')
+    c.add_argument('--exam-value', default='test')
     c = command('init', _init, 'start a scoring-first draft without running project code')
     c.add_argument('--example', choices=('tiny',), help='create two scored tutorial tasks in the current directory')
     c.add_argument('--model', help='solver model and default developer model')
@@ -750,7 +783,9 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument('--materials', action='append', default=[], metavar='DIR')
     c.add_argument('--task', action='append', metavar='TASK')
     c.add_argument('--repeats', type=int, default=1)
-    c.add_argument('--test', action='store_true', help='validate grading privately without model calls')
+    test = c.add_mutually_exclusive_group()
+    test.add_argument('--test', action='store_true', help='validate grading privately without model calls')
+    test.add_argument('--test-one', metavar='TASK', help='check one public file-program case without model calls')
     c = sub.add_parser("product", help="manage built-in product runtime folders")
     product_sub = c.add_subparsers(dest="product_cmd", required=True)
     c = product_sub.add_parser("install", help="install a built-in product runtime folder")
@@ -857,6 +892,8 @@ def main(argv=None) -> int:
                                              next_command=[PROG, '--help'])))
         return 2
     ns._argv = args
+    if ns.cmd == 'plan' and ns.test_one is not None:
+        ns.test = True
     ns.project = None
     try:
         # Real paths, as inside a project: the scenario's commands refuse what is reached
@@ -864,7 +901,12 @@ def main(argv=None) -> int:
         for key in ("scenario", "state"):
             if getattr(ns, key) is not None:
                 setattr(ns, key, Path(getattr(ns, key)).resolve())
-        if ns.cmd not in ('guide', "prepare", "connect", "new", "doctor", "setup", "tasks", "product", "plan", "init", "try"):
+        intake_end = window.intake_deadline()
+        if intake_end and (ns.cmd not in ('start', 'guide', 'connect', 'init', 'plan', 'try', 'doctor', 'results', 'status')
+                           or ns.cmd == 'start' and not ns.json or ns.cmd == 'try' and (not ns.json or ns.accept_plan)
+                           or ns.cmd == 'doctor' and ns.model is not None or ns.cmd == 'plan' and ns.exam):
+            raise Refused('INTAKE_ONLY: return to the original terminal for separate authorization.')
+        if ns.cmd not in ('start', 'guide', "prepare", "connect", "new", "doctor", "setup", "tasks", "product", "plan", "init", "try"):
             need_scenario = ns.cmd not in ("view", "export", "results") and ns.scenario is None
             if need_scenario or ns.state is None:
                 if not (Path(project.PROJECT_NAME).exists() or Path(project.PROJECT_NAME).is_symlink()):
@@ -908,12 +950,12 @@ def main(argv=None) -> int:
                     setup.require_current(ns.project, project.load_site(
                         project.find_site(ns.site, ns.project.root)))
         deadline = None
-        if (ns.cmd in ('go', 'baseline', 'develop', 'deliver', 'exam', 'check') or
+        if (ns.cmd in ('go', 'baseline', 'develop', 'deliver', 'exam', 'check', 'try') or
                 (ns.cmd == 'plan' and ns.test)) and (getattr(ns, 'file_program', False) or
                 (ns.scenario is None and Path(project.PROJECT_NAME).is_file())):
             _, raw, _ = project._read(project.PROJECT_NAME)
             deadline = raw.get('deadline')
-        with window.enforce(deadline):
+        with window.enforce(window.earliest(deadline, intake_end)):
             return ns.func(ns)
     except window.Expired:
         _problem(ns, 'TIME_LIMIT: Project time expired. Review progress before authorizing a new window.',

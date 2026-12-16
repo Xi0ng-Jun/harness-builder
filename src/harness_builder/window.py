@@ -1,6 +1,7 @@
 """A single wall-clock stop time for file-program qualification and execution."""
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import os
 import re
 import signal
 import time
@@ -31,6 +32,20 @@ def check(value):
     if type(value) is not int or not 0 < value < 253402300799:
         raise ConfigError('Invalid project deadline; expected Unix seconds.')
     return datetime.fromtimestamp(value, timezone.utc).isoformat()
+
+
+def intake_deadline():
+    value = os.environ.get('HB_INTAKE_DEADLINE')
+    if value is None:
+        return None
+    if not value.isascii() or not value.isdecimal() or len(value) > 12:
+        raise ConfigError('Invalid intake deadline.')
+    check(int(value))
+    return int(value)
+
+
+def earliest(*deadlines):
+    return min((d for d in deadlines if d is not None), default=None)
 
 
 @contextmanager

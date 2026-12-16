@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "harness-builder"
-version = "0.2.0"
+version = "0.3.0"
 description = "Outside program for adapting a general agent to a given task"
 requires-python = ">=3.12"
 dependencies = []
@@ -24,7 +24,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 # The staged scenario files and the product adapters are data: `setup` copies them
 # into a scenario directory. They are not packages, so they are listed here.
-harness_builder = ["examples/tickets/*.py", "examples/tickets/*.md", "examples/tickets/*.txt",
+harness_builder = ["examples/tickets/*.py", "examples/tickets/*.md", "examples/tickets/*.txt", "examples/tickets/wrong.json",
                    "examples/tickets/notes/*.txt", "examples/tickets/tickets/*/*.txt", "examples/tickets/answers/*/*.json",
                    "examples/tiny/README.md", "examples/tiny/tasks/*/*.md", "examples/tiny/tasks/*/*.toml",
                    "examples/tiny/tasks/*/environment/Dockerfile", "examples/tiny/tasks/*/*/*.sh",

@@ -21,6 +21,15 @@ class Plan:
     folders: tuple[Path, ...] = ()
 
 
+def _material_hash(path):
+    if path.is_file():
+        from .simple import Layout
+        layout = Layout()
+        layout.copy(path, Path('material') / path.name)
+        return layout.digest('material')
+    return tree_hash(path)
+
+
 def scoped(plan: Plan, options) -> Plan:
     """Use exactly the same execution overrides for a preview and its approval."""
     if not plan.inputs or options is None:
@@ -36,9 +45,10 @@ def scoped(plan: Plan, options) -> Plan:
     folders = check_materials([*(config.materials if config else ()), *extra], 'materials', keep)
     materials = []
     for path in folders:
-        if not path.is_dir() or any(p.is_symlink() for p in path.rglob('*')):
+        declared_file = config and path in config.materials and path.is_file()
+        if not (path.is_dir() or declared_file) or any(p.is_symlink() for p in path.rglob('*')):
             raise ConfigError(f'{path}: materials must be directories without symbolic links')
-        materials.append({'name': path.name, 'hash': tree_hash(path)})
+        materials.append({'name': path.name, 'hash': _material_hash(path)})
     if state and (state / 'materials').exists():
         # Existing add-material entries are part of the proposal, not a side channel.
         from .ledger import Ledger
@@ -192,7 +202,7 @@ def resolve(config: project.Project, site: project.Site, *, target: str, layout=
             initial = setup._harness_tree_hash(harness)
         inputs = {'evaluation_id': evaluation.digest(grading), 'products': products,
                   'harness': initial, 'method_id': selected['method_id'],
-                  'materials': [tree_hash(p) for p in config.materials], 'settings': config.settings,
+                  'materials': [_material_hash(p) for p in config.materials], 'settings': config.settings,
                   'developer': site.developer, 'limits': config.limits, 'exam': config.exam,
                   'target': target, 'checks': checks, 'new_verifier': config.evaluation.get('new_verifier', False),
                   'model_service': evaluation.digest(site.models)}
@@ -233,6 +243,11 @@ def preview(root: Path, site: Path | None, *, exam: bool = False, test: bool = F
             return intake.assess(root, intake.inspect(root)['data'], site)
         _, data, _ = project._read(path)
         found = project.find_site(site, root, required=False)
+        if getattr(options, 'test_one', None) is not None:
+            if data.get('format') != 2 or not isinstance(data.get('agent'), dict) or 'runtime' not in data['agent']:
+                raise ConfigError('Use --test-one for file programs only. For Harbor projects use --test.')
+            from . import simple
+            return simple.resolve_plan(root, site, exam=exam, test=test, options=options).summary
         if data.get('format') == 2:
             from . import trial
             if data.get('mode') == 'paired':
@@ -309,6 +324,12 @@ def describe(plan: dict) -> str:
     if 'budget' in plan:
         if plan.get('deadline'):
             lines.append('Project stop time (UTC, including validation and approval): ' + plan['deadline'])
+            if info := plan.get('window'):
+                lines.append(f"Remaining: {info['remaining_seconds']}s. Completion time unknown.")
+                if not plan.get('validation') and info['validation_cases']:
+                    lines.append(f"Validation: {info['validation_cases']} cases, at most "
+                                 f"{info['seconds_per_case_if_only_validation']}s/case on average even if "
+                                 'nothing is reserved for execution. For a quick check use plan --test-one TASK.')
         if 'scope' in plan:
             scope = plan['scope']
             lines.append(f"Sandbox: {scope['sandbox']}; tasks: {scope['tasks'] or 'all practice'}; "
@@ -323,6 +344,10 @@ def describe(plan: dict) -> str:
             lines.append(f"{label}: {b[key]['runs']} runs, at most {b[key]['max_runs']} with retries")
     if imported := plan.get('baseline_import'):
         lines.append(f"Reused baseline: {len(imported['runs'])} valid v0 runs; archive {imported['sha256']}")
+    if sample := plan.get('sample'):
+        lines.append('One practice check only; this does not authorize a run.')
+        lines.append(tasks_check._line(sample, len(sample['id'])))
+        lines.append(f"  expected: {sample['expected']}")
     if progress := plan.get('validation_progress'):
         lines.append(f"Validation reports: {progress['reported']}/{progress['total']} (not verified)")
         if progress['last_task']:

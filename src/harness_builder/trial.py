@@ -3,15 +3,16 @@ from __future__ import annotations
 
 from hashlib import sha256
 from dataclasses import replace
+from functools import cache
 import json
 import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 
-from . import evaluation, intake, planning, project, setup, simple, split_lock
+from . import evaluation, intake, planning, project, setup, simple, split_lock, window
 from .gateway import Gateway
-from .harness_repo import tree_hash
+from .harness_repo import _file_hash, tree_hash
 from .ledger import now
 from .project_paths import ConfigError, resolve
 from .runs import Runner
@@ -45,9 +46,47 @@ def read(root):
         raise ConfigError('Exposure log is incomplete; restore it before continuing') from None
 
 
-def _case(root, tasks, tid):
+def _cases(root, tasks):
+    # Keep projections local to one check: file edits must be seen before approval.
+    if (not isinstance(tasks, dict) or not project._is(tasks.get('path'), str)
+            or not isinstance(tasks.get('groups', {}), dict)
+            or any(not isinstance(tasks.get(side, []), list) for side in ('practice', 'exam'))):
+        raise ConfigError('Provide local cases and explicit group information')
+    records, indexed = {}, {}
+    if 'table' in tasks:
+        from .input_table import read as read_table
+        _, records, _ = read_table(root, tasks['path'], tasks['table'])
+    elif 'practice_dir' in tasks:
+        from .paired import _index
+        for key in ('practice_dir', 'exam_dir'):
+            if key == 'exam_dir' and not tasks.get('exam'):
+                continue
+            if not project._is(tasks.get(key), str):
+                raise ConfigError('Specify the input directories for the selected split.')
+            directory = simple._path(root, str(Path(tasks['path']) / tasks[key]))
+            indexed.update(_index(directory))
+
+    @cache
+    def lookup(tid):
+        return _case(root, tasks, tid, records, indexed)
+
+    return lookup
+
+
+def _case(root, tasks, tid, records, indexed):
     if not isinstance(tid, str) or not project.IDENTIFIER.fullmatch(tid):
         raise ConfigError('Invalid case identifier')
+    if 'table' in tasks:
+        if tid not in records:
+            raise ConfigError('Unknown table ID.')
+        return {'source': tasks['path'] + '#' + tid, 'digest': sha256(records[tid][0].encode()).hexdigest(),
+                'group': tasks.get('groups', {}).get(tid), 'mode': 'paired'}
+    if 'practice_dir' in tasks:
+        source = indexed.get(tid)
+        if source is None:
+            raise ConfigError('Choose a case from the declared split.')
+        return {'source': str(source.relative_to(root)), 'digest': _file_hash(source),
+                'group': tasks.get('groups', {}).get(tid), 'mode': 'paired'}
     folder = resolve(root, tasks['path']) / tid
     public = folder / ('input' if (folder / 'input').is_dir() else 'environment/input')
     prompt = (folder / 'instruction.md').read_bytes()
@@ -61,23 +100,29 @@ def check_exam(root, tasks):
     seen = read(root)
     if not seen:
         return
+    case = _cases(root, tasks)
+    paired = 'practice_dir' in tasks or 'table' in tasks
+    if any((s.get('mode') == 'paired') != paired for s in seen):
+        raise ConfigError('EXAM_EXPOSED: cannot establish independent cases across different input layouts.')
     for row in list(seen):
         for tid, group in tasks.get('groups', {}).items():
-            if os.path.relpath(resolve(root, tasks['path']) / tid, root) == row['source']:
+            source = (case(tid)['source'] if paired else
+                      os.path.relpath(resolve(root, tasks['path']) / tid, root))
+            if source == row['source']:
                 seen.append(dict(row, group=group))
     for tid in tasks.get('exam', []):
-        if conflicts(seen, _case(root, tasks, tid)):
+        if conflicts(seen, case(tid)):
             raise ConfigError(f'EXAM_EXPOSED: {tid} or a related case has already been shown to a solver')
 
 
 def _proposal(root, site, tid, state=None):
     path, raw, digest = project._read(root / project.PROJECT_NAME)
-    if raw.get('mode') == 'paired':
-        raise ConfigError('For paired programs, use plan --test before go, not try.')
     tasks = raw.get('tasks', {})
-    if not isinstance(tasks, dict) or 'path' not in tasks or not isinstance(tasks.get('groups', {}), dict):
-        raise ConfigError('Provide local cases and explicit group information')
-    candidate = _case(root, tasks, tid)
+    case = _cases(root, tasks)
+    agent, _, _, _ = intake._sections(raw)
+    if raw.get('mode') == 'paired' and tid not in tasks.get('practice', []):
+        raise ConfigError('Choose a public practice case, never a reserved case.')
+    candidate = case(tid)
     for folder in {resolve(root, raw.get('state', 'state')), state} - {None}:
         locked = folder / split_lock.LOCK_NAME
         if not locked.exists():
@@ -90,14 +135,14 @@ def _proposal(root, site, tid, state=None):
             groups = {split['groups'][t] for t in split['exam']}
             if (tid in split['exam'] or split['groups'].get(tid, tid) in groups or
                     candidate['group'] and candidate['group'] in groups or
-                    conflicts([_case(root, tasks, t) for t in split['exam']], candidate)):
+                    conflicts([case(t) for t in split['exam']], candidate)):
                 raise ConfigError('This task or a relative is reserved by the locked split')
         except (ValueError, TypeError, KeyError):
             raise ConfigError('Cannot verify locked examination split') from None
-    if conflicts([_case(root, tasks, name) for name in tasks.get('exam', [])], candidate):
+    if conflicts([case(name) for name in tasks.get('exam', [])], candidate):
         raise ConfigError('This task or a relative is reserved for examination')
     layout = None
-    if 'runtime' in raw.get('agent', {}):
+    if 'runtime' in agent:
         layout, data, machine = simple.layout_for(root, site, trial_id=tid)
     else:
         if 'exam_group' in tasks or 'taskset' in tasks:
@@ -113,10 +158,16 @@ def _proposal(root, site, tid, state=None):
     plan = planning.resolve(config, machine, target='try', layout=layout)
     if not plan.inputs:
         raise ConfigError(planning.describe(plan.summary))
-    pid = evaluation.digest({'trial': plan.inputs, 'case': candidate, 'prior': len(read(root))})
+    deadline = raw.get('deadline')
+    pid = _trial_id(plan.inputs, candidate, len(read(root)), deadline)
     return (layout, config, machine), candidate, {'plan_id': pid, 'task': tid, 'runs': 1, 'stage': 'try',
         'model': config.models['solver'], 'budget': plan.summary['budget']['per_run'],
+        'deadline': window.check(deadline) if deadline is not None else None,
         'has_exam': bool(tasks.get('exam')), 'next_action': 'confirm_trial'}
+
+
+def _trial_id(inputs, case, prior, deadline):
+    return evaluation.digest({'trial': inputs, 'case': case, 'prior': prior, 'deadline': deadline})
 
 
 def _register(log, candidate, accepted):
@@ -164,8 +215,8 @@ def run(ns):
             site = project.load_site(dest / 'site.toml')
             config = project.parse_project(path, data, digest, site_path=site.path, trial_id=ns.task)
             actual = planning.resolve(config, site, target='try')
-            if not actual.inputs or evaluation.digest({'trial': actual.inputs, 'case': candidate,
-                    'prior': len(read(root))}) != accepted:
+            deadline = project._read(root / project.PROJECT_NAME)[1].get('deadline')
+            if not actual.inputs or _trial_id(actual.inputs, candidate, len(read(root)), deadline) != accepted:
                 raise ConfigError('Generated trial differs from the approved plan')
         else:
             dest.mkdir()
@@ -186,6 +237,8 @@ def run(ns):
 
 def describe(result):
     line = f"Trial {result['task']}: one run, {result['model']}, {result['budget']}"
+    if result.get('deadline'):
+        line += f"; stop by {result['deadline']}"
     if 'score' in result:
         return line + f"\nScore: {result['score']}; usage: {result['usage']}\nNext: {result['next_action']}"
     return line + f"\nThis case will no longer be blind. Confirm with --accept-plan {result['plan_id']}"

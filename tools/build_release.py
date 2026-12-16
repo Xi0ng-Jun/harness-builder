@@ -16,6 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DOCS = ('project-setup', 'task-preflight', 'task-bank', 'author-a-task', 'server-acceptance')
 SKILL = 'skills/hb-operator/SKILL.md'
 CONNECT = 'website/tutorials/connect.md'
+FIRST_USE = ('docs/assessments/first-use/README.md', 'docs/assessments/first-use/probe.py',
+             'tools/verify_intake.py', 'tools/verify_program.py')
 
 
 def git(*args):
@@ -31,7 +33,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='hb-release-') as temp:
         stage = Path(temp)
         # git archive extracts no build caches, working files or experiment state.
-        files = ('README.md', 'pyproject.toml', 'src', 'tools/offline_demo.py', SKILL, CONNECT,
+        files = ('README.md', 'pyproject.toml', 'src', 'tools/offline_demo.py', SKILL, CONNECT, *FIRST_USE,
                  *(f'docs/{name}.md' for name in DOCS))
         with zipfile.ZipFile(io.BytesIO(git('archive', '--format=zip', revision, *files))) as source:
             for item in source.infolist():
@@ -45,7 +47,7 @@ def main():
                             'SOURCE_DATE_EPOCH': git('show', '-s', '--format=%ct', revision).decode().strip()})
         wheel, = dist.glob('*.whl')
         content = {wheel.name: wheel.read_bytes(), 'REVISION.txt': (revision+'\n').encode()}
-        for file in ('README.md', 'tools/offline_demo.py', SKILL, CONNECT, 'src/harness_builder/examples/tiny/README.md',
+        for file in ('README.md', 'tools/offline_demo.py', SKILL, CONNECT, *FIRST_USE, 'src/harness_builder/examples/tiny/README.md',
                      *(f'docs/{n}.md' for n in DOCS)):
             content[file] = (stage/file).read_bytes()
         for file in sorted(stage.glob('src/harness_builder/tasksets/*.toml')):

@@ -22,8 +22,8 @@ def _children(folder):
     return sorted(p for p in folder.iterdir() if not p.is_symlink() and not p.name.startswith('.'))
 
 
-def discover(root, site):
-    if row := paired.discover(root, site):
+def discover(root, site, table=None):
+    if row := paired.discover(root, site, table):
         return row
     source = root / 'runtime'
     programs = _children(source)
@@ -44,7 +44,11 @@ def discover(root, site):
                           if (p.name in ('plugins', 'prompts', 'config') and p.is_dir()) or
                           (p.stem in ('config', 'prompt', 'settings') and p.is_file())]}
     issues = []
-    if not found['rules']:
+    if not found['rules'] and any(p.suffix in ('.py', '.csv', '.jsonl') or p.name == 'rules.md' for p in _children(root)):
+        issues.append(planning.issue('ADAPTER_REQUIRED', 'evaluation.rule',
+                      'No matching adapter. Identify the existing scorer; for row-wise CSV/JSONL use connect --table. '
+                      'Use hb-host start or guide to adapt the original commands.'))
+    elif not found['rules']:
         issues.append(planning.issue('SCORING_RULE_REQUIRED', 'evaluation.rule',
                       'Provide the fixed user scoring standard in grading/ (e.g. rules.md).', user=True))
     for key, field, hint in [('programs', 'agent.command', 'Add an executable in runtime/ or runtime/bin/.'),
@@ -68,7 +72,7 @@ def discover(root, site):
     data['developer'].update(product='claude-code', model='')
     action = 'confirm_inputs'
     if issues:
-        action = 'request_scoring_rule' if not found['rules'] else 'complete_inputs'
+        action = 'request_scoring_rule' if issues[0]['code'] == 'SCORING_RULE_REQUIRED' else 'complete_inputs'
     return planning.incomplete(issues, stage='connect', created=False, cases=cases, candidates=found,
         draft=data, site=str(machine) if machine else None, next_action=action,
         sample_fields={'reference': '', 'wrong': '', 'score': None, 'wrong_score': None, 'empty_score': None},
@@ -193,10 +197,15 @@ def _unique(pairs):
 def _validate(root, site, data):
     if isinstance(data, dict) and data.get('mode') == 'paired':
         text = task_toml.dump_toml(data)
-        plan, _ = simple.program_plan(root, site, data, sha256(text.encode()).hexdigest(), target='deliver')
-        return text if plan.inputs else None, plan.summary, None
+        _, tasks, _, _ = intake._sections(data)
+        ids = tasks.get('practice')
+        trial_id = ids[0] if (tasks.get('exam') == [] and isinstance(ids, list) and len(ids) == 1
+                              and project._is(ids[0], str)) else None
+        plan, _ = simple.program_plan(root, site, data, sha256(text.encode()).hexdigest(),
+                                      target='try' if trial_id else 'deliver', trial_id=trial_id)
+        return text if plan.inputs else None, plan.summary, trial_id
     project._table(data, 'draft', {'format': int, 'name': str, 'agent': dict, 'developer': dict,
-                                  'tasks': dict, 'evaluation': dict}, {'deadline': int})
+                                  'tasks': dict, 'evaluation': dict}, {'deadline': int, 'limits': dict})
     agent, tasks, _, grading = intake._sections(data)
     if data['format'] != 2 or 'runtime' not in agent:
         raise ConfigError('Send the completed format 2 file program draft, not the discovery response.')
@@ -233,22 +242,35 @@ def _validate(root, site, data):
 
 def run(ns):
     root = Path.cwd()
+    if ns.check and not ns.json:
+        raise ConfigError('Use hb-host --json connect --check with a draft on stdin.')
+    if ns.table and ns.json and (ns.apply or ns.check):
+        raise ConfigError('The JSON draft already includes the table mapping. Omit --table here.')
+    if not ns.table and (ns.reserved_table or ns.per_case):
+        raise ConfigError('Supply --table for a row-wise mapping.')
     if ns.time_limit is not None and not ns.apply:
         raise ConfigError('Use --time-limit when creating a project with connect --apply.')
-    deadline = window.start(ns.time_limit) if ns.time_limit is not None else None
+    deadline = window.earliest(window.start(ns.time_limit) if ns.time_limit is not None else None,
+                               window.intake_deadline())
     path = root / project.PROJECT_NAME
     prefix = ['hb-host', *(['--site', ns.site] if ns.site else [])]
-    if path.exists() or path.is_symlink():
+    if (path.exists() and not ns.check) or path.is_symlink():
         if ns.apply or path.is_symlink():
             raise ConfigError('PROJECT_EXISTS: connect never overwrites project.toml. Review it with plan.')
         return planning.incomplete([], stage='connect', created=False, next_action='plan',
                                    next_command=[*prefix, 'plan'])
-    if not ns.apply or not ns.json:
-        row = discover(root, ns.site)
-        if row['issues']:
+    if not (ns.apply or ns.check) or not ns.json:
+        from . import input_table
+        row = discover(root, ns.site, input_table.discover(root, ns) if ns.table else None)
+        selectable = ('contract' in row and ns.apply and not ns.json and sys.stdin.isatty()
+                      and row['draft']['tasks']['path'] and row['draft']['tasks'].get('labels', True)
+                      and row['candidates']['programs'] and row['candidates']['editable']
+                      and all(i['code'] in ('PROGRAM_INPUT_REQUIRED', 'SCORER_UNRESOLVED') for i in row['issues']))
+        if row['issues'] and not selectable:
             return row
         if not ns.apply:
-            return dict(row, next_command=[*prefix, 'connect', '--apply'])
+            return dict(row, next_command=[*prefix, 'connect', '--apply',
+                         *(ns._argv[ns._argv.index('connect')+1:] if ns.table and not ns.json else [])])
     try:
         if ns.json:
             if sys.stdin.isatty():
@@ -263,10 +285,12 @@ def run(ns):
         if deadline and isinstance(data, dict):
             data['deadline'] = deadline
         text, summary, trial_id = _validate(root, ns.site, data)
-        if deadline and trial_id:
-            raise ConfigError('Time limits require a complete project, not a one-case trial.')
         if not text:
             return dict(summary, created=False)
+        if ns.check:
+            return planning.incomplete([], stage='connect', created=False, next_action='confirm_inputs',
+                program=summary['program'], budget=summary['budget'], split=summary['split'],
+                scoring=summary['scoring'], next_command=[*prefix, 'plan'] if path.exists() else [*prefix, 'connect', '--apply'])
         if not ns.json:
             print(text)
             if deadline:

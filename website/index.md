@@ -32,7 +32,7 @@ features:
 
 ## 交给自己的 Agent
 
-> 请用 https://github.com/Xi0ng-Jun/harness-builder 优化当前目录的程序。先读 `skills/hb-operator/SKILL.md`，已安装可运行 `hb-host guide`。保留现有评分、分组和原件，一次列出缺少的决定。联网安装、调用模型和考试分别等我批准。
+> 请用 https://github.com/Xi0ng-Jun/harness-builder 优化当前目录的程序。先读 `skills/hb-operator/SKILL.md`，已安装可运行 `hb-host guide` 和 `hb-host --json start`。请处理环境配置和业务适配，保留现有评分、分组和原件，一次列出缺少的决定。联网安装、模型调用和考试分别等我批准。
 
 ## 自己安装
 
@@ -43,6 +43,8 @@ git clone --depth 1 https://github.com/Xi0ng-Jun/harness-builder.git
 ./harness-builder/install.sh --program
 export PATH="$HOME/.local/bin:$PATH"
 ```
+
+进入可信的业务目录，用 `hb-host start --model MODEL` 邀请接入 Agent 整理项目。确认后它在主机上运行，会向模型服务发送上下文。也可以用 `hb-host connect` 手动检查，不调用模型。两条路径都从[你确认的固定评分规则](/tutorials/connect)出发。
 
 ## 从哪里开始
 

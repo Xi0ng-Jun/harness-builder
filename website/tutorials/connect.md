@@ -1,8 +1,19 @@
 # 直接接入已有文件程序
 
-## 已有 Python 程序和成对文件
+## 先选谁来接入
 
-没有装过工具？先看[安装和配置](../guide/installation)。委托操作时，让 Agent 在主机运行 `hb-host guide`，再用 `hb-host --json connect` 检查原目录。只给固定评分标准也能开始讨论接入；未确认评分实现和样例之前不运行实验。
+你只需先确定**什么结果算好、按什么标准打分**。没有现成评分器时，可委托 Agent 按规则实现，并用已知案例核对；不得让它自己选择指标或根据实测分数反推规则。没有独立留出题时可以先检查一个公开案例，不能据此宣称有泛化效果。
+
+| 我手头有什么 | 下一步 |
+|---|---|
+| 已有能操作终端的 Agent | 让它读 `hb-host guide`，执行 `hb-host --json start` 只读盘点、检查站点和缺项。它可以协助安装和配置，不需再启动 Agent |
+| 已配置模型服务，希望工具带我接入 | 在可信目录用 `hb-host start --model MODEL --time-limit 30m '保留已有评分和分组，先验一题'`。确认后会调用接入模型，退出后回原终端检查计划 |
+| 想手动操作、不调用接入模型 | 直接使用下面的 `connect` 流程 |
+| 已有 `project.toml` | 用 `hb-host plan`。同名文件若不是本工具配置，请改在独立目录工作，不覆盖原件 |
+
+内置接入运行在主机上，需允许把上下文发给站点模型。它使用临时配置和默认 40 次接入请求上限。新建的文件项目继承接入截止时间；已有项目、Harbor 项目不会被追写时限。接入会话不能批准 `try`、`go` 或考试。它看不到上游服务密钥环境变量，回原终端重新核对 `launch_issues`。详见[安装和配置](../guide/installation)。
+
+## 已有 Python 程序和成对文件
 
 有自己的程序就直接在业务目录操作。也可以用以下命令创建一个**未经适配**的业务目录：
 
@@ -19,18 +30,46 @@ python3 route.py prompt.txt INPUT OUTPUT
 python3 score.py LABEL OUTPUT     # 输出单个 JSON 对象，例如 {"score": 0.7}
 ```
 
-`tickets/dev/D01.txt` 对 `answers/dev/D01.json`，`tickets/holdout/H01.txt` 对 `answers/holdout/H01.json`。输入目录与标签目录用相同的 `dev/holdout`、`practice/exam`、`train/test` 或 `dev/test` 分组；每个题号各有一个输入和一个标签文件，题号跨组不能重复。自动识别的标签目录包括 `answers`、`labels`、`expected` 和 `references`。确认标签本身就是正确提交，缺交时评分脚本也能返回分数。只允许修改一个提示词或配置文件。检查 `notes/` 或 `materials/` 中确实只有可供开发的材料。
+`tickets/dev/D01.txt` 对 `answers/dev/D01.json`，`tickets/holdout/H01.txt` 对 `answers/holdout/H01.json`。输入与标签目录用相同的 `dev/holdout`、`practice/exam`、`train/test` 或 `dev/test` 分组。每题各一个输入和标签，题号跨组不能重复。中文题号会映射为稳定编号。自动识别的标签目录包括 `answers`、`labels`、`expected` 和 `references`。确认标签本身就是正确提交，缺交时评分器也能返回分数。核对未选分组、可改文件与经验材料，不把答案或判卷交给开发 Agent。
 
 ```sh
 hb-host connect --apply --time-limit 30m
+hb-host plan --test-one D01  # 可选，换成你的公开题号
 hb-host plan --test
 ```
 
-工单样例中，输入站点支持的模型名；错例路径留空使用 `{}`；输入 `1 0 0` 表示正确、错误、缺交的预期分数，再核对并确认。真实项目按自己的规则填，不能照搬样例分数。默认开发 Agent 使用 Claude Code，与原程序同模型，最多 6 分钟或 40 次开发请求。工具只新建 `project.toml`，每次从原件生成隔离工作区。模型变量映射只填变量名；示例 `SUPPORT_*` 在容器内自动映射，不用再配一套密钥。多个程序、非标准文件名或需调整配置时，操作 Agent 可以修改只读发现返回的 `draft`，用 JSON 提交。参数顺序不同、多文件依赖或每题不同预期请使用下面的通用布局。
+示例填站点模型名，回车选择 `wrong.json`，输入 `1 0 0` 表示正确、错误、缺交的预期分数，再核对确认。真实项目用自己的分数和**格式有效、内容错误**的提交。可给一个通用错例，也可按题号存为 `wrong/D01.json`、`wrong/H01.json` 等，把错例路径设为 `wrong/`。各题预期分数不同则用下方通用布局。
+
+默认开发 Agent 使用 Claude Code，与原程序同模型，开发阶段最多 6 分钟或 40 次请求。工具只新建 `project.toml`，从原件生成隔离工作区。模型变量映射只填变量名；示例 `SUPPORT_*` 在容器内自动映射，不用再配一套密钥。
 
 可省略 `--time-limit`；指定时从接入命令开始计算，等待确认和重试都算在内。停止时间以 UTC 显示。到期会中断当前工作，释放资源可能还需少量时间；不会自动延时，不能保证一定完成。想继续先查看记录，在新实验中重新确认预算。验题和正式运行使用同一个固定镜像，每个作业仍是独立容器。验题中断后按下文的恢复流程处理。
 
 验题全部通过，核对模型和预算后运行 `hb-host go --detach`，交互确认。`hb-host results` 查看进度和交付目录。程序仍使用原始调用方式，仅把提示词参数换成导出目录中的 `harness/prompt.txt`，恢复原参数即可回退。未单独批准考试时不对留出集调用模型。
+
+## 数据是 CSV 或 JSONL
+
+仅当每行独立计分、等权求平均，且标签本身可以作为正确提交时使用。**整批 F1 等指标不能这样拆**，必须用保留原判卷单位的专用适配。命令不会验证两个数学公式是否等价。
+
+```sh
+# 单表：id,split,input,label，分组为 dev/test
+hb-host connect --table data.csv --per-case
+# 两表：同一套字段，无需 split 列
+hb-host connect --table train.jsonl --reserved-table test.jsonl --per-case \
+  --id-field uid --input-field question --label-field answer
+```
+
+单表可用 `--split-field`、`--practice-value` 和 `--exam-value` 改列名及分组值。检查后手动操作时在同一命令末尾加 `--apply`。需有唯一题号；未知分组、缺项、重复输入或题号都要先解决。只有指定的输入列进入题目工作目录，标签只放在私有判卷中。不要把原表再作为材料登记。
+
+## 程序用命名参数或有依赖
+
+操作 Agent 可在 `paired` 草稿中设置这些字段，无需改原程序：
+
+| 字段 | 含义 |
+|---|---|
+| `agent.args` | 例如 `["--config", "{harness}", "--source", "{input}", "--out", "{output}"]`；每个参数占一项。单个可改文件可用 `{prompt}`；标准输入输出分别用 `{stdin}`、`{stdout}` 替换输入、输出参数 |
+| `agent.editable`、`agent.files` | 前者列可改文件和目录，多项时用 `{harness}`；后者列同目录下固定的程序依赖，例如 `["helper.py", "lib/"]`，不负责安装第三方包 |
+| `materials.paths` | 明确授权的经验文本或目录，例如 `["guide.md", "notes/"]` |
+| `evaluation.args`、`evaluation.field` | 评分器参数包含 `{label}`、`{submission}`。默认要求单字段 JSON `score`；另有诊断字段时显式选数值字段，裸数用 `$` |
 
 ## 通用文件布局
 
@@ -88,9 +127,11 @@ hb-host connect --apply
 
 最后核对配置。输入 `yes` 只创建 `project.toml`，默认取消。命令按参数列表执行，不支持 Shell 管道或重定向。不要在命令中填写凭据。
 
-**只有一个公开案例？** 保留考试一栏留空，创建后用 `hb-host try a` 单独确认一次试跑。会调用模型并持久记录曝光，不能再把该题及关联案例当盲测。补齐独立考试案例后，在已有配置中更新 `tasks.exam`，不要再次创建项目。
+**只有一个公开案例？** 保留考试一栏留空。可先用 `hb-host plan --test-one a` 做私有验题；要实际运行原程序时用 `hb-host try a` 单独确认。文件程序试跑最多 180 秒、3 次请求，已有更低限制优先。试跑会调用模型并持久记录曝光，不能再把该题及关联案例当盲测。补齐独立考试案例后更新分组和样例，不要再次创建项目。
 
 ## 验题和授权
+
+`plan --test-one` 只检查一个有样例的公开案例，包含判卷和程序版本入口，不代表业务调用成功。成功时 `sample.passed=true`，但 `ready=false`。完整计划会复核同一输入下的整题断点。时间不够时停在这里，不擅自缩减后续验题范围。
 
 ```sh
 hb-host plan --test
@@ -111,6 +152,6 @@ hb-host results
 
 ## 操作 Agent 接口
 
-用 `hb-host --json connect` 获取 `candidates`、`draft` 和 `sample_fields`。按已确认的决定补齐 `draft`，将它单独作为 JSON 从标准输入交给 `hb-host --json connect --apply`。`created=true` 只表示创建成功。每次都要检查退出码、`issues` 和 `next_action`，不要直接执行返回的建议命令。
+用 `hb-host --json connect` 获取候选和草稿。按已确认的决定补齐 `draft`，将它单独作为 JSON 从标准输入交给 `hb-host --json connect --check`，不写文件。核对通过后再交给 `hb-host --json connect --apply`。列映射已在草稿里，无需再次传表格参数；总时限只在创建时用 `--time-limit` 传入。`created=true` 只表示创建成功。检查退出码、`issues` 和 `next_action`，不要直接执行建议命令。
 
 获准验题后用 `hb-host --json plan --test`。仅在 `launch_ready=true` 且用户批准了当前 `plan_id` 和范围后，才执行 `hb-host --json go --detach --accept-plan ID`。考试须另行预览和确认。

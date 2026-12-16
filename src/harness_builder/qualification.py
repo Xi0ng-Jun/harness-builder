@@ -70,7 +70,7 @@ def progress(dest: Path, checks: dict) -> dict:
     for tid in checks:
         folder = dest / tid
         if folder.is_symlink() or not folder.is_dir():
-            break
+            continue
         last_task = tid
         last_step = next((s for s in steps if (folder / s).is_dir()), None)
         if not (folder / 'result.json').is_file():
@@ -118,11 +118,19 @@ def _resume(marker, key, rows, inputs):
         return {}
 
 
-def run(config: project.Project, site: project.Site, inputs: dict, *, evidence_for=None, on_task=None) -> None:
+def run(config: project.Project, site: project.Site, inputs: dict, *, evidence_for=None, on_task=None,
+        only=None) -> dict | None:
+    if only is not None and (not evidence_for or only not in config.split['practice'] or only not in inputs['checks']):
+        raise ConfigError('Select a public practice case with validation samples.')
+    trial_id = only if not config.split['exam'] else None
     root = _folder(evidence_for or config)
     root.mkdir(mode=0o700, exist_ok=True)
     key = identity(inputs)
     with exclusive(root, 'plan --test', 'qualification.lock'):
+        if only is not None:
+            report, _ = read(evidence_for, evaluation.manifest(config, site), inputs)
+            if report and 'tasks' in report:
+                return next(r for r in report['tasks'] if r['id'] == only)
         dest = root / f'validation-{uuid4().hex}'
         dest.mkdir(mode=0o700)
         marker = root / f'{key}.json'
@@ -144,9 +152,11 @@ def run(config: project.Project, site: project.Site, inputs: dict, *, evidence_f
             # Only the staging location changes. The resolved source paths stay absolute.
             private = replace(config, path=Path(scratch) / project.PROJECT_NAME,
                               state=Path(scratch) / 'unused-state')
-            setup.setup(private, site, qualification=True)
+            setup.setup(private, site, qualification=True, trial=trial_id is not None)
             for index, row in enumerate(rows, 1):
                 tid = row['id']
+                if only is not None and only != tid:
+                    continue
                 sample = config.evaluation.get('checks', {}).get(tid, {})
                 reference = resolve(config.root, sample['reference']) if 'reference' in sample else None
                 wrong = resolve(config.root, sample['wrong']) if 'wrong' in sample else None
@@ -161,13 +171,16 @@ def run(config: project.Project, site: project.Site, inputs: dict, *, evidence_f
                 if evidence_for and row.get('passed') is True:
                     checkpoint['passed'][tid] = evaluation.digest(row)
                     _write(marker, checkpoint)
-        current = project.load_project(config.path, site_path=site.path)
+        current = project.load_project(config.path, site_path=site.path, trial_id=trial_id)
         current_site = project.load_site(site.path)
         grading = evaluation.manifest(current, current_site)
         if (current.sha256 != config.sha256 or current_site.sha256 != site.sha256
                 or evaluation.digest(grading) != inputs['evaluation_id']
                 or evaluation.checks(current, grading) != inputs['checks']):
             raise ConfigError('Inputs changed during qualification; preview and test again.')
+        if only is not None:
+            # Keep the verified checkpoint, never publish a complete validation for a sample.
+            return next(r for r in rows if r['id'] == only)
         record = {'identity': key, 'evaluation_id': inputs['evaluation_id'], 'tasks': rows}
         if recovered:
             record.update(resumed=list(recovered), previous=checkpoint['previous'])

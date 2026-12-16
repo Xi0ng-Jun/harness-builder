@@ -124,7 +124,9 @@ def describe(result):
     if result['output']:
         lines.append(f"Delivery: {result['output']}/harness")
         if program := result.get('program'):
-            if program.get('mode') == 'paired':
+            if '{harness}' in program.get('args', []):
+                lines.append(f"{program['entry']}: use {program['harness']} for the configuration folder; restore it to roll back.")
+            elif program.get('mode') == 'paired':
                 prompt = Path(program['harness']) / program['editable'][0]
                 lines.append(f"{program['entry']}: use {prompt} as the prompt. Restore the original path to roll back.")
             elif program['harness_args']:

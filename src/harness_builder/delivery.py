@@ -128,7 +128,9 @@ def _export_readme(
         lines.extend(['', '## 接回原程序', '',
                       f"原程序：`{program['entry']}`，预期输出：`{program['artifact']}`。",
                       '可改范围：' + '、'.join(f'`{p}`' for p in program['editable']) + '。'])
-        if program.get('mode') == 'paired':
+        if '{harness}' in program.get('args', []):
+            lines.append(f"保留原命令，把配置目录参数改为 `{harness_dir}`。先用公开案例试跑。")
+        elif program.get('mode') == 'paired':
             lines.extend(['', f"保留原程序和输入输出参数，只把提示词路径改为 `{harness_dir / program['editable'][0]}`。",
                           '先在独立工作目录用公开输入试跑。'])
         elif program['harness_args']:

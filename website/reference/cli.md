@@ -15,7 +15,7 @@
 | `--state <文件夹>` | 指定状态文件夹 | `project.toml` 里的 `state` |
 | `--json` | 输出 JSON，给脚本用 | 输出给人看的文字 |
 
-退出码：`0` 成功；`1` 被拒绝、检查不通过或运行失败；`2` 命令写法错误。
+退出码：`0` 命令成功（不一定可启动）；`1` 需补充输入、被拒绝或运行失败；`2` 命令写法错误；`124` 到期；`130` 中断。
 
 ## 命令
 
@@ -24,14 +24,19 @@
 | 命令 | 作用 |
 |---|---|
 | `hb-host guide` | 输出受托操作手册；`--json guide` 读取 `guide` 字段 |
+| `hb-host start [说明]` | 主机上的交互接入会话，需先确认模型调用。`--model NAME`、`--requests 40`、`--time-limit 30m`。仅新建文件项目继承接入截止时间 |
+| `hb-host --json start` | 仅返回顶层候选文件、模型服务配置状态和建议操作；不会打开会话或调用模型 |
 | `hb-host new support --example tickets` | 创建模拟业务原件，不生成项目或启动实验 |
 | `hb-host connect` | 只读发现现成程序和分组。`--apply` 交互确认或由 `--json` 从标准输入读取完整 `draft`；可选 `--time-limit 30m` 从接入起计时，覆盖验题、等待和执行，到期退出 124 |
+| `hb-host --json connect --check` | 从标准输入检查完整草稿，不写盘，也可用于已有配置的修订预览 |
+| `hb-host connect --table FILE --per-case` | 逐行独立计分的 CSV 或 JSONL；两份表加 `--reserved-table FILE`。[列映射示例](/tutorials/connect) |
 | `hb-host prepare` | 只读预览。`--apply` 只登记已有运行包，`--install` 允许安装缺失的包；已有站点不覆盖。`--local` 使用项目目录，`--runtime-dir DIR` 指定产品目录的父文件夹 |
 | `hb-host init --example tiny --model NAME` | 当前空目录生成两道固定评分教学题。开发上限 5 分钟、40 请求；另有接入、基线和交付开销 |
 | `hb-host init --rule grading/rules.md` | 从用户的固定评分标准生成草稿。已有完整 Harbor 判卷可用 `init --agent dsh --tasks tasks`，不会覆盖已有项目 |
 | `hb-host plan` | 只读检查缺项，预览评分、划分、方法、范围、资源上限和计划编号 |
+| `hb-host plan --test-one 题号` | 只验文件程序的一道公开题，不调用模型。查看 `sample.passed`；不发布全量通过记录 |
 | `hb-host plan --test` | 执行私有验题，不消耗模型额度。检查已知交卷、空交卷、重判及产品启动，核对错误样例 |
-| `hb-host try 题号` | 单次试用公开案例，另行确认。执行前登记曝光，关联案例不能再用于盲测 |
+| `hb-host try 题号` | 单次试用公开案例，另行确认。文件程序最多 180 秒、3 次请求，原预算更低则从低。执行前登记曝光，关联案例不能再用于盲测 |
 | `hb-host go --detach` | 确认计划后自动准备和运行，默认停在交付。已批准的非交互执行用 `--accept-plan ID` |
 | `hb-host results` | 只读查看当前候选、练习证据、用量、交付目录和考试状态 |
 
