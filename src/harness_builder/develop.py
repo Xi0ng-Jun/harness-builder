@@ -22,7 +22,8 @@ from pathlib import Path
 from .gateway import secret_envs
 from .harness_repo import make_read_only, remove_tree, tree_hash
 from .materials import Materials
-from . import evidence, method, runtime
+from . import evidence, method, runtime, window
+from .researcher import Researchers
 from .ops import OpsServer
 from .runs import Runner, result_dict
 from .sandbox import ContainerSandbox, Layout, LocalSandbox, install_bin
@@ -145,7 +146,10 @@ class DevSession:
         if self.scenario.developer.get('method_id', selected['method_id']) != selected['method_id']:
             raise SessionRefused('developer method changed since setup')
         self.tools = selected['tools']
-        if selected['name'] == 'research-v1':
+        self.v2 = selected['name'] == 'research-v2'
+        if self.v2:
+            self._researcher(lay, selected, view)
+        if selected['name'] in ('research-v1', 'research-v2'):
             view['snapshot'] = self._snapshot(lay, selected)
         lay.brief.write_text(selected['templates']['brief.md'].format(
             practice=", ".join(self.scenario.practice),
@@ -153,6 +157,32 @@ class DevSession:
             dev_budget=_caps(lim["dev_budget"]), dev_seconds=lim["dev_seconds"] or "unlimited",
             solver_settings=_pairs(self.scenario.solver_settings), **view))
         return lay
+
+    def _researcher(self, lay, selected, view):
+        repo = Researchers(self.state)
+        draft = lay.workspace / 'researcher'
+        if draft.is_symlink():
+            raise SessionRefused('Researcher draft cannot be a link')
+        draft.mkdir(exist_ok=True)
+        stock = lay.bin / 'stock'
+        stock.mkdir(exist_ok=True)
+        repo.save(stock, note='original developer')
+        active = repo.active()
+        repo.checked(active)
+        lay.researchers = repo.versions_dir
+        root = '/researchers' if self.sandbox.needs_socket else str(lay.researchers)
+        self.research_env = dict(HB_RESEARCHERS=root, HB_RESEARCHER=f'{root}/{active}',
+                                 HB_ROOT_BRIEF=view['brief'])
+        guide = repo.path(active) / 'GUIDE.md'
+        view.update(researcher=active, guide=guide.read_text(encoding='utf-8') if guide.exists() else '',
+                    delivery_check=self.scenario.developer.get('delivery_check', 'trial'))
+        for name in ('engineering.md', 'researcher.md'):
+            (lay.bin / name).write_text(selected['templates'][name])
+        shutil.copyfile(Path(__file__).with_name('research_runtime.py'), lay.bin / 'research_runtime.py')
+        (lay.bin / 'base.json').write_text(json.dumps(self.command))
+        base = lay.bin / 'hb-base'
+        base.write_text('#!/bin/sh\nexec "$HB_PYTHON" -B "$HB_BIN/research_runtime.py" base\n')
+        base.chmod(0o755)
 
     def _snapshot(self, lay, selected):
         for name in ('candidates', 'research', 'research/experiments', 'tools'):
@@ -182,6 +212,7 @@ class DevSession:
         current = tree_hash(lay.workspace / 'harness')
         saved = next((v['version'] for v in versions if v['hash'] == current), None)
         named = ledger.last('delivery_designated')
+        fallback = ledger.last('delivery_fallback')
         caps = self.scenario.limits['dev_budget'] or {}
         used = self.gateway.pool_usage(POOL)
         seconds = self.scenario.limits['dev_seconds']
@@ -193,6 +224,7 @@ class DevSession:
             'baseline_gaps': sorted(practice - complete), 'pending_requests': sorted(pending),
             'workspace_version': saved, 'unsaved': saved is None, 'versions': len(versions),
             'nomination': named['data']['version'] if named else None,
+            **({'fallback': fallback['data']['version'] if fallback else None} if self.v2 else {}),
             'delivery_checks': [{k: e['data'].get(k) for k in ('version','outcome','run')}
                                 for e in ledger.entries('delivery_checked')[-5:]],
             'recent_runs': [{k: r.get(k) for k in ('task','run','version','status','score')}
@@ -261,28 +293,43 @@ class DevSession:
                         parallel_runs=lim["parallel_runs"], status_extra=time_status, tools=self.tools)
         ledger.append("dev_session_started", session=sid, sandbox=self.sandbox.kind,
                       brief_sha256=sha256(lay.brief.read_bytes()).hexdigest(),
+                      **({'researcher': Path(self.research_env['HB_RESEARCHER']).name} if self.v2 else {}),
                       command=self.command, model=model, remaining_seconds=remaining)
-        ops.start()
-        error = None
-        try:
-            out = self.sandbox.run(lay, self.command, {"HB_MODEL_KEY": key, "HB_MODEL": model},
-                                   self.gateway.url, logs, remaining,
-                                   hidden_env=secret_envs(self.scenario.models))
-        except BaseException as e:
-            error = e
-            raise
-        finally:
-            ops.stop()  # waits for requests still under way
-            usage = self.gateway.close(key)
-            if sock_dir is not None:
-                self.gateway.stop_unix()
-                remove_tree(sock_dir)
-            if error is not None:
-                ledger.append("dev_session_finished", session=sid, error=repr(error),
-                              seconds=round(time.monotonic() - t0, 3), usage=usage)
+        command = self.command
+        env = {'HB_MODEL_KEY': key, 'HB_MODEL': model}
+        if self.v2:
+            env.update(self.research_env)
+            command = ['sh', '-c', 'exec "$HB_PYTHON" -B "$HB_BIN/research_runtime.py"']
+        end = t0 + remaining if self.v2 and remaining is not None else None
+        with window.development(end):
+            error = None
+            try:
+                ops.start()
+                out = self.sandbox.run(lay, command, env, self.gateway.url, logs, remaining,
+                                       hidden_env=secret_envs(self.scenario.models))
+            except BaseException as e:
+                error = e
+                raise
+            finally:
+                ops.stop()
+                usage = self.gateway.close(key)
+                if sock_dir is not None:
+                    self.gateway.stop_unix()
+                    remove_tree(sock_dir)
+                if error is not None:
+                    ledger.append('dev_session_finished', session=sid, error=repr(error),
+                                  seconds=round(time.monotonic() - t0, 3), usage=usage)
         r = out["result"]
         record = {"session": sid, **out["detail"], "agent_result": result_dict(r),
-                  "seconds": r.seconds, "usage": usage}
+                  "seconds": round(time.monotonic() - t0, 3) if self.v2 else r.seconds, "usage": usage}
+        if self.v2:
+            repo = Researchers(self.state)
+            active = Path(self.research_env['HB_RESEARCHER']).name
+            record['researcher'] = active
+            if (active != 'r0' and not r.timed_out and repo.active() == active
+                    and (r.exit_code != 0 or not usage.get('requests'))):
+                repo.select('r0', reason='failed developer launch or no model activity')
+                record['rolled_back'] = True
         (logs / "record.json").write_text(json.dumps(record, indent=1))
         ledger.append("dev_session_finished", **record)
         return record

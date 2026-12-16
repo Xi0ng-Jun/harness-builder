@@ -12,7 +12,8 @@ PACKAGE = ROOT / 'src/harness_builder'
 
 def test_both_methods_are_self_contained():
     from harness_builder import method
-    assert set(method.TEMPLATES) == {'default', 'research-v1'}
+    assert set(method.TEMPLATES) == {'default', 'research-v1', 'research-v2'}
+    assert 'engineering.md' in method.load('research-v2')['templates']
     base = method.load('default')
     research = method.load('research-v1')
     assert set(base['tools']) < set(research['tools'])

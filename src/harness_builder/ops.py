@@ -23,6 +23,7 @@ from . import evidence, method
 from .harness_repo import HarnessError
 from .materials import MaterialsError, Materials
 from .runs import Runner, RunRefused
+from .researcher import Researchers
 from .scenario import ScenarioError
 
 REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,80}")
@@ -311,6 +312,21 @@ class OpsServer:
             raise OpError('Specify a new workspace path')
         return self.state.repo.restore(self._saved(args), self.workspace, args['to'])
 
+    def _op_save(self, args):
+        return self.state.repo.get(self._version(args))
+
+    def _op_researcher(self, args):
+        return Researchers(self.state).operate(args, self.workspace)
+
+    def _op_fallback(self, args):
+        from .delivery import _folder_problems
+        version = self._saved(args)
+        problems, _ = _folder_problems(self.state, version)
+        if problems:
+            raise OpError('; '.join(problems))
+        return self.ledger.append('delivery_fallback', version=version,
+                                  hash=self.state.repo.get(version)['hash'])['data']
+
     def _op_run(self, args) -> dict:
         task = self._task(args)
         seconds = args.get("seconds")
@@ -350,6 +366,11 @@ class OpsServer:
 
     def _op_deliver(self, args) -> dict:
         version = self._version(args)
+        if 'fallback' in self.tools:
+            from .delivery import _folder_problems
+            problems, _ = _folder_problems(self.state, version)
+            if problems:
+                raise OpError('; '.join(problems))
         if not (self.state.repo.path(version) / "MANIFEST.md").is_file():
             raise OpError(f"{version} has no MANIFEST.md; a delivery needs one")
         meta = self.state.repo.get(version)
@@ -385,6 +406,9 @@ class OpsServer:
             checks.append({**e["data"], "run_dir": self._view("records", "trial", "runs", run)
                            if run else None})
         return {
+            **({'researcher': Researchers(self.state).active(),
+                'fallback': (self.ledger.last('delivery_fallback') or {}).get('data')}
+               if 'researcher' in self.tools else {}),
             "practice_tasks": sorted(self.runner.tasks),
             "run_seconds": self.state.scenario.limits["run_seconds"],
             "solver_settings": dict(self.state.scenario.solver_settings),

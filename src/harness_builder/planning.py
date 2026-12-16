@@ -340,6 +340,8 @@ def describe(plan: dict) -> str:
                          f"repeats: {scope['repeats']}")
             lines.extend(f"Material: {row['name']} ({row['hash']})" for row in plan['materials'])
         b = plan['budget']
+        if plan.get('delivery_check') == 'static':
+            lines.append('Delivery: static files and hash only; no trial, no score threshold.')
         lines.extend([f"Development only: {_limits(b['developer'])}; parallel runs: {b['parallel_runs']}",
                       f"Per run: {_limits(b['per_run'])}; access check: 1 run",
                       'Access check, baseline, delivery and exam are outside the development budget.'])

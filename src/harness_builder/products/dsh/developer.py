@@ -4,9 +4,9 @@ from pathlib import Path
 import sys
 
 if __package__:
-    from .launch import PRODUCT, environment, route
+    from .launch import PRODUCT, environment, plugin_args, route
 else:
-    from launch import PRODUCT, environment, route
+    from launch import PRODUCT, environment, plugin_args, route
 
 
 def develop(argv):
@@ -25,10 +25,22 @@ def develop(argv):
     overlay = route(home, base, model, effort)
     with open(os.environ['HB_BRIEF'], 'rb') as brief:
         os.dup2(brief.fileno(), 0)
-    binary = os.environ.get('HB_DEVELOPER_RUNTIME', PRODUCT) + '/bin/dsh'
-    os.execve(binary, [binary, 'headless', '--patch', str(overlay), '--json',
+    runtime = os.environ.get('HB_DEVELOPER_RUNTIME', PRODUCT)
+    env = environment(home, base)
+    binary = runtime + '/bin/dsh'
+    plugins = []
+    if 'HB_RESEARCHER' in env:
+        researcher = Path(env['HB_RESEARCHER'])
+        plugins = plugin_args(researcher)
+        source = researcher if (researcher / 'product').is_dir() else None
+        if source is None and 'HB_DSH_STOCK' in env:
+            source = Path(env['HB_DSH_STOCK'])
+        if source:
+            env['HB_HARNESS'] = str(source)
+            binary = runtime + '/bin/dsh-from-snapshot'
+    os.execve(binary, [binary, 'headless', *plugins, '--patch', str(overlay), '--json',
                        '--permission-mode', 'danger-full-access', '--approval-policy', 'never', '-'],
-              environment(home, base))
+              env)
 
 
 if __name__ == '__main__':

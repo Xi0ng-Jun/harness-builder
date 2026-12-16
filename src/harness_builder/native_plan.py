@@ -14,7 +14,8 @@ from .state import exclusive
 
 
 def _samples(scene, raw):
-    project._table(raw, 'evaluation.toml', {'rule': str, 'checks': dict}, {'baseline_sha256': str})
+    project._table(raw, 'evaluation.toml', {'rule': str, 'checks': dict},
+                   {'baseline_sha256': str, 'solver_product': str})
     if not raw['checks']:
         raise ConfigError('evaluation.toml: provide at least one known scored submission')
     samples = {}
@@ -111,11 +112,14 @@ def resolve(scene: scenario.Scenario, *, target: str, test=False) -> planning.Pl
         launch_issues=planning.model_issues(scene.models),
         method_id=selected['method_id'], tasks={k: len(v) for k, v in config['split'].items()},
         models={role: scene.models[role] for role in ('solver', 'developer')},
-        developer=scene.developer.get('product', 'native'), solver='native',
+        developer=scene.developer.get('product', 'native'), solver=raw.get('solver_product', 'native'),
         budget=planning.budget(config['split'], config['exam'], scene.limits),
         scoring={**grading['grading'], 'direction': 'higher', 'rule': raw['rule']},
         evaluation_id=inputs['evaluation_id'], plan_id=evaluation.digest(inputs),
         initial_harness=inputs['harness'], checks=list(samples), next_action='test_evaluation')
+    if scene.developer.get('delivery_check') == 'static':
+        summary['delivery_check'] = 'static'
+        summary['budget']['delivery_per_nomination'] = {'runs': 0, 'max_runs': 0}
     evidence = root.parent / f'.{root.name}-qualification'
     if evidence.is_symlink():
         raise ConfigError('Private validation directory must not be a symlink')

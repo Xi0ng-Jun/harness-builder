@@ -7,9 +7,10 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tomllib
 from tempfile import TemporaryDirectory
 
-from harness_builder import baseline_import, evaluation, scenario, split_lock
+from harness_builder import baseline_import, evaluation, method, runtime, scenario, split_lock
 from harness_builder.harness_repo import tree_hash
 from harness_builder.ledger import Ledger, LedgerError
 from harness_builder.project_paths import ConfigError
@@ -47,7 +48,7 @@ def write(p, data):
     p.write_text(json.dumps(data, allow_nan=False, indent=1) + '\n')
 
 
-def check_environment(site, dev):
+def check_benchmark(site):
     def output(*args):
         return subprocess.check_output(args, text=True).strip()
     repo = site['alw_repo']
@@ -58,9 +59,59 @@ def check_environment(site, dev):
         require(os.access(site[key], os.X_OK), f'Missing executable: {key}')
     require(output('docker', 'image', 'inspect', '--format', '{{.Id}}', site['agent_image']) == IMAGE,
             'Original ALW DSH image missing or changed')
+
+
+def check_environment(site, dev):
+    check_benchmark(site)
     require(dev['image'] == 'ssap-alw-agent:2.1.302' and '/opt/claude-code/bin/claude' in
             ' '.join(dev['command']), 'Unexpected Claude Code developer')
-    dev['image'] = output('docker', 'image', 'inspect', '--format', '{{.Id}}', dev['image'])
+    dev['image'] = subprocess.check_output(['docker', 'image', 'inspect', '--format', '{{.Id}}',
+                                             dev['image']], text=True).strip()
+
+
+def check_dsh(root, python):
+    require((root / 'harness/product/packages').is_dir(), 'Expected original DSH source in v0')
+    command = ['docker', 'run', '--rm', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
+               '--mount', f'type=bind,src={root / "harness"},dst=/stock,readonly',
+               '-e', 'HB_HARNESS=/stock', '-e', 'HOME=/tmp', '--entrypoint', 'sh', IMAGE,
+               '-ec', '"$1" -B -V >&2\nexec /opt/hb-dsh/bin/dsh-from-snapshot --version', 'probe', python]
+    version = subprocess.check_output(command, text=True, timeout=120).strip()
+    require(version == '0.2.2-rc.3', 'Unexpected DSH snapshot runtime: ' + version)
+
+
+def configure_v2(root, cfg, site):
+    check_benchmark(site)
+    catalog = Path(scenario.__file__).parent / 'tasksets/alw.toml'
+    with catalog.open('rb') as stream:
+        data = tomllib.load(stream)
+    sets, groups = data['sets'], data['groups']
+    practice, exam, reserve = (sets[name] for name in ('practice', 'exam', 'reserve'))
+    require([len(practice), len(exam), len(reserve)] == [12, 14, 14] and
+            len(set(practice + exam + reserve)) == 40 and
+            set(cfg['split']['practice']) == set(practice) and set(cfg['split']['exam']) == set(exam)
+            and all(row['group'] == groups[row['id']] for row in cfg['tasks']),
+            'Expected original ALW 12/14 split and 14 separate reserve tasks')
+    for task in practice + exam + reserve:
+        regular(Path(site['alw_repo']) / 'tasks' / task / 'task.toml')
+    cfg['tasks'].extend(dict(id=task, group=groups[task]) for task in reserve)
+    cfg['split']['exam'].extend(reserve)
+    cfg['exam'].update(compare={}, without_model=False, repeats=1, uses=1)
+    cfg['limits'].update(dev_seconds=20*3600, dev_budget=None, run_budget=None)
+    dev = cfg['developer']
+    check_dsh(root, dev['python'])
+    adapter = root / 'developer'
+    adapter.mkdir()
+    for name in ('product.json', 'launch.py', 'developer.py'):
+        shutil.copyfile(runtime.built_in('dsh') / name, adapter / name)
+    # This pinned image ships only the snapshot loader. Both the developer and
+    # solver start from the audited DSH tree; later researcher revisions are separate.
+    command = '''export HB_DEVELOPER_RUNTIME=/opt/hb-dsh HB_DSH_STOCK="$HB_VERSIONS/v0"
+export PATH="$PATH:/opt/analog-layout/python/bin:/opt/analog-layout/tools/bin:/opt/analog-layout/agent/bin:/opt/hb-dsh/bin"
+export PYTHONPATH=/opt/analog-layout/pdks/sky130/python NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
+exec "$HB_PYTHON" -B "$HB_BIN/developer/developer.py" --effort max'''
+    dev.update(image=IMAGE, product='dsh', adapter='developer', method='research-v2',
+               method_id=method.load('research-v2')['method_id'], command=['sh', '-c', command],
+               delivery_check='static')
 
 
 def select(old, scene):
@@ -131,7 +182,7 @@ def export_run(old, folder, row):
     return [rid, metrics['score'], layout]
 
 
-def prepare(old, dest):
+def prepare(old, dest, *, v2=False):
     old, dest = old.resolve(strict=True), dest.resolve()
     require(not dest.exists() and not dest.is_relative_to(old), 'Choose a fresh destination outside the old run')
     for name, expected in [('code.rev', CODE), ('alw.rev', ALW), ('solver-image.id', IMAGE), ('baseline.exit', '0')]:
@@ -163,9 +214,13 @@ def prepare(old, dest):
                 break
         else:
             raise ConfigError('Historical scenario files changed since baseline')
-        check_environment(read(root / 'site.json'), cfg['developer'])
-        cfg['developer'].update(method='research-v1', product='claude-code')
-        cfg['limits'].update(dev_seconds=86400, dev_budget={'requests': 12000})
+        site = read(root / 'site.json')
+        if v2:
+            configure_v2(root, cfg, site)
+        else:
+            check_environment(site, cfg['developer'])
+            cfg['developer'].update(method='research-v1', product='claude-code')
+            cfg['limits'].update(dev_seconds=86400, dev_budget={'requests': 12000})
         cfg['models'] = dict(solver=model, developer=model, upstream_url='${ANTHROPIC_BASE_URL}',
                              upstream_key_env='ANTHROPIC_AUTH_TOKEN', url_host='host.docker.internal')
         write(root / 'scenario.json', cfg)
@@ -180,19 +235,24 @@ def prepare(old, dest):
                           scenario=original['hash'], ledger=BASELINE_HEAD, results=RESULTS)))
         digest = baseline_import.archive_hash(archive)
         baseline_import.inspect(current, digest)
+        product = 'solver_product = "dsh"\n' if v2 else ''
         (root / 'evaluation.toml').write_text(
-            f'rule = "analoglayoutworld-paper-v1"\nbaseline_sha256 = "{digest}"\n'
+            f'{product}rule = "analoglayoutworld-paper-v1"\nbaseline_sha256 = "{digest}"\n'
             f'[checks.{REFERENCE}]\nreference = "private/baseline/{runs[REFERENCE]}/out"\nscore = 0.3\n')
         work.rename(dest)
-    print(f'Prepared {dest}: {len(runs)} reused DSH v0 runs, research-v1, 24h / 12000 requests. No run started.')
+    mode = ('research-v2, DSH / DSH max, 20h development only, no HB request/token caps, '
+            'static delivery, 28 delivered-only exam tasks with go --exam' if v2 else
+            'research-v1, 24h / 12000 requests')
+    print(f'Prepared {dest}: {len(runs)} reused DSH v0 runs, {mode}. No run started.')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('old', type=Path)
     parser.add_argument('dest', type=Path)
+    parser.add_argument('--v2', action='store_true', help='20h DSH research-v2, static delivery, hold out all other 28 tasks')
     args = parser.parse_args()
     try:
-        prepare(args.old, args.dest)
-    except (ConfigError, LedgerError, scenario.ScenarioError, OSError, ValueError, KeyError, subprocess.CalledProcessError) as e:
+        prepare(args.old, args.dest, v2=args.v2)
+    except (ConfigError, LedgerError, scenario.ScenarioError, OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
         parser.exit(1, f'Cannot prepare ALW: {e}\n')

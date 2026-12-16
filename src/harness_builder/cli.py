@@ -50,7 +50,7 @@ the host side is called ``hb-host`` so the two cannot be confused.
   stop                stop the running go or development session; runs under way finish first
   status              what is on record so far
   deliver [--task TASK]
-                      freeze the delivered version and try it on one practice task
+                      check the nominated version (static or one practice trial per scenario)
   exam [--close]      hold the final exam or continue an interrupted one;
                       --close ends an interrupted one as it stands
   go [--until STAGE | --exam] [--sandbox container|local] [--materials DIR]... [--detach]
@@ -339,9 +339,21 @@ def _status(ns) -> int:
                "development": r["development"], "costs": r["costs"],
                "delivery": {**r["delivery"], "delivered": delivered and {
                    k: v for k, v in delivered.items() if k != "manifest"}},
-               "exams": [{k: x[k] for k in ("exam", "status", "objects", "results")}
+               "exams": [{k: x[k] for k in ("exam", "status", "objects", "results", "progress")}
                          for x in r["exams"]],
                "exams_refused": r["exams_refused"]}
+    if (payload['in_use'] or {}).get('what') == 'development session':
+        from datetime import datetime, timezone
+        from . import view
+        entries = state.ledger.entries()
+        start = next((e for e in reversed(entries) if e['kind'].startswith('dev_session_')), None)
+        if start and start['kind'] == 'dev_session_started':
+            elapsed = view._elapsed(start['time'], datetime.now(timezone.utc)) or 0
+            remaining = start['data']['remaining_seconds']
+            requests, _ = view._live_usage(state.root, entries, start)
+            r['development']['live'] = dict(session=start['data']['session'], seconds=elapsed,
+                researcher=start['data'].get('researcher'), requests=requests,
+                remaining_seconds=None if remaining is None else max(0, remaining - elapsed))
     from . import results
     summary = results.summary(state, r)
     payload.update({k: summary[k] for k in ('stage', 'candidate', 'last_activity', 'practice', 'baseline', 'outcome',
@@ -453,6 +465,16 @@ def _verify(ns) -> int:
                 "harness_versions": [f"{v['version']}: does not match its recorded hash"
                                      for v in state.repo.versions()
                                      if not state.repo.verify(v["version"])]}
+    if saved := state.ledger.entries('researcher_saved'):
+        from .researcher import Researchers
+        repo = Researchers(state)
+        problems['researcher_versions'] = []
+        for entry in saved:
+            version = entry['data']['version']
+            try:
+                repo.checked(version)
+            except (HarnessError, OSError, ValueError, KeyError) as exc:
+                problems['researcher_versions'].append(f'{version}: {exc}')
     plan = state.ledger.last('plan_accepted')
     if plan and (imported := plan['data']['inputs'].get('baseline_import')):
         from . import baseline_import
@@ -793,7 +815,8 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument('--model', help='solver model and default developer model')
     c.add_argument('--developer-model', help='override developer model')
     c.add_argument('--developer', help='developer product (default with --model: claude-code)')
-    c.add_argument('--method', choices=('default', 'research-v1'))
+    from .method import TEMPLATES
+    c.add_argument('--method', choices=tuple(TEMPLATES))
     c.add_argument('--practice', action='append', metavar='ID', help='confirmed practice task (repeatable)')
     c.add_argument('--exam', action='append', metavar='ID', help='reserve an exam task, not authorize an exam (repeatable)')
     c.add_argument('--hours', type=float, help='development hours only')

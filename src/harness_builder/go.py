@@ -47,6 +47,16 @@ def _delivery_state(state: State) -> tuple[str, dict | None, list[dict]]:
     return "pending", named, mine
 
 
+def _use_fallback(ledger, progress):
+    fallback = ledger.last('delivery_fallback')
+    named = ledger.last('delivery_designated')
+    if not fallback or (named and named['seq'] > fallback['seq']):
+        return False
+    ledger.append('delivery_designated', **fallback['data'], fallback=fallback['seq'])
+    _note(progress, 'Development expired; using designated fallback ' + fallback['data']['version'])
+    return True
+
+
 def _note(progress, msg: str) -> None:
     if progress is not None:
         progress(msg)
@@ -210,7 +220,7 @@ def run(
                         # outcome == "failed": loop back to development
                         _note(
                             progress,
-                            f"hb-host go: delivery {deliv_res['version']} failed trial; "
+                            f"hb-host go: delivery {deliv_res['version']} failed check; "
                             "returning to development",
                         )
                         continue
@@ -227,15 +237,29 @@ def run(
                     session = DevSession(state, gateway, dev_sandbox)
                     why = session.exhausted()
                     if why is not None:
+                        if state.scenario.developer.get('method') == 'research-v2':
+                            if _use_fallback(ledger, progress):
+                                continue
+                            why += '; no eligible nomination or fallback, exam not started'
                         stop_info = ("develop", why)
                         break
                     _note(progress, "hb-host go: starting development session...")
                     rec = session.run()
                     sessions.append(rec)
+                    if state.scenario.developer.get('method') == 'research-v2':
+                        if _delivery_state(state)[0] == 'pending':
+                            continue
+                        if rec.get('rolled_back'):
+                            _note(progress, 'Developer revision failed; returning to r0.')
+                            continue
+                        if rec['agent_result']['timed_out'] and _use_fallback(ledger, progress):
+                            continue
                     if rec["agent_result"]["timed_out"]:
                         stop_info = (
                             "develop",
-                            f"development session {rec['session']} timed out",
+                            f"development session {rec['session']} timed out" +
+                            ('; no eligible nomination or fallback, exam not started'
+                             if state.scenario.developer.get('method') == 'research-v2' else ''),
                         )
                         break
                     if (rec.get("usage") or {}).get("requests", 0) == 0:

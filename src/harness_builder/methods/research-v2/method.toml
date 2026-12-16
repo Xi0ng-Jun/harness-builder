@@ -1,0 +1,2 @@
+protocol = 1
+tools = ["run", "score", "enter", "deliver", "status", "history", "compare", "diff", "restore", "run-many", "save", "fallback", "researcher"]
