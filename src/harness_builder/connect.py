@@ -22,9 +22,11 @@ def _children(folder):
     return sorted(p for p in folder.iterdir() if not p.is_symlink() and not p.name.startswith('.'))
 
 
-def discover(root, site, table=None):
-    if row := paired.discover(root, site, table):
+def discover(root, site, table=None, **options):
+    if row := paired.discover(root, site, table, **options):
         return row
+    if options.get('product'):
+        raise ConfigError('Select paired folders with --inputs and --labels, or a table with --table and --per-case.')
     source = root / 'runtime'
     programs = _children(source)
     if not source.is_symlink():
@@ -81,6 +83,8 @@ def discover(root, site, table=None):
 
 def describe(row, *, prompts=False):
     lines = []
+    if row.get('handoff'):
+        return 'Operator handoff: ' + row['handoff'] + '\nShare only this folder. Review the returned draft before --check.'
     if 'contract' in row:
         lines.append(paired.describe(row))
     elif 'candidates' in row:
@@ -240,12 +244,55 @@ def _validate(root, site, data):
     return text, plan.summary, trial_id
 
 
+def _handoff(root, row, destination, include):
+    from . import discovery
+    from .project_paths import disjoint
+    if 'contract' not in row:
+        raise ConfigError('Handoff needs paired inputs or a mapped table.')
+    tasks = row['draft']['tasks']
+    if not tasks.get('path') or not (tasks.get('labels') or tasks.get('table')):
+        raise ConfigError('Identify the input and label roots before sharing any files.')
+    dest = Path(os.path.abspath(Path(destination).expanduser()))
+    disjoint(root, dest.resolve(), 'operator handoff')
+    if dest.exists() or dest.is_symlink() or not dest.parent.is_dir() or dest.parent.resolve() != dest.parent:
+        raise ConfigError('Handoff requires a new directory under a real, existing parent.')
+    inventory = discovery.inspect(root)
+    protected = [tasks['path'], tasks.get('labels'), tasks.get('table', {}).get('reserved')]
+    approved = {}
+    for name in include:
+        path = discovery.allowed_file(root, name, inventory)
+        for private in filter(None, protected):
+            disjoint(path, root / private, 'private data and handoff')
+        if row['site']:
+            disjoint(path, Path(row['site']), 'site and handoff')
+        approved[name] = path
+    # No task files, environment, site, absolute paths, logs, scores or examples by default.
+    context = {k: row[k] for k in ('contract', 'candidates', 'available_agents', 'unselected')}
+    context.update(included=list(approved), instructions='Return draft.json for human review. Do not run files. '
+                   'Use only the supplied scoring rule. Ask for missing decisions. No run is authorized.')
+    dest.mkdir(mode=0o700)
+    for name, obj in [('draft.json', row['draft']), ('context.json', context)]:
+        (dest / name).write_text(json.dumps(obj, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    for name, path in approved.items():
+        target = dest / 'public' / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(path.read_bytes())
+    return planning.incomplete([], stage='connect', created=False, handoff=str(dest), included=list(approved),
+                               next_action='review_returned_draft')
+
+
 def run(ns):
     root = Path.cwd()
+    if ns.include and not ns.handoff:
+        raise ConfigError('Use --include only for an explicit --handoff.')
+    if ns.handoff and window.intake_deadline():
+        raise ConfigError('Only the original operator may export a handoff.')
     if ns.check and not ns.json:
         raise ConfigError('Use hb-host --json connect --check with a draft on stdin.')
-    if ns.table and ns.json and (ns.apply or ns.check):
-        raise ConfigError('The JSON draft already includes the table mapping. Omit --table here.')
+    if (ns.table or ns.agent or ns.inputs or ns.labels) and ns.json and (ns.apply or ns.check):
+        raise ConfigError('The JSON draft already includes the mapping and program. Omit discovery options here.')
+    if bool(ns.inputs) != bool(ns.labels) or (ns.inputs and ns.table):
+        raise ConfigError('Use --inputs and --labels together, without --table.')
     if not ns.table and (ns.reserved_table or ns.per_case):
         raise ConfigError('Supply --table for a row-wise mapping.')
     if ns.time_limit is not None and not ns.apply:
@@ -255,22 +302,30 @@ def run(ns):
     path = root / project.PROJECT_NAME
     prefix = ['hb-host', *(['--site', ns.site] if ns.site else [])]
     if (path.exists() and not ns.check) or path.is_symlink():
-        if ns.apply or path.is_symlink():
+        if ns.apply or ns.handoff or path.is_symlink():
             raise ConfigError('PROJECT_EXISTS: connect never overwrites project.toml. Review it with plan.')
         return planning.incomplete([], stage='connect', created=False, next_action='plan',
                                    next_command=[*prefix, 'plan'])
     if not (ns.apply or ns.check) or not ns.json:
         from . import input_table
-        row = discover(root, ns.site, input_table.discover(root, ns) if ns.table else None)
+        mapping = (ns.inputs, ns.labels, ns.practice_value, ns.exam_value) if ns.inputs else None
+        row = discover(root, ns.site, input_table.discover(root, ns) if ns.table else None,
+                       product=ns.agent, mapping=mapping)
+        if 'contract' in row and not row['draft']['agent']['runtime'] and row['available_agents']:
+            args = ns._argv[ns._argv.index('connect') + 1:]
+            if not ns.apply and not ns.handoff:
+                row['agent_options'] = [[*prefix, 'connect', *args, '--agent', p] for p in row['available_agents']]
+        if ns.handoff:
+            return _handoff(root, row, ns.handoff, ns.include)
         selectable = ('contract' in row and ns.apply and not ns.json and sys.stdin.isatty()
                       and row['draft']['tasks']['path'] and row['draft']['tasks'].get('labels', True)
-                      and row['candidates']['programs'] and row['candidates']['editable']
+                      and (row['candidates']['programs'] or ns.agent) and row['candidates']['editable']
                       and all(i['code'] in ('PROGRAM_INPUT_REQUIRED', 'SCORER_UNRESOLVED') for i in row['issues']))
         if row['issues'] and not selectable:
             return row
         if not ns.apply:
             return dict(row, next_command=[*prefix, 'connect', '--apply',
-                         *(ns._argv[ns._argv.index('connect')+1:] if ns.table and not ns.json else [])])
+                         *(ns._argv[ns._argv.index('connect')+1:] if not ns.json else [])])
     try:
         if ns.json:
             if sys.stdin.isatty():

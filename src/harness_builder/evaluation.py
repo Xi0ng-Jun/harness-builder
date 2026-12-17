@@ -23,7 +23,23 @@ def pinned(image: str) -> bool:
     return bool(re.fullmatch(r'(?:[^\s@]+@)?sha256:[a-f0-9]{64}', image))
 
 
-def _check_images(folder: Path, spec: dict) -> None:
+# Only this literal, single-service verifier build has a known context, Dockerfile
+# and no image override, build args or interpolation. Do not approximate YAML parsing.
+VERIFIER_BUILD = '''services:
+  main:
+    build:
+      context: ..
+      dockerfile: tests/Dockerfile
+    network_mode: none
+    cap_drop:
+      - NET_RAW
+      - NET_ADMIN
+    security_opt:
+      - no-new-privileges:true
+'''
+
+
+def _check_images(folder: Path, spec: dict, *, build_args=None) -> None:
     for part, section in [('environment', spec), ('tests', spec.get('verifier', {}))]:
         if not isinstance(section, dict):
             raise ConfigError(f'{folder.name}: verifier must be a table')
@@ -34,18 +50,32 @@ def _check_images(folder: Path, spec: dict) -> None:
         if image is not None and (not isinstance(image, str) or not pinned(image)):
             raise UnpinnedImage(f'{folder.name}/{part}: docker_image needs a sha256 digest')
         build = folder / part / 'Dockerfile'
-        if (folder / part / 'docker-compose.yaml').exists():
+        compose = folder / part / 'docker-compose.yaml'
+        if compose.exists() and not (part == 'tests' and section.get('environment_mode') == 'separate'
+                and build.is_file() and compose.read_text(encoding='utf-8').rstrip() == VERIFIER_BUILD.rstrip()):
             raise UnpinnedImage(f'{folder.name}/{part}: Compose image identity is not verified')
         if not build.exists():
             continue
         stages = {'scratch'}
+        defaults = {}
         has_base = False
         for line in build.read_text(encoding='utf-8').splitlines():
             words = line.split()
+            if not has_base and words and words[0].lower() == 'arg':
+                key, _, value = line.strip()[3:].strip().partition('=')
+                if (not re.fullmatch('[A-Za-z_][A-Za-z_0-9]*', key) or key in defaults or
+                        key.startswith(('BUILD', 'TARGET')) or '$' in value):
+                    raise UnpinnedImage(f'{folder.name}/{part}: ambiguous global ARG')
+                defaults[key] = value
             if not words or words[0].lower() != 'from':
                 continue
             values = [w for w in words[1:] if not w.startswith('--')]
-            if not values or (values[0].lower() not in stages and not pinned(values[0])):
+            base = values[0] if values else ''
+            if variable := re.fullmatch(r'\$\{([A-Za-z_][A-Za-z_0-9]*)\}', base):
+                base = defaults.get(variable[1], '')
+                if build_args or env.get('build_args') or not pinned(base):
+                    raise UnpinnedImage(f'{folder.name}/{part}/Dockerfile: pin the global ARG default without overrides')
+            if '$' in base or (base.lower() not in stages and not pinned(base)):
                 raise UnpinnedImage(f'{folder.name}/{part}/Dockerfile: pin FROM to image@sha256:digest')
             has_base = True
             if len(values) == 3 and values[1].lower() == 'as':
@@ -58,13 +88,13 @@ class UnpinnedImage(ConfigError):
     pass
 
 
-def task_identity(folder: Path) -> dict:
+def task_identity(folder: Path, *, build_args=None) -> dict:
     # setup copies the targets of links; hashing just their names would miss a change.
     if any(p.is_symlink() for p in folder.rglob('*')):
         raise ConfigError(f'task {folder.name}: use regular files, not symbolic links')
     with (folder / 'task.toml').open('rb') as f:
         spec, _ = task_toml.effective_spec(folder, tomllib.load(f))
-    _check_images(folder, spec)
+    _check_images(folder, spec, build_args=build_args)
     private = folder / 'tests'
     verifier = {'files': tree_hash(private) if private.is_dir() else None,
                 'config': spec.get('verifier', {}), 'environment': spec.get('environment', {}),
@@ -73,7 +103,8 @@ def task_identity(folder: Path) -> dict:
 
 
 def manifest(config: Project, site: Site, *, layout=None) -> dict:
-    tasks = {tid: (layout.task_identity(tid) if layout else task_identity(config.task_source(side, tid)))
+    tasks = {tid: (layout.task_identity(tid) if layout else task_identity(
+                  config.task_source(side, tid), build_args=config.task_options.get('build_args')))
              for side, ids in config.split.items() for tid in ids}
     rule = config.evaluation.get('rule')
     if layout:
@@ -91,6 +122,23 @@ def manifest(config: Project, site: Site, *, layout=None) -> dict:
             'score_seconds': config.limits['score_seconds'],
             'engine': tree_hash_filtered(Path(__file__).parent / 'harbor/files',
                                          ignore_suffixes=('.pyc', '.pyo'))}
+
+
+def missing_references(config, grading):
+    """One approved sample per distinct verifier, never derive a score from a task."""
+    given = config.evaluation.get('checks', {})
+    covered = {grading['tasks'][tid]['verifier'] for tid, row in given.items()
+               if {'reference', 'score'} <= row.keys()}
+    missing = {}
+    for side, ids in config.split.items():
+        if config.reference_kind(side) != 'saved_artifact':
+            continue
+        for tid in ids:
+            verifier = grading['tasks'][tid]['verifier']
+            if verifier not in covered or (tid in given and not {'reference', 'score'} <= given[tid].keys()):
+                missing[tid] = ['artifacts/' + rel for rel in tasks_check._declared_outputs(config, side, tid).values()]
+                covered.add(verifier)
+    return missing
 
 
 def checks(config: Project, evaluation: dict, *, layout=None) -> dict:

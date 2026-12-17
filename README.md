@@ -8,11 +8,20 @@
 
 **你必须确定什么算好。** 可以只有一份固定评分规则，其他材料由操作 Agent 协助整理。它可以按规则实现判卷，不能替你定指标、权重或失败分。正式运行仍需可执行的评分、案例和独立分组。只有一条公开案例也能先验题或单独试跑。
 
-### 已有自己的 Agent
+### 委托现有 Agent（推荐）
 
 把仓库地址和这句话交给能操作你机器的 Agent：
 
-> 请用 https://github.com/Xi0ng-Jun/harness-builder 帮我优化当前目录里的程序。先读 `skills/hb-operator/SKILL.md`，已安装就用 `hb-host guide` 和 `hb-host --json start`。请处理安装、模型服务配置和适配，保留原评分、分组和原件。正式优化最多 30 分钟。只问我缺失的决定。联网安装、模型调用和开考分别等我批准。
+> 用 Harness Builder 帮我接入当前项目。按仓库 `skills/hb-operator/SKILL.md` 处理安装、配置和适配，保持评分标准、分组和原件不变。只做接入和隔离验题，缺业务决定再问我。联网安装、调用模型或正式运行前先停下来。
+
+**先决定能交给它什么。** 如果 Agent 不能看到答案或留出数据，不要在原目录给它主机权限。用 `hb-host connect --handoff ../review --include rules.md` 在项目外生成草稿，仅把交接目录交给无权访问原件的 Agent。自己在原环境检查返回的映射并验题。[受限委托与非标准目录](website/tutorials/connect.md)。
+
+| 已经有的东西 | 接入入口 |
+|---|---|
+| 固定规则，还没写判卷 | 由 Agent 按原规则补齐，核对正确、错误和缺交的预期分数 |
+| 程序、判卷和已有分组 | `hb-host connect`，不需要先重排目录 |
+| 已分组的文件或逐行表格、有判卷但没有程序 | `hb-host connect --agent claude-code`，也可以选已登记的 `dsh`，不需要手写 Harbor 题 |
+| 已有 Harbor 题库 | 直接沿用原题、判卷与分组。需要已知参考产物时，`plan` 会列出缺项 |
 
 ### 没有操作 Agent，或想自己操作
 
@@ -20,7 +29,8 @@
 
 ```sh
 git clone --depth 1 https://github.com/Xi0ng-Jun/harness-builder.git
-./harness-builder/install.sh --program
+./harness-builder/install.sh --check     # 只读；已有安装先在业务目录运行 hb-host --json start
+./harness-builder/install.sh --program   # 仅在确需安装且允许下载时执行
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
@@ -42,6 +52,7 @@ hb-host results
 ```sh
 hb-host connect                     # 只读检查程序、评分、分组和材料
 hb-host connect --apply             # 核对后创建可复用配置
+hb-host plan --test                 # 仅接入验题到这里停止，不调用模型
 hb-host optimize --time-limit 30m   # 缺验题时先询问，正式运行再单独确认
 hb-host results                     # 查看原版分数、开发试跑、停止原因和交付目录
 ```

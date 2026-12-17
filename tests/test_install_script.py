@@ -128,10 +128,11 @@ def test_install_script_rejects_unknown_flag_and_missing_value(tmp_path: Path) -
 
 
 def test_program_install_reuses_existing_tools_and_ships_guide(tmp_path, built_wheel):
+    import json
     from project_support import make_runtime
     env, _, hb_bin, home = _isolated_env(tmp_path, include_bin_in_path=True)
     hb_bin.mkdir(parents=True, exist_ok=True)
-    env.update(ANTHROPIC_BASE_URL='https://example.invalid', ANTHROPIC_AUTH_TOKEN='private-canary')
+    env.update(LAB_URL='https://example.invalid', LAB_TOKEN='private-canary')
     for name, script in [('docker', 'case "$1" in info|compose|image) exit 0;; *) exit 9;; esac'),
                          ('harbor', 'echo 0.24.0')]:
         binary = hb_bin / name
@@ -146,9 +147,20 @@ def test_program_install_reuses_existing_tools_and_ships_guide(tmp_path, built_w
         assert 'private-canary' not in proc.stdout + proc.stderr
         return proc.stdout
 
-    output = run(INSTALL_SH, '--program', '--wheel', built_wheel, '--runtime-dir', packages, '--model', 'my-model')
+    options = ['--runtime-dir', packages, '--url-env', 'LAB_URL', '--key-env', 'LAB_TOKEN', '--auth', 'bearer']
+    before = list(home.rglob('*'))
+    check = json.loads(run(INSTALL_SH, '--check', *options))
+    assert check['runtimes'] == {'claude-code': True, 'dsh': False}
+    assert check['new_site_defaults'] == {'LAB_URL': True, 'LAB_TOKEN': True}
+    assert list(home.rglob('*')) == before and not (hb_bin / 'hb-host').exists()
+    output = run(INSTALL_SH, '--program', '--wheel', built_wheel, '--model', 'my-model', *options)
     assert 'my-model' in output and str(packages) in output
     cli = hb_bin / 'hb-host'
+    after = json.loads(run(INSTALL_SH, '--check'))
+    assert after['installed'] == str(cli) and after['site']
+    inventory = json.loads(run(cli, '--json', 'start', '--discover'))
+    assert inventory['default_model'] == 'my-model' and inventory['products']['claude-code'] == 'available'
+    assert inventory['model_service']['solver']['key_env'] == 'LAB_TOKEN'
     assert 'hb-host --json' in run(cli, 'guide')
     run(cli, 'new', 'support', '--example', 'tickets')
     assert (tmp_path / 'support/answers/holdout/H01.json').is_file()

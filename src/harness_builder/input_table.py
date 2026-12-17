@@ -2,8 +2,9 @@
 import csv
 from hashlib import sha256
 import json
+from pathlib import Path
 
-from . import project
+from . import discovery, project
 from .project_paths import ConfigError
 
 
@@ -40,6 +41,25 @@ def _rows(source):
         raise ConfigError('Invalid table; check encoding, row syntax and unique field names.') from e
 
 
+def columns(source):
+    """Only expose field names from an authorized header or JSON object, never values."""
+    try:
+        with source.open(encoding='utf-8-sig', newline='') as stream:
+            line = stream.readline(65537)
+        if len(line) > 65536:
+            raise ValueError
+        if source.suffix.lower() == '.csv':
+            fields = next(csv.reader([line], strict=True))
+        else:
+            row = json.loads(line, object_pairs_hook=_object)
+            fields = list(row) if isinstance(row, dict) else []
+        if not fields or len(fields) != len(set(fields)) or not all(f.isidentifier() for f in fields):
+            raise ValueError
+        return fields
+    except (ValueError, csv.Error, StopIteration, RecursionError):
+        raise ConfigError('Expected a header or JSON object with unique field names. Confirm the schema manually.') from None
+
+
 def _text(value):
     if value is None or isinstance(value, str) and not value.strip():
         raise ConfigError('Missing input or label in a row.')
@@ -58,6 +78,11 @@ def read(root, source, spec):
     if not spec['per_case']:
         raise ConfigError('METRIC_SCOPE_REQUIRED: only use --per-case for independently graded rows. '
                           'Preserve batch metrics in a dedicated adapter.')
+    if any(spec[k].casefold() in discovery.ANSWERS for k in ('input', 'id')):
+        raise ConfigError('Do not map an answer field to public input or case ID.')
+    if (spec['practice'].casefold() in discovery.RESERVED or
+            'reserved' in spec and Path(source).stem.casefold() in discovery.RESERVED):
+        raise ConfigError('SPLIT_REQUIRED: do not map a reserved split to practice.')
     keys = [spec['input'], spec['label'], spec['id']]
     if 'reserved' not in spec:
         keys.append(spec['split'])

@@ -11,7 +11,8 @@ the host side is called ``hb-host`` so the two cannot be confused.
   start               guided file-project setup (--json: read-only inventory; --interactive: host agent)
   optimize            validate and launch a separate experiment (--resume ID to continue)
   guide               show the host operator instructions
-  connect [--apply] [--time-limit 30m]   discover a file program; --apply asks for decisions (JSON: draft on stdin)
+  connect [--agent PRODUCT] [--apply]    discover cases and a program or reuse an installed agent
+                      --apply asks for decisions (JSON: draft on stdin); --handoff exports a restricted draft
   init [--example tiny --model NAME | --rule FILE | --agent PRODUCT --tasks DIR]
                       create a project draft without executing discovered files
   plan [--test | --test-one TASK] [--exam | --until STAGE]
@@ -527,8 +528,11 @@ def _try(ns) -> int:
 def _start(ns) -> int:
     from . import assist
     if ns.json:
-        _emit(ns, assist.inspect(Path.cwd(), ns.site), None)
+        _emit(ns, assist.inspect(Path.cwd(), ns.site, discover=ns.discover, scripts=ns.inspect_script,
+                                 tables=ns.inspect_table), None)
         return 0
+    if ns.discover or ns.inspect_script or ns.inspect_table:
+        raise Refused('Use --json start for read-only discovery.')
     try:
         if ns.interactive:
             if ns.prepare_only or ns.brief or ns.solver_model or ns.developer_model:
@@ -566,7 +570,7 @@ def _init(ns) -> int:
     from . import intake, planning
     result = intake.initialize(Path.cwd(), rule=ns.rule, agent=ns.agent, tasks=ns.tasks, site=ns.site,
         example=ns.example, model=ns.model, developer=ns.developer, developer_model=ns.developer_model,
-        method=ns.method, hours=ns.hours, requests=ns.requests, practice=ns.practice, exam=ns.exam)
+        method=ns.method, hours=ns.hours, requests=ns.requests, practice=ns.practice, exam=ns.exam, taskset=ns.taskset)
     result['project'] = str(Path.cwd())
     if result['next_action'] != 'request_scoring_rule':
         result['site'] = project.find_site(ns.site, Path.cwd(), required=False)
@@ -575,7 +579,7 @@ def _init(ns) -> int:
         prefix = [PROG, *(['--site', ns.site] if ns.site else [])]
         if not result['site']:
             result['next_command'] = [PROG, 'prepare']
-        elif not result['issues'] and result['created']:
+        elif not result['issues'] and result['created'] and not ns.taskset:
             result['next_command'] = [*prefix, 'plan', '--test']
         else:
             result['next_command'] = [*prefix, 'plan']
@@ -645,8 +649,17 @@ def _show_plan(ns) -> int:
         if ns.repeats != 1:
             scope.extend(['--repeats', str(ns.repeats)])
         result['launch_ready'] = result['ready'] and not result.get('launch_issues')
+        reusable = (result.get('program') and not scope and not ns.state and not ns.scenario
+                    and not result.get('deadline') and not window.intake_deadline()
+                    and not Path('state').exists() and result.get('split', {}).get('exam'))
+        if reusable:
+            result['optimization'] = dict(default_seconds=1800, starts='after_approval',
+                                          includes_preparation=False, separate_plan_required=True)
         if result['launch_ready'] and not ns.task and ns.repeats == 1 and (not ns.scenario or ns.state):
-            result['next_command'] = [*prefix, 'go', '--detach', *scope]
+            if reusable:
+                result.update(next_command=[*prefix, '--json', 'optimize'], next_action='preview_optimization')
+            elif not window.intake_deadline():
+                result['next_command'] = [*prefix, 'go', '--detach', *scope]
         elif result.get('sample') and result['sample'].get('passed'):
             step = ['try', ns.test_one] if not result['split']['exam'] else ['plan', '--test', *scope]
             result['next_command'] = [*prefix, *step]
@@ -746,6 +759,9 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument('task')
     c.add_argument('--accept-plan', metavar='ID')
     c = command('start', _start, 'guided setup; --json only lists candidates for an external agent')
+    c.add_argument('--discover', action='store_true', help='--json: also list nested candidates without file contents')
+    c.add_argument('--inspect-script', action='append', default=[], help='--json: inspect an approved Python CLI without running it')
+    c.add_argument('--inspect-table', action='append', default=[], help='--json: field names only; requires a header or JSONL objects')
     c.add_argument('--interactive', action='store_true', help='open the original interactive Claude Code host session')
     c.add_argument('--brief', help='approved .md or .txt description in this directory (default: README.md)')
     c.add_argument('--prepare-only', action='store_true', help='stop after validation; do not offer to launch')
@@ -777,8 +793,13 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument('--key-env', help='key variable name (default: ANTHROPIC_AUTH_TOKEN)')
     c.add_argument('--auth', choices=('x-api-key', 'bearer'))
     c = command('connect', _connect, 'inspect an existing single-output program without executing it')
+    c.add_argument('--agent', choices=('claude-code', 'dsh'), help='use this installed product instead of a Python program')
+    c.add_argument('--inputs', help='explicit paired input directory; set --labels and split names too')
+    c.add_argument('--labels', help='paired reference directory (host only)')
     c.add_argument('--time-limit', help='total window from connect --apply, including validation and approval (e.g. 30m)')
     mode = c.add_mutually_exclusive_group()
+    mode.add_argument('--handoff', metavar='DIR', help='export a paired draft for an isolated operator outside this tree')
+    c.add_argument('--include', action='append', default=[], help='approved public script or description for --handoff')
     mode.add_argument('--apply', action='store_true', help='create project.toml interactively; with --json, read the confirmed draft object from stdin')
     mode.add_argument('--check', action='store_true', help='validate the JSON draft on stdin without creating a project')
     c.add_argument('--table', help='CSV/JSONL for independent cases (never a batch metric)')
@@ -801,6 +822,7 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument('--rule', metavar='FILE', help='user-defined scoring standard')
     c.add_argument('--agent', metavar='PRODUCT', help='registered solver product')
     c.add_argument('--tasks', metavar='DIR', help='existing task or case directory')
+    c.add_argument('--taskset', metavar='NAME', help='use the established packaged split and verifier (e.g. alw)')
     c = command("new", _new, "create a local project with example configuration")
     c.add_argument("name")
     c.add_argument("--example", choices=('tiny', 'tickets'), help='tiny Harbor tasks or raw Python support tickets')

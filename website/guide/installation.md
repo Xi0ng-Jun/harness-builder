@@ -2,7 +2,9 @@
 
 ## 快速安装：优化自己的程序
 
-先确认第 1 节的 Linux、Python、Docker 和 Compose 可用，配置 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN` 两个环境变量。默认使用 `x-api-key`。非默认认证或只能离线安装时，走下面的分步流程。
+在 Linux 或 WSL2 上先运行仓库中的 `./install.sh --check`。只输出 JSON，不创建目录、联网、调用模型或启动 Docker。`installed`、`managed`、`site` 是已有安装和站点的线索，`runtimes` 只核对入口是否存在，`unchecked` 列出还需检查的项目。已有安装先在业务目录执行 `hb-host --json start` 和 `hb-host doctor`，不要重复安装。检查只认当前 PATH、指定目录和约定的默认位置，不扫描主目录。
+
+新站点从 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN` 读取服务，默认使用 `x-api-key`。如用户明确指定其他变量和协议，安装时可附加 `--url-env LAB_URL --key-env LAB_TOKEN --auth bearer`。只传变量名，不传值。`--check` 的 `new_site_defaults` 仅表示这些变量非空，不表示已有站点使用它们，也不证明服务可用。
 
 ```sh
 git clone --depth 1 https://github.com/Xi0ng-Jun/harness-builder.git
@@ -97,7 +99,7 @@ pipx install git+https://github.com/Xi0ng-Jun/harness-builder.git@main
 
 ```sh
 sha256sum -c SHA256SUMS.txt
-./install.sh --wheel ./harness_builder-0.4.0-py3-none-any.whl
+./install.sh --wheel ./harness_builder-0.5.0rc1-py3-none-any.whl
 ```
 
 要改代码时用源码安装：

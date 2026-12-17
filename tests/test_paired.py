@@ -130,23 +130,24 @@ def test_paired_refuses_bad_inputs(tickets, operator, monkeypatch, case):
     assert not (tickets / 'project.toml').exists()
 
 
-def install_stub(tmp_path):
+def install_stub(tmp_path, entry='/run'):
     harbor = tmp_path / 'harbor'
     stub = (HARBOR.replace('inputs/work/answer', 'inputs/work/result.json')
             .replace("answer == 'correct'", "json.loads(answer).get('queue') in ('PAY','ORD','LOG','INV')")
             .replace('else 0.75', 'else 1').replace('score = 0.25', 'score = 0')
             .replace("default_user = 'worker'", 'default_user = None')
             .replace("args[-1] == 'worker'", "args[-1] == ''")
-            .replace('/bin/dsh', '/run'))
+            .replace('/bin/dsh', entry))
     harbor.write_text(f'#!{sys.executable}\nimport sys\nif sys.argv[1:] == ["--version"]: print("0.24.0"); sys.exit()\n{stub}')
     harbor.chmod(0o755)
     site = Path(os.environ['HB_SITE'])
     site.write_text(site.read_text().replace('/usr/bin/true', str(harbor)))
 
 
-def test_server_acceptance_is_isolated(tickets, tmp_path):
+@pytest.mark.parametrize('direct', [False, True])
+def test_server_acceptance_is_isolated(tickets, tmp_path, direct):
     from project_support import make_runtime
-    install_stub(tmp_path)
+    install_stub(tmp_path, '/bin/claude' if direct else '/run')
     docker = tmp_path / 'docker'
     docker.write_text('#!/bin/sh\ncase "$1" in info|compose|image|ps) exit 0;; *) exit 9;; esac\n')
     docker.chmod(0o755)
@@ -156,7 +157,8 @@ def test_server_acceptance_is_isolated(tickets, tmp_path):
     env = dict(os.environ, HOME=str(tmp_path), PATH=f'{tmp_path}:{os.environ["PATH"]}',
                ANTHROPIC_AUTH_TOKEN='test-only', ANTHROPIC_BASE_URL='https://example.invalid')
     script = Path(__file__).resolve().parents[1] / 'tools/verify_program.py'
-    result = subprocess.run([sys.executable, script, '--runtime-dir', tmp_path / 'existing'],
+    result = subprocess.run([sys.executable, script, '--runtime-dir', tmp_path / 'existing',
+                             *(['--no-program'] if direct else [])],
                             env=env, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert 'PASS: 4/4' in result.stdout and site.read_bytes() == before

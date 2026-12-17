@@ -6,7 +6,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 
-from . import input_table, planning, project, runtime
+from . import discovery, input_table, planning, project, runtime
 from .harness_repo import _file_hash
 from .project_paths import ConfigError
 
@@ -49,40 +49,80 @@ def _environment(script):
     return mapping
 
 
-def discover(root, site, table=None):
+def interface(script):
+    if script.suffix != '.py':
+        raise ConfigError('Only approved Python entry points can be inspected.')
+    try:
+        tree = ast.parse(script.read_bytes())
+    except (SyntaxError, ValueError):
+        raise ConfigError('Cannot parse the selected Python entry point.') from None
+    # Only argument names and model variable names, never defaults, help strings or source.
+    flags = []
+    for call in ast.walk(tree):
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == 'add_argument':
+            flags.extend(a.value for a in call.args if isinstance(a, ast.Constant) and isinstance(a.value, str)
+                         and a.value.lstrip('-').replace('-', '_').isidentifier())
+    return dict(arguments=flags, env=_environment(script))
+
+
+def discover(root, site, table=None, *, product=None, mapping=None):
     files = _files(root)
-    pairs = [(p, a, b) for p in files if p.is_dir() for a, b in
-             [('dev', 'holdout'), ('practice', 'exam'), ('train', 'test'), ('dev', 'test')]
-             if all((p / d).is_dir() and not (p / d).is_symlink() for d in (a, b))]
+    if not table and not mapping and (root / 'runtime').is_dir():
+        return None
+    info = discovery.inspect(root)
+    pairs = [(root / r['path'], r['practice'], r['exam']) for r in info['trees']]
     if not pairs:
         pairs = [(p, side, '') for p in files if p.is_dir() for side in ('dev', 'train', 'practice')
                  if len(_files(p / side)) == 1 and len(_files(p)) == 1]
-    if not table and (not pairs or (root / 'runtime').is_dir()):
+    if not table and not pairs and not mapping:
         return None
-    scripts = [p.name for p in files if p.suffix == '.py' and p.is_file()]
+    scripts = [p for p in info['scripts'] if p.endswith('.py') and Path(p).name != '__init__.py']
+    editable = [p.name for p in files if p.stem in ('prompt', 'system_prompt', 'config') and p.is_file()]
+    editable += [p for p in info['documents'] if '/' in p and Path(p).stem in ('prompt', 'system_prompt', 'config')]
+    labels = [str(p.relative_to(root)) for p, _, _ in pairs if p.name.lower() in discovery.LABELS]
+    sources = [(p, a, b) for p, a, b in pairs if p.name.lower() not in discovery.LABELS]
+    if mapping:
+        from .simple import _path
+        source, target, practice, exam = mapping
+        for folder in (source, target):
+            base = _path(root, folder)
+            for name in (practice, exam):
+                if Path(name).name != name or name in ('.', '..') or practice == exam:
+                    raise ConfigError('Use distinct, single-directory split names.')
+                _path(base, name)
+        labels, sources = [target], [(root / source, practice, exam)]
+        scripts = [s for s in scripts if not any(Path(s).is_relative_to(t) for t in (source, target))]
+        editable = [s for s in editable if not any(Path(s).is_relative_to(t) for t in (source, target))]
     graders = [p for p in scripts if Path(p).stem in ('score', 'grade', 'evaluate', 'grader')]
     programs = [p for p in scripts if p not in graders]
-    editable = [p.name for p in files if p.stem in ('prompt', 'system_prompt', 'config') and p.is_file()]
-    labels = [p.name for p, _, _ in pairs if p.name in ('answers', 'labels', 'expected', 'references')]
-    sources = [(p, a, b) for p, a, b in pairs if p.name not in labels]
     program, grader, label, prompt = map(_only, (programs, graders, labels, editable))
     inputs, practice, exam = _only(sources) or (None, '', '')
     notes = [p.name for p in files if p.name in ('notes', 'materials') and p.is_dir()]
-    env = _environment(root / program) if program else {}
+    env = _environment(root / program) if program and not product else {}
     machine = project.find_site(site, root, required=False)
+    station = project.load_site(machine) if machine else None
+    available = [name for name in ('claude-code', 'dsh') if station and name in station.products and
+                 station.descriptions[name] == runtime.built_in(name) and
+                 not runtime.problem(station.products[name], station.descriptions[name])]
+    if product:
+        program = '@' + product
+        if not editable:
+            prompt = '@task'
     issues = []
-    if not grader and scripts:
+    if not grader and (scripts or any(Path(p).stem in ('rubric', 'rules', 'scoring') for p in info['documents'])):
         issues.append(planning.issue('SCORER_UNRESOLVED', 'evaluation.rule',
-                                    'Identify the existing scorer and program from the candidates.'))
+                                    'Select the fixed scorer or implement the supplied rule. Ask if the rule is missing.'))
     elif not grader or not (root / grader).read_bytes().strip():
         issues.append(planning.issue('SCORING_RULE_REQUIRED', 'evaluation.rule',
                                     'Identify the fixed Python scorer. Do not invent a scoring rule.', user=True))
     if not program or not prompt or not (table or label and inputs):
         issues.append(planning.issue('PROGRAM_INPUT_REQUIRED', 'draft',
-                                    'Confirm one program, prompt, input tree and matching label tree.'))
+                                    'Confirm program, prompt and input/label trees. Without a program use connect --agent claude-code or --agent dsh.'))
+    if product and product not in available:
+        issues.append(planning.issue('PRODUCT_REQUIRED', 'agent.runtime', f'Register the built-in {product} runtime in the site.'))
     if not machine:
         issues.append(planning.issue('SITE_REQUIRED', 'site.toml', 'Run hb-host prepare --product claude-code.'))
-    split = {'path': inputs.name if inputs else '', 'labels': label, 'practice_dir': practice, 'exam_dir': exam}
+    split = {'path': str(inputs.relative_to(root)) if inputs else '', 'labels': label, 'practice_dir': practice, 'exam_dir': exam}
     for side in ('practice', 'exam'):
         folder = split[side + '_dir']
         split[side] = [input_table.case_id(p.stem) for p in _files(inputs / folder) if p.is_file()] if inputs and folder else []
@@ -96,33 +136,38 @@ def discover(root, site, table=None):
              'mode': 'paired', 'tasks': split, 'materials': {'paths': notes},
              'agent': {'runtime': program, 'model': '', 'editable': [prompt] if prompt else [], 'env': env},
              'evaluation': {'rule': grader, 'artifact': 'result.json', 'wrong': wrong, 'scores': []},
-             'developer': {'product': 'claude-code', 'model': '', 'hours': 0.1, 'requests': 40}}
+             'developer': {'product': 'claude-code', 'model': '', 'hours': 0.5, 'requests': 40}}
+    if station and station.default_model:
+        draft['agent']['model'] = draft['developer']['model'] = station.default_model
     return planning.incomplete(issues, stage='connect', created=False, draft=draft,
         candidates={'programs': programs, 'graders': graders, 'editable': editable, 'labels': labels,
-                    'inputs': [p.name for p, _, _ in sources], 'materials': notes},
+                    'inputs': [str(p.relative_to(root)) for p, _, _ in sources], 'materials': notes},
+        available_agents=available, discovery_truncated=info['truncated'],
         site=str(machine) if machine else None, cases=split['practice'] + split['exam'],
         unselected=unused,
         next_action='request_scoring_rule' if any(i['code'] == 'SCORING_RULE_REQUIRED' for i in issues)
                     else 'complete_inputs' if issues else 'confirm_inputs',
-        contract={'program': 'python3 PROGRAM PROMPT INPUT OUTPUT',
+        contract={'program': product or 'python3 PROGRAM PROMPT INPUT OUTPUT',
                   'grader': 'python3 SCORER LABEL OUTPUT -> {"score": number}',
                   'reference': 'label file itself', 'wrong': 'required: valid format but incorrect content',
-                  'agent_args': DEFAULT_ARGS, 'grader_args': GRADE_ARGS,
+                  'agent_args': [] if product else DEFAULT_ARGS, 'grader_args': GRADE_ARGS,
                   'scores': ['reference', 'wrong', 'empty'], 'model_env': 'url, key, model: names only'})
 
 
 def describe(row):
     data = row['draft']
     agent, tasks, grading = data['agent'], data['tasks'], data['evaluation']
-    lines = ['Paired Python files (read only). Confirm these commands and groups:',
-             f"  python3 {agent['runtime']} {' '.join(agent['editable'])} INPUT {grading['artifact']}",
+    entry = agent['runtime']
+    lines = ['Paired cases (read only). Confirm these commands and groups:',
+             f"  Agent: {entry[1:]} with input.txt -> {grading['artifact']}" if entry.startswith('@') else
+             f"  python3 {entry} {' '.join(agent['editable'])} INPUT {grading['artifact']}",
              f"  python3 {grading['rule']} LABEL {grading['artifact']} -> JSON score",
              f"  Inputs: {tasks['path']}; label = reference; mapping: {tasks.get('table', tasks.get('labels'))}",
              f"  Practice ({len(tasks['practice'])}): " + ' '.join(tasks['practice']),
              f"  Reserved ({len(tasks['exam'])}): " + ' '.join(tasks['exam']),
              '  Editable: ' + ', '.join(agent['editable']), '  Materials: ' + ', '.join(data['materials']['paths']),
              f"  Model variable names: {agent['env'] or 'HB_MODEL_URL, HB_MODEL_KEY, HB_MODEL'}",
-             '  Developer: claude-code, up to 6 min / 40 requests (development only).']
+             '  No timer yet. optimize defaults to 30 min after approval, 40 development requests.']
     if row['unselected']:
         lines.append('Not selected: ' + ', '.join(row['unselected']))
     return '\n'.join(lines)
@@ -264,20 +309,27 @@ def prepare(root, data, layout, path, trial_id=None):
     if len(set(env.values())) != len(env) or not all(project.ENV_VAR.fullmatch(n) and
             n.endswith(('_URL', '_KEY', '_TOKEN', '_MODEL', '_MODEL_NAME')) for n in env.values()):
         raise ConfigError('Use distinct model variable names, never values.')
-    program = path(root, agent['runtime'], directory=False)
-    if not env:
-        env = _environment(program)
-    dependencies = [path(root, name, directory=name.endswith('/'))
-                    for name in project._strings(agent.pop('files', []), 'agent.files')]
-    _check_program(program, dependencies, root, args)
-    for dep in dependencies:
-        if not dep.is_relative_to(program.parent) or dep.relative_to(program.parent).parts[0] in ('program.py', 'run'):
-            raise ConfigError('agent.files must be beside the program and not replace the fixed entry.')
-        layout.copy(dep, Path('runtime') / dep.relative_to(program.parent))
+    product = agent['runtime'] in ('@claude-code', '@dsh')
+    dependencies = []
+    if product:
+        if tokens or env or agent.pop('files', []):
+            raise ConfigError('An installed product accepts one editable prompt, not Python arguments, files or env.')
+    else:
+        program = path(root, agent['runtime'], directory=False)
+        if program.suffix != '.py' or not program.read_bytes().strip():
+            raise ConfigError('Provide the original Python program.')
+        if not env:
+            env = _environment(program)
+        dependencies = [path(root, name, directory=name.endswith('/'))
+                        for name in project._strings(agent.pop('files', []), 'agent.files')]
+        _check_program(program, dependencies, root, args)
+        for dep in dependencies:
+            if not dep.is_relative_to(program.parent) or dep.relative_to(program.parent).parts[0] in ('program.py', 'run'):
+                raise ConfigError('agent.files must be beside the program and not replace the fixed entry.')
+            layout.copy(dep, Path('runtime') / dep.relative_to(program.parent))
     scorer = path(root, grade['rule'], directory=False)
-    if (program.suffix != '.py' or scorer.suffix != '.py' or not program.read_bytes().strip()
-            or not scorer.read_bytes().strip()):
-        raise ConfigError('Provide the original Python program and a nonempty fixed Python scorer.')
+    if scorer.suffix != '.py' or not scorer.read_bytes().strip():
+        raise ConfigError('Provide a nonempty fixed Python scorer.')
     if table is not None:
         actual, records, sources = input_table.read(root, tasks['path'], table)
         if any(actual[k] != tasks[k] for k in actual):
@@ -286,6 +338,8 @@ def prepare(root, data, layout, path, trial_id=None):
         labels = None
     else:
         inputs, labels = path(root, tasks['path']), path(root, tasks['labels'])
+        if inputs.name.casefold() in discovery.ANSWERS or tasks['practice_dir'].casefold() in discovery.RESERVED:
+            raise ConfigError('SPLIT_REQUIRED: keep labels and reserved inputs out of practice.')
     if not grade['wrong']:
         raise ConfigError('WRONG_SAMPLE_REQUIRED: supply a valid-format but incorrect submission file.')
     wrong = path(root, grade['wrong'], directory=grade['wrong'].endswith('/'))
@@ -320,9 +374,21 @@ def prepare(root, data, layout, path, trial_id=None):
                 raise ConfigError(f'WRONG_SAMPLE_REQUIRED: supply a wrong submission for {tid}.')
             _wrong(truth, incorrect)
             rows[tid] = (item, truth, incorrect)
-    aliases = {v: {'url': 'HB_MODEL_URL', 'key': 'HB_MODEL_KEY', 'model': 'HB_MODEL'}[k] for k, v in env.items()}
     if grade['artifact'] == 'input.txt':
         raise ConfigError('The output cannot replace input.txt')
+    if not product:
+        _python_adapter(layout, program, env, grade, args)
+    grade['command'] = ['python3', 'score.py', *grade_args]
+    grade['checks'] = {tid: dict(score=scores[0], wrong_score=scores[1], empty_score=scores[2]) for tid in rows}
+    agent['command'] = ['run', '{harness}' if folder else '{harness}/' + agent['editable'][0]]
+    del agent['env'], grade['scores'], grade['wrong'], data['mode']
+    for key in mapping:
+        del tasks[key]
+    return rows, labels, wrong, dependencies
+
+
+def _python_adapter(layout, program, env, grade, args):
+    aliases = {v: {'url': 'HB_MODEL_URL', 'key': 'HB_MODEL_KEY', 'model': 'HB_MODEL'}[k] for k, v in env.items()}
     layout.write(Path('runtime/run'), f'''#!/usr/bin/env python3
 import os, pathlib, sys
 script = pathlib.Path(__file__).with_name('program.py')
@@ -341,10 +407,3 @@ argv = [values.get(arg, arg) for arg in args if arg not in ('{{stdin}}', '{{stdo
 os.execv(sys.executable, [sys.executable, '-B', str(script), *argv])
 ''', True)
     layout.write(Path('runtime/program.py'), program)
-    grade['command'] = ['python3', 'score.py', *grade_args]
-    grade['checks'] = {tid: dict(score=scores[0], wrong_score=scores[1], empty_score=scores[2]) for tid in rows}
-    agent['command'] = ['run', '{harness}' if folder else '{harness}/' + agent['editable'][0]]
-    del agent['env'], grade['scores'], grade['wrong'], data['mode']
-    for key in mapping:
-        del tasks[key]
-    return rows, labels, wrong, dependencies

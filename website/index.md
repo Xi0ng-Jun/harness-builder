@@ -44,7 +44,7 @@ git clone --depth 1 https://github.com/Xi0ng-Jun/harness-builder.git
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-进入业务目录，用 `hb-host start` 按[你确认的固定评分规则](/tutorials/connect)接入。授权后模型建议配置，工具负责验题。已有配置可直接 `hb-host optimize`，正式授权后才计时；`hb-host results` 查看结果。也可以用 `hb-host connect` 手动接入。
+有操作 Agent 时，让它先读 `hb-host guide`，按[你确认的固定评分规则](/tutorials/connect)接入。也可以用 `hb-host start --prepare-only` 让工具带你验题，或用 `hb-host connect` 手动接入。没有业务程序可选 `hb-host connect --agent claude-code`。正式优化单独授权。
 
 ## 从哪里开始
 

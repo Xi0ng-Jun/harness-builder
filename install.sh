@@ -20,6 +20,9 @@ HB_PYTHON="${HB_PYTHON:-python3}"
 HB_ACTION="install"
 HB_PROGRAM=0
 PROGRAM_MODEL=""
+KEY_ENV=""
+URL_ENV=""
+AUTH=""
 RUNTIME_DIR=""
 HB_LOCAL_DIR=""
 SCRIPT_DIR=""
@@ -53,9 +56,13 @@ harness-builder (hb-host) 一键安装脚本
   curl -fsSL https://raw.githubusercontent.com/Xi0ng-Jun/harness-builder/main/install.sh | sh
 
 选项:
+  --check                 只读 JSON 盘点安装、依赖、站点和配置变量（不联网，不启动 Docker）
   --program               准备 Python 业务程序所需的 Harbor、镜像、开发运行包和站点（需要 Docker 和网络）
   --model NAME            新站点的默认接入模型名（配合 --program，不填密钥）
   --runtime-dir DIR       复用 DIR/claude-code 运行包（配合 --program）
+  --key-env NAME          模型密钥的环境变量名，禁止填值（配合 --program）
+  --url-env NAME          模型地址的环境变量名（配合 --program）
+  --auth MODE             用户指定的认证协议：x-api-key 或 bearer（配合 --program）
   --local [DIR]           从本地源码目录非可编辑安装（默认：当前脚本所在仓库或当前目录）
   --remote                强制从 GitHub 远端下载安装（即使在本地仓库目录内运行）
   --wheel <PATH_OR_URL>   指定本地 .whl 文件路径或 .whl 下载 URL（支持完全离线安装）
@@ -76,15 +83,25 @@ EOF
 parse_args() {
     while [ "$#" -gt 0 ]; do
         case "$1" in
+            --check)
+                HB_ACTION=check
+                shift
+                ;;
             --program)
                 HB_PROGRAM=1
                 shift
                 ;;
-            --model|--runtime-dir)
+            --model|--runtime-dir|--key-env|--url-env|--auth)
                 case "${2:-}" in
                     ''|-*) printf '错误：%s 需要一个参数。\n' "$1" >&2; exit 2 ;;
                 esac
-                if [ "$1" = --model ]; then PROGRAM_MODEL="$2"; else RUNTIME_DIR="$2"; fi
+                case "$1" in
+                    --model) PROGRAM_MODEL="$2" ;;
+                    --key-env) KEY_ENV="$2" ;;
+                    --url-env) URL_ENV="$2" ;;
+                    --auth) AUTH="$2" ;;
+                    --runtime-dir) RUNTIME_DIR="$2" ;;
+                esac
                 shift 2
                 ;;
             --local)
@@ -159,6 +176,7 @@ parse_args() {
                 shift
                 ;;
             --uninstall)
+                if [ "$HB_ACTION" = check ]; then printf '不能同时检查和卸载。\n' >&2; exit 2; fi
                 HB_ACTION="uninstall"
                 shift
                 ;;
@@ -407,8 +425,40 @@ main() {
     fi
 
     parse_args "$@"
-    if [ -n "$PROGRAM_MODEL$RUNTIME_DIR" ] && [ "$HB_PROGRAM" -ne 1 ]; then
-        printf '错误：--model 和 --runtime-dir 只能与 --program 一起使用。\n' >&2
+    if [ "$HB_ACTION" = check ]; then
+        "$HB_PYTHON" -I -B -c '
+import importlib.util, json, os, platform, re, shutil, sys
+from pathlib import Path
+home, bin_dir, runtime, key, url = sys.argv[1:]
+key, url = key or "ANTHROPIC_AUTH_TOKEN", url or "ANTHROPIC_BASE_URL"
+if not all(re.fullmatch("[A-Za-z_][A-Za-z0-9_]*", name) for name in (key, url)) or key == url:
+    sys.exit("Use distinct environment variable names, never values.")
+def executable(path):
+    return str(path) if path.is_file() and os.access(path, os.X_OK) else None
+tools = {name: shutil.which(name) for name in ("hb-host", "docker", "harbor")}
+managed = executable(Path(home) / "venv/bin/hb-host")
+bin_link = Path(bin_dir) / "hb-host"
+installed = tools["hb-host"] or executable(bin_link) or managed
+site = os.getenv("HB_SITE")
+places = [Path(site).expanduser()] if site else [Path("site.toml"), Path.home()/".config/harness-builder/site.toml"]
+found = next((str(p.resolve()) for p in places if p.is_file()), None)
+base = Path(runtime).expanduser() if runtime else Path.home()/".local/share/harness-builder/runtimes"
+packages = {name: bool(executable(base/name/"bin"/entry)) for name, entry in (("claude-code", "claude"), ("dsh", "dsh"))}
+needs = [n for n, ok in [("python>=3.12", sys.version_info >= (3, 12)), ("venv", importlib.util.find_spec("venv")),
+         ("Linux x86_64", sys.platform == "linux" and platform.machine() == "x86_64"), ("docker", tools["docker"]),
+         ("HB_SITE", not site or found)] if not ok]
+action = "inspect_installation" if installed else "resolve_prerequisites" if needs else "confirm_install"
+print(json.dumps(dict(schema_version=1, stage="bootstrap", next_action=action, tools=tools, managed=managed,
+    installed=installed, site=found, missing=needs, runtime_dir=str(base), runtimes=packages,
+    new_site_defaults={name: bool(os.getenv(name)) for name in (key, url)},
+    model_name_configured=bool(os.getenv("HB_INTAKE_MODEL") or os.getenv("ANTHROPIC_MODEL")),
+    unchecked=["version compatibility", "daemon", "compose", "site settings", "model reachability"],
+    next_command=[installed, "--json", "start"] if installed else None)))
+' "$HB_HOME" "$HB_BIN_DIR" "$RUNTIME_DIR" "$KEY_ENV" "$URL_ENV" </dev/null
+        exit 0
+    fi
+    if [ -n "$PROGRAM_MODEL$RUNTIME_DIR$KEY_ENV$URL_ENV$AUTH" ] && [ "$HB_PROGRAM" -ne 1 ]; then
+        printf '错误：模型与运行包选项只能与 --program 一起使用。\n' >&2
         exit 2
     fi
     HB_HOME="$(strip_trailing_slashes "$HB_HOME")"
@@ -542,6 +592,9 @@ main() {
         set -- prepare --product claude-code --install --pull-image
         if [ -n "$PROGRAM_MODEL" ]; then set -- "$@" --model "$PROGRAM_MODEL"; fi
         if [ -n "$RUNTIME_DIR" ]; then set -- "$@" --runtime-dir "$RUNTIME_DIR"; fi
+        if [ -n "$KEY_ENV" ]; then set -- "$@" --key-env "$KEY_ENV"; fi
+        if [ -n "$URL_ENV" ]; then set -- "$@" --url-env "$URL_ENV"; fi
+        if [ -n "$AUTH" ]; then set -- "$@" --auth "$AUTH"; fi
         "$bin_link" "$@" </dev/null
         "$bin_link" doctor </dev/null || { printf '环境检查未通过。请根据上面的提示修正后运行 hb-host doctor，无需重新安装。\n' >&2; exit 1; }
         printf '进入可信业务目录：hb-host start 启动接入助手（确认后调用模型），hb-host connect 手动检查，已有 Agent 先读 hb-host guide。\n'

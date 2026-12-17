@@ -111,16 +111,29 @@ def assess(root: Path, data: dict, site=None) -> dict:
 
 def initialize(root: Path, *, rule=None, agent=None, tasks=None, site=None, example=None,
                model=None, developer=None, developer_model=None, practice=None, exam=None,
-               hours=None, requests=None, method=None) -> dict:
+               hours=None, requests=None, method=None, taskset=None) -> dict:
     info = inspect(root)
     data = info['data']
+    if taskset:
+        from .task_catalog import expand
+        if any((example, rule, practice, exam)) or not tasks or not agent:
+            raise ConfigError('Supply --tasks DIR and --agent PRODUCT with --taskset; keep its original rule and split.')
+        expanded, _, _, status = expand(dict(taskset=taskset, path=tasks, practice='practice', exam='exam'))
+        if status != 'established':
+            raise ConfigError('SPLIT_PROPOSED: confirm the proposed split before onboarding.')
+        practice, exam = expanded['practice'], expanded['exam']
+        if not info['existing']:
+            base = resolve(root, tasks)
+            missing = [tid for tid in practice + exam if not (base / tid / 'task.toml').is_file()]
+            if missing:
+                raise ConfigError(f'TASKS_REQUIRED: {len(missing)} selected tasks missing under {base}; first: {missing[0]}')
     if example and any((rule, tasks, practice, exam)):
         raise ConfigError('The tiny example already has a fixed rule and split. Omit --example for your own tasks.')
     requested = {'agent.product': agent, 'tasks.path': tasks, 'evaluation.rule': rule,
                  'agent.model': model, 'developer.model': developer_model or model,
                  'developer.product': developer, 'developer.method': method,
                  'developer.hours': hours, 'developer.requests': requests,
-                 'tasks.practice': practice, 'tasks.exam': exam}
+                 'tasks.practice': practice, 'tasks.exam': exam, 'tasks.taskset': taskset}
     if example:
         requested.update({'tasks.path': 'tasks', 'tasks.practice': ['example-practice'],
                           'tasks.exam': ['example-exam']})
@@ -168,6 +181,8 @@ def initialize(root: Path, *, rule=None, agent=None, tasks=None, site=None, exam
             project.load_site(found)
         project.copy_tiny(root)
     result = assess(root, data, site)
+    if taskset:
+        result.update(taskset=taskset, split=dict(practice=practice, exam=exam))
     create = result['next_action'] != 'request_scoring_rule'
     if create:
         text = task_toml.dump_toml(data)

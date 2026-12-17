@@ -11,6 +11,8 @@ import time
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--no-program', action='store_true',
+                        help='use Claude Code directly on paired cases, without the example Python program')
     parser.add_argument('--runtime-dir', type=Path, default=Path.home() / '.local/share/harness-builder/runtimes',
                         help='existing parent of claude-code/ (read only)')
     args = parser.parse_args()
@@ -38,8 +40,13 @@ def main():
     run('docker', 'image', 'inspect', prepared['developer_image'])
     env['HB_SITE'] = str(lab / 'site.toml')
     run(*cli, 'new', 'support', '--example', 'tickets')
+    flags = []
+    if args.no_program:
+        # This is the freshly created fixture, not the source checkout or a user project.
+        (project / 'route.py').rename(lab / 'unused-route.py')
+        flags = ['--agent', 'claude-code']
     start = time.monotonic()
-    draft = json.loads(run(*cli, '--json', 'connect', cwd=project))['draft']
+    draft = json.loads(run(*cli, '--json', 'connect', *flags, cwd=project))['draft']
     draft['agent']['model'] = draft['developer']['model'] = 'validation-only'
     draft['evaluation']['scores'] = [1, 0, 0]  # Fixed by the bundled tickets, not an inferred default.
     run(*cli, '--json', 'connect', '--check', cwd=project, data=draft)
@@ -53,7 +60,9 @@ def main():
     finally:
         print(f'Connect + validation: {time.monotonic() - start:.1f}s', flush=True)
     preview = json.loads(run(*cli, '--json', 'plan', cwd=project))
-    if (not preview['ready'] or preview['launch_ready'] or (project / 'state').exists() or
+    if args.no_program and preview['program'].get('product') != 'claude-code':
+        raise SystemExit('Expected direct product integration.')
+    if (not preview['ready'] or preview['launch_ready'] or (project / 'state').exists() or (project / '.hb').exists() or
             preview['validation'].get('resumed') != ['D01'] or
             set(preview['validation']['covered']) != {'D01', 'D02', 'H01', 'H02'}):
         raise SystemExit('Unexpected coverage or experiment state; inspect the retained directory.')

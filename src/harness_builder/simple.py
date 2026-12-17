@@ -39,6 +39,7 @@ class Layout:
     def __init__(self):
         self.files = {}
         self.directories = set()
+        self.external_runtime = None
 
     def write(self, path, content, executable=False):
         self.directories.update(path.parents)
@@ -100,18 +101,38 @@ def _command(section):
     return args
 
 
-def _adapter(layout, source, command, editable):
-    if source.is_dir():
+def _adapter(layout, source, command, editable, *, installed=None):
+    if not installed and source.is_dir():
         layout.copy(source, Path('runtime'))
     product = Path('adapter')
     harness = product / 'harness'
     layout.write(harness / 'start', START, True)
     layout.write(harness / 'MANIFEST.md', 'File program. Editable paths: ' + ', '.join(editable) + '\n')
     for name, path in editable.items():
-        layout.copy(path, harness / name)
+        if path is None:
+            layout.write(harness / name, 'Follow the task described in input.txt.\n')
+        else:
+            layout.copy(path, harness / name)
     descriptor = {'launcher': 'launch.py', 'harness': 'harness', 'settings': {},
                   'version_command': [f'{runtime.PRODUCT_MOUNT}/{command[0]}', '--version'],
                   'file_editable': list(editable)}
+    if installed:
+        # Keep the shipped product launcher and version probe. Prefix only the solver's stdin.
+        adapter = runtime.built_in(installed)
+        original = runtime.descriptor(adapter)
+        descriptor.update(version_command=original['version_command'], file_product=installed)
+        layout.write(product / 'product.json', json.dumps(descriptor))
+        layout.external_runtime = source
+        prefix = f'''import os, sys, tempfile
+from pathlib import Path
+prompt = Path(os.environ['HB_HARNESS']) / {next(iter(editable))!r}
+with tempfile.TemporaryFile() as task:
+    task.write(prompt.read_bytes() + b'\\n\\n' + sys.stdin.buffer.read())
+    task.seek(0)
+    os.dup2(task.fileno(), 0)
+'''
+        layout.write(product / 'launch.py', prefix + (adapter / original['launcher']).read_text(encoding='utf-8'))
+        return
     layout.write(product / 'product.json', json.dumps(descriptor))
     layout.write(product / 'launch.py', f'''import os
 from pathlib import Path
@@ -144,6 +165,17 @@ def validate_candidate(scene, harness):
             raise ConfigError(f'Not an editable path: {rel}')
 
 
+def _check_public(paths):
+    # Path disjointness alone misses hard links to labels and credentials.
+    for path in paths:
+        path = Path(path).expanduser()
+        for item in (path.rglob('*') if path.is_dir() else [path]):
+            if item.is_file() and (item.stat().st_nlink != 1 or item.name.lower() in
+                                   ('.env', 'site.toml', 'credentials.json', 'id_rsa', 'id_ed25519') or
+                                   item.name.lower().startswith('.env.')):
+                raise ConfigError('Keep linked files and credential files out of public project inputs.')
+
+
 def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None, experiment=None):
     layout = Layout()
     data = deepcopy(draft) if draft is not None else project._read(root / project.PROJECT_NAME)[1]
@@ -170,7 +202,17 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None, ex
         grading['checks'] = {k: v for k, v in grading['checks'].items() if k == trial_id}
     else:
         split, _ = project._split(tasks, 'tasks')
-    source = _path(root, agent['runtime'], directory=not pairs)
+    site_path = project.find_site(site, root)
+    machine = project.load_site(site_path)
+    installed = agent['runtime'][1:] if pairs and agent['runtime'] in ('@claude-code', '@dsh') else None
+    if installed:
+        if machine.descriptions.get(installed) != runtime.built_in(installed):
+            raise ConfigError(f'PRODUCT_REQUIRED: register the built-in {installed} runtime in the site.')
+        source = machine.products[installed]
+        if problem := runtime.problem(source, runtime.built_in(installed)):
+            raise ConfigError(f'PRODUCT_REQUIRED: {problem}')
+    else:
+        source = _path(root, agent['runtime'], directory=not pairs)
     cases = _path(root, tasks['path'], directory=not pairs or labels is not None)
     rule = _path(root, grading['rule'], directory=False)
     package = rule if pairs else _path(root, 'grading')
@@ -201,6 +243,9 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None, ex
             disjoint(path, other, 'program inputs')
     editable = {}
     for name in project._strings(agent['editable'], 'agent.editable'):
+        if installed and name == '@task':
+            editable['task.md'] = None
+            continue
         path = _path(root, name, directory=name.endswith('/'))
         if path.relative_to(root).parts[0] in ('start', 'MANIFEST.md'):
             raise ConfigError('Reserved harness path')
@@ -209,14 +254,18 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None, ex
         editable[path.relative_to(root).as_posix() + ('/' if path.is_dir() else '')] = path
     if not editable:
         raise ConfigError('Specify agent.editable')
-    site_path = project.find_site(site, root)
-    machine = project.load_site(site_path)
-    for path in [*fixed, *editable.values()]:
+    public_files = [p for p in editable.values() if p is not None]
+    for path in [*fixed, *public_files]:
         disjoint(path, site_path, 'site file and public inputs')
     material_paths = project._table(data.get('materials', {'paths': []}), 'materials', {'paths': list})['paths']
     paths = [resolve(root, m) for m in project._strings(material_paths, 'materials.paths')]
-    keep = [('private or fixed inputs', p) for p in [*reserved, *editable.values(), site_path]]
+    keep = [('private or fixed inputs', p) for p in [*reserved, *public_files, site_path]]
     check_materials([*paths, *extra], 'materials', keep)
+    _check_public([*public_files, *paths, *extra])
+    if pairs:
+        _check_public([item for item, _, _ in pairs.values() if isinstance(item, Path)])
+        if not installed:
+            _check_public([source, *dependencies])
     for index, path in enumerate(paths):
         if not (path.is_dir() or path.is_file()) or any(p.is_symlink() for p in path.rglob('*')):
             raise ConfigError('Materials must be files or directories without symbolic links')
@@ -233,8 +282,8 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None, ex
         if 'adapter' in item:
             item['adapter'] = str(machine.descriptions[name])
     site_data['harbor'] = machine.harbor
-    site_data['products'][PRODUCT] = {'path': 'runtime', 'adapter': 'adapter'}
-    _adapter(layout, source, command, editable)
+    site_data['products'][PRODUCT] = {'path': str(source) if installed else 'runtime', 'adapter': 'adapter'}
+    _adapter(layout, source, command, editable, installed=installed)
     layout.write(Path('site.toml'), task_toml.dump_toml(site_data))
     layout.write(Path('rules.md'), rule.read_text(encoding='utf-8'))
     selected = [tid for ids in split.values() for tid in ids]
@@ -359,6 +408,9 @@ def program_plan(root, site, draft, digest, *, target, options=None, trial_id=No
     plan.summary['split'] = config.split
     if paired:
         plan.summary['program']['mode'] = 'paired'
+        if layout.external_runtime:
+            plan.summary['program'].update(product=agent['runtime'][1:], harness_args=[],
+                editable=['task.md'] if agent['editable'] == ['@task'] else agent['editable'])
         if 'args' in agent:
             plan.summary['program'].update(args=agent['args'], harness_args=[i for i, a in enumerate(agent['args'], 1)
                 if a in ('{harness}', '{prompt}')])

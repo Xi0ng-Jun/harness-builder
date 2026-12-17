@@ -36,8 +36,8 @@ def _service(path):
     return result
 
 
-def inspect(root, site):
-    # The delegate decides what is authorized to open. Never traverse a data tree here.
+def inspect(root, site, *, discover=False, scripts=(), tables=()):
+    # Default inventory is top-level names only. Deeper inspection is opt-in.
     files = {'scripts': [], 'tables': [], 'documents': [], 'folders': []}
     for p in sorted(root.iterdir()):
         if p.name.startswith('.') or p.is_symlink() or p.name in ('state', 'output', 'task-check', 'scenario'):
@@ -50,6 +50,24 @@ def inspect(root, site):
                 if p.suffix.lower() in extensions:
                     files[category].append(p.name)
     machine = project.find_site(site, root, required=False)
+    from importlib.metadata import PackageNotFoundError, version
+    extra = {}
+    try:
+        extra['version'] = version('harness-builder')
+    except PackageNotFoundError:
+        extra['version'] = 'source'
+    if machine:
+        station = project.load_site(machine)
+        extra['default_model'] = station.default_model
+        extra['products'] = {name: 'available' if not runtime.problem(path, station.descriptions[name]) else 'check'
+                             for name, path in station.products.items() if name in runtime.BUILT_IN}
+    if discover or scripts or tables:
+        from . import discovery, input_table, paired
+        info = discovery.inspect(root)
+        extra['discovery'] = info
+        extra['interfaces'] = {name: paired.interface(discovery.allowed_file(root, name, info)) for name in scripts}
+        extra['columns'] = {name: input_table.columns(discovery.allowed_file(root, name, info, table=True))
+                            for name in tables}
     action = 'prepare' if not machine else 'plan' if (root / project.PROJECT_NAME).exists() else 'inspect'
     return planning.incomplete([], stage='start', inventory=files, site=str(machine) if machine else None,
         next_action=action, guide_command=['hb-host', '--json', 'guide'], model_service=_service(machine),
@@ -57,7 +75,7 @@ def inspect(root, site):
                       *({'prepare': ['prepare', '--product', 'claude-code'], 'plan': ['plan'],
                          'inspect': ['connect']}[action])],
         decisions=['fixed scoring rule and examples', 'public vs reserved cases', 'editable files and materials',
-                   'model, limits and authorization'], deadline=window.intake_deadline())
+                   'model, limits and authorization'], deadline=window.intake_deadline(), **extra)
 
 
 def _interactive(args, env, deadline):

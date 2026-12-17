@@ -1,5 +1,27 @@
 # 服务器验收
 
+## 0.5.0rc1：只验接入
+
+先在本地运行[七场景检查](assessments/first-use/README.md)。只为验证真实容器中的现成产品入口时，在已装 Harbor 0.24.x、Docker、固定 Python 镜像和 Claude Code 运行包的服务器执行：
+
+```sh
+lab=$(mktemp -d "$HOME/hb-intake05.XXXXXXXX")
+git clone --depth 1 --single-branch -b codex/hb-onboarding-05 \
+  https://github.com/Xi0ng-Jun/harness-builder.git "$lab/hb"
+python3 -B "$lab/hb/tools/verify_program.py" --no-program --runtime-dir /path/to/runtimes
+```
+
+`--runtime-dir` 指向包含 `claude-code/` 的目录。无需升级已有安装或修改站点。独立测试目录会保留，测试原始工单和原判卷、移出示例程序、复用已安装产品，先单题再续验全部。成功标志为 `PASS: 4/4`。它不传上游凭据，不发模型请求，不执行开发、试跑或考试。`launch_ready=false` 是预期结果。验证的是题目接入和容器中的版本入口，不是 Agent 实际解题。
+
+在另一个空目录接入 ALW（站点已登记 DSH 和 Claude Code），不修改题库，不手填题号：
+
+```sh
+hb-host init --taskset alw --tasks /path/to/AnalogLayoutWorld/tasks --agent dsh --model MODEL
+hb-host --json plan
+```
+
+通用 `plan` 检查两份 Dockerfile 的固定摘要、无构建覆盖的全局 `ARG` 和已识别的单服务独立判卷 Compose 声明，不接受任意 Compose 文件。`REFERENCE_REQUIRED` 时按 `required_references` 中的题号逐项提供已知产物目录及原分数，格式为 `[evaluation.checks.题号]` 下的 `reference`、`score`。保留原目录层次 `artifacts/alb-workspace/submission`。没有已知产物或分数时停在此处，不能把静态通过当作验题通过。
+
 ## 0.4.0：已有项目只读复核
 
 在共享服务器用独立目录从 GitHub 取工具。原来的站点、模型环境、运行包、业务目录都不必重建。将下面的 `old` 改为旧站点所在目录，在同一终端执行。安装不带 `--program`，不触碰旧站点和全局安装。后两条 `--json` 只预览，不执行容器或调用模型。

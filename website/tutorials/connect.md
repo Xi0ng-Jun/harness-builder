@@ -10,6 +10,49 @@
 | 已配置模型服务，希望工具带我接入 | 在可信目录用 `hb-host start --time-limit 30m '保留已有评分和分组，只修改提示词'`。仅准备和验题时加 `--prepare-only` |
 | 想手动操作、不调用接入模型 | 直接使用下面的 `connect` 流程 |
 | 已有 `project.toml` | 文件程序直接用 `hb-host optimize`，Harbor 项目用 `hb-host plan`。同名文件若不是本工具配置，请在独立目录工作 |
+| 只有案例与判卷，没有程序 | `hb-host connect --agent claude-code`，可改用已登记的 `dsh`，不用自己封装题目 |
+
+## 无 README 或非标准布局
+
+`hb-host --json start --discover` 最多查看四层子目录和 2000 个条目，列出候选的相对路径，不发送文件或调用模型。`truncated` 表示清单不完整。默认跳过常见归档、保留区和识别到的配对树内容。名称只作线索，不保证识别自定义保密分组。用 `hb-host --json start --inspect-script src/worker.py` 查看获准程序的字面参数名和环境变量名，既不导入也不运行脚本。动态参数、业务含义仍需核实。
+
+输入目录 `data/raw` 和标签目录 `data/answer-key` 都含 `tune/`、`sealed/` 时，不必改名。显式指定分组，按结果补齐 `draft`，再走 `connect --check`、`connect --apply`。非标准接口的 `args` 示例见下文。
+
+```sh
+hb-host --json connect --inputs data/raw --labels data/answer-key \
+  --practice-value tune --exam-value sealed
+```
+
+## 没有业务程序
+
+在已有配对文件、固定 Python 评分器和有效错例的目录中，选择站点已登记的内置产品。`--agent` 也可以与上面的目录参数、下文的 `--table ... --per-case` 合用。模型、授权和验题要求不变。
+
+```sh
+hb-host connect --agent claude-code --apply
+hb-host plan --test
+```
+
+产品从 `input.txt` 读任务，写一个声明的提交文件，默认 `result.json`。已有唯一提示词时核对它是否允许修改。没有提示词时 `@task` 仅在隔离副本生成 `task.md`，要求输入本身写清任务和答案格式；若输入只有数据，先补一份公开任务说明 `prompt.txt`。`@claude-code` 和 `@dsh` 是生成适配器的标识，不是可执行路径。验题只验证评分和产品版本入口，不能证明模型能做对题。
+
+## 受限委托
+
+外部 Agent 直接在你的账号下运行时，HB 无法阻止它绕开命令读原件。需隔离时，**由可信操作者**在原目录执行：
+
+```sh
+hb-host connect --handoff ../review --include rules.md
+```
+
+适用于新建配对或表格项目。交接目录必须是项目外的新目录。默认仅有 `draft.json` 和 `context.json`，含路径、题号、分组、模型名及候选信息，不含样本内容。每个 `--include` 只复制一份经你审核的可公开脚本或说明（最多 1 MiB）。不要选择含密钥、私有判卷或答案的文件。已映射数据、链接、历史目录和表格不能作为附件。把**仅此目录**交给无原件访问权限的账号或隔离环境，要求只返回草稿。不要直接执行返回的脚本，不能让它自行决定分数或分组。
+
+核实返回的任务映射、脚本、材料路径、可改范围、模型和分数后，在原环境操作。检查通过不是授权；只有确认后才执行后两条。
+
+```sh
+hb-host --json connect --check < ../review/draft.json
+hb-host --json connect --apply < ../review/draft.json
+hb-host --json plan --test
+```
+
+到这里即可结束接入。普通文件项目通过后提示的 `hb-host --json optimize` 仅预览新计划，正式运行要另行授权。验题结果 `ready=true` 不代表模型服务已探测、已运行或已获得授权。
 
 ## 跟着向导走
 
@@ -61,7 +104,7 @@ hb-host optimize --time-limit 30m
 
 示例填站点模型名，回车选择 `wrong.json`，输入 `1 0 0` 表示正确、错误、缺交的预期分数，再核对确认。真实项目用自己的分数和**格式有效、内容错误**的提交。可给一个通用错例，也可按题号存为 `wrong/D01.json`、`wrong/H01.json` 等，把错例路径设为 `wrong/`。各题预期分数不同则用下方通用布局。
 
-手动模板默认使用 Claude Code，与原程序同模型，开发请求上限 40 次。模板中的 6 分钟仅用于原有 `go` 流程。工具从原件生成隔离工作区。模型变量映射只填变量名；示例 `SUPPORT_*` 在容器内自动映射，不用再配一套密钥。
+新配对模板默认使用 Claude Code，与原程序同模型，开发请求上限 40 次。原有 `go` 流程只用模板中的开发上限（新模板 30 分钟，旧项目保持原值），不代表整轮限时。工具从原件生成隔离工作区。模型变量映射只填变量名；示例 `SUPPORT_*` 在容器内自动映射，不用再配一套密钥。
 
 用 `hb-host results` 查看进度和交付目录。程序仍使用原始调用方式，仅把提示词参数换成导出目录中的 `harness/prompt.txt`，恢复原参数即可回退。
 

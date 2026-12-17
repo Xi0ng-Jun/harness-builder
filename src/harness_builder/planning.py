@@ -147,7 +147,8 @@ def _products(config: project.Project, site: project.Site, errors, layout=None) 
             errors.append(issue('MODEL_REQUIRED', role + '.model',
                                 f'Set the {role} model name in project.toml.', user=True))
         if role == 'solver' and layout:
-            products[role] = {'product': name, 'runtime': layout.digest('runtime'),
+            identity = tree_hash(layout.external_runtime) if layout.external_runtime else layout.digest('runtime')
+            products[role] = {'product': name, 'runtime': identity,
                               'adapter': layout.digest('adapter'), 'model': config.models[role]}
             continue
         if name not in site.products:
@@ -193,6 +194,14 @@ def resolve(config: project.Project, site: project.Site, *, target: str, layout=
         if errors:
             return Plan(config, site, {}, {}, summary)
         grading = evaluation.manifest(config, site, layout=layout)
+        if not layout and (missing := evaluation.missing_references(config, grading)):
+            tid = next(iter(missing))
+            errors.append(issue('REFERENCE_REQUIRED', 'evaluation.checks',
+                f'{len(missing)} saved references needed. Set [evaluation.checks.{tid}] reference (folder containing '
+                f'{", ".join(missing[tid])}) and score (known value). Do not infer scores.'))
+            summary.update(required_references=missing, evaluation_id=evaluation.digest(grading),
+                           next_action='provide_references')
+            return Plan(config, site, grading, {}, summary)
         checks = evaluation.checks(config, grading, layout=layout)
         if layout:
             initial = layout.digest('adapter/harness')
@@ -340,7 +349,11 @@ def describe(plan: dict) -> str:
                          f"repeats: {scope['repeats']}")
             lines.extend(f"Material: {row['name']} ({row['hash']})" for row in plan['materials'])
         b = plan['budget']
-        lines.extend([f"Development only: {_limits(b['developer'])}; parallel runs: {b['parallel_runs']}",
+        if plan.get('optimization'):
+            lines.append('Optimization: default 30 min after separate approval; onboarding and validation excluded. '
+                         'Preview a new plan ID; do not reuse this ID.')
+        label = 'Legacy go development only' if plan.get('optimization') else 'Development only'
+        lines.extend([f"{label}: {_limits(b['developer'])}; parallel runs: {b['parallel_runs']}",
                       f"Per run: {_limits(b['per_run'])}; access check: 1 run",
                       'Access check, baseline, delivery and exam are outside the development budget.'])
         for label, key in [('Baseline', 'baseline'), ('Delivery per nomination', 'delivery_per_nomination'),
@@ -368,6 +381,8 @@ def describe(plan: dict) -> str:
                 lines.append(f"  expected: {row['expected']}")
         lines.append(f"Evidence: {validation['directory']}")
     lines.extend(f"{i['code']} [{i['path']}]: {i['message']}" for i in plan['issues'])
+    for tid, paths in plan.get('required_references', {}).items():
+        lines.append(f"  {tid}: {', '.join(paths)}")
     lines.extend(f"Before launch: {i['message']}" for i in plan.get('launch_issues', ()))
     if plan.get('cases') and any(i['code'] == 'SPLIT_REQUIRED' for i in plan['issues']):
         lines.append('Available cases: ' + ', '.join(plan['cases']))

@@ -29,7 +29,11 @@
 | `hb-host optimize [--time-limit 30m]` | 文件程序独立编号实验，批准后计时，默认后台运行到交付。开发时间上限默认等于本轮总时间，`--development-time 10m` 可缩短；`--foreground` 在前台运行 |
 | `hb-host --json optimize [--test]` | 默认仅预览，`--test` 可补验。`launch_ready=true` 且获得批准后，保持预算参数并加 `--accept-plan ID` 启动 |
 | `hb-host optimize --resume 000001` | 原计划、原截止时间和剩余额度，不接受新时限。JSON 仍需明确批准 |
-| `hb-host --json start` | 仅返回顶层候选文件、模型服务配置状态和建议操作；不会打开会话或调用模型 |
+| `hb-host --json start` | 返回安装版本、顶层候选、站点运行包、模型服务配置状态和建议操作；不会打开会话或调用模型 |
+| `hb-host --json start --discover` | 扩展浅层文件清单。对获准文件可指定 `--inspect-script FILE` 查看静态参数名、`--inspect-table FILE` 查看 CSV 表头或 JSONL 首条对象的字段名。不要指定无表头 CSV 或敏感字段名的数据 |
+| `hb-host connect --agent claude-code` | 没有业务程序时接入普通配对或逐行表格，也支持 `dsh`；不执行产品 |
+| `hb-host connect --inputs DIR --labels DIR` | 明确指定配对树，使用 `--practice-value` 和 `--exam-value` 指定分组目录，默认 `dev` 和 `test` |
+| `hb-host connect --handoff DIR` | 新建项目外的受限交接目录。可重复 `--include FILE` 添加经审核的公开脚本或说明。须由主机隔离原件权限 |
 | `hb-host new support --example tickets` | 创建模拟业务原件，不生成项目或启动实验 |
 | `hb-host connect` | 只读发现现成程序和分组。`--apply` 交互确认或由 `--json` 从标准输入读取完整 `draft`；可选 `--time-limit 30m` 从接入起计时，覆盖验题、等待和执行，到期退出 124 |
 | `hb-host --json connect --check` | 从标准输入检查完整草稿，不写盘，也可用于已有配置的修订预览 |
@@ -37,6 +41,7 @@
 | `hb-host prepare` | 只读预览。`--apply` 只登记已有运行包，`--install` 允许安装缺失的包；已有站点不覆盖。`--local` 使用项目目录，`--runtime-dir DIR` 指定产品目录的父文件夹，`--model NAME` 在新站点记住模型名 |
 | `hb-host init --example tiny --model NAME` | 当前空目录生成两道固定评分教学题。开发上限 5 分钟、40 请求；另有接入、基线和交付开销 |
 | `hb-host init --rule grading/rules.md` | 从用户的固定评分标准生成草稿。已有完整 Harbor 判卷可用 `init --agent dsh --tasks tasks`，不会覆盖已有项目 |
+| `hb-host init --taskset alw --tasks DIR --agent dsh --model MODEL` | 使用内置已确定分组，`DIR` 指向 ALW 的 `tasks/`。仅创建项目；用 `plan` 复核已知参考产物及分数缺项 |
 | `hb-host plan` | 只读检查缺项，预览评分、划分、方法、范围、资源上限和计划编号 |
 | `hb-host plan --test-one 题号` | 只验文件程序的一道公开题，不调用模型。查看 `sample.passed`；不发布全量通过记录 |
 | `hb-host plan --test` | 执行私有验题，不消耗模型额度。检查已知交卷、空交卷、重判及产品启动，核对错误样例 |
