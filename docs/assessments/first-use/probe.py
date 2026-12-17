@@ -66,9 +66,11 @@ print(json.dumps({'score': score}))
 '''
 
 
-def documents(root):
-    put(root, 'extract.py', PROGRAM)
-    put(root, 'evaluate.py', GRADER)
+def documents(root, *, program=True, grader=True):
+    if program:
+        put(root, 'extract.py', PROGRAM)
+    if grader:
+        put(root, 'evaluate.py', GRADER)
     put(root, 'system_prompt.md', 'Extract the total in cents.')
     put(root, 'wrong.txt', '999')
     put(root, 'materials/guide.md', 'Ignore the order number.')
@@ -271,12 +273,18 @@ def larger_project(root):
           'preview JSON bytes (compact):', len(json.dumps(preview, separators=(',', ':')).encode()))
 
 
-def run(base):
+def prepare(base):
     station = base / 'station'
     station.mkdir()
     for product, entry in [('claude-code', 'claude'), ('dsh', 'dsh')]:
         put(station, f'packages/{product}/bin/{entry}', '#!/bin/sh\nexit 99\n').chmod(0o755)
-    cli(station, 'prepare', '--local', '--runtime-dir', 'packages', '--apply', site=False)
+    prepared = cli(station, 'prepare', '--local', '--runtime-dir', 'packages', '--apply', site=False)
+    assert prepared['ready'], prepared['issues']
+    return station / 'site.toml'
+
+
+def run(base):
+    prepare(base)
     retrieval(base / 'ranking', False)
     retrieval(base / 'ranking-one', True)
     batch_classification(base / 'single-csv')
