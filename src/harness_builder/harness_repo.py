@@ -118,6 +118,10 @@ def make_user_writable(root: Path) -> int:
 
 
 class HarnessRepo:
+    prefix = 'v'
+    saved_event = 'harness_saved'
+    restored_event = 'version_restored'
+
     def __init__(self, root: str | Path, ledger: Ledger):
         self.root = Path(root)
         self.versions_dir = self.root / "versions"
@@ -134,12 +138,12 @@ class HarnessRepo:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
     def versions(self) -> list[dict]:
-        metas = [json.loads(p.read_text()) for p in self.versions_dir.glob("v*.json")]
+        metas = [json.loads(p.read_text()) for p in self.versions_dir.glob(f"{self.prefix}*.json")]
         return sorted(metas, key=lambda m: int(m["version"][1:]))
 
     def get(self, version: str) -> dict:
         p = self.versions_dir / f"{version}.json"
-        if not version.startswith("v") or not version[1:].isdigit() or not p.is_file():
+        if not version.startswith(self.prefix) or not version[1:].isdigit() or not p.is_file():
             raise HarnessError(f"no harness version {version!r}")
         return json.loads(p.read_text())
 
@@ -191,7 +195,7 @@ class HarnessRepo:
             raise HarnessError('Restore needs a new writable directory without links') from None
         finally:
             os.close(parent)
-        return self.ledger.append('version_restored', version=version, hash=meta['hash'],
+        return self.ledger.append(self.restored_event, version=version, hash=meta['hash'],
                                   to=rel.as_posix())['data']
 
     def save(self, folder: str | Path, note: str = "") -> dict:
@@ -210,8 +214,8 @@ class HarnessRepo:
                     if meta["hash"] == digest:
                         return meta
                 taken = [int(m.group(1)) for p in self.versions_dir.iterdir()
-                         if (m := re.fullmatch(r"v(\d+)(?:\.json)?", p.name))]
-                version = f"v{max(taken, default=-1) + 1}"
+                         if (m := re.fullmatch(self.prefix + r"(\d+)(?:\.json)?", p.name))]
+                version = f"{self.prefix}{max(taken, default=-1) + 1}"
                 dst = self.versions_dir / version
                 os.chmod(copy, 0o755)  # moving a directory needs write permission on it
                 os.rename(copy, dst)
@@ -220,7 +224,7 @@ class HarnessRepo:
                 # written whole or not at all: other processes list versions at any time
                 (tmp / "meta").write_text(json.dumps(meta))
                 os.replace(tmp / "meta", self.versions_dir / f"{version}.json")
-                self.ledger.append("harness_saved", **meta)
+                self.ledger.append(self.saved_event, **meta)
                 return meta
         finally:
             remove_tree(tmp)

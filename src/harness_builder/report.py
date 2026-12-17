@@ -244,7 +244,9 @@ def _exam(sitting: dict, run_entries: dict) -> dict:
              for o in start["objects"]}
     upstream_errors = {o["name"]: 0 for o in start["objects"]}
     sent: dict = {o["name"]: {} for o in start["objects"]}  # parameter group -> requests
-    for slot in exam.slots(start):
+    slots = exam.slots(start)
+    completed = 0
+    for slot in slots:
         repeat, task, name = slot
         rows = []
         for e in attempts.get(slot, []):
@@ -270,11 +272,14 @@ def _exam(sitting: dict, run_entries: dict) -> dict:
                 key = json.dumps(g["params"], sort_keys=True)
                 sent[name][key] = sent[name].get(key, 0) + g["requests"]
         last = rows[-1]["outcome"] if rows else None
+        if rows and (last != 'invalid' or len(rows) > start['settings']['invalid_reruns']):
+            completed += 1
         counts = (rows[-1]["score"] if last == "scored"
                   else failure_score if last == "no_score" else None)
         scores.setdefault(name, {}).setdefault(task, []).append(
             {"repeat": repeat, "counts": counts, "attempts": rows})
     return {"exam": start["exam"], "record": sitting["start"]["seq"],
+            "progress": dict(finished=completed, total=len(slots), attempts=len(sitting['runs'])),
             "time": sitting["start"]["time"],
             "status": "unfinished" if end is None else end["kind"].removeprefix("exam_"),
             "objects": start["objects"], "tasks": start["tasks"], "settings": start["settings"],
@@ -318,6 +323,13 @@ def build(state: State) -> dict:
     developer, dev_run_use = _usage(of("dev_session_finished")), _usage(
         dev_runs + asked("run_aborted", False))
     sessions = of("dev_session_finished")
+    research = {}
+    if saved := of('researcher_saved'):
+        selections, fallbacks = of('researcher_selected'), of('delivery_fallback')
+        research['researcher'] = dict(
+            selected=selections[-1]['data']['version'] if selections else 'r0',
+            versions=_count(saved), selections=_count(selections),
+            fallback=fallbacks[-1]['data']['version'] if fallbacks else None)
     return {
         "generated": now(),
         "ledger": {"entries": len(entries), "last_hash": entries[-1]["hash"] if entries else "",
@@ -337,6 +349,7 @@ def build(state: State) -> dict:
             "access_checks": _usage([e for e in runs if e["data"]["area"].startswith(
                 check.AREA + "/")])},
         "development": {
+            **research,
             "sessions": {**_count(sessions), "seconds": round(
                 sum(e["data"]["seconds"] for e in sessions), 3)},
             "baseline_runs": _count(base_runs),
@@ -582,6 +595,10 @@ def render(r: dict) -> str:
     out.append("")
 
     out += ["### 开发过程", ""]
+    if research := dev.get('researcher'):
+        out.append(f"- 开发 Agent 选定版本：{research['selected']}；已保存 "
+                   f"{research['versions']['count']} 个版本{_refs(research['versions']['records'])}；"
+                   f"超时保底：{research['fallback'] or '未指定'}")
     for label, key in (
         ("开发前基线运行次数", "baseline_runs"),
         ("开发运行次数", "runs"),

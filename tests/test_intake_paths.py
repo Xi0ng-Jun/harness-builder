@@ -173,6 +173,9 @@ def test_validation_handoff_is_not_authorization(tickets, operator, tmp_path, mo
     assert send(operator, monkeypatch, draft, '--apply', *options)['created']
     plan = operator('plan', '--test')
     assert plan['ready'] and plan['launch_ready']
+    description = planning.describe(plan)
+    assert ('Optimization: default 30 min after separate approval' in description) == (not shared)
+    assert 'Delivery: static' not in description
     if shared:
         assert plan['next_command'] == ['hb-host', 'go', '--detach'] and 'deadline' in plan
     else:

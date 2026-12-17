@@ -349,6 +349,8 @@ def describe(plan: dict) -> str:
                          f"repeats: {scope['repeats']}")
             lines.extend(f"Material: {row['name']} ({row['hash']})" for row in plan['materials'])
         b = plan['budget']
+        if plan.get('delivery_check') == 'static':
+            lines.append('Delivery: static files and hash only; no trial, no score threshold.')
         if plan.get('optimization'):
             lines.append('Optimization: default 30 min after separate approval; onboarding and validation excluded. '
                          'Preview a new plan ID; do not reuse this ID.')

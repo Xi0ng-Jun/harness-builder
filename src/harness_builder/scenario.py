@@ -33,7 +33,7 @@ LIMIT_KEYS = ("run_seconds", "score_seconds", "enter_seconds", "run_budget", "de
               "dev_seconds", "parallel_runs")
 DEVELOPER_OPTIONAL = {"image": str, "python": str, "memory": str, "cpus": (int, float),
                       "pids_limit": int, "product": str, "adapter": str,
-                      "method": str, "method_id": str,
+                      "method": str, "method_id": str, "delivery_check": str,
                       "product_runtime": str, "product_runtime_sha256": str}
 MODEL_KEYS = {"solver": str, "developer": str, "upstream_url": str, "upstream_key_env": str}
 MODEL_OPTIONAL = {"upstream_auth_header": str, "upstream_auth_prefix": str,
@@ -232,8 +232,7 @@ def call(argv: tuple[str, ...] | list[str], *, cwd: Path, env: dict[str, str], l
             timed_out = True
             _signal_group(proc.pid, signal.SIGTERM)
             try:
-                left = window.remaining_seconds()
-                proc.wait(timeout=KILL_GRACE_SECONDS if left is None else min(KILL_GRACE_SECONDS, left))
+                proc.wait(timeout=window.cleanup_seconds(KILL_GRACE_SECONDS))
             except subprocess.TimeoutExpired:
                 pass
         finally:
@@ -432,6 +431,8 @@ def _developer(dev, root: Path) -> dict:
             raise ScenarioError(f"developer: {k} has the wrong type")
     if "product" in dev and not dev["product"]:
         raise ScenarioError("developer: product must be a non-empty string")
+    if dev.get('delivery_check', 'trial') not in ('static', 'trial'):
+        raise ScenarioError('developer: delivery_check must be static or trial')
     if "adapter" in dev:
         rel = dev["adapter"]
         if not rel:

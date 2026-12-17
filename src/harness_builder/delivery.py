@@ -1,4 +1,4 @@
-"""Delivery (rule 6): freeze the delivered version, then try it once on a practice task.
+"""Delivery (rule 6): freeze the delivered version, with an optional practice trial.
 
 The delivered version is the last one the developer agent named. The check
 
@@ -6,7 +6,8 @@ The delivered version is the last one the developer agent named. The check
    executable ``start`` and a non-empty ``MANIFEST.md``;
 2. freezes it: the version, its hash and the manifest's hash go on the ledger, and
    from then on the exam accepts only a folder with exactly that hash;
-3. runs one practice task with a new copy of the folder in a new temporary
+3. unless the approved scenario chose static checks only, runs one practice
+   task with a new copy of the folder in a new temporary
    directory outside the state directory, with the scenario's own limits, on a
    budget pool of its own (so it works when the development budget is used up).
 
@@ -264,9 +265,9 @@ def _folder_problems(state: State, version: str) -> tuple[list[str], str | None]
     except (HarnessError, OSError) as e:
         return [f"the stored version cannot be read: {e}"], None
     start, manifest = folder / START_NAME, folder / MANIFEST_NAME
-    if not start.is_file() or not os.access(start, os.X_OK):
+    if start.is_symlink() or not start.is_file() or not os.access(start, os.X_OK):
         problems.append(f"{START_NAME} is missing or not executable")
-    if not manifest.is_file() or not manifest.read_bytes().strip():
+    if manifest.is_symlink() or not manifest.is_file() or not manifest.read_bytes().strip():
         problems.append(f"{MANIFEST_NAME} is missing or empty")
     else:
         manifest_hash = hashlib.sha256(manifest.read_bytes()).hexdigest()
@@ -274,7 +275,7 @@ def _folder_problems(state: State, version: str) -> tuple[list[str], str | None]
 
 
 def check(state: State, gateway, task: str | None = None) -> dict:
-    """Freeze the delivered version and try it on one practice task; return the check's record."""
+    """Freeze the nominated version, perform the configured check and return its record."""
     with exclusive(state.root, "delivery check"):
         if state.revalidate:
             state.revalidate()
@@ -291,10 +292,17 @@ def check(state: State, gateway, task: str | None = None) -> dict:
         base = {"version": version, "hash": digest, "designation": named["seq"]}
 
         problems, manifest_hash = _folder_problems(state, version)
+        if not problems and state.repo.get(version)['hash'] != digest:
+            problems.append('the stored version differs from the nomination')
+        if scenario.developer.get('delivery_check') == 'static':
+            base['mode'] = 'static'
         if problems:
             return ledger.append("delivery_checked", **base, outcome="failed",
                                  problems=problems, task=None, area=None, run=None)["data"]
         ledger.append("delivery_frozen", **base, manifest_sha256=manifest_hash)
+        if base.get('mode') == 'static':
+            return ledger.append('delivery_checked', **base, outcome='passed', problems=[],
+                                 task=None, area=None, run=None, manifest_sha256=manifest_hash)['data']
 
         fresh = Path(tempfile.mkdtemp(prefix="hb-trial-"))
         try:

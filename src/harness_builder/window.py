@@ -10,11 +10,30 @@ from .project_paths import ConfigError
 
 # SIGALRM reaches the CLI thread only. The operation workers share its stop time.
 _stop_at = None
+_development_end = None
 
 
 def remaining_seconds():
-    end = _stop_at
+    end = earliest(_stop_at, _development_end)
     return None if end is None else max(0, end - time.monotonic())
+
+
+def cleanup_seconds(grace):
+    # A development cutoff still needs SIGTERM cleanup (e.g. Harbor teardown).
+    # Only the outer, whole-project deadline can shorten this grace period.
+    return grace if _stop_at is None else max(0, min(grace, _stop_at - time.monotonic()))
+
+
+@contextmanager
+def development(end):
+    """Bound in-flight command workers too, without firing the project-wide alarm."""
+    global _development_end
+    previous = _development_end
+    _development_end = earliest(previous, end)
+    try:
+        yield
+    finally:
+        _development_end = previous
 
 
 class Expired(BaseException):

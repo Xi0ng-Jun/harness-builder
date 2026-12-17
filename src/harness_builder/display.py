@@ -343,9 +343,17 @@ def status_text(
     sess_n = dev["sessions"]["count"]
     lines.extend(_wrap(
         f"{sess_n} session(s), time {used_time} / {lim_time}, requests {req_str}",
-        indent="development: ",
+        indent="settled:     " if dev.get('live') else "development: ",
         subsequent="             ",
     ))
+    if live := dev.get('live'):
+        left = duration_text(live['remaining_seconds'], none_text='unlimited')
+        active = f" ({live['researcher']})" if live['researcher'] else ''
+        lines.append(f"live:        {live['session']}{active}, {duration_text(live['seconds'])} elapsed, "
+                     f"~{left} left, requests {live['requests'] if live['requests'] is not None else '?'}")
+    if research := dev.get('researcher'):
+        lines.append(f"researcher:  selected {research['selected']}, {research['versions']['count']} saved, "
+                     f"solver fallback: {research['fallback'] or 'none'}")
 
     deliv = report_data["delivery"]
     designations = deliv["designations"]
@@ -389,6 +397,9 @@ def status_text(
     else:
         for x in exams:
             lines.append(f"exam {x['exam']} ({x['status']}):")
+            if progress := x.get('progress'):
+                lines.append(f"  {progress['finished']}/{progress['total']} complete, "
+                             f"{progress['attempts']} attempt(s)")
             if x["results"] is None:
                 lines.append("  unfinished (no final results)")
             else:
@@ -447,9 +458,11 @@ def exam_text(record: dict, *, closed: bool = False) -> str:
 def verify_text(problems: dict) -> str:
     """Format `hb-host verify` result."""
     if not any(problems.values()):
+        if 'researcher_versions' in problems:
+            return 'ok: ledger, materials, harness and researcher versions verified'
         return "ok: ledger, materials, and harness versions verified"
     lines: list[str] = []
-    for key in ("ledger", "materials", "harness_versions", "baseline_import"):
+    for key in ("ledger", "materials", "harness_versions", "researcher_versions", "baseline_import"):
         items = problems.get(key) or []
         if items:
             for item in items:

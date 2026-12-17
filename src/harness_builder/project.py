@@ -377,8 +377,10 @@ def parse_project(path, data, digest, *, site_path=None, generated=False, trial_
                           f'{f" (site file {site.path})" if site else " (no site file found)"}: '
                           f'{e}') from None
     dev = _table(data['developer'], f'{label} [developer]',
-                 {'product': str, 'model': str, 'hours': NUMBER, 'requests': int}, {'method': str})
+                 {'product': str, 'model': str, 'hours': NUMBER}, {'method': str, 'requests': int})
     selected = method.load(dev.get('method', 'default'))
+    if 'requests' not in dev and selected['name'] != 'research-v2':
+        raise ConfigError(f'{label} [developer]: missing requests')
     descriptions = site.descriptions if site else {}
     try:
         dev_where = runtime.folder(dev['product'], descriptions)
@@ -401,7 +403,7 @@ def parse_project(path, data, digest, *, site_path=None, generated=False, trial_
             **limits,
             'run_seconds': _positive(solver['hours_per_task'], f'{label} [solver] hours_per_task') * 3600,
             'dev_seconds': _positive(dev['hours'], f'{label} [developer] hours') * 3600,
-            'dev_budget': {'requests': dev['requests']}})
+            'dev_budget': {'requests': dev['requests']} if 'requests' in dev else None})
     except scenario.ScenarioError as e:
         raise ConfigError(f'{label} [limits]: {e}') from None
     exam = _table(data['exam'], f'{label} [exam]',
@@ -768,6 +770,7 @@ model = "<开发模型名>"
 # 整个开发阶段最多几小时
 hours = 24
 # 整个开发阶段最多几次模型请求（开发 agent 自己的加上它发起的运行）
+# 仅 method = "research-v2" 可省略 requests，按 hours 限时。单次做题另看 run_budget。
 requests = 6000
 
 [limits]

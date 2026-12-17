@@ -83,6 +83,23 @@ def main(argv=None):
                                   "(default: $HB_WORKSPACE/enter/TASK)")
     e.add_argument("command", nargs=argparse.REMAINDER)
     d = sub.add_parser("deliver", help="name a harness version as the delivery")
+    sub.add_parser('save', help='snapshot solver without nominating').add_argument('--harness')
+    sub.add_parser('fallback', help='choose solver if development expires').add_argument('--version', required=True)
+    researcher = sub.add_parser('researcher', help='developer snapshots, independent of solver versions')
+    actions = researcher.add_subparsers(dest='action', required=True)
+    actions.add_parser('list')
+    actions.add_parser('save')
+    actions.add_parser('use').add_argument('version')
+    diff = actions.add_parser('diff')
+    diff.add_argument('left')
+    diff.add_argument('right')
+    restore = actions.add_parser('restore')
+    restore.add_argument('version')
+    restore.add_argument('--to', required=True)
+    worker = sub.add_parser('worker', help='run one developer child inside this sandbox; see researcher.md')
+    worker.add_argument('--brief', required=True)
+    worker.add_argument('--researcher', help='saved rN or draft; default: active researcher')
+    worker.add_argument('--timeout', type=int)
     g = d.add_mutually_exclusive_group()
     g.add_argument("--version")
     g.add_argument("--harness")
@@ -108,6 +125,17 @@ def main(argv=None):
     w.add_argument("--timeout", type=float)
     ns = p.parse_args(argv)
 
+    # Shared sandbox, so this prevents accidental changes, not hostile ones.
+    if os.environ.get('HB_WORKER') and (ns.cmd in ('deliver', 'fallback') or
+            (ns.cmd == 'researcher' and ns.action == 'use')):
+        p.error('Leave researcher selection and solver nomination to the main developer')
+
+    if ns.cmd == 'worker':
+        if not os.environ.get('HB_RESEARCHERS'):
+            p.error('worker requires research-v2')
+        from research_runtime import worker
+        return worker(ns)
+
     if ns.cmd == "wait":
         reply = wait(ns.request_id, ns.timeout)
         if reply is None:
@@ -119,10 +147,10 @@ def main(argv=None):
     args, no_wait = {}, getattr(ns, "no_wait", False)
     if ns.cmd == 'run-many':
         args = {'tasks': ns.tasks, 'version': ns.version}
-    if ns.cmd in ('history', 'compare', 'diff', 'restore'):
+    if ns.cmd in ('history', 'compare', 'diff', 'restore', 'fallback', 'researcher'):
         args = {k: v for k,v in vars(ns).items() if k != 'cmd'}
-    if ns.cmd in ("run", "deliver"):
-        if ns.version:
+    if ns.cmd in ("run", "deliver", "save"):
+        if getattr(ns, 'version', None):
             args["version"] = ns.version
         else:
             args["harness"] = _workspace_rel(

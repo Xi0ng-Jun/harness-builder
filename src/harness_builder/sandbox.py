@@ -64,6 +64,7 @@ class Layout:
     versions: Path
     workspace: Path
     socket_dir: Path | None = None
+    researchers: Path | None = None
 
 
 def install_bin(bin_dir: Path, *, developer: Path | None = None) -> None:
@@ -146,6 +147,8 @@ class ContainerSandbox:
                   (lay.workspace, "/workspace", "rw")]
         if lay.socket_dir is not None:
             mounts.append((lay.socket_dir, "/hb-sock", "rw"))
+        if lay.researchers is not None:
+            mounts.append((lay.researchers, '/researchers', 'ro'))
         if self.product_runtime is not None:
             mounts.append((self.product_runtime, PRODUCT_MOUNT, "ro"))
         for host, inside, mode in mounts:
