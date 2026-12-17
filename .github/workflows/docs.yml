@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - feat/hb-product
   workflow_dispatch:
 
 permissions:

@@ -51,11 +51,11 @@
 
 `results`、`status`、`stop` 可以加六位编号；`export`、`view`、`verify`、`report` 用 `--experiment 编号`。默认选最新编号，没有时使用原有状态。用 `hb-host --state state results` 指定旧实验。`optimize` 不接收 `--state` 或 `--exam`，不能用 `go`、`check` 等单独阶段操作编号实验。需要考试的工作请使用原有 `plan` 和 `go` 流程。
 
-`init` 可用 `--model` 同时指定两端模型，`--developer-model` 单独指定开发模型，`--developer` 选择开发产品，`--method research-v1` 选择研究方法。`--hours` 和 `--requests` 只限开发阶段。对已有 Harbor 题集，重复 `--practice ID` 和 `--exam ID` 登记确认过的划分，不会自动开考。
+`init` 可用 `--model` 同时指定两端模型，`--developer-model` 单独指定开发模型，`--developer` 选择开发产品，`--method` 选择开发方法。`--hours` 和 `--requests` 只限开发阶段。对已有 Harbor 题集，重复 `--practice ID` 和 `--exam ID` 登记确认过的划分，不会自动开考。
 
 `--json` 放在子命令前。以上命令及 `status` 的业务响应都包含 `schema_version`、`stage`、`ready`、`issues`、`next_action`。`next_command` 是可选的参数数组，不带 `--json`，不能视作执行授权。计划的 `launch_issues` 列出缺失的本地模型环境，`launch_ready` 不代表服务已经实测。`PLAN_CHANGED` 不能沿用旧批准，`SCORING_RULE_REQUIRED` 要向用户询问，`BUDGET_EXHAUSTED` 不自动追加额度。`plan --exam` 和默认 `plan` 的编号不同，必须分别确认。改变沙盒、材料、目标阶段等选项时也要按相同选项预览。
 
-`[developer] method` 默认是 `"default"`。显式选择 `"research-v1"` 可用练习历史、版本比较、还原、批量试跑和跨会话研究快照。冻结后换方法需新实验。离线发行包里的 `skills/hb-operator/SKILL.md` 只供主机操作者使用。
+`[developer] method` 默认是 `"default"`。显式选择 `"research-v1"` 可用练习历史、版本比较、还原、批量试跑和跨会话研究快照。`"research-v2"` 还支持独立保存研究工具版本、委派子任务。切换方法不会移除已有预算，冻结后换方法需新实验。离线发行包里的 `skills/hb-operator/SKILL.md` 只供主机操作者使用。
 
 ### 准备
 
@@ -207,7 +207,7 @@ uses = 1
 | `[solver] harness` | 可选。用一个已有的外挂文件夹作为起点，代替产品自带的初始外挂 |
 | `[developer] product`、`model` | 开发 agent 和它用的模型 |
 | `[developer] hours` | 整个开发阶段最多几小时 |
-| `[developer] requests` | 整个开发阶段最多几次模型请求，开发 agent 自己的加上它发起的试跑的 |
+| `[developer] requests` | 开发 Agent、子任务和开发试跑合计的请求上限。仅 `research-v2` 可省略，省略后不限制开发总请求数 |
 | `[limits] score_seconds` | 一次判卷最多几秒 |
 | `[limits] enter_seconds` | 开发 agent 进题目环境执行一条命令最多几秒 |
 | `[limits] parallel_runs` | 同时进行几个运行 |

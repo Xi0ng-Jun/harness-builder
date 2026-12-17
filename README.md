@@ -141,6 +141,8 @@ hb-host results            # 随时查看进度、用量、候选与交付路径
 
 ## 仓库里的其他东西
 
+`main` 是安装和开发的共同主干。新功能从最新 `main` 分支开发，测试通过后合回。`research-v2` 是主干内可选的开发方法，无需切换 Git 分支。复现实验时请记录 `git rev-parse HEAD` 的完整提交号，避免跟随移动的分支。
+
 - `website/`：文档站的源文件。本地预览：`cd website && npm install && npm run docs:dev`。
 - `docs/`：设计文档（`method-design.md`、`product-design.md`）和接口说明（`scenario-interface.md`、`harbor-adapter.md`），写给要改这个工具的人。
 - `tools/offline_demo.py`：不需要 Docker 和模型服务的全流程自测，`python3 tools/offline_demo.py <wheel 文件>`。

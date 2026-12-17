@@ -11,7 +11,7 @@ hb-host init --example tiny --model MODEL
 hb-host plan --test
 ```
 
-把 `MODEL` 换成模型服务里的名称，两端共用。不同模型加 `--developer-model NAME`。默认方法 `default`，选择研究方法加 `--method research-v1`。不需要改 Dockerfile、执行 `setup` 或再次建子目录。
+把 `MODEL` 换成模型服务里的名称，两端共用。不同模型加 `--developer-model NAME`。默认方法 `default`，也可在 `init` 时加 `--method research-v1` 或 `--method research-v2`。切换方法不会取消示例的时间和请求上限。不需要改 Dockerfile、执行 `setup` 或再次建子目录。
 
 `plan --test` 可能构建镜像，但不调用模型。检查两题各自的 `reference 1.0`、`nop 0.0`、`replay 1.0` 和 `product ok`。只想验证判卷和程序启动，就停在这里。想在公开题上付费试一次，可以用 `hb-host try example-practice`，它不启动开发，也不替代正式基线。
 

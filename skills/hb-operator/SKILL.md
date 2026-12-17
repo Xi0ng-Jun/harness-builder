@@ -84,7 +84,7 @@ hours = 1
 requests = 100
 ```
 
-3. 程序支持 `--version`，从 stdin 读题，在工作目录生成约定文件。离线判卷读 `HB_CASE_DIR`（题下 `private/`）和 `HB_SUBMISSION_DIR`，只输出 `{"score": 数值}`。目录以 `/` 结尾。有关联题时在 `tasks.groups` 将题号映射到同一组，禁止跨组泄漏。开发方法默认 `default`，仅按委托指定 `research-v1`。
+3. 程序支持 `--version`，从 stdin 读题，在工作目录生成约定文件。离线判卷读 `HB_CASE_DIR`（题下 `private/`）和 `HB_SUBMISSION_DIR`，只输出 `{"score": 数值}`。目录以 `/` 结尾。有关联题时在 `tasks.groups` 将题号映射到同一组，禁止跨组泄漏。开发方法默认 `default`，仅按委托指定 `research-v1` 或 `research-v2`。保留已有预算，不因切换方法而移除限制。
 ## 检查与创建
 
 把**补齐的 draft 对象本身**作为 JSON 传入 `hb-host --json connect --check` 的 stdin，不是整个响应，不是 TOML。不要重复传表格参数，不在草稿里写 `deadline`。修正映射、参数和依赖，核对 `program`、`split`、`scoring` 和 `budget`。检查通过只表示静态可解析。获准后把同一份草稿交给 `hb-host --json connect --apply`，必要时附加 `--time-limit`。检查 `created=true`，此时 `ready=false` 是正常的。已有配置可以只校验候选草稿；`PROJECT_EXISTS` 时回到 `plan`，勿覆盖。可用 Python 标准库传值：

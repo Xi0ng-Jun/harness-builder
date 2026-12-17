@@ -6,7 +6,7 @@
 
 ```sh
 lab=$(mktemp -d "$HOME/hb-intake05.XXXXXXXX")
-git clone --depth 1 --single-branch -b codex/hb-onboarding-05 \
+git clone --depth 1 --single-branch -b main \
   https://github.com/Xi0ng-Jun/harness-builder.git "$lab/hb"
 python3 -B "$lab/hb/tools/verify_program.py" --no-program --runtime-dir /path/to/runtimes
 ```

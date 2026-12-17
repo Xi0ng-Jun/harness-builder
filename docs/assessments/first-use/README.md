@@ -24,6 +24,8 @@ python3 -B docs/assessments/first-use/matrix.py --alw /path/to/AnalogLayoutWorld
 
 2 至 4 核对分组、原文件、可改范围、材料和评分标识，并执行合成评分器检查正例、错例、缺交。测试结果按路径解读，不是用户成功率。
 
+**第 5 项的独立服务器验收（2026-12-17）**：操作者确认接入版 `72c56da` 按[无自有程序流程](../../server-acceptance.md)运行 `tools/verify_program.py --no-program`，得到 `PASS: 4/4`。这次使用已安装的 Claude Code 和真实容器，验证了单题检查、断点复用和四题验题。未调用模型或启动正式实验。该结果不覆盖后续主干合并或 `research-v2` 的运行效果。
+
 可加 `--exercises /path/to/new-folder` 生成六个未接入目录：`manual/`、`operator/`、`rule/`、`no-program/`、`dispatch/`、`metering/`。不覆盖已有目录。`dispatch` 的业务决定：`tune` 开发、`sealed` 留出，允许改 `policy.md`，精确匹配 5 分，错或缺交 0，等权平均。`metering` 每行独立、`fit` 开发、`sealed` 留出，以 `rules.md` 为准。给外部 Agent 的目标是按固定规则完成适配和私有验题；只操作指定子目录，缺决定就问。到 `hb-host --json plan --test` 为止，不执行 `try`、`go`、`optimize` 或考试。记录补问次数、手写文件数、耗时与最终缺项。
 
 **0.4.0 服务器实测，依据操作者反馈，非本版验收**：第 3、4 项均由已安装的真实 Claude Code 操作；用户发出初始指令后无补充指令，两组都完成 2/2 验题，未启动正式实验。第 4 项由 Claude 按文字规则新建 `evaluate.py`，但自述读过练习标签并在主机自测，违反边界；脚本未独立审计。两组都有详尽说明和已配环境，不能当成全新安装或陌生工程实测。敏感数据改用受限交接，隔离账号必须由主机提供。
