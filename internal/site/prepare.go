@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
+	"harness-builder/internal/configfile"
 )
 
 type Options struct {
@@ -23,19 +24,7 @@ func publish(path string, raw []byte) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".hb-site-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err = tmp.Write(raw); err == nil {
-		err = tmp.Sync()
-	}
-	if err = errors.Join(err, tmp.Close()); err != nil {
-		return err
-	}
-	// Link a complete file without replacing another concurrent writer's site.
-	return os.Link(tmp.Name(), path)
+	return configfile.Create(path, raw)
 }
 
 func (o Options) draft() ([]byte, error) {

@@ -1,0 +1,329 @@
+package project
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+
+	"harness-builder/internal/identity"
+	"harness-builder/internal/worker"
+)
+
+func safePath(root, name string, dir, public bool) (string, error) {
+	if !filepath.IsLocal(name) || filepath.Clean(name) == "." || slices.Contains(strings.Split(name, "/"), "..") {
+		return "", errors.New("expected a project-relative file or folder")
+	}
+	path := filepath.Join(root, name)
+	actual, err := filepath.EvalSymlinks(path)
+	if err != nil || actual != path {
+		return "", fmt.Errorf("%s: missing or unsafe path", name)
+	}
+	info, err := os.Lstat(path)
+	if err != nil || info.IsDir() != dir {
+		return "", fmt.Errorf("wrong file type: %s", name)
+	}
+	err = filepath.WalkDir(path, func(p string, e os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if e.IsDir() {
+			return nil
+		}
+		stat, err := e.Info()
+		if err != nil {
+			return err
+		}
+		if !stat.Mode().IsRegular() {
+			return fmt.Errorf("not a regular file: %s", p)
+		}
+		if public {
+			base := strings.ToLower(e.Name())
+			if stat.Sys().(*syscall.Stat_t).Nlink != 1 || strings.HasPrefix(base, ".env.") || slices.Contains([]string{".env", "site.toml", "credentials.json", "id_rsa", "id_ed25519"}, base) {
+				return errors.New("Keep linked files and credential files out of public project inputs.")
+			}
+		}
+		return nil
+	})
+	return path, err
+}
+
+func separate(path string, others []string) error {
+	for _, other := range others {
+		if path == other || strings.HasPrefix(path, other+"/") || strings.HasPrefix(other, path+"/") {
+			return fmt.Errorf("overlapping project inputs: %s and %s", path, other)
+		}
+	}
+	return nil
+}
+
+func index(dir string) (map[string]string, error) {
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, item := range files {
+		id, err := caseID(stem(item.Name()))
+		if err != nil {
+			return nil, err
+		}
+		if !item.Type().IsRegular() || out[id] != "" {
+			return nil, errors.New("use one regular file per distinct case ID, no subdirectories")
+		}
+		out[id] = filepath.Join(dir, item.Name())
+	}
+	return out, nil
+}
+
+func fileHash(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err = io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", h.Sum(nil)), nil
+}
+
+type Case struct{ ID, Side, Source, Label, Wrong, Digest, Group string }
+
+func checkExposures(root string, cases []Case) error {
+	dir := filepath.Join(root, ".hb")
+	path := filepath.Join(dir, "exposures.jsonl")
+	for _, p := range []string{dir, path} {
+		info, err := os.Lstat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || p == path && !info.Mode().IsRegular() {
+			return errors.New("Use a private, unlinked exposure log")
+		}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	sources, digests, groups := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for _, line := range bytes.Split(bytes.TrimSuffix(raw, []byte{'\n'}), []byte{'\n'}) {
+		if len(raw) == 0 {
+			break
+		}
+		value, err := identity.Decode(line)
+		row, _ := value.(Object)
+		source, _ := row["source"].(string)
+		digest, _ := row["digest"].(string)
+		group, hasGroup := row["group"]
+		if err != nil || source == "" || digest == "" || !hasGroup || row["time"] == nil || row["plan_id"] == nil {
+			return errors.New("Exposure log is incomplete; restore it before continuing")
+		}
+		if row["mode"] != "paired" {
+			return errors.New("EXAM_EXPOSED: cannot establish independent cases across different input layouts.")
+		}
+		sources[source], digests[digest] = true, true
+		if group != nil {
+			g, ok := group.(string)
+			if !ok {
+				return errors.New("invalid exposure group")
+			}
+			groups[g] = true
+		}
+	}
+	for _, item := range cases {
+		if sources[item.Source] && item.Group != "" {
+			groups[item.Group] = true
+		}
+	}
+	for _, item := range cases {
+		if item.Side == "exam" && (sources[item.Source] || digests[item.Digest] || item.Group != "" && groups[item.Group]) {
+			return fmt.Errorf("EXAM_EXPOSED: %s or a related case has already been shown to a solver", item.ID)
+		}
+	}
+	return nil
+}
+
+func samples(weights worker.Weights, label, wrong string) error {
+	reference, err := os.ReadFile(label)
+	if err != nil {
+		return err
+	}
+	if _, err = weights.Score(reference, nil); err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(wrong)
+	if err != nil {
+		return err
+	}
+	v, err := identity.Decode(raw)
+	answer, _ := v.(Object)
+	invalid := errors.New("WRONG_SAMPLE_REQUIRED: provide a different, valid-format wrong submission for this scorer.")
+	if err != nil || len(answer) != len(weights) {
+		return invalid
+	}
+	for k := range weights {
+		if _, ok := answer[k].(string); !ok {
+			return invalid
+		}
+	}
+	score, err := weights.Score(reference, raw)
+	if err != nil || score == "1" {
+		return invalid
+	}
+	return nil
+}
+
+func (p *Project) validateFiles() error {
+	root := p.Root
+	fixed := []string{p.Station.Path}
+	for _, name := range []string{".hb", "private", "state", "scenario", "output", "project.toml", "task-check", "site.toml"} {
+		fixed = append(fixed, filepath.Join(root, name))
+	}
+	add := func(name string, dir, public bool) (string, error) {
+		path, err := safePath(root, name, dir, public)
+		if err != nil {
+			return "", err
+		}
+		if err = separate(path, fixed); err != nil {
+			return "", err
+		}
+		fixed = append(fixed, path)
+		return path, nil
+	}
+	tasks, grade := p.Tasks, p.Evaluation
+	inputs, err := add(tasks.Path, true, false)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(labels, strings.ToLower(filepath.Base(inputs))) || slices.Contains([]string{"label", "answer", "reference", "target"}, strings.ToLower(filepath.Base(inputs))) || slices.Contains(strings.Fields("reserved holdout exam test eval blind"), strings.ToLower(tasks.PracticeDir)) {
+		return errors.New("SPLIT_REQUIRED: keep labels and reserved inputs out of practice.")
+	}
+	answers, err := add(tasks.Labels, true, false)
+	if err != nil {
+		return err
+	}
+	rule, err := add(grade.Rule, false, false)
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(rule)
+	if err != nil {
+		return err
+	}
+	weights, err := worker.ParseWeights(raw)
+	if err != nil {
+		return err
+	}
+	wrongDir := strings.HasSuffix(grade.Wrong, "/")
+	wrong, err := add(grade.Wrong, wrongDir, false)
+	if err != nil {
+		return err
+	}
+	var byID map[string]string
+	if wrongDir {
+		byID, err = index(wrong)
+		if err != nil {
+			return err
+		}
+	}
+	if name := p.Agent.Editable[0]; name != "@task" {
+		if first := strings.Split(filepath.Clean(name), "/")[0]; first == "start" || first == "MANIFEST.md" {
+			return errors.New("Reserved harness path")
+		}
+		if _, err := add(name, false, true); err != nil {
+			return err
+		}
+	}
+	for _, name := range p.Materials.Paths {
+		info, err := os.Lstat(filepath.Join(root, name))
+		if err != nil {
+			return err
+		}
+		path, err := safePath(root, name, info.IsDir(), true)
+		if err != nil {
+			return err
+		}
+		if err = separate(path, fixed); err != nil {
+			return err
+		}
+	}
+	seen := map[string]bool{}
+	ids := map[string]bool{}
+	groups := map[string]string{}
+	for _, split := range []struct {
+		side, name string
+		ids        []string
+	}{{"practice", tasks.PracticeDir, tasks.Practice}, {"exam", tasks.ExamDir, tasks.Exam}} {
+		if p.trial() && split.side == "exam" {
+			continue
+		}
+		if filepath.Base(split.name) != split.name || !filepath.IsLocal(split.name) || split.name == "." || len(split.ids) == 0 {
+			return errors.New("SPLIT_REQUIRED: use distinct practice and exam folders with at least one case each")
+		}
+		public, err := index(filepath.Join(inputs, split.name))
+		if err != nil {
+			return err
+		}
+		private, err := index(filepath.Join(answers, split.name))
+		if err != nil {
+			return err
+		}
+		if len(public) != len(split.ids) || len(private) != len(split.ids) {
+			return errors.New("input/label ID mismatch")
+		}
+		for _, id := range split.ids {
+			if !identifier.MatchString(id) || ids[id] || public[id] == "" || private[id] == "" {
+				return errors.New("duplicate, invalid or missing input/label ID")
+			}
+			ids[id] = true
+			group := tasks.Groups[id]
+			if group == "" {
+				group = id
+			}
+			if old := groups[group]; old != "" && old != split.side {
+				return errors.New("related tasks must be on one side")
+			}
+			groups[group] = split.side
+			source, err := filepath.Rel(root, public[id])
+			if err != nil {
+				return err
+			}
+			if _, err = safePath(root, source, false, true); err != nil {
+				return err
+			}
+			digest, err := fileHash(public[id])
+			if err != nil {
+				return err
+			}
+			if seen[digest] {
+				return errors.New("Duplicate input in paired data; resolve related cases before connecting.")
+			}
+			seen[digest] = true
+			incorrect := wrong
+			if wrongDir {
+				incorrect = byID[id]
+				if incorrect == "" {
+					return errors.New("WRONG_SAMPLE_REQUIRED: missing case sample")
+				}
+			}
+			if err = samples(weights, private[id], incorrect); err != nil {
+				return err
+			}
+			p.Cases = append(p.Cases, Case{id, split.side, source, private[id], incorrect, digest, tasks.Groups[id]})
+		}
+	}
+	for id, group := range tasks.Groups {
+		if !ids[id] || strings.TrimSpace(group) == "" {
+			return errors.New("invalid task group")
+		}
+	}
+	return checkExposures(root, p.Cases)
+}

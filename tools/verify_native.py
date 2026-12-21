@@ -8,6 +8,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
 from stub_model import StubModel
@@ -147,9 +148,54 @@ def compare_discovery(binary, root, project):
         assert not (folder / 'project.toml').exists()
         return rows[0]
 
-    compare(project)
+    draft = compare(project)['draft']
+    reference = [python, '-I', '-B', '-m', 'harness_builder']
+
+    def submit(prefix, folder, flag, data, code=0):
+        proc = subprocess.run([*prefix, '--json', '--site', 'site.toml', 'connect', flag],
+                              cwd=folder, env=env, input=json.dumps(data).encode(),
+                              capture_output=True, timeout=10)
+        assert proc.returncode == code, proc
+        return json.loads(proc.stdout)
+
+    for prefix in (reference, [standalone]):
+        invalid = submit(prefix, project, '--apply', draft, 1)
+        assert invalid['issues'][0]['code'] == 'SAMPLE_SCORES_INVALID', invalid
+        assert not (project / 'project.toml').exists()
+    draft['evaluation']['scores'] = [1, 0, 0]
+    custom = dict(draft, agent=dict(draft['agent'], editable=['@task'], hours_per_task=0.25),
+                  limits=dict(parallel_runs=2, run_budget=dict(total_tokens=101)))
+    for data in (draft, custom):
+        a, b = [submit(p, project, '--check', data) for p in (reference, [standalone])]
+        assert a == b, (a, b)
+        assert not (project / 'project.toml').exists()
+    old = root / 'old writer'
+    shutil.copytree(project, old)
+    a = submit(reference, old, '--apply', draft)
+    b = submit([standalone], project, '--apply', draft)
+    assert Path(a.pop('site')) == old / 'site.toml' and Path(b.pop('site')) == project / 'site.toml'
+    assert a == b and a['created'], (a, b)
+    assert all(tomllib.loads((folder / 'project.toml').read_text()) == draft for folder in (project, old))
+    assert submit([standalone], project, '--apply', custom, 1)['issues'][0]['code'] == 'PROJECT_EXISTS'
+    assert submit([standalone], project, '--check', custom) == submit(reference, project, '--check', custom)
+    assert tomllib.loads((project / 'project.toml').read_text()) == draft
+    print('PASS: standalone check and exclusive apply match Python budgets, split, scoring and project TOML')
+    single = root / 'one case'
+    shutil.copytree(project, single)
+    (single / 'project.toml').unlink()
+    for name in ('answers/dev/D02.json', 'tickets/dev/D02.txt'):
+        (single / name).unlink()
+    trial = dict(custom, tasks=dict(draft['tasks'], practice=['D01'], exam=[], exam_dir=''))
+    view = submit([standalone], single, '--check', trial)
+    assert view == submit(reference, single, '--check', trial), view
+    assert view['budget']['per_run'] == dict(requests=3, total_tokens=101, seconds=180)
+    saved = submit([standalone], single, '--apply', trial)
+    assert saved['next_action'] == 'confirm_trial' and saved['next_command'][-2:] == ['try', 'D01']
+    assert tomllib.loads((single / 'project.toml').read_text()) == trial
+    print('PASS: one public case offers trial only, with capped time and requests and unchanged draft')
     copy = root / 'test discovery'
     shutil.copytree(project, copy)
+    (copy / 'project.toml').unlink()
     (copy / 'tickets/dev/D01.txt').rename(copy / 'tickets/dev/工单一.txt')
     (copy / 'tickets/unused').mkdir()
     assert compare(copy)['cases'][1].startswith('case-')
@@ -299,7 +345,8 @@ def verify(archive, root, model, *, builtin=False):
         compare_weighted(binary, root, cwd)
     original_prompt = (cwd / 'prompt.txt').read_text()
     draft['evaluation']['scores'] = [1, 0, 0]
-    cli('connect', '--apply', data=draft)
+    if not builtin:
+        cli('connect', '--apply', data=draft)
     refusal = cli('optimize', '--test', code=1)
     assert 'HB_TRUSTED_NATIVE' in str(refusal) and not model.received
     env['HB_TRUSTED_NATIVE'] = '1'

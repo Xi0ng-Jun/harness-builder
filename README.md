@@ -32,6 +32,8 @@ hb-host connect --apply
 
 本分支源码构建的新版可改用 `hb-host new demo --example tickets-native` 和 `hb-host connect --agent portable --apply`。新示例不含 Python 程序，使用内置做题 Agent 和 `weights.score.json`；完整优化流程仍需要随包的运行目录。
 
+自动接入时，独立二进制可用 `hb-host --json connect --agent portable` 发现配对目录。取返回的 `draft` 对象，确认模型和 `evaluation.scores` 后，通过标准输入交给 `hb-host --json connect --check` 核对预算、分组与评分，再将同一份草稿交给 `hb-host --json connect --apply`。检查不写文件，创建不会覆盖 `project.toml`，两者都不会调用模型。仅一道公开题时只提示确认试跑，不授权正式实验。此路径要求内置双 Agent、默认开发方法、项目内资料和显式加权规则，其他项目仍使用随包引擎。
+
 审阅程序和评分脚本后再授权执行：
 
 ```sh

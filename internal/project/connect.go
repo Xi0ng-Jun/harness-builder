@@ -1,0 +1,80 @@
+package project
+
+import (
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+
+	"harness-builder/internal/configfile"
+)
+
+func (p *Project) budget() Object {
+	attempts := func(n int) Object { return Object{"runs": n, "max_runs": 2 * n} }
+	run := Object{"seconds": p.Agent.HoursPerTask * 3600}
+	for k, v := range p.Limits.RunBudget {
+		run[k] = v
+	}
+	return Object{"check": Object{"runs": 1}, "baseline": attempts(len(p.Tasks.Practice)),
+		"developer": Object{"seconds": p.Developer.Hours * 3600, "requests": p.Developer.Requests},
+		"per_run":   run, "parallel_runs": p.Limits.Parallel, "delivery_per_nomination": attempts(1),
+		"exam": attempts(2 * len(p.Tasks.Exam))}
+}
+
+var existsError = errors.New("PROJECT_EXISTS: connect never overwrites project.toml. Review it with plan.")
+
+// Connect returns the original stdin bytes only when a different adapter is
+// required. A refused native draft must never be retried with looser checks.
+func Connect(root, given string, in io.Reader, apply bool) (Object, []byte, error) {
+	path := filepath.Join(root, "project.toml")
+	info, err := os.Lstat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, nil, err
+	}
+	if info != nil && (apply || info.Mode()&os.ModeSymlink != 0) {
+		return nil, nil, existsError
+	}
+	raw, err := io.ReadAll(in)
+	if err != nil {
+		return nil, nil, err
+	}
+	p, text, err := parseDraft(root, given, raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	if p == nil {
+		return nil, raw, nil
+	}
+	result := response()
+	prefix := []string{"hb-host"}
+	if given != "" {
+		prefix = append(prefix, "--site", given)
+	}
+	if apply {
+		if err = configfile.Create(path, text); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return nil, nil, existsError
+			}
+			return nil, nil, err
+		}
+		result["created"], result["site"] = true, p.Station.Path
+		result["next_action"], result["next_command"] = "test_evaluation", append(prefix, "plan", "--test")
+		if p.trial() {
+			result["next_action"], result["next_command"] = "confirm_trial", append(prefix, "try", p.Tasks.Practice[0])
+		}
+		return result, nil, nil
+	}
+	editable := p.Agent.Editable
+	if editable[0] == "@task" {
+		editable = []string{"task.md"}
+	}
+	result["program"] = Object{"entry": p.Agent.Runtime, "editable": editable, "artifact": p.Evaluation.Artifact, "harness_args": []int{}, "mode": p.Mode, "product": "portable", "dependencies": []string{}, "score_field": "score"}
+	result["budget"] = p.budget()
+	result["split"] = Object{"practice": p.Tasks.Practice, "exam": p.Tasks.Exam}
+	result["scoring"] = Object{"aggregate": "mean", "failure_score": 0, "invalid_reruns": 1, "direction": "higher", "rule": p.Evaluation.Rule, "grader": p.Evaluation.Rule}
+	result["next_action"], result["next_command"] = "confirm_inputs", append(prefix, "connect", "--apply")
+	if info != nil {
+		result["next_command"] = append(prefix, "plan")
+	}
+	return result, nil, nil
+}

@@ -1,0 +1,274 @@
+package project
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/pelletier/go-toml/v2"
+	"harness-builder/internal/identity"
+	"harness-builder/internal/site"
+)
+
+type Project struct {
+	Root    string     `json:"-"`
+	Station *site.Site `json:"-"`
+	Cases   []Case     `json:"-"`
+	Format  int        `json:"format"`
+	Name    string     `json:"name"`
+	Mode    string     `json:"mode"`
+	Tasks   struct {
+		Path        string            `json:"path"`
+		Labels      string            `json:"labels"`
+		PracticeDir string            `json:"practice_dir"`
+		ExamDir     string            `json:"exam_dir"`
+		Practice    []string          `json:"practice"`
+		Exam        []string          `json:"exam"`
+		Groups      map[string]string `json:"groups"`
+	} `json:"tasks"`
+	Agent struct {
+		Runtime      string   `json:"runtime"`
+		Model        string   `json:"model"`
+		Editable     []string `json:"editable"`
+		Env          Object   `json:"env"`
+		HoursPerTask float64  `json:"hours_per_task"`
+	} `json:"agent"`
+	Evaluation struct {
+		Rule     string    `json:"rule"`
+		Artifact string    `json:"artifact"`
+		Wrong    string    `json:"wrong"`
+		Scores   []float64 `json:"scores"`
+	} `json:"evaluation"`
+	Developer struct {
+		Product  string  `json:"product"`
+		Model    string  `json:"model"`
+		Hours    float64 `json:"hours"`
+		Requests int64   `json:"requests"`
+		Method   string  `json:"method"`
+	} `json:"developer"`
+	Materials struct {
+		Paths []string `json:"paths"`
+	} `json:"materials"`
+	Limits struct {
+		ScoreSeconds float64          `json:"score_seconds"`
+		EnterSeconds float64          `json:"enter_seconds"`
+		Parallel     int64            `json:"parallel_runs"`
+		RunBudget    map[string]int64 `json:"run_budget"`
+	} `json:"limits"`
+}
+
+var artifactName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
+var placeholder = regexp.MustCompile(`<[^<>\n]+>`)
+
+// Check exact key spelling before decoding into structs: encoding/json accepts
+// case aliases, and silently treats null as a missing scalar.
+func fields(data Object, section, required, optional string) error {
+	row := data
+	if section != "" {
+		var ok bool
+		row, ok = data[section].(Object)
+		if !ok {
+			return fmt.Errorf("expected a table for %s", section)
+		}
+	}
+	for _, k := range strings.Fields(required) {
+		if row[k] == nil {
+			return fmt.Errorf("missing %s %s", section, k)
+		}
+	}
+	allowed := strings.Fields(required + " " + optional)
+	for key := range row {
+		if !slices.Contains(allowed, key) {
+			return fmt.Errorf("unknown key %s %s", section, key)
+		}
+	}
+	return nil
+}
+
+// Preserve the supplied document, including omitted defaults and integer vs
+// float distinctions. json.Number itself would become a TOML string.
+func tomlValue(v any) (any, error) {
+	switch x := v.(type) {
+	case json.Number:
+		if strings.ContainsAny(string(x), ".eE") {
+			return x.Float64()
+		}
+		return x.Int64()
+	case Object:
+		for k, item := range x {
+			value, err := tomlValue(item)
+			if err != nil {
+				return nil, err
+			}
+			x[k] = value
+		}
+	case []any:
+		for i, item := range x {
+			value, err := tomlValue(item)
+			if err != nil {
+				return nil, err
+			}
+			x[i] = value
+		}
+	case string:
+		if strings.ContainsRune(x, 0) {
+			return nil, errors.New("invalid NUL in draft")
+		}
+	case nil:
+		return nil, errors.New("null is not a project value")
+	}
+	return v, nil
+}
+
+func parseDraft(root, given string, raw []byte) (*Project, []byte, error) {
+	value, err := identity.Decode(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	data, _ := value.(Object)
+	tasks, _ := data["tasks"].(Object)
+	agent, _ := data["agent"].(Object)
+	dev, _ := data["developer"].(Object)
+	grade, _ := data["evaluation"].(Object)
+	rule, _ := grade["rule"].(string)
+	// Leave other project modes, research methods and external materials to their
+	// existing adapters. Never reinterpret a user-supplied program as built in.
+	if data["mode"] != "paired" || agent["runtime"] != "@portable" || dev["product"] != "portable" || !strings.HasSuffix(rule, ".score.json") || tasks["table"] != nil || dev["method"] != nil && dev["method"] != "default" {
+		return nil, nil, nil
+	}
+	if _, ok := data["deadline"]; ok {
+		return nil, nil, errors.New("Do not set deadline in the draft. Use --time-limit on connect --apply.")
+	}
+	for _, s := range []struct{ name, required, optional string }{
+		{"", "format name mode tasks agent evaluation developer", "materials limits"},
+		{"tasks", "path labels practice_dir exam_dir practice exam", "groups"},
+		{"agent", "runtime model editable env", "hours_per_task files"},
+		{"evaluation", "rule artifact wrong scores", "args"},
+		{"developer", "product model hours requests", "method"},
+		{"materials", "paths", ""}, {"limits", "", "score_seconds enter_seconds parallel_runs run_budget"},
+	} {
+		if _, ok := data[s.name]; !ok && (s.name == "materials" || s.name == "limits") {
+			continue
+		}
+		if err = fields(data, s.name, s.required, s.optional); err != nil {
+			return nil, nil, err
+		}
+	}
+	for _, v := range []any{agent["files"], grade["args"]} {
+		if v != nil {
+			if list, ok := v.([]any); !ok || len(list) != 0 {
+				return nil, nil, errors.New("portable products and weighted rules take no additional files or arguments")
+			}
+		}
+	}
+	if _, err = tomlValue(data); err != nil {
+		return nil, nil, err
+	}
+	p := &Project{Root: root}
+	p.Agent.HoursPerTask = 2
+	p.Limits.ScoreSeconds, p.Limits.EnterSeconds, p.Limits.Parallel = 1800, 600, 1
+	p.Developer.Method = "default"
+	if err = json.Unmarshal(raw, p); err != nil {
+		return nil, nil, fmt.Errorf("invalid draft field: %w", err)
+	}
+	if p.Limits.RunBudget == nil {
+		p.Limits.RunBudget = map[string]int64{"requests": 1000}
+	}
+	for _, name := range p.Materials.Paths {
+		if strings.TrimSpace(name) == "" {
+			return nil, nil, errors.New("expected a nonempty material path")
+		}
+		if !filepath.IsLocal(name) || strings.HasPrefix(name, "~") || slices.Contains(strings.Split(name, "/"), "..") {
+			return nil, nil, nil
+		}
+	}
+	// Apply trial caps to the effective budget only. Never rewrite the operator's
+	// requested limits when serializing a single public case.
+	if p.trial() {
+		p.Agent.HoursPerTask = min(p.Agent.HoursPerTask, 0.05)
+		if n, ok := p.Limits.RunBudget["requests"]; !ok || n > 3 {
+			p.Limits.RunBudget["requests"] = 3
+		}
+	}
+	path, found, err := site.Find(root, given, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !found {
+		return nil, nil, errors.New("SITE_REQUIRED: Run hb-host prepare --local --apply.")
+	}
+	p.Station, err = site.Load(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !p.Station.Products["portable"].Builtin {
+		return nil, nil, nil
+	}
+	if _, reserved := p.Station.Products["hb-file-program"]; reserved {
+		return nil, nil, errors.New("hb-file-program is reserved for generated adapters")
+	}
+	if err = p.validate(); err != nil {
+		return nil, nil, err
+	}
+	text, err := toml.Marshal(data)
+	if err != nil {
+		return nil, nil, err
+	}
+	var roundtrip Object
+	if err = toml.Unmarshal(text, &roundtrip); err != nil || !reflect.DeepEqual(data, roundtrip) {
+		return nil, nil, errors.New("draft cannot be represented faithfully in project.toml")
+	}
+	return p, text, nil
+}
+
+func (p *Project) trial() bool { return len(p.Tasks.Practice) == 1 && len(p.Tasks.Exam) == 0 }
+
+func (p *Project) validate() error {
+	if p.Format != 2 || !identifier.MatchString(p.Name) || len(p.Agent.Editable) != 1 || strings.HasSuffix(p.Agent.Editable[0], "/") || len(p.Agent.Env) != 0 || !artifactName.MatchString(p.Evaluation.Artifact) || p.Evaluation.Artifact == "input.txt" {
+		return errors.New("Use format 2, one editable prompt, empty agent.env and a single output filename.")
+	}
+	if !p.trial() && (len(p.Tasks.Exam) == 0 || strings.TrimSpace(p.Tasks.ExamDir) == "") {
+		return errors.New("SPLIT_REQUIRED: reserve independent cases or select one public trial")
+	}
+	for _, name := range []string{p.Agent.Editable[0], p.Tasks.Path, p.Tasks.Labels, p.Tasks.PracticeDir} {
+		if strings.TrimSpace(name) == "" {
+			return errors.New("missing project path")
+		}
+	}
+	if p.Evaluation.Wrong == "" {
+		return errors.New("WRONG_SAMPLE_REQUIRED: supply a valid-format but incorrect submission file.")
+	}
+	scores := p.Evaluation.Scores
+	if len(scores) != 3 || scores[0] <= max(scores[1], scores[2]) {
+		return errors.New("SAMPLE_SCORES_INVALID: require higher-is-better reference, wrong and empty scores. Do not change the metric.")
+	}
+	for _, model := range []string{p.Agent.Model, p.Developer.Model} {
+		if strings.TrimSpace(model) == "" || placeholder.MatchString(model) {
+			return errors.New("MODEL_REQUIRED: Set the solver and developer model names.")
+		}
+	}
+	limits := p.Limits
+	if p.Developer.Requests <= 0 || limits.Parallel <= 0 || limits.ScoreSeconds <= 0 || limits.EnterSeconds <= 0 || p.Developer.Hours <= 0 || math.IsInf(p.Developer.Hours*3600, 0) || math.IsInf(p.Agent.HoursPerTask*3600, 0) {
+		return errors.New("LIMIT_INVALID: use positive finite budgets")
+	}
+	reserve, _ := p.Station.Raw["reserve_seconds"].(float64)
+	if n, ok := p.Station.Raw["reserve_seconds"].(int64); ok {
+		reserve = float64(n)
+	}
+	if reserve >= p.Agent.HoursPerTask*3600 {
+		return errors.New("LIMIT_INVALID: Reserve leaves no solver time.")
+	}
+	caps := strings.Fields("requests input_tokens output_tokens cache_read_tokens cache_write_tokens total_tokens")
+	for k, n := range limits.RunBudget {
+		if !slices.Contains(caps, k) || n <= 0 {
+			return errors.New("LIMIT_INVALID: expected positive integer run budget caps")
+		}
+	}
+	return p.validateFiles()
+}

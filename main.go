@@ -236,7 +236,7 @@ func run(args []string) error {
 }
 
 func main() {
-	if code, handled := connectPreview(os.Args[1:]); handled {
+	if code, handled := connectCLI(os.Args[1:]); handled {
 		os.Exit(code)
 	}
 	if opts, args, ok := prepareArgs(os.Args[1:]); ok {
@@ -265,7 +265,27 @@ func main() {
 	}
 }
 
-func connectPreview(args []string) (int, bool) {
+// Replay a non-native draft through the existing exec path, including when
+// stdin was a pipe. Unlink before writing so a failed exec leaves no draft.
+func replayDraft(raw []byte) error {
+	f, err := os.CreateTemp("", "hb-draft-")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err = os.Remove(f.Name()); err != nil {
+		return err
+	}
+	if _, err = f.Write(raw); err != nil {
+		return err
+	}
+	if _, err = f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	return syscall.Dup2(int(f.Fd()), int(os.Stdin.Fd()))
+}
+
+func connectCLI(args []string) (int, bool) {
 	if _, limited := os.LookupEnv("HB_INTAKE_DEADLINE"); limited {
 		return 0, false
 	}
@@ -278,23 +298,37 @@ func connectPreview(args []string) (int, bool) {
 		given = args[1]
 		args = args[2:]
 	}
-	if !slices.Equal(args, []string{"connect", "--agent", "portable"}) {
+	preview := slices.Equal(args, []string{"connect", "--agent", "portable"})
+	if !preview && !(len(args) == 2 && args[0] == "connect" && (args[1] == "--check" || args[1] == "--apply")) {
 		return 0, false
 	}
 	root, err := os.Getwd()
 	var result project.Object
-	if err == nil {
+	if err == nil && preview {
 		result, err = project.DiscoverPortable(root, given)
+	} else if err == nil {
+		if info, e := os.Stdin.Stat(); e == nil && info.Mode()&os.ModeCharDevice != 0 {
+			err = fmt.Errorf("Pass the confirmed draft as a JSON object on stdin.")
+		} else {
+			var fallback []byte
+			result, fallback, err = project.Connect(root, given, os.Stdin, args[1] == "--apply")
+			if err == nil && result == nil {
+				err = replayDraft(fallback)
+			}
+		}
 	}
 	if err == nil && result == nil {
 		return 0, false
 	}
 	if err != nil {
 		code, action := "REQUEST_REFUSED", "resolve_issues"
-		if strings.HasPrefix(err.Error(), "PROJECT_EXISTS:") {
-			code, action = "PROJECT_EXISTS", "plan"
+		if tag, _, ok := strings.Cut(err.Error(), ":"); ok && regexp.MustCompile(`^[A-Z][A-Z_0-9]+$`).MatchString(tag) {
+			code = tag
 		}
-		result = project.Object{"stage": "connect", "ready": false, "next_action": action, "issues": []project.Object{{"code": code, "path": "connect", "message": err.Error(), "requires_user": false}}}
+		if code == "PROJECT_EXISTS" {
+			action = "plan"
+		}
+		result = project.Object{"stage": "connect", "ready": false, "next_action": action, "issues": []project.Object{{"code": code, "path": "connect", "message": err.Error(), "requires_user": action == "plan"}}}
 	}
 	result["schema_version"] = 1
 	if json.NewEncoder(os.Stdout).Encode(result) != nil || len(result["issues"].([]project.Object)) != 0 {
