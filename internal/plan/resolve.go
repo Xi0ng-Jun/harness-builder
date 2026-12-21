@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 
 	"harness-builder/internal/identity"
+	"harness-builder/internal/knowledge"
 	"harness-builder/internal/project"
 	"harness-builder/internal/qualification"
 	"harness-builder/internal/site"
@@ -39,7 +40,7 @@ func materialPaths(p *project.Project) []string {
 	var paths []string
 	seen := map[string]bool{}
 	for _, path := range p.Materials.Paths {
-		path = filepath.Join(p.Root, path)
+		path = p.MaterialPath(path)
 		if seen[path] {
 			continue
 		}
@@ -70,7 +71,15 @@ func materials(p *project.Project) ([]any, []any, error) {
 			return nil, nil, err
 		}
 		hashes = append(hashes, hash)
-		files = append(files, Object{"hash": hash, "name": info.Name()})
+		file := Object{"hash": hash, "name": info.Name()}
+		if state, version, ok := knowledge.Source(path); ok {
+			source, err := knowledge.Inspect(state, version)
+			if err != nil || source["hash"] != hash {
+				return nil, nil, errors.New("experience changed during planning")
+			}
+			file["version"], file["record"] = version, source["record"]
+		}
+		files = append(files, file)
 	}
 	return hashes, files, nil
 }

@@ -17,7 +17,7 @@
 | 入口、示例创建、实验列表和事件 | 已接入 Go | `go test ./...`、`tools/verify_native.py` 脱离运行目录查询、`tools/bench_history.py` 对比旧结果 |
 | 模型转发与计量 | Go 实现，发行包由 Python 调度器经管道调用 | 原网关测试、`tests/test_gateway_migration.py` 双向恢复、流式与非流式计量、并发和断连；尚需移除调度桥接 |
 | 内置开发与做题 Agent、工具调用 | 单文件版由 Go 宿主通过标准输入输出提供 `status`、`run`、`deliver` 以及 `research-v2` 的显式 `fallback`，独立进程运行内置开发与做题 Agent | `internal/portable` 和发行包测试覆盖可编辑文件范围、练习反馈、提名、交付、外部 Python 程序和内置做题两条路径 |
-| 研究方法 | 内嵌三套原始方法资源，计划绑定方法标识。两种研究方法生成练习快照并保留交接笔记；`research-v2` 支持只限时、逐版本练习摘要和显式到期备用版本。内置编辑器不提供 shell，尚未接入全部研究工具、预测、研究者切换或经验写入 | `internal/plan/method_test.go` 验证方法标识与错误资源，`internal/experiment/practice_review_test.go` 验证配对、冲突与缺口。`tools/verify_static.py` 对照原版冻结资源，验证会话间交接、练习范围、限时预算、指定和未指定备用版本时的交付行为 |
+| 研究方法 | 内嵌三套原始方法资源，计划绑定方法标识。两种研究方法生成练习快照并保留交接笔记；`research-v2` 支持只限时、逐版本练习摘要和显式到期备用版本。内置编辑器不提供 shell，尚未接入全部研究工具、预测或研究者切换 | `internal/plan/method_test.go` 验证方法标识与错误资源，`internal/experiment/practice_review_test.go` 验证配对、冲突与缺口。`tools/verify_static.py` 对照原版冻结资源，验证会话间交接、练习范围、限时预算、指定和未指定备用版本时的交付行为 |
 | 文件任务执行、验题与评分 | 五个工作进程入口已接入 Go；配对项目可使用显式加权规则或原 Python 评分器 | `internal/worker` 覆盖非正常提交、分数格式、回执、私有日志、直接执行程序及评分器；发行包测试检查参考、缺交、重放和错误样例。独立二进制在无工具 PATH 下验题，七组结果与原示例对照 |
 | 站点配置 | `prepare` 已接入 Go，新站点以 `builtin = true` 引用内置产品；旧路径仍可读 | `internal/site` 验证优先级、严格解析、冲突及并发发布；`tools/verify_native.py` 在新旧站点间交叉读取并检查受限会话、脱离解释器创建 |
 | 接入向导 | 单文件版内嵌 `guide`，`--json start` 只读列举候选和接口。终端 `start` 支持已有 Python 程序和评分器的配对项目，分开确认接入请求、创建并验题、正式优化。`--prepare-only` 不启动实验。`--interactive` 外部代理会话仍由兼容版运行 | `TestInspectBoundaries`、`TestRejectInvalidHeaders` 和 `TestDecodeProposal` 覆盖受限读取及歧义拒绝。`tools/verify_static.py` 逐字段对照原版清单与指南，并用伪终端验证拒绝授权、错误重试、表格澄清、保密、已验题项目复用和无自动启动 |
@@ -37,7 +37,7 @@
 | 历史写入与恢复 | 发行包由 Go 批量追加兼容 JSONL，Python 调度器经私有管道调用；查询不修复磁盘 | `internal/ledger` 覆盖并发、部分写入、索引更新、拒绝损坏记录；`HB_TEST_BINARY=/绝对路径/hb-host pytest tests/test_ledger_migration.py` 对照旧历史、断连和基线请求数 |
 | 工作流调度和报告 | 发行包由 Go 读取历史，选择阶段、重试、回退、续考及停止条件；阶段执行、锁、超时和报告仍由 Python 管理 | `internal/workflow`、`tools/test_native_workflow.py` 对照原流程，包括已导入基线、重试耗尽、研究回退及考试续跑；发行包验证后台调度和交付 |
 | 评分优先的草稿与建题 | 单文件版支持 `init`、缺项诊断和 `tasks new`。命名题集从内嵌清单读取，只有已确认的划分可用于建稿；这不代表已支持对应运行环境 | `tools/verify_static.py` 对照原版 JSON、TOML、退出码、旧配置保留及题集拒绝条件。`internal/project` 检查目录链接、默认配置、文件权限及重复创建 |
-| 经验快照审阅 | 单文件版可通过 `experience` 查询历史、指定版本核对目录与账本，并在 `verify` 和报告纳入已保存经验 | `tools/verify_static.py` 从原版生成两份快照，核对指定状态目录、实验编号、执行位、引用和修改拒绝；未迁移经验写入和研究对照 |
+| 经验写入与复用 | `research-v2` 可提交带练习来源的独立笔记，按内容去重。`experience` 审阅指定版本；显式 `materials.paths` 引用会把内容哈希、版本和来源账本记录绑定到新授权。开发 Agent 可评审冻结副本。未迁移 `study` 成组对照 | `tools/verify_static.py` 对照旧版快照并实跑两次实验，检查授权、篡改拒绝、交付和理由保密。`internal/experiment` 测试独立目录快照、链接拒绝、引用去重和证据范围 |
 | 独立判卷与研究 | 待迁移 | 分离开发与判卷权限，验证开发期间不能获取留出数据、封存后不能继续开发、重复提交和断线恢复不多计分 |
 | 普通文件项目 | Go 直接启动 `runtime/` 中的固定程序，传入可编辑目录，支持 `grading/` 内可执行文件及项目自备 Python 评分器。固定判题内容相同的任务可共用验题样本 | `internal/project` 测试链接、重叠路径、分组、空目录、曝光和嵌套目录。`tools/verify_static.py` 对照原版发现、预算与样本，验证私有判题内容变化、试跑、交付、校验和导出 |
 | 单文件发行 | 默认 Go 构建与 `tools/build_native.py --static` 不使用兼容引擎，支持配对项目和普通文件项目；兼容版显式以 `hb_compat` 构建 | 打包时确认旁边有 `runtime/` 也不会改变单文件版的引擎，检查 ELF 无动态加载器及共享库依赖。最终替代兼容版前仍须完成其余项目类型、独立考试、无 root 目标服务器验证及内核范围确认 |

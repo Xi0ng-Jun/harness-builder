@@ -81,6 +81,7 @@ func (d *developer) researchSnapshot(current string) (string, error) {
 	}
 	var saved, named, fallback any
 	checks, recent := []any{}, []any{}
+	shared := []any{}
 	prior := 0
 	err := d.history(func(kind string, _ int, data Object) error {
 		p.observe(kind, data, d.Plan.Session.Sides)
@@ -100,6 +101,8 @@ func (d *developer) researchSnapshot(current string) (string, error) {
 			named = data["version"]
 		case "delivery_fallback":
 			fallback = data["version"]
+		case "experience_saved":
+			shared = append(shared, data["version"])
 		case "delivery_checked":
 			checks = append(checks, Object{"version": data["version"], "outcome": data["outcome"], "run": data["run"]})
 		}
@@ -137,7 +140,7 @@ func (d *developer) researchSnapshot(current string) (string, error) {
 		for i := range d.Plan.Inputs["materials"].([]any) {
 			folders = append(folders, fmt.Sprintf("%06d", i))
 		}
-		view["recent_predictions"], view["shared_experience"], view["material_folders"] = []any{}, []any{}, folders
+		view["recent_predictions"], view["shared_experience"], view["material_folders"] = []any{}, shared, folders
 	}
 	raw, err := identity.Canonical(view)
 	return string(raw), err

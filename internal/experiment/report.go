@@ -12,6 +12,7 @@ import (
 
 	"harness-builder/internal/configfile"
 	"harness-builder/internal/identity"
+	"harness-builder/internal/knowledge"
 	"harness-builder/internal/ledger"
 )
 
@@ -23,7 +24,8 @@ type reportFacts struct {
 	seconds                          float64
 	refs                             map[string][]any
 	versions                         []Object
-	experiences, reviews             []Object
+	experiences                      []Object
+	reviews                          []any
 	refused                          []any
 }
 
@@ -201,7 +203,7 @@ func Verify(state string) (Object, error) {
 	if len(f.experiences) > 0 {
 		issues := []string{}
 		for _, entry := range f.experiences {
-			if _, err := verifyExperience(state, entry); err != nil {
+			if _, err := knowledge.Verify(state, entry); err != nil {
 				issues = append(issues, fmt.Sprintf("%v: %v", entry["version"], err))
 			}
 		}
@@ -264,7 +266,15 @@ func WriteReport(state string) (Object, error) {
 		}
 		fmt.Fprintf(&b, "| %s | %v | %v | %v |\n", name, row["requests"], row["total_tokens"], row["records"])
 	}
-	fmt.Fprintf(&b, "\nDevelopment: %.3f seconds, records %v.\n\n## Delivery\n\n", f.seconds, f.refs["sessions"])
+	fmt.Fprintf(&b, "\nDevelopment: %.3f seconds, records %v.\n", f.seconds, f.refs["sessions"])
+	if len(f.experiences) > 0 {
+		fmt.Fprintf(&b, "\nExperience snapshots for review: %d, records %v.\n", len(f.experiences), f.refs["experience"])
+	}
+	for _, value := range f.reviews {
+		row := value.(Object)
+		fmt.Fprintf(&b, "\nMaterial %v: %v (record %v).\n", row["material"], row["decision"], row["record"])
+	}
+	b.WriteString("\n## Delivery\n\n")
 	if done, ok := report["delivery"].(Object)["delivered"].(Object); ok {
 		fmt.Fprintf(&b, "%s, record %v, SHA-256 `%s`. Folder verified: %v. Manifest verified: %v.\n", done["version"], done["record"], done["hash"], done["folder_matches_hash"], done["manifest_matches_hash"])
 		if done["manifest_matches_hash"] == true {

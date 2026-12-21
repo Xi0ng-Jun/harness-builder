@@ -111,7 +111,7 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 		stop = nil
 		last = Object{"seq": e.Seq, "kind": e.Kind, "time": e.Time}
 		switch e.Kind {
-		case "exam_started", "exam_run", "exam_finished", "exam_closed", "researcher_saved", "experience_saved", "baseline_imported":
+		case "exam_started", "exam_run", "exam_finished", "exam_closed", "researcher_saved", "baseline_imported":
 			return errors.New("use the original engine to inspect this experiment")
 		case "experiment_started":
 			var start struct {

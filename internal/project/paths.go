@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"harness-builder/internal/identity"
+	"harness-builder/internal/knowledge"
 	"harness-builder/internal/worker"
 )
 
@@ -292,11 +293,28 @@ func (p *Project) validatePublic(add func(string, bool, bool) (string, error), f
 		}
 	}
 	for _, name := range p.Materials.Paths {
-		info, err := os.Lstat(filepath.Join(root, name))
+		path := p.MaterialPath(name)
+		if state, version, snapshot := knowledge.Source(path); snapshot {
+			if _, err := knowledge.Inspect(state, version); err != nil {
+				return err
+			}
+			if _, err := safePath(filepath.Dir(path), version, true, true); err != nil {
+				return err
+			}
+			for _, restricted := range *fixed {
+				if restricted != filepath.Join(root, ".hb") {
+					if err := separate(path, []string{restricted}); err != nil {
+						return err
+					}
+				}
+			}
+			continue
+		}
+		info, err := os.Lstat(path)
 		if err != nil {
 			return err
 		}
-		path, err := safePath(root, name, info.IsDir(), true)
+		path, err = safePath(root, name, info.IsDir(), true)
 		if err != nil {
 			return err
 		}
@@ -305,6 +323,13 @@ func (p *Project) validatePublic(add func(string, bool, bool) (string, error), f
 		}
 	}
 	return nil
+}
+
+func (p *Project) MaterialPath(name string) string {
+	if filepath.IsAbs(name) {
+		return filepath.Clean(name)
+	}
+	return filepath.Join(p.Root, name)
 }
 
 func (p *Project) pairedCases(inputs, answers string, table *projection, weights worker.Weights, wrong string, wrongDir bool, byID map[string]string) error {

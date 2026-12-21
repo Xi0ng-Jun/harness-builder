@@ -180,6 +180,11 @@ func GuidedDraft(root, given, solver, developer string, seconds int, choice Obje
 		return nil, nil, err
 	}
 	draft["agent"] = Object{"runtime": m.Program, "editable": m.Editable, "args": m.Args, "files": append([]string{}, m.Files...), "model": solver, "env": info.aliases()}
+	for _, path := range m.Materials {
+		if !filepath.IsLocal(path) || strings.Split(filepath.Clean(path), "/")[0] == ".hb" {
+			return nil, nil, errors.New("Only the operator may select prior experiments.")
+		}
+	}
 	draft["materials"] = Object{"paths": append([]string{}, m.Materials...)}
 	grade := draft["evaluation"].(Object)
 	grade["rule"], grade["args"], grade["field"], grade["scores"], grade["wrong"] = m.Scorer, m.GradeArgs, m.Field, m.Scores, m.Wrong

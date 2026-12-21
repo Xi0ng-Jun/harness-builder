@@ -8,7 +8,106 @@ import (
 
 	"harness-builder/internal/identity"
 	"harness-builder/internal/ledger"
+	"harness-builder/internal/plan"
 )
+
+func sharingDeveloper(t *testing.T) *developer {
+	t.Helper()
+	state := expState(t)
+	t.Cleanup(func() {
+		filepath.WalkDir(state, func(path string, e os.DirEntry, err error) error {
+			if err == nil && e.IsDir() {
+				return os.Chmod(path, 0700)
+			}
+			return err
+		})
+	})
+	expAppend(t, state, expEntry(t, "split_locked", sourcesSplit(t)),
+		expEntry(t, "run_finished", sourcesRun("D01", "r1", "v0", "baseline", nil)),
+		expEntry(t, "run_finished", sourcesRun("D02", "r2", "v1", "dev", nil)))
+	s := &Session{State: state, Log: filepath.Join(state, "ledger"), Plan: &plan.Plan{Method: Object{"name": "research-v2"}}}
+	r := &Runtime{Session: s, stopping: t.Context(), ctx: t.Context()}
+	return &developer{Runtime: r, ctx: t.Context(), workspace: filepath.Join(state, "workspace")}
+}
+
+func TestExperienceShareDeduplicatesAndRechecks(t *testing.T) {
+	d := sharingDeveloper(t)
+	args := Object{"action": "share", "note": " test one change ", "scope": "small datasets", "recheck": "after scaling", "sources": []any{"r1"}}
+	for _, id := range []string{"r1", "r1", "r2"} {
+		args["sources"] = []any{id}
+		meta, err := d.operate("researcher", args)
+		expOK(t, err)
+		if meta["version"] != "e0" {
+			t.Fatal(meta)
+		}
+	}
+	row := expGet(t, d.State, "e0")
+	if len(row["citations"].([]Object)) != 2 {
+		t.Fatal(row)
+	}
+	file := filepath.Join(row["directory"].(string), "GUIDE.md")
+	raw, err := os.ReadFile(file)
+	expOK(t, err)
+	if string(raw) != "# Observation\n\ntest one change\n\n## Scope\n\nsmall datasets\n\n## Recheck when\n\nafter scaling\n" {
+		t.Fatal(string(raw))
+	}
+	expOK(t, os.Chmod(file, 0600))
+	expOK(t, os.WriteFile(file, []byte("changed"), 0600))
+	if _, err = d.operate("researcher", args); err == nil {
+		t.Fatal("reused changed snapshot")
+	}
+	if count := len(expGet(t, d.State, "")["versions"].([]Object)); count != 1 {
+		t.Fatal(count)
+	}
+}
+
+func TestExperienceDraftBoundary(t *testing.T) {
+	d := sharingDeveloper(t)
+	draft := filepath.Join(d.workspace, "experience")
+	expOK(t, os.MkdirAll(draft, 0700))
+	private := filepath.Join(d.workspace, "private.txt")
+	expOK(t, os.WriteFile(private, []byte("not selected"), 0600))
+	args := Object{"action": "share"}
+	reject := func() {
+		t.Helper()
+		if _, err := d.operate("researcher", args); err == nil {
+			t.Fatal("accepted invalid experience")
+		}
+	}
+	reject()
+	file := filepath.Join(draft, "entry")
+	for _, link := range []func(string, string) error{os.Symlink, os.Link} {
+		expOK(t, link(private, file))
+		reject()
+		expOK(t, os.Remove(file))
+	}
+	for _, name := range []string{".env", ".git", "__pycache__", "credentials.json"} {
+		p := filepath.Join(draft, name)
+		expOK(t, os.WriteFile(p, []byte("private"), 0600))
+		reject()
+		expOK(t, os.Remove(p))
+	}
+	expOK(t, os.WriteFile(file, []byte("selected"), 0700))
+	for _, name := range []string{"default", "research-v1"} {
+		d.Plan.Method["name"] = name
+		reject()
+	}
+	d.Plan.Method["name"] = "research-v2"
+	for _, invalid := range []Object{{"action": "share", "scope": "partial"}, {"action": "share", "sources": []any{"r3"}}, {"action": "share", "path": "../"}} {
+		if _, err := d.operate("researcher", invalid); err == nil {
+			t.Fatal(invalid)
+		}
+	}
+	if len(expGet(t, d.State, "")["versions"].([]Object)) != 0 {
+		t.Fatal("rejected drafts were recorded")
+	}
+	meta, err := d.operate("researcher", args)
+	expOK(t, err)
+	if meta["version"] != "e0" {
+		t.Fatal(meta)
+	}
+	sameJSON(t, expGet(t, d.State, "e0")["files"], []Object{{"path": "entry", "bytes": 8, "executable": true}})
+}
 
 func expOK(t *testing.T, err error) {
 	if err != nil {

@@ -15,6 +15,7 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 	"harness-builder/internal/identity"
+	"harness-builder/internal/knowledge"
 	"harness-builder/internal/site"
 	"harness-builder/internal/window"
 	"harness-builder/internal/worker"
@@ -240,7 +241,8 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 		if strings.TrimSpace(name) == "" {
 			return nil, nil, errors.New("expected a nonempty material path")
 		}
-		if !filepath.IsLocal(name) || strings.HasPrefix(name, "~") || slices.Contains(strings.Split(name, "/"), "..") {
+		_, _, snapshot := knowledge.Source(filepath.Clean(name))
+		if !filepath.IsLocal(name) && !(standalone && snapshot && filepath.IsAbs(name)) || strings.HasPrefix(name, "~") || slices.Contains(strings.Split(name, "/"), "..") {
 			return nil, nil, nil
 		}
 	}

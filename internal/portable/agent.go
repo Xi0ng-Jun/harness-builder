@@ -209,6 +209,10 @@ func develop(model func(string, string) (string, error), call func(string, objec
 	_, research := status["fallback"]
 	if research {
 		brief += "\nFor this portable editor, optionally include a fallback field naming an already saved version (e.g. v0) alongside test. It is used only if development expires. Never assume a fallback."
+		brief += `
+Optional research-v2 JSON fields alongside files and reason:
+"share":{"note":"observation","scope":"where applicable","recheck":"when to reconsider","sources":["r0001"]} saves one note for operator review. Cite completed practice run IDs from recent_runs or feedback.run. Do not include task answers, private IDs, or credentials in the note.
+"review":{"material":"000000","decision":"adapt","why":"reason"} assesses one material folder shown in the snapshot. Choose use, adapt, set-aside or unsure. Sources are optional for review. These fields never execute code or authorize future reuse.`
 	}
 	root, err := os.OpenRoot(harness)
 	if err != nil {
@@ -231,6 +235,8 @@ func develop(model func(string, string) (string, error), call func(string, objec
 			Reason   string
 			Test     string
 			Fallback string
+			Share    object
+			Review   object
 		}
 		if json.Unmarshal([]byte(reply), &edit) != nil || edit.Files == nil || strings.TrimSpace(edit.Reason) == "" {
 			return errors.New("invalid portable edit")
@@ -241,6 +247,26 @@ func develop(model func(string, string) (string, error), call func(string, objec
 		for name, value := range edit.Files {
 			if _, ok := editable[name]; !ok || value == nil {
 				return errors.New("invalid portable edit")
+			}
+		}
+		if research {
+			for _, action := range []string{"share", "review"} {
+				args := edit.Share
+				if action == "review" {
+					args = edit.Review
+				}
+				if args == nil {
+					continue
+				}
+				if action == "share" && args["note"] == nil {
+					return errors.New("portable sharing requires a scoped note")
+				}
+				args["action"] = action
+				result, err := call("researcher", args)
+				if err != nil {
+					return err
+				}
+				context[action] = result
 			}
 		}
 		if research && edit.Fallback != "" {
@@ -275,6 +301,9 @@ func develop(model func(string, string) (string, error), call func(string, objec
 			return errors.New("missing run record")
 		}
 		context["feedback"] = object{"task": edit.Test, "score": result["score_output"], "invalid": record["invalid"]}
+		if research {
+			context["feedback"].(object)["run"] = record["run"]
+		}
 	}
 	return errors.New("portable edit limit reached without a nomination")
 }

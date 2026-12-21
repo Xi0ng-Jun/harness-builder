@@ -1006,6 +1006,83 @@ def drafts(cli, work, reference):
     print('PASS: scoring-first draft, task creation, named splits, reopen, legacy and plan diagnostics')
 
 
+def experience_transfer(cli, env, work, draft):
+    from harness_builder.experience import inspect
+    from harness_builder.ledger import Ledger
+    stub = StubModel(key='private-canary').start()
+    env['ANTHROPIC_BASE_URL'] = stub.url
+    dev = dict(draft['developer'], method='research-v2')
+    proposal = dict(draft, developer=dev, materials={'paths': []})
+    cli('connect', '--apply', data=proposal)
+    requests = []
+    note = 'Check each field independently.'
+
+    def reply(body):
+        if 'This is the portable file editor.' not in body.get('system', ''):
+            return '{}'
+        context = json.loads(body['messages'][0]['content'])
+        requests.append(context)
+        edit = dict(files={'prompt.txt': 'Candidate'}, reason='practice only')
+        if context['materials']:
+            edit['review'] = dict(material='000000', decision='adapt', why='private rationale')
+        elif 'feedback' not in context:
+            edit['test'] = 'D01'
+        else:
+            edit['share'] = dict(note=note, scope='Structured results.', recheck='Schema changes.',
+                                 sources=[context['feedback']['run']])
+        return json.dumps(edit)
+
+    stub.reply_text = reply
+    try:
+        plan = cli('optimize', '--test')
+        first = cli('optimize', '--foreground', '--accept-plan', plan['plan_id'])
+        assert first['reached'] and len(requests) == 2
+        state = work / '.hb/experiments/000001/state'
+        detail = cli('experience', 'e0')
+        assert inspect(state, 'e0').items() <= detail.items()
+        assert detail['citations'][0]['sources'][0]['id'] == requests[-1]['feedback']['run']
+        assert not any(cli('verify').values())
+        assert json.loads(Path(first['report']['json']).read_text())['development']['experience']['count'] == 1
+        assert not (Path(first['output']) / 'harness/GUIDE.md').exists()
+        guide = Path(detail['directory']) / 'GUIDE.md'
+        text = guide.read_text()
+        assert note in text and 'D01' not in text and requests[-1]['feedback']['run'] not in text
+        before = cli('optimize')
+        assert not before['materials']
+        config = work / 'project.toml'
+        original = config.read_text()
+        assert 'paths = []' in original
+        config.write_text(original.replace('paths = []', 'paths = ' + json.dumps([detail['directory']])))
+        selected = cli('optimize')
+        assert selected['materials'] == [dict(name='e0', **{k: detail[k] for k in ('version','hash','record')})]
+        assert selected['plan_id'] != before['plan_id']
+        assert cli('optimize', '--foreground', '--accept-plan', before['plan_id'], code=1)['issues'][0]['code'] == 'PLAN_CHANGED'
+        guide.chmod(0o600)
+        guide.write_text('tampered')
+        assert cli('optimize', '--foreground', '--accept-plan', selected['plan_id'], code=1)['issues']
+        assert cli('verify', code=1)['experience_versions']
+        guide.write_text(text)
+        guide.chmod(0o400)
+        assert not (work / '.hb/experiments/000002').exists()
+        second = cli('optimize', '--foreground', '--accept-plan', selected['plan_id'])
+        assert second['reached'] and len(requests) == 3
+        assert requests[-1]['materials'] == {'000000/e0/GUIDE.md': text}
+        assert detail['record'] not in str(requests[-1]) and detail['directory'] not in str(requests[-1])
+        report = json.loads(Path(second['report']['json']).read_text())
+        review, = report['development']['experience_reviews']
+        assert review['decision'] == 'adapt' and review['hash'] == detail['hash']
+        assert 'private rationale' not in str(report)
+        assert 'private rationale' not in (Path(second['output']) / 'report.json').read_text()
+        rendered = Path(second['report']['text']).read_text()
+        assert 'adapt' in rendered and 'private rationale' not in rendered
+        log = Ledger(work / '.hb/experiments/000002/state/ledger')
+        assert log.last('experience_reviewed')['data']['why'] == 'private rationale'
+        assert not cli('experience')['versions'] and not any(cli('verify').values())
+        print('PASS: explicit experience transfer, citations, plan binding, tamper refusal and private review')
+    finally:
+        stub.stop()
+
+
 def research_methods(cli, env, work, draft):
     from harness_builder import method
     stub = StubModel(key='private-canary').start()
@@ -1258,6 +1335,11 @@ def verify(binary, root, reference=None):
     work = root / 'research'
     cli('prepare', '--local', '--apply', '--model', 'offline')
     research_methods(cli, env, work, draft)
+    work = root
+    cli('new', 'transfer', '--example', 'tickets-native')
+    work = root / 'transfer'
+    cli('prepare', '--local', '--apply', '--model', 'offline')
+    experience_transfer(cli, env, work, draft)
     work = root
     cli('new', 'timed', '--example', 'tickets-native')
     work = root / 'timed'

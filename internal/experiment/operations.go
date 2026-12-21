@@ -75,6 +75,9 @@ func (d *developer) operate(op string, args Object) (Object, error) {
 	if op == "status" && len(args) == 0 {
 		return d.status()
 	}
+	if op == "researcher" && d.Plan.Method["name"] == "research-v2" {
+		return d.researchAction(args)
+	}
 	if op == "fallback" && d.Plan.Method["name"] == "research-v2" && len(args) == 1 {
 		version, _ := args["version"].(string)
 		var hash string
