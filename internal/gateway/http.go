@@ -218,6 +218,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail()
 		return
 	}
+	// A downstream disconnect is not a cancellation, but the approving
+	// experiment's deadline must also bound an in-flight model call.
+	if g.cfg.Lifetime != nil {
+		request = request.WithContext(g.cfg.Lifetime)
+	}
 	copyHeaders(request.Header, r.Header)
 	// Preserve the configured spelling used by existing upstream adapters.
 	request.Header.Del(up.Header)

@@ -1,0 +1,189 @@
+package experiment
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"harness-builder/internal/gateway"
+	"harness-builder/internal/identity"
+)
+
+type attempt struct {
+	area, pool, task, version, harness, hash string
+	seconds                                  float64
+	noModel                                  bool
+	completion                               func(Object) event
+}
+
+func (r *Runtime) initial(area, pool, task string) attempt {
+	return attempt{area: area, pool: pool, task: task, version: "v0", hash: r.Plan.Inputs["harness"].(string), harness: filepath.Join(r.State, "harness/versions/v0")}
+}
+
+func (r *Runtime) score(ctx context.Context, dir, task, product string) (Object, error) {
+	rel, err := filepath.Rel(r.State, dir)
+	if err != nil || !filepath.IsLocal(rel) {
+		return nil, errors.New("invalid score directory")
+	}
+	private, err := ensure(r.State, filepath.Join("private-scoring", rel))
+	if err != nil {
+		return nil, err
+	}
+	output := filepath.Join(dir, "score")
+	if err = os.Mkdir(output, 0700); err != nil {
+		return nil, err
+	}
+	return r.worker(ctx, dir, "score", task, r.Plan.Project.Limits.ScoreSeconds, []string{"HB_PRIVATE_SCORE=" + private, "HB_PRODUCT=" + product, "HB_OUT=" + output})
+}
+
+func scoreValue(dir string) any {
+	raw, err := os.ReadFile(filepath.Join(dir, "score/score.json"))
+	if err != nil {
+		return nil
+	}
+	v, err := identity.Decode(raw)
+	if err != nil {
+		return nil
+	}
+	obj, _ := v.(Object)
+	n, ok := obj["score"].(json.Number)
+	if !ok {
+		return nil
+	}
+	if _, err = n.Float64(); err != nil {
+		return nil
+	}
+	return n
+}
+
+func (r *Runtime) invalid(ctx context.Context, dir string, a attempt) (Object, error) {
+	env := []string{"HB_RUN=" + dir}
+	if a.noModel {
+		env = append(env, "HB_NO_MODEL=1")
+	}
+	check, err := r.worker(ctx, dir, "invalid", a.task, r.Plan.Project.Limits.ScoreSeconds, env)
+	if err != nil {
+		return nil, err
+	}
+	result := Object{"check_result": check, "verdict": "check_error"}
+	if succeeded(check) {
+		result["verdict"] = "valid"
+	} else if check["exit_code"] == 10 && check["timed_out"] == false {
+		msg, err := os.ReadFile(filepath.Join(dir, "invalid.stdout"))
+		if err != nil {
+			return nil, err
+		}
+		result["verdict"], result["reason"] = "invalid", strings.TrimSpace(string(msg))
+	}
+	return result, nil
+}
+
+func (r *Runtime) solve(ctx context.Context, dir string, a attempt) (Object, Object, error) {
+	out := filepath.Join(dir, "out")
+	if err := os.Mkdir(out, 0700); err != nil {
+		return nil, nil, err
+	}
+	caps := gateway.Caps(r.Plan.Project.Limits.RunBudget)
+	if a.noModel {
+		caps = gateway.Caps{"requests": 0}
+	}
+	model := r.Plan.Project.Agent.Model
+	key, err := r.proxy.Issue(filepath.Join(a.area, "runs", filepath.Base(dir)), a.pool, model, caps, "solver")
+	if err != nil {
+		return nil, nil, err
+	}
+	env := []string{"HB_OUT=" + out, "HB_HARNESS=" + a.harness, "HB_MODEL=" + model, "HB_MODEL_URL=" + r.url, "HB_MODEL_KEY=" + key}
+	if a.noModel {
+		env = append(env, "HB_NO_MODEL=1")
+	}
+	result, runErr := r.worker(ctx, dir, "run", a.task, a.seconds, env)
+	wait := min(5*time.Second, max(0, time.Until(r.Deadline)))
+	receipt, err := r.proxy.CloseKey(key, wait)
+	if err != nil {
+		return nil, nil, err
+	}
+	usage, err := wire(receipt)
+	if err != nil {
+		return nil, nil, err
+	}
+	return result, usage, errors.Join(runErr, store(filepath.Join(dir, "usage.json"), usage))
+}
+
+// Judge every completed attempt, including a failed solver process. Only the
+// receipt checker determines whether the retry allowance can be used.
+func (r *Runtime) run(ctx context.Context, a attempt) (Object, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r.Plan.Session.Sides[a.task] != "practice" {
+		return nil, errors.New("expected a public practice task")
+	}
+	limit := r.Plan.Inputs["limits"].(Object)["run_seconds"].(float64)
+	if a.seconds == 0 {
+		a.seconds = limit
+	}
+	if !(a.seconds > 0 && a.seconds <= limit) {
+		return nil, errors.New("invalid solver time limit")
+	}
+	if hash, err := identity.Tree(a.harness); err != nil || hash != a.hash {
+		return nil, errors.New("harness differs from saved version")
+	}
+	if over := r.proxy.Exceeded(a.pool); len(over) > 0 {
+		reason := "budget of pool '" + a.pool + "' reached: " + strings.Join(over, "; ")
+		return nil, errors.Join(errors.New(reason), r.append(event{"run_refused", Object{"area": a.area, "task": a.task, "version": a.version, "reason": reason}}))
+	}
+	dir, err := allocate(r.State, filepath.Join(a.area, "runs"), "r")
+	if err != nil {
+		return nil, err
+	}
+	base := Object{"area": a.area, "pool": a.pool, "run": filepath.Base(dir), "task": a.task, "version": a.version, "harness_hash": a.hash,
+		"run_seconds": a.seconds, "solver_settings": r.Plan.Inputs["settings"], "model_allowed": !a.noModel}
+	if a.area == "dev" && (a.pool == "dev" || a.pool == "baseline") {
+		inputs := r.Plan.Inputs
+		condition, err := identity.Digest(Object{"evaluation": inputs["evaluation_id"], "solver": inputs["products"].(Object)["solver"],
+			"model": r.Plan.Project.Agent.Model, "settings": inputs["settings"], "seconds": a.seconds, "budget": inputs["limits"].(Object)["run_budget"]})
+		if err != nil {
+			return nil, err
+		}
+		base["condition_id"], base["shortened"], base["failure_score"] = condition, a.seconds != limit, inputs["exam"].(Object)["failure_score"]
+	}
+	if err = r.append(event{"run_started", base}); err != nil {
+		return nil, err
+	}
+	run, usage, err := r.solve(ctx, dir, a)
+	var score, invalid Object
+	if err == nil {
+		score, err = r.score(ctx, dir, a.task, filepath.Join(dir, "out"))
+	}
+	if err == nil {
+		invalid, err = r.invalid(ctx, dir, a)
+	}
+	if err != nil {
+		base["error"], base["usage"] = err.Error(), usage
+		return nil, errors.Join(err, seal(dir), r.append(event{"run_aborted", base}))
+	}
+	record := maps.Clone(base)
+	record["run_result"], record["score_result"], record["invalid"], record["usage"] = run, score, invalid, usage
+	if base["condition_id"] != nil {
+		record["score"] = nil
+		if succeeded(score) {
+			record["score"] = scoreValue(dir)
+		}
+	}
+	if err = store(filepath.Join(dir, "record.json"), record); err != nil {
+		return nil, err
+	}
+	if err = seal(dir); err != nil {
+		return nil, err
+	}
+	batch := []event{{"run_finished", record}}
+	if a.completion != nil {
+		batch = append(batch, a.completion(record))
+	}
+	return record, r.append(batch...)
+}

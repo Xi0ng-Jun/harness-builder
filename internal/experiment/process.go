@@ -1,0 +1,148 @@
+package experiment
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"harness-builder/internal/configfile"
+	"harness-builder/internal/identity"
+)
+
+const stamp = "2006-01-02T15:04:05-07:00"
+
+// Each component must be a real directory even when continuing old state.
+func ensure(root, relative string) (string, error) {
+	if !filepath.IsLocal(relative) {
+		return "", errors.New("invalid relative path")
+	}
+	for _, part := range strings.Split(filepath.Clean(relative), "/") {
+		root = filepath.Join(root, part)
+		if err := os.Mkdir(root, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+		if st, err := os.Lstat(root); err != nil || !st.IsDir() {
+			return "", errors.New("expected a real directory")
+		}
+	}
+	return root, nil
+}
+
+func allocate(root, relative, prefix string) (string, error) {
+	dir, err := ensure(root, relative)
+	if err != nil {
+		return "", err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	for i := len(entries) + 1; ; i++ {
+		path := filepath.Join(dir, fmt.Sprintf("%s%04d", prefix, i))
+		if err = os.Mkdir(path, 0700); !errors.Is(err, os.ErrExist) {
+			return path, err
+		}
+	}
+}
+
+func store(path string, data Object) error {
+	raw, err := identity.Canonical(data)
+	if err != nil {
+		return err
+	}
+	return configfile.Create(path, append(raw, '\n'))
+}
+
+// Gateway responses contain named maps and embedded parameter JSON. Decode
+// their wire form before including them in a canonical ledger entry.
+func wire(data Object) (Object, error) {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return nil, err
+	}
+	v, err := identity.Decode(raw)
+	if err != nil {
+		return nil, err
+	}
+	return v.(Object), nil
+}
+
+func seal(root string) error {
+	return filepath.WalkDir(root, func(path string, e os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := e.Info()
+		if err != nil {
+			return err
+		}
+		if !e.IsDir() && (!info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1) {
+			return errors.New("unexpected link or special file in run output")
+		}
+		return os.Chmod(path, info.Mode().Perm()&0500)
+	})
+}
+
+func succeeded(result Object) bool { return result["exit_code"] == 0 && result["timed_out"] == false }
+
+func (r *Runtime) worker(ctx context.Context, dir, op, task string, seconds float64, env []string, args ...string) (Object, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !(seconds > 0) || seconds >= float64((1<<63-1)/int64(time.Second)) {
+		return nil, errors.New("invalid worker timeout")
+	}
+	log := func(suffix string) (*os.File, error) {
+		return os.OpenFile(filepath.Join(dir, op+"."+suffix), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	}
+	out, err := log("stdout")
+	if err != nil {
+		return nil, err
+	}
+	defer out.Close()
+	stderr, err := log("stderr")
+	if err != nil {
+		return nil, err
+	}
+	defer stderr.Close()
+	tmp, err := os.MkdirTemp(dir, ".work-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmp)
+	limit, cancel := context.WithTimeout(ctx, time.Duration(seconds*float64(time.Second)))
+	defer cancel()
+	cmd := exec.CommandContext(limit, r.Plan.Executable, append([]string{"_worker", op}, args...)...)
+	cmd.Dir, cmd.Stdout, cmd.Stderr = r.scene, out, stderr
+	cmd.Env = append([]string{"PATH=/no-tools", "TMPDIR=" + tmp, "HB_TASK=" + task}, env...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	start := time.Now()
+	result := Object{"started": start.UTC().Format(stamp), "timed_out": false, "error": nil, "exit_code": nil}
+	if err = cmd.Start(); err != nil {
+		result["error"] = err.Error()
+	} else {
+		err = cmd.Wait()
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if cmd.ProcessState == nil {
+			return nil, err
+		}
+		exit := cmd.ProcessState.ExitCode()
+		if exit < 0 {
+			exit = -int(cmd.ProcessState.Sys().(syscall.WaitStatus).Signal())
+		}
+		result["exit_code"] = exit
+		result["timed_out"] = errors.Is(limit.Err(), context.DeadlineExceeded)
+	}
+	result["seconds"] = math.RoundToEven(time.Since(start).Seconds()*1000) / 1000
+	// A per-run timeout is scored. Cancellation of the entire experiment is not.
+	return result, ctx.Err()
+}

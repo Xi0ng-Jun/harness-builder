@@ -1,0 +1,129 @@
+package experiment
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"syscall"
+	"time"
+
+	"harness-builder/internal/gateway"
+	"harness-builder/internal/site"
+)
+
+type Runtime struct {
+	*Session
+	ctx        context.Context
+	cancel     context.CancelFunc
+	proxy      *gateway.Gateway
+	url, scene string
+}
+
+func endpoints(m Object) (gateway.Config, error) {
+	field := func(key string) string { v, _ := m[key].(string); return v }
+	host := field("listen_host")
+	if host == "" || host == "localhost" {
+		host = "127.0.0.1"
+	}
+	port, _ := m["listen_port"].(int64)
+	if !net.ParseIP(host).IsLoopback() || port < 0 || port > 65535 {
+		return gateway.Config{}, errors.New("standalone model gateway requires a loopback listener")
+	}
+	cfg := gateway.Config{Listen: net.JoinHostPort(host, strconv.FormatInt(port, 10))}
+	var err error
+	cfg.Solver.URL, err = site.ExpandURL(field("upstream_url"))
+	if err != nil {
+		return cfg, err
+	}
+	cfg.Solver.Key = os.Getenv(field("upstream_key_env"))
+	cfg.Solver.Header, cfg.Solver.Prefix = field("upstream_auth_header"), field("upstream_auth_prefix")
+	if cfg.Solver.Header == "" {
+		cfg.Solver.Header = "x-api-key"
+	}
+	dev := cfg.Solver
+	if url := field("developer_upstream_url"); url != "" {
+		dev.URL, err = site.ExpandURL(url)
+		if err != nil {
+			return cfg, err
+		}
+	}
+	if key := field("developer_upstream_key_env"); key != "" {
+		dev.Key = os.Getenv(key)
+	}
+	if m["developer_upstream_auth_header"] != nil || m["developer_upstream_auth_prefix"] != nil {
+		dev.Header, dev.Prefix = field("developer_upstream_auth_header"), field("developer_upstream_auth_prefix")
+		if dev.Header == "" {
+			dev.Header = "x-api-key"
+		}
+	}
+	if dev != cfg.Solver {
+		cfg.Developer = &dev
+	}
+	return cfg, nil
+}
+
+func (s *Session) Start(ctx context.Context) (*Runtime, error) {
+	if len(s.locks) != 2 || s.snapshot == "" {
+		return nil, errors.New("open an approved experiment before starting a gateway")
+	}
+	if err := s.Plan.Recheck(ctx); err != nil {
+		return nil, err
+	}
+	if err := s.verifySnapshot(); err != nil {
+		return nil, err
+	}
+	cfg, err := endpoints(s.Plan.Project.Station.Models)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Log = filepath.Join(s.State, "model-requests.jsonl")
+	if info, err := os.Lstat(cfg.Log); err == nil {
+		if !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 {
+			return nil, errors.New("invalid usage log")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	ctx, cancel := context.WithDeadline(ctx, s.Deadline)
+	cfg.Lifetime = ctx
+	if err = ctx.Err(); err != nil {
+		cancel()
+		return nil, err
+	}
+	g, err := gateway.New(cfg)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	g.SetDeadline(s.Deadline)
+	g.SetCaps("dev", gateway.Caps{"requests": s.Plan.Project.Developer.Requests})
+	url, err := g.Start()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	return &Runtime{Session: s, ctx: ctx, cancel: cancel, proxy: g, url: url, scene: filepath.Join(s.State, "frozen/scenario")}, nil
+}
+
+func (r *Runtime) Stop() {
+	r.cancel()
+	r.proxy.Stop()
+	r.proxy.WaitIdle(5 * time.Second)
+}
+
+func (r *Runtime) recheck() error {
+	if len(r.locks) != 2 {
+		return errors.New("experiment lock released")
+	}
+	if err := r.Plan.Recheck(r.ctx); err != nil {
+		return err
+	}
+	if err := r.verifySnapshot(); err != nil {
+		return fmt.Errorf("frozen inputs: %w", err)
+	}
+	return r.ctx.Err()
+}

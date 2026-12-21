@@ -5,9 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,7 +26,7 @@ import (
 
 // A qualification worker and its version probe re-enter the real CLI.
 func TestMain(m *testing.M) {
-	if len(os.Args) > 1 && (os.Args[1] == "_worker" || os.Args[1] == "--version") {
+	if len(os.Args) > 1 && (os.Args[1] == "_worker" || os.Args[1] == "--version" || os.Args[1] == "_solver" || os.Args[1] == "_developer") {
 		main()
 		return
 	}
@@ -48,6 +53,7 @@ func staticFixture(t *testing.T) *plan.Plan {
 	}
 	draft := row["draft"].(plan.Object)
 	draft["evaluation"].(plan.Object)["scores"] = []int{1, 0, 0}
+	draft["limits"] = plan.Object{"parallel_runs": 2}
 	draft["materials"] = plan.Object{"paths": []string{"notes", "extra.txt", "notes"}}
 	if err = os.WriteFile("extra.txt", []byte("additional input"), 0700); err != nil {
 		t.Fatal(err)
@@ -303,5 +309,193 @@ func TestApprovedRecovery(t *testing.T) {
 	}
 	if _, err = experiment.Resume(p, "000001"); err == nil || !strings.Contains(err.Error(), "ALREADY_DELIVERED") {
 		t.Fatal(err)
+	}
+}
+
+func TestStandaloneBaseline(t *testing.T) {
+	p := staticFixture(t)
+	ctx := t.Context()
+	cleanupSnapshots(t, p)
+	var first, second atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/messages" || r.Header.Get("x-api-key") != "private-canary" || r.Header.Get("Authorization") != "" {
+			t.Error("wrong model request")
+		}
+		raw, _ := io.ReadAll(r.Body)
+		if bytes.Contains(raw, []byte("银行卡")) {
+			if first.Add(1) == 1 {
+				http.Error(w, "busy", 503)
+				return
+			}
+		} else if bytes.Contains(raw, []byte("公司前台")) {
+			second.Add(1)
+		} else {
+			t.Error("unexpected task")
+		}
+		io.WriteString(w, `{"model":"offline","content":[{"type":"text","text":"{}"}],"usage":{"input_tokens":12,"output_tokens":2}}`)
+	}))
+	defer upstream.Close()
+	t.Setenv("ANTHROPIC_BASE_URL", upstream.URL)
+	if _, err := p.Qualify(ctx, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	var saved *experiment.Session
+	for i := 0; i < 2; i++ {
+		s, err := experiment.Open(ctx, p, p.ID, "test", saved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := s.Start(ctx)
+		if err != nil {
+			s.Close()
+			t.Fatal(err)
+		}
+		err = r.Baseline()
+		r.Stop()
+		s.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if first.Load() != 2 || second.Load() != 1 {
+			t.Fatal(first.Load(), second.Load())
+		}
+		saved, err = experiment.Resume(p, "000001")
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	finished, invalid := 0, 0
+	previous := ""
+	_, err := ledger.Read(saved.Log, func(e ledger.Record) error {
+		if bytes.Contains(e.Data, []byte("private-canary")) {
+			t.Error("upstream secret persisted")
+		}
+		if e.Kind == "baseline_run" && previous != "run_finished" {
+			t.Error("non-atomic completion")
+		}
+		previous = e.Kind
+		if e.Kind != "run_finished" {
+			return nil
+		}
+		finished++
+		var data struct {
+			Pool, Run string
+			Condition string `json:"condition_id"`
+			Score     *float64
+			Invalid   struct{ Verdict string }
+			Usage     struct{ Requests int }
+		}
+		if err := json.Unmarshal(e.Data, &data); err != nil {
+			return err
+		}
+		if data.Pool != "baseline" || data.Usage.Requests != 1 || len(data.Condition) != 64 || data.Score == nil || *data.Score != 0 {
+			t.Error(string(e.Data))
+		}
+		if data.Invalid.Verdict == "invalid" {
+			invalid++
+		}
+		for _, name := range []string{"usage.json", "score/score.json", "record.json"} {
+			if info, err := os.Stat(filepath.Join(saved.State, "dev/runs", data.Run, name)); err != nil || info.Mode()&0222 != 0 {
+				t.Errorf("bad run evidence: %s", name)
+			}
+		}
+		return nil
+	})
+	if err != nil || finished != 3 || invalid != 1 {
+		t.Fatal(err, finished, invalid)
+	}
+}
+
+func approvedRuntime(t *testing.T, ctx context.Context, url string) *experiment.Runtime {
+	t.Helper()
+	p := staticFixture(t)
+	cleanupSnapshots(t, p)
+	t.Setenv("ANTHROPIC_BASE_URL", url)
+	if _, err := p.Qualify(ctx, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	s, err := experiment.Open(ctx, p, p.ID, "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	r, err := s.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(r.Stop)
+	return r
+}
+
+func TestAccessProbe(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		calls.Add(1)
+		io.WriteString(w, `{"model":"offline","content":[{"type":"text","text":"{}"}]}`)
+	}))
+	defer server.Close()
+	r := approvedRuntime(t, t.Context(), server.URL)
+	id, ok, err := r.Check()
+	if err != nil || id != "c0001" || !ok || calls.Load() != 1 {
+		t.Fatal(id, ok, err, calls.Load())
+	}
+	var steps []string
+	_, err = ledger.Read(r.Log, func(e ledger.Record) error {
+		if e.Kind != "check_step" {
+			return nil
+		}
+		var row struct {
+			Step  string
+			OK    bool
+			Facts plan.Object
+		}
+		if err := json.Unmarshal(e.Data, &row); err != nil {
+			return err
+		}
+		if !row.OK {
+			t.Error(row)
+		}
+		if row.Step == "score_again" && row.Facts["same_score"] != true {
+			t.Error(row)
+		}
+		if row.Step == "workspace" && (row.Facts["isolation"] != false || row.Facts["model_requests_forwarded"] != float64(0)) {
+			t.Error(row)
+		}
+		steps = append(steps, row.Step)
+		return nil
+	})
+	if err != nil || !slices.Equal(steps, []string{"enter", "score_empty", "run_initial", "score_again", "workspace"}) {
+		t.Fatal(steps, err)
+	}
+}
+
+func TestCancelDuringModelCall(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	gone := make(chan struct{}, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		io.Copy(io.Discard, req.Body)
+		cancel()
+		select {
+		case <-req.Context().Done():
+			gone <- struct{}{}
+		case <-time.After(4 * time.Second):
+			t.Error("upstream still active")
+		}
+	}))
+	defer server.Close()
+	r := approvedRuntime(t, ctx, server.URL)
+	if _, _, err := r.Check(); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	select {
+	case <-gone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("model request not cancelled")
+	}
+	last := ""
+	_, err := ledger.Read(r.Log, func(e ledger.Record) error { last = e.Kind; return nil })
+	if err != nil || last != "run_aborted" {
+		t.Fatal(last, err)
 	}
 }

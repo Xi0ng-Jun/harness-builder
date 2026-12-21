@@ -44,6 +44,14 @@ func URLConfigured(address string) bool {
 }
 
 func URLProblem(address string) string {
+	_, err := ExpandURL(address)
+	if err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+func ExpandURL(address string) (string, error) {
 	problem := ""
 	expanded := expansion.ReplaceAllStringFunc(address, func(match string) string {
 		parts := expansion.FindStringSubmatch(match)
@@ -57,12 +65,12 @@ func URLProblem(address string) string {
 	})
 	u, err := url.Parse(expanded)
 	if problem != "" {
-		return problem
+		return "", errors.New(problem)
 	}
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
-		return "upstream_url is not an http(s):// address without credentials"
+		return "", errors.New("upstream_url is not an http(s):// address without credentials")
 	}
-	return ""
+	return expanded, nil
 }
 
 func (s *Site) LaunchIssues() []table {

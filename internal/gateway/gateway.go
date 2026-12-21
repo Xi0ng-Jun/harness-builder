@@ -3,6 +3,7 @@ package gateway
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -19,6 +20,7 @@ import (
 
 type Endpoint struct{ URL, Key, Header, Prefix string }
 type Config struct {
+	Lifetime          context.Context `json:"-"`
 	Solver            Endpoint
 	Developer         *Endpoint
 	Listen, Host, Log string
