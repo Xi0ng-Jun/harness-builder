@@ -132,6 +132,11 @@ func Resolve(root, given string, method Object) (*Plan, error) {
 	if _, err = os.Lstat(filepath.Join(root, "state")); !errors.Is(err, os.ErrNotExist) {
 		return nil, errors.New("existing state requires its original engine")
 	}
+	return resolveProject(p, method)
+}
+
+func resolveProject(p *project.Project, method Object) (*Plan, error) {
+	root := p.Root
 	layout, err := p.Layout()
 	if err != nil {
 		return nil, err

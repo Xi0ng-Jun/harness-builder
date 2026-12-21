@@ -109,6 +109,13 @@ func (v *verifier) Execute(ctx context.Context, dest string, index int, id strin
 }
 
 func (v *verifier) Recheck(ctx context.Context) error {
+	if err := v.checkStaged(ctx); err != nil {
+		return err
+	}
+	return v.Plan.Recheck(ctx)
+}
+
+func (v *verifier) checkStaged(ctx context.Context) error {
 	for _, id := range v.Session.Order {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -122,7 +129,7 @@ func (v *verifier) Recheck(ctx context.Context) error {
 			}
 		}
 	}
-	return v.Plan.Recheck(ctx)
+	return ctx.Err()
 }
 
 // Recheck binds the original experiment number, even after its reservation.

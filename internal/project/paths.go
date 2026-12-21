@@ -82,15 +82,16 @@ func index(dir string) (map[string]string, error) {
 
 type Case struct{ ID, Side, Source, Label, Wrong, Digest, Group string }
 
-func checkExposures(root string, cases []Case) error {
-	dir := filepath.Join(root, ".hb")
+func (p *Project) checkExposures() error {
+	dir := filepath.Join(p.Root, ".hb")
+	p.prior = 0
 	path := filepath.Join(dir, "exposures.jsonl")
 	for _, p := range []string{dir, path} {
 		info, err := os.Lstat(p)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		if err != nil || info.Mode()&os.ModeSymlink != 0 || p == path && !info.Mode().IsRegular() {
+		if err != nil || p == dir && !info.IsDir() || p == path && (!info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1) {
 			return errors.New("Use a private, unlinked exposure log")
 		}
 	}
@@ -114,6 +115,7 @@ func checkExposures(root string, cases []Case) error {
 		if row["mode"] != "paired" {
 			return errors.New("EXAM_EXPOSED: cannot establish independent cases across different input layouts.")
 		}
+		p.prior++
 		sources[source], digests[digest] = true, true
 		if group != nil {
 			g, ok := group.(string)
@@ -123,12 +125,12 @@ func checkExposures(root string, cases []Case) error {
 			groups[g] = true
 		}
 	}
-	for _, item := range cases {
+	for _, item := range p.Cases {
 		if sources[item.Source] && item.Group != "" {
 			groups[item.Group] = true
 		}
 	}
-	for _, item := range cases {
+	for _, item := range p.Cases {
 		if item.Side == "exam" && (sources[item.Source] || digests[item.Digest] || item.Group != "" && groups[item.Group]) {
 			return fmt.Errorf("EXAM_EXPOSED: %s or a related case has already been shown to a solver", item.ID)
 		}
@@ -310,5 +312,5 @@ func (p *Project) validateFiles() error {
 			return errors.New("invalid task group")
 		}
 	}
-	return checkExposures(root, p.Cases)
+	return p.checkExposures()
 }

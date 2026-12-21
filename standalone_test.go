@@ -471,6 +471,53 @@ func approvedRuntime(t *testing.T, ctx context.Context, url string) *experiment.
 	return r
 }
 
+func TestCancelledTrialKeepsDisclosure(t *testing.T) {
+	p := staticFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	log := filepath.Join(p.Project.Root, ".hb/exposures.jsonl")
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		calls.Add(1)
+		io.Copy(io.Discard, req.Body)
+		if raw, err := os.ReadFile(log); err != nil || !bytes.Contains(raw, []byte("tickets/dev/D01.txt")) {
+			t.Error("missing disclosure before upstream request", err)
+		}
+		cancel()
+		select {
+		case <-req.Context().Done():
+		case <-time.After(3 * time.Second):
+			t.Error("trial request not cancelled")
+		}
+	}))
+	defer server.Close()
+	t.Setenv("ANTHROPIC_BASE_URL", server.URL)
+	proposal, err := plan.ResolveTrial(p.Project.Root, "", p.Method, "D01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(proposal.Plan.Layout.Tasks) != 1 || len(proposal.Plan.Layout.Checks) != 1 || proposal.Plan.Layout.Tasks["D01"] == nil {
+		t.Fatal("staged unrelated tasks")
+	}
+	if _, err = experiment.Try(ctx, proposal, p.ID); err == nil {
+		t.Fatal("accepted optimization as trial")
+	}
+	if _, err = experiment.Try(ctx, proposal, proposal.ID); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if _, err = experiment.Try(t.Context(), proposal, proposal.ID); err == nil || !strings.Contains(err.Error(), "PLAN_CHANGED") {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(log); err != nil || bytes.Count(raw, []byte{'\n'}) != 1 || calls.Load() != 1 {
+		t.Fatal(err, string(raw), calls.Load())
+	}
+	if entries, err := os.ReadDir(tmp); err != nil || len(entries) != 0 {
+		t.Fatal(err, entries)
+	}
+}
+
 func TestAccessProbe(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {

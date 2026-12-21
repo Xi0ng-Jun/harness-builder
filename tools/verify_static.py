@@ -1,5 +1,7 @@
 """Black-box checks for the single executable, with no interpreter on its PATH."""
 import json
+import fcntl
+from hashlib import sha256
 from pathlib import Path
 import shutil
 import subprocess
@@ -11,6 +13,101 @@ from datetime import datetime, timezone
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from stub_model import StubModel
+
+
+def trials(cli, env, work, reference):
+    from harness_builder import trial
+    log = work / '.hb/exposures.jsonl'
+    stub = StubModel(key='private-canary').start()
+    env['ANTHROPIC_BASE_URL'] = stub.url
+    original = (work / 'project.toml').read_bytes()
+    seen = []
+
+    def answer(body):
+        seen.append((trial.read(work), body))
+        return (work / 'answers/dev/D01.json').read_text()
+
+    stub.reply_text = answer
+    try:
+        proposal = cli('try', 'D01', code=1)
+        assert proposal['budget'] == dict(requests=3, seconds=180), proposal
+        assert proposal['stage'] == 'try' and proposal['runs'] == 1 and proposal['has_exam']
+        assert proposal['issues'][0]['code'] == 'PLAN_CONFIRMATION_REQUIRED'
+        assert proposal['issues'][0]['requires_user'] and not proposal['ready']
+        if reference:
+            old = cli('try', 'D01', code=1, exe=reference)
+            for k in proposal.keys() - {'issues', 'plan_id'}:
+                assert proposal[k] == old[k], (k, proposal[k], old[k])
+            assert proposal['plan_id'] != old['plan_id']
+        accepted = ('try', 'D01', '--accept-plan', proposal['plan_id'])
+        assert 'reserved' in str(cli('try', 'H01', code=1))
+        assert cli('try', 'D02', '--accept-plan', proposal['plan_id'], code=1)['issues'][0]['code'] == 'PLAN_CHANGED'
+        assert cli('try', 'D01', '--accept-plan', code=2)['issues']
+        assert cli('try', 'D01', '--exam', code=2)['issues']
+        del env['HB_TRUSTED_NATIVE']
+        assert 'HB_TRUSTED_NATIVE' in str(cli(*accepted, code=1))
+        env['HB_TRUSTED_NATIVE'] = '1'
+        assert not log.exists() and not stub.received
+        log.parent.mkdir(exist_ok=True)
+        with (log.parent / 'exposures.lock').open('w') as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            assert cli(*accepted, code=1)['issues'][0]['code'] == 'ALREADY_RUNNING'
+        assert not log.exists() and not stub.received
+        result = cli(*accepted)
+        assert result['score'] == 1 and result['usage']['requests'] == 1 and result['next_action'] == 'plan'
+        assert len(seen) == 1 and len(seen[0][0]) == 1
+        row = seen[0][0][0]
+        assert row['source'] == 'tickets/dev/D01.txt' and row['mode'] == 'paired'
+        assert row['plan_id'] == proposal['plan_id'] and row['digest'] == sha256((work / row['source']).read_bytes()).hexdigest()
+        assert '银行卡' in str(seen[0][1]) and '公司前台' not in str(seen[0][1])
+        assert cli(*accepted, code=1)['issues'][0]['code'] == 'PLAN_CHANGED'
+        assert len(stub.received) == 1
+        stub.fail_status = 503
+        second = cli('try', 'D01', code=1)
+        assert second['plan_id'] != proposal['plan_id']
+        failed = cli('try', 'D01', '--accept-plan=' + second['plan_id'], code=1)
+        assert failed['issues'][0]['code'] == 'TRIAL_FAILED' and failed['next_action'] == 'review_trial'
+        assert len(stub.received) == 2 and len(trial.read(work)) == 2
+        # A new case name does not turn an exposed input into a blind one.
+        source = work / row['source']
+        reserved = work / 'tickets/holdout/H01.txt'
+        public_text, private_text = source.read_bytes(), reserved.read_bytes()
+        source.write_bytes(b'new practice input')
+        reserved.write_bytes(public_text)
+        assert cli('plan', code=1)['issues'][0]['code'] == 'EXAM_EXPOSED'
+        source.write_bytes(public_text)
+        reserved.write_bytes(private_text)
+        assert (work / 'project.toml').read_bytes() == original and not (work / 'state').exists()
+        assert not (work / '.hb/experiments').exists()
+        assert b'private-canary' not in log.read_bytes()
+        print('PASS: one-use trial, exposure before model access, reserved cases, lock, failed trial retained')
+    finally:
+        stub.stop()
+
+
+def single_trial(cli, env, work, draft):
+    for name in ('tickets/dev/D02.txt', 'answers/dev/D02.json'):
+        (work / name).unlink()
+    one = dict(draft, tasks=dict(draft['tasks'], practice=['D01'], exam=[], exam_dir=''),
+               limits=dict(run_budget=dict(requests=1, total_tokens=101)),
+               agent=dict(draft['agent'], hours_per_task=0.025))
+    assert cli('connect', '--apply', data=one)['next_command'][-2:] == ['try', 'D01']
+    proposal = cli('try', 'D01', code=1)
+    assert not proposal['has_exam'] and proposal['budget'] == dict(seconds=90, requests=1, total_tokens=101)
+    assert cli('optimize', code=1)['issues'][0]['code'] == 'SPLIT_REQUIRED'
+    assert not (work / '.hb').exists()
+    stub = StubModel(key='private-canary').start()
+    stub.reply_text = '{}'
+    env['ANTHROPIC_BASE_URL'] = stub.url
+    try:
+        row = cli('try', 'D01', '--accept-plan', proposal['plan_id'])
+        assert row['next_action'] == 'add_independent_cases' and row['score'] == 0
+        assert row['usage']['caps']['requests'] == 1 and len(stub.received) == 1
+        assert cli('results')['stage'] == 'not_started'
+        assert not (work / 'task-check').exists() and not (work / 'state').exists()
+        print('PASS: single public trial keeps tighter limits; zero score is valid and never triggers optimization')
+    finally:
+        stub.stop()
 
 
 def compare_history(state, result, actual):
@@ -215,6 +312,7 @@ def verify(binary, root, reference=None):
     assert preview['plan_id'] != cli('optimize', '--time-limit', '90s')['plan_id']
     assert preview['plan_id'] != cli(*flags[:-1], '91s')['plan_id']
     assert cli(*flags, '--accept-plan', result['plan_id'], code=1)['issues'][0]['code'] == 'PLAN_CHANGED'
+    trials(cli, env, work, reference)
     assert 'cannot exceed' in str(cli(*flags[:-1], '59s', code=1))
     for bad in [('--test-one', 'D01'), ('--test', '--test'), ('--time-limit', ''), ('--time-limit=1m', '--time-limit=2m')]:
         assert cli('optimize', *bad, code=2)['issues'][0]['code'] == 'USAGE_ERROR'
@@ -278,6 +376,11 @@ def verify(binary, root, reference=None):
     assert wrong['validation']['tasks'][0]['step'] == 'reference'
     assert not list(work.rglob('*.py')) and not list(work.rglob('*.sh'))
     print('PASS: static plan, consent, isolated evidence identity, single and full validation, tamper and wrong scores')
+    work = root
+    cli('new', 'single', '--example', 'tickets-native')
+    work = root / 'single'
+    cli('prepare', '--local', '--apply', '--model', 'offline')
+    single_trial(cli, env, work, draft)
 
 
 if __name__ == '__main__':

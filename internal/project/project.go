@@ -19,6 +19,7 @@ import (
 )
 
 type Project struct {
+	prior        int
 	SourceDigest string     `json:"-"`
 	Root         string     `json:"-"`
 	Station      *site.Site `json:"-"`
@@ -195,10 +196,7 @@ func parseDraft(root, given string, raw []byte) (*Project, []byte, error) {
 	// Apply trial caps to the effective budget only. Never rewrite the operator's
 	// requested limits when serializing a single public case.
 	if p.trial() {
-		p.Agent.HoursPerTask = min(p.Agent.HoursPerTask, 0.05)
-		if n, ok := p.Limits.RunBudget["requests"]; !ok || n > 3 {
-			p.Limits.RunBudget["requests"] = 3
-		}
+		p.capTrial()
 	}
 	path, found, err := site.Find(root, given, false)
 	if err != nil {

@@ -76,6 +76,10 @@ func (s *Session) Start(ctx context.Context) (*Runtime, error) {
 	if err := s.verifySnapshot(); err != nil {
 		return nil, err
 	}
+	return s.startGateway(ctx, filepath.Join(s.State, "frozen/scenario"))
+}
+
+func (s *Session) startGateway(ctx context.Context, scene string) (*Runtime, error) {
 	cfg, err := endpoints(s.Plan.Project.Station.Models)
 	if err != nil {
 		return nil, err
@@ -88,7 +92,12 @@ func (s *Session) Start(ctx context.Context) (*Runtime, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	ctx, cancel := context.WithDeadline(ctx, s.Deadline)
+	var cancel context.CancelFunc
+	if s.Deadline.IsZero() {
+		ctx, cancel = context.WithCancel(ctx)
+	} else {
+		ctx, cancel = context.WithDeadline(ctx, s.Deadline)
+	}
 	cfg.Lifetime = ctx
 	if err = ctx.Err(); err != nil {
 		cancel()
@@ -120,7 +129,7 @@ func (s *Session) Start(ctx context.Context) (*Runtime, error) {
 		cancel()
 		return nil, err
 	}
-	return &Runtime{Session: s, ctx: ctx, cancel: cancel, proxy: g, url: url, scene: filepath.Join(s.State, "frozen/scenario")}, nil
+	return &Runtime{Session: s, ctx: ctx, cancel: cancel, proxy: g, url: url, scene: scene}, nil
 }
 
 func (r *Runtime) Stop() {

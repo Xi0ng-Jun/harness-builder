@@ -40,6 +40,7 @@ const help = `hb-host [--json] COMMAND [OPTIONS]
   prepare --local --apply    Register this installation for the project
   connect                    Preview project inputs and grading rules
   plan [--test | --test-one ID]  Review a plan or check its samples offline
+  try TASK [--accept-plan ID]  Preview or authorize one public solver attempt
   optimize --test            Validate known answers without model calls
   optimize --accept-plan ID [--foreground]  Run an approved optimization
   optimize --resume NUMBER   Preview the remaining approved window

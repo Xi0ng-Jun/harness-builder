@@ -102,7 +102,10 @@ func (r *Runtime) solve(ctx context.Context, dir string, a attempt) (Object, Obj
 		env = append(env, "HB_NO_MODEL=1")
 	}
 	result, runErr := r.worker(ctx, dir, "run", a.task, a.seconds, env)
-	wait := min(5*time.Second, max(0, time.Until(r.Deadline)))
+	wait := 5 * time.Second
+	if !r.Deadline.IsZero() {
+		wait = min(wait, max(0, time.Until(r.Deadline)))
+	}
 	receipt, err := r.proxy.CloseKey(key, wait)
 	if err != nil {
 		return nil, nil, err

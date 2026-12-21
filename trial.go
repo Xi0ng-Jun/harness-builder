@@ -1,0 +1,117 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	"harness-builder/internal/experiment"
+	"harness-builder/internal/plan"
+)
+
+func trialCLI(args []string, given string, machine bool) int {
+	emit := func(row plan.Object) { json.NewEncoder(os.Stdout).Encode(row) }
+	fail := func(code, msg string, status int) int {
+		if machine {
+			action := "resolve_issues"
+			if code == "PLAN_CHANGED" {
+				action = "plan"
+			} else if code == "MODEL_ENV_REQUIRED" {
+				action = "configure_model"
+			}
+			issue := plan.Issue(code, "try", msg)
+			issue["requires_user"] = action != "resolve_issues"
+			emit(plan.Object{"stage": "try", "schema_version": 1, "ready": false, "issues": []plan.Object{issue}, "next_action": action})
+		} else {
+			fmt.Fprintln(os.Stderr, "hb-host:", msg)
+		}
+		return status
+	}
+	usage := func() int { return fail("USAGE_ERROR", "Use try TASK [--accept-plan ID].", 2) }
+	task, accepted := "", ""
+	for i := 0; i < len(args); i++ {
+		key, value, inline := strings.Cut(args[i], "=")
+		if key == "--accept-plan" && accepted == "" {
+			if !inline {
+				i++
+				if i >= len(args) {
+					return usage()
+				}
+				value = args[i]
+			}
+			if value == "" || strings.HasPrefix(value, "-") {
+				return usage()
+			}
+			accepted = value
+		} else if task == "" && !strings.HasPrefix(args[i], "-") {
+			task = args[i]
+		} else {
+			return usage()
+		}
+	}
+	if task == "" {
+		return usage()
+	}
+	root, err := os.Getwd()
+	if err != nil {
+		return fail("CONFIG_INVALID", err.Error(), 1)
+	}
+	method, err := defaultMethod()
+	if err != nil {
+		return fail("CONFIG_INVALID", err.Error(), 1)
+	}
+	t, err := plan.ResolveTrial(root, given, method, task)
+	if err != nil {
+		return fail(errorCode(err), err.Error(), 1)
+	}
+	row := t.Proposal()
+	summary := fmt.Sprintf("Trial %s: one run, model %s, budget %v", task, row["model"], row["budget"])
+	if accepted == "" {
+		warning := summary + "\nThis case will no longer be blind. Confirm with --accept-plan " + t.ID
+		if !machine {
+			fmt.Println(warning)
+			if st, err := os.Stdin.Stat(); err == nil && st.Mode()&os.ModeCharDevice != 0 {
+				fmt.Fprint(os.Stderr, "Expose this practice case and run once? [y/N] ")
+				line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+				switch strings.ToLower(strings.TrimSpace(line)) {
+				case "yes", "y":
+					accepted = t.ID
+				}
+			}
+		}
+		if accepted == "" {
+			if machine {
+				issue := plan.Issue("PLAN_CONFIRMATION_REQUIRED", "try", warning)
+				issue["requires_user"] = true
+				row["ready"], row["issues"] = false, []plan.Object{issue}
+				emit(row)
+			}
+			return 1
+		}
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	row, err = experiment.Try(ctx, t, accepted)
+	if err != nil {
+		return fail(errorCode(err), err.Error(), 1)
+	}
+	verdict := row["invalid"].(plan.Object)["verdict"]
+	status := 0
+	row["ready"], row["issues"] = true, []plan.Object{}
+	if row["score"] == nil || verdict != "valid" && verdict != "no_condition" {
+		status = 1
+		row["ready"], row["next_action"] = false, "review_trial"
+		row["issues"] = []plan.Object{plan.Issue("TRIAL_FAILED", "try", "Trial did not return a valid score; exposure retained.")}
+	}
+	if machine {
+		emit(row)
+	} else {
+		fmt.Printf("%s\nScore: %v; requests: %v\nNext: %s\n", summary, row["score"], row["usage"].(plan.Object)["requests"], row["next_action"])
+	}
+	return status
+}

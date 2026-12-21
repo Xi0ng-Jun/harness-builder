@@ -27,15 +27,19 @@ func resolveStatic(given string) (*plan.Plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	resources, err := fs.Sub(methods, "src/harness_builder/methods/default")
-	if err != nil {
-		return nil, err
-	}
-	method, err := plan.Method(resources)
+	method, err := defaultMethod()
 	if err != nil {
 		return nil, err
 	}
 	return plan.Resolve(root, given, method)
+}
+
+func defaultMethod() (plan.Object, error) {
+	resources, err := fs.Sub(methods, "src/harness_builder/methods/default")
+	if err != nil {
+		return nil, err
+	}
+	return plan.Method(resources)
 }
 
 type staticOptions struct {
@@ -185,7 +189,7 @@ func standaloneCLI(args []string) (int, bool) {
 		given = args[1]
 		args = args[2:]
 	}
-	if len(args) == 0 || !slices.Contains([]string{"plan", "optimize", "results", "status", "report", "verify", "export"}, args[0]) {
+	if len(args) == 0 || !slices.Contains([]string{"plan", "try", "optimize", "results", "status", "report", "verify", "export"}, args[0]) {
 		return 0, false
 	}
 	// A bundled project must keep the engine identity used by its approval and
@@ -207,6 +211,9 @@ func standaloneCLI(args []string) (int, bool) {
 	}
 	if _, limited := os.LookupEnv("HB_INTAKE_DEADLINE"); limited {
 		return problem("INTAKE_ONLY", "Limited intake requires the compatibility engine.", 1)
+	}
+	if args[0] == "try" && !background {
+		return trialCLI(args[1:], given, jsonMode), true
 	}
 	if args[0] == "results" || args[0] == "status" {
 		return standaloneResults(args, jsonMode)

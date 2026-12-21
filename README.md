@@ -69,7 +69,9 @@ hb-host --json events 000001 --from 0 --limit 100
 
 `status NUMBER` 查看进度，`results NUMBER` 查看成绩、成本和交付目录。`optimize --resume NUMBER` 只读预览，确认后追加 `--accept-plan ID`，沿用原截止时间、预算和已完成基线。`report --experiment NUMBER` 生成 JSON 和 Markdown；`verify --experiment NUMBER` 复核账本、冻结输入、划分和已存版本。交付副本丢失或被改动后，可用 `export DIR --experiment NUMBER` 从验收版本恢复到空目录，无需重新调用模型。上述查询、报告与导出省略编号时选最新实验。
 
-单文件版尚未覆盖自备程序、其他评分器、表格接入、试跑、研究和经验复用。保留原发行包处理这些项目。两种本机方式都不提供权限隔离，交付试跑和练习成绩均不是盲考结果。
+只想试一道公开题时，用 `hb-host --json try D01` 获取一次性授权 ID（等待确认时退出码为 1），再用 `HB_TRUSTED_NATIVE=1 hb-host --json try D01 --accept-plan ID` 执行。它只跑一次初始做题版本，不创建正式实验。做题时间最多 180 秒，模型请求最多 3 次，用户设置更低时沿用更低的上限。调用前写入 `.hb/exposures.jsonl`；失败或中断仍保留记录，不能把已公开的题目及关联题改作盲考题。仅一道公开题时可试跑，不可正式优化。
+
+单文件版尚未覆盖自备程序、其他评分器、表格接入、研究和经验复用。保留原发行包处理这些项目。两种本机方式都不提供权限隔离，交付试跑和练习成绩均不是盲考结果。
 
 发行包的兼容命令通过 `exec` 进入随包 CPython 引擎，保留进程信号与退出码。构建机需要 Go 1.24+、Python 3.12+、GNU tar、readelf 和干净的 python-build-standalone 3.13 x86_64 GNU 安装目录（本版使用 uv 管理的 3.13.15）。不要用个人虚拟环境做发行前缀。仅构建机需预先缓存 `go.sum` 锁定的 TOML 解析库，目标服务器无需安装。
 
