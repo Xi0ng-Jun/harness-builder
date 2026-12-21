@@ -397,13 +397,22 @@ def project_program(cli, env, work, reference, custom):
     env['ANTHROPIC_BASE_URL'] = stub.url
     original = (work / 'prompt.txt').read_bytes()
     script = work / 'route.py'
-    preview = cli('connect')
+    discover = ['connect']
+    if custom:
+        for old, new in [('tickets', 'raw'), ('answers', 'expected-files')]:
+            tree = (work / old).rename(work / new)
+            (tree / 'dev').rename(tree / 'tune')
+            (tree / 'holdout').rename(tree / 'sealed')
+        discover.extend(['--inputs', 'raw', '--labels', 'expected-files',
+                         '--practice-value', 'tune', '--exam-value', 'sealed'])
+        assert cli('connect', '--inputs', 'raw', code=1)['issues']
+    preview = cli(*discover)
     draft = preview['draft']
     agent = draft['agent']
     assert agent['runtime'] == 'route.py' and agent['env'] == dict(
         url='SUPPORT_BASE_URL', key='SUPPORT_KEY', model='SUPPORT_MODEL'), preview
     if reference:
-        old = cli('connect', exe=reference)
+        old = cli(*discover, exe=reference)
         for k in ('draft', 'candidates', 'contract', 'issues', 'available_agents'):
             assert preview[k] == old[k], (k, preview[k], old[k])
     draft['evaluation']['scores'] = [1, 0, 0]
@@ -434,7 +443,7 @@ print(Path('output').read_text())
         agent['files'] = ['support/']
         assert 'ARGUMENTS_REQUIRED' in str(cli('connect', '--check', data=draft, code=1))
         agent.update(editable=['prompt.txt', 'instructions/'], args=['--dir', '{harness}', '{stdin}', '{stdout}'])
-        for path in ('answers/', 'route.py', 'support/', 'instructions/extra.txt'):
+        for path in ('expected-files/', 'route.py', 'support/', 'instructions/extra.txt'):
             invalid = dict(draft, agent=dict(agent, editable=agent['editable'] + [path]))
             assert cli('connect', '--check', data=invalid, code=1)['issues']
     source = changed.read_bytes()
@@ -451,7 +460,7 @@ print(Path('output').read_text())
             files = json.loads(body['messages'][0]['content'])['files']
             assert set(files) == ({'prompt.txt', extra} if custom else {'prompt.txt'})
             return json.dumps(dict(files={name: 'updated' for name in files}, reason='nominate'))
-        return (work / 'answers/dev/D01.json').read_text()
+        return (work / draft['tasks']['labels'] / draft['tasks']['practice_dir'] / 'D01.json').read_text()
 
     stub.reply_text = reply
     try:

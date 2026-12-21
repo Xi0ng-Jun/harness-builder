@@ -28,6 +28,7 @@ var excluded = strings.Fields("state output task-check scenario private secrets 
 
 type tree struct{ path, practice, exam string }
 type inventory struct {
+	dataRoots     []string
 	remaining     int
 	truncated     bool
 	trees         []tree
@@ -114,6 +115,9 @@ func (inv *inventory) visit(root, rel string, depth int) error {
 	for _, item := range items {
 		path := filepath.Join(rel, item.Name())
 		if item.IsDir() {
+			if slices.Contains(inv.dataRoots, path) {
+				continue
+			}
 			if slices.Contains(excluded, strings.ToLower(item.Name())) {
 				continue
 			}
@@ -168,13 +172,52 @@ func response() Object {
 	return Object{"stage": "connect", "created": false, "ready": false, "plan_id": nil, "evaluation_id": nil, "issues": []Object{}}
 }
 
-// DiscoverPortable handles paired directory projects. Unmapped tables, other
-// program types and explicit mappings stay with their respective adapters.
 func DiscoverPortable(root, given string) (Object, error) {
-	return Discover(root, given, true)
+	return Discover(root, given, Discovery{Portable: true})
 }
 
-func Discover(root, given string, portable bool) (Object, error) {
+type Discovery struct {
+	Portable                       bool
+	Inputs, Labels, Practice, Exam string
+	Arguments                      []string
+}
+
+func (d Discovery) directories(root string) ([]string, error) {
+	if d.Inputs == "" && d.Labels == "" {
+		return nil, nil
+	}
+	if d.Inputs == "" || d.Labels == "" {
+		return nil, errors.New("Use --inputs and --labels together.")
+	}
+	var roots []string
+	for _, name := range []string{d.Inputs, d.Labels} {
+		if !filepath.IsLocal(name) || filepath.Clean(name) == "." || slices.Contains(strings.Split(name, "/"), "..") {
+			return nil, errors.New("expected a project-relative data folder")
+		}
+		name = filepath.Clean(name)
+		if err := separate(name, roots); err != nil {
+			return nil, err
+		}
+		for _, side := range []string{d.Practice, d.Exam} {
+			if !filepath.IsLocal(side) || filepath.Base(side) != side || side == "." || d.Practice == d.Exam {
+				return nil, errors.New("Use distinct, single-directory split names.")
+			}
+			path := filepath.Join(root, name, side)
+			actual, err := filepath.EvalSymlinks(path)
+			if err != nil || actual != path {
+				return nil, errors.New("missing or linked split folder")
+			}
+			if info, err := os.Stat(path); err != nil || !info.IsDir() {
+				return nil, errors.New("expected a split folder")
+			}
+		}
+		roots = append(roots, name)
+	}
+	return roots, nil
+}
+
+func Discover(root, given string, options Discovery) (Object, error) {
+	portable := options.Portable
 	result := response()
 	prefix := []string{"hb-host"}
 	if given != "" {
@@ -189,10 +232,14 @@ func Discover(root, given string, portable bool) (Object, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	if info, err := os.Stat(filepath.Join(root, "runtime")); err == nil && info.IsDir() {
+	roots, err := options.directories(root)
+	if err != nil {
+		return nil, err
+	}
+	if info, err := os.Stat(filepath.Join(root, "runtime")); len(roots) == 0 && err == nil && info.IsDir() {
 		return nil, nil
 	}
-	inv := inventory{remaining: 2000}
+	inv := inventory{remaining: 2000, dataRoots: roots}
 	if err := inv.visit(root, "", 0); err != nil {
 		return nil, err
 	}
@@ -200,7 +247,9 @@ func Discover(root, given string, portable bool) (Object, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(inv.trees) == 0 {
+	if len(roots) > 0 {
+		inv.trees = []tree{{roots[0], options.Practice, options.Exam}, {roots[1], options.Practice, options.Exam}}
+	} else if len(inv.trees) == 0 {
 		for _, item := range files {
 			if item.IsDir() {
 				base := filepath.Join(root, item.Name())
@@ -227,7 +276,7 @@ func Discover(root, given string, portable bool) (Object, error) {
 	inputs, answers, graders, programs, editable, notes, wrong := []string{}, []string{}, []string{}, []string{}, []string{}, []string{}, []string{}
 	var source tree
 	for _, pair := range inv.trees {
-		if slices.Contains(labels, strings.ToLower(filepath.Base(pair.path))) {
+		if len(roots) > 0 && pair.path == roots[1] || len(roots) == 0 && slices.Contains(labels, strings.ToLower(filepath.Base(pair.path))) {
 			answers = append(answers, pair.path)
 		} else {
 			inputs = append(inputs, pair.path)
@@ -254,6 +303,9 @@ func Discover(root, given string, portable bool) (Object, error) {
 	for _, item := range files {
 		name := item.Name()
 		if item.IsDir() {
+			if separate(name, roots) != nil {
+				continue
+			}
 			switch name {
 			case "materials", "notes":
 				notes = append(notes, name)
@@ -352,7 +404,7 @@ func Discover(root, given string, portable bool) (Object, error) {
 		issue("PROGRAM_INPUT_REQUIRED", "draft", "Confirm program, prompt and input/label trees. Without a program use connect --agent portable.", false)
 	}
 	if program == "" && len(available) > 0 {
-		result["agent_options"] = [][]string{append(prefix, "connect", "--agent", "portable")}
+		result["agent_options"] = [][]string{slices.Concat(prefix, []string{"connect"}, options.Arguments, []string{"--agent", "portable"})}
 	}
 	if !exists && portable {
 		issue("PRODUCT_REQUIRED", "agent.runtime", "Register the built-in portable runtime in the site.", false)

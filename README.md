@@ -34,6 +34,8 @@ hb-host connect --apply
 
 自动接入时，独立二进制用 `hb-host --json connect` 发现配对目录中的自备 Python 程序（如 `tickets`），或用 `hb-host --json connect --agent portable` 选择内置做题 Agent。取返回的 `draft` 对象，确认模型和 `evaluation.scores` 后，通过标准输入交给 `hb-host --json connect --check` 核对预算、分组与评分，再将同一份草稿交给 `hb-host --json connect --apply`。检查不写文件，创建不会覆盖 `project.toml`，两者都不会调用模型。仅一道公开题时只提示确认试跑，不授权正式实验。
 
+若目录名称不符合默认约定，发现时可显式指定，例如 `hb-host --json connect --inputs raw --labels expected-files --practice-value tune --exam-value sealed`。输入和标签目录须各含这两个分组。映射已包含在草稿内，`--check` 和 `--apply` 无需重复传入。
+
 审阅程序和评分脚本后再授权执行：
 
 ```sh

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"harness-builder/internal/plan"
+	"harness-builder/internal/project"
 	"harness-builder/internal/window"
 )
 
@@ -82,6 +83,39 @@ func guardIntake(args []string) int {
 		return deadlineFailure(machine, stage)
 	}
 	return 0
+}
+
+func discoveryOptions(args []string) (project.Discovery, error) {
+	o := project.Discovery{Practice: "dev", Exam: "test", Arguments: args}
+	var agent string
+	fields := map[string]*string{"--inputs": &o.Inputs, "--labels": &o.Labels, "--practice-value": &o.Practice, "--exam-value": &o.Exam, "--agent": &agent}
+	for i := 0; i < len(args); i++ {
+		key, value, inline := strings.Cut(args[i], "=")
+		field := fields[key]
+		if field == nil {
+			return o, errors.New("unexpected or duplicate discovery option")
+		}
+		delete(fields, key)
+		if !inline {
+			i++
+			if i == len(args) {
+				return o, fmt.Errorf("missing value for %s", key)
+			}
+			value = args[i]
+		}
+		if strings.TrimSpace(value) == "" || strings.HasPrefix(value, "--") {
+			return o, fmt.Errorf("invalid value for %s", key)
+		}
+		*field = value
+	}
+	if agent != "" && agent != "portable" {
+		return o, errors.New("expected --agent portable")
+	}
+	o.Portable = agent == "portable"
+	if o.Inputs == "" && (fields["--practice-value"] == nil || fields["--exam-value"] == nil) {
+		return o, errors.New("Supply --inputs and --labels for a custom split.")
+	}
+	return o, nil
 }
 
 func connectOptions(args []string, intake int64) (bool, int64, error) {

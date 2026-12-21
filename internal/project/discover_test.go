@@ -67,3 +67,37 @@ func TestNoSilentGraderChoice(t *testing.T) {
 		t.Fatal(row)
 	}
 }
+
+func TestExplicitMapping(t *testing.T) {
+	root, _ := prepared(t)
+	for _, name := range []string{"raw/tune/prompt.txt", "expected-files/tune/grade.py", "raw/sealed/other.py", "expected-files/sealed/answer.txt"} {
+		put(t, root, name, "private data")
+	}
+	args := strings.Fields("--inputs raw --labels expected-files --practice-value tune --exam-value sealed")
+	opts := Discovery{Inputs: "raw", Labels: "expected-files", Practice: "tune", Exam: "sealed", Arguments: args}
+	row, err := Discover(root, "", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(row["agent_options"].([][]string)[0], " "); got != "hb-host connect "+strings.Join(args, " ")+" --agent portable" {
+		t.Fatal(got)
+	}
+	candidates := row["candidates"].(Object)
+	if len(candidates["programs"].([]string)) != 0 || len(candidates["graders"].([]string)) != 1 || len(candidates["editable"].([]string)) != 1 {
+		t.Fatal(candidates)
+	}
+	if err := os.Symlink("raw", filepath.Join(root, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"", "raw", "alias", "../raw", "raw/../raw"} {
+		o := opts
+		o.Labels = bad
+		if _, err := Discover(root, "", o); err == nil {
+			t.Fatal(bad)
+		}
+	}
+	opts.Exam = opts.Practice
+	if _, err := Discover(root, "", opts); err == nil {
+		t.Fatal("accepted repeated split")
+	}
+}
