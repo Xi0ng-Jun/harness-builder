@@ -30,6 +30,8 @@ hb-host connect --apply
 
 将 `YOUR_MODEL` 换成服务支持的模型名。交互确认示例的正确、错误、缺交分数为 `1 0 0`。真实项目必须按自己的评分规则确认。没有自备做题程序时，可以用 `hb-host connect --agent portable --apply`。在当前终端设置 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN`，不要写入项目文件。`prepare` 仅记录变量名，不联网。
 
+本分支源码构建的新版可改用 `hb-host new demo --example tickets-native` 和 `hb-host connect --agent portable --apply`。新示例不含 Python 程序，使用内置做题 Agent 和 `weights.score.json`；完整优化流程仍需要随包的运行目录。
+
 审阅程序和评分脚本后再授权执行：
 
 ```sh
@@ -55,7 +57,9 @@ hb-host --json events 000001 --from 0 --limit 100
 
 发行包中，模型网关、连通性检查、内置做题和开发 Agent、文件任务执行、验题、评分和运行回执检查由同一份静态 `hb-host` 执行。调度引擎通过私有管道向网关交接配置，不通过命令行传递上游密钥。源码下保留 Python 实现作为行为对照。迁移验收规则和剩余工作见 [原生迁移](docs/native-migration.md)。
 
-普通文件项目的 `[evaluation]` 可设置 `command = ["./judge"]`，在 `grading/` 下直接执行自备评分器，无需 Python 包装。评分器从 `HB_CASE_DIR` 和 `HB_SUBMISSION_DIR` 读取副本，缺交时提交目录为空，标准输出只能是 `{"score": 数值}`，非零退出表示评分失败。原有 `command = ["python3", "grade.py"]` 继续可用。配对目录模式仍使用用户指定的 Python 评分脚本。
+普通文件项目的 `[evaluation]` 可设置 `command = ["./judge"]`，在 `grading/` 下直接执行自备评分器，无需 Python 包装。评分器从 `HB_CASE_DIR` 和 `HB_SUBMISSION_DIR` 读取副本，缺交时提交目录为空，标准输出只能是 `{"score": 数值}`，非零退出表示评分失败。原有 `command = ["python3", "grade.py"]` 继续可用。
+
+配对目录可保留原 Python 脚本，也可以在 `evaluation.rule` 显式选择 `*.score.json`，如 `{"type":"weighted-strings-v1","weights":{"queue":7,"priority":3}}`。标签必须恰好包含声明的字符串字段。权重是正整数，总和不超过十亿。得分为匹配字段的权重之和除以总权重。缺交、非 JSON、重复键、字段多余或缺失得零分；标签或规则错误则验题失败。不会从样例倒推权重。
 
 静态程序独立支持环境信息、`--help`、版本、示例创建、`prepare` 和普通会话的 `results --list`、`events`。新站点以 `builtin = true` 标记内置产品，兼容读取原有的路径配置。受限接入会话禁止 `prepare`、`events`，列表沿用原引擎的截止时间检查。其余命令通过 `exec` 进入随包 CPython 引擎，保留进程信号与退出码。构建机需要 Go 1.24+、Python 3.12+、GNU tar、readelf 和干净的 python-build-standalone 3.13 x86_64 GNU 安装目录（本版使用 uv 管理的 3.13.15）。不要用个人虚拟环境做发行前缀。仅构建机需预先缓存 `go.sum` 锁定的 TOML 解析库，目标服务器无需安装。
 

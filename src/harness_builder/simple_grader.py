@@ -20,6 +20,37 @@ def _unique(pairs):
     return dict(pairs)
 
 
+def weights_from(path):
+    rule = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_unique)
+    weights = rule.get('weights') if isinstance(rule, dict) else None
+    if (not isinstance(weights, dict) or not weights or len(rule) != 2
+            or rule.get('type') != 'weighted-strings-v1'
+            or any(not k.strip() or type(w) is not int or w < 1 for k, w in weights.items())
+            or sum(weights.values()) > 1_000_000_000):
+        raise ValueError('Expected weighted-strings-v1 and positive integer weights totaling at most 1000000000')
+    return weights
+
+
+def _reject_constant(value):
+    raise ValueError(value)
+
+
+def _weighted(tests, submission):
+    weights = weights_from(tests / 'grading/rule.json')
+    label = json.loads((tests / 'case/label').read_text(encoding='utf-8'), object_pairs_hook=_unique)
+    if not isinstance(label, dict) or label.keys() != weights.keys() or not all(
+            isinstance(v, str) for v in label.values()):
+        raise ValueError('Label must contain exactly the declared string fields')
+    try:
+        answer = json.loads(submission.read_text(encoding='utf-8'), object_pairs_hook=_unique,
+                            parse_constant=_reject_constant)
+    except (FileNotFoundError, ValueError):
+        return 0
+    if not isinstance(answer, dict) or answer.keys() != weights.keys():
+        return 0
+    return sum(w for k, w in weights.items() if answer[k] == label[k]) / sum(weights.values())
+
+
 def grade(tests: Path, work: Path, *, python=None):
     settings = json.loads((tests / 'grading.json').read_bytes())
     artifact = settings['artifact']
@@ -33,6 +64,8 @@ def grade(tests: Path, work: Path, *, python=None):
             raise ValueError('expected a regular submission file')
         if source.is_file():
             shutil.copyfile(source, submitted / artifact)
+        if settings['command'] == ['@weighted-strings-v1'] and not settings.get('field'):
+            return _weighted(tests, submitted / artifact)
         for folder in (case, submitted):
             for path in [*folder.rglob('*'), folder]:
                 path.chmod(0o555 if path.is_dir() else 0o444)

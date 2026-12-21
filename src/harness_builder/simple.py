@@ -224,13 +224,14 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None, ex
     if not pairs and not os.access(_path(source, command[0], directory=False), os.X_OK):
         raise ConfigError('The agent program must be executable')
     grader = _command(grading)
+    weighted = bool(pairs and grader == ['@weighted-strings-v1'])
     if grader[0] == 'python3':
         if len(grader) < 2 or grader[1].startswith('-'):
             raise ConfigError('Use an offline python3 script in grading/')
         if not pairs:
             _path(package, grader[1], directory=False)
-    elif (pairs or grader[0] != './' + str(Path(grader[0])) or
-          not os.access(_path(package, grader[0], directory=False), os.X_OK)):
+    elif not weighted and (pairs or grader[0] != './' + str(Path(grader[0])) or
+                           not os.access(_path(package, grader[0], directory=False), os.X_OK)):
         raise ConfigError('Use python3 SCRIPT or ./EXECUTABLE inside grading/')
     artifact = grading['artifact']
     if not runtime.FILE_NAME.fullmatch(artifact):
@@ -316,7 +317,7 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None, ex
         tests = target / 'tests'
         if pairs:
             layout.write(target / 'environment/input.txt', inputs)
-            layout.write(tests / 'grading/score.py', rule)
+            layout.write(tests / ('grading/rule.json' if weighted else 'grading/score.py'), rule)
             layout.write(tests / 'case/label', label)
         else:
             if any(p.name.lower() in ('dockerfile', 'docker-compose.yaml') for p in inputs.iterdir()):

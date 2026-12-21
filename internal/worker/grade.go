@@ -116,8 +116,12 @@ func (t task) score(product string, log io.Writer) (json.Number, error) {
 		return "", errors.New("invalid file grading configuration")
 	}
 	program := g.Command[0]
+	weighted := program == "@weighted-strings-v1"
+	if weighted && (len(g.Command) != 1 || g.Field != nil && *g.Field != "") {
+		return "", errors.New("weighted scoring does not accept arguments or score fields")
+	}
 	python := program == "python3" && len(g.Command) >= 2 && !strings.HasPrefix(g.Command[1], "-")
-	if !python && (!strings.HasPrefix(program, "./") || !filepath.IsLocal(program) || filepath.Clean(program) != program[2:]) {
+	if !weighted && !python && (!strings.HasPrefix(program, "./") || !filepath.IsLocal(program) || filepath.Clean(program) != program[2:]) {
 		return "", errors.New("expected a project-local executable or Python scorer")
 	}
 	root, err := os.MkdirTemp("", "hb-grade-")
@@ -135,6 +139,9 @@ func (t task) score(product string, log io.Writer) (json.Number, error) {
 	output := filepath.Join(submitted, t.artifact)
 	if _, err = collect(product, []string{"artifacts", "work", t.artifact}, output); err != nil {
 		return "", err
+	}
+	if weighted {
+		return weightedScore(filepath.Join(tests, "grading/rule.json"), filepath.Join(caseDir, "label"), output)
 	}
 	for _, dir := range []string{caseDir, submitted} {
 		defer permissions(dir, false)

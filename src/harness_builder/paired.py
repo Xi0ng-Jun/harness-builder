@@ -94,8 +94,11 @@ def discover(root, site, table=None, *, product=None, mapping=None):
         scripts = [s for s in scripts if not any(Path(s).is_relative_to(t) for t in (source, target))]
         editable = [s for s in editable if not any(Path(s).is_relative_to(t) for t in (source, target))]
     graders = [p for p in scripts if Path(p).stem in ('score', 'grade', 'evaluate', 'grader')]
+    graders.extend(p.name for p in files if p.name.endswith('.score.json') and p.is_file()
+                   and p.stat().st_nlink == 1)
     programs = [p for p in scripts if p not in graders]
     program, grader, label, prompt = map(_only, (programs, graders, labels, editable))
+    weighted = grader.endswith('.score.json')
     inputs, practice, exam = _only(sources) or (None, '', '')
     notes = [p.name for p in files if p.name in ('notes', 'materials') and p.is_dir()]
     env = _environment(root / program) if program and not product else {}
@@ -109,12 +112,12 @@ def discover(root, site, table=None, *, product=None, mapping=None):
         if not editable:
             prompt = '@task'
     issues = []
-    if not grader and (scripts or any(Path(p).stem in ('rubric', 'rules', 'scoring') for p in info['documents'])):
+    if not grader and (graders or scripts or any(Path(p).stem in ('rubric', 'rules', 'scoring') for p in info['documents'])):
         issues.append(planning.issue('SCORER_UNRESOLVED', 'evaluation.rule',
                                     'Select the fixed scorer or implement the supplied rule. Ask if the rule is missing.'))
     elif not grader or not (root / grader).read_bytes().strip():
         issues.append(planning.issue('SCORING_RULE_REQUIRED', 'evaluation.rule',
-                                    'Identify the fixed Python scorer. Do not invent a scoring rule.', user=True))
+                                    'Identify the fixed scorer. Do not invent a scoring rule.', user=True))
     if not program or not prompt or not (table or label and inputs):
         issues.append(planning.issue('PROGRAM_INPUT_REQUIRED', 'draft',
                                     'Confirm program, prompt and input/label trees. Without a program use connect --agent portable.'))
@@ -150,9 +153,9 @@ def discover(root, site, table=None, *, product=None, mapping=None):
         next_action='request_scoring_rule' if any(i['code'] == 'SCORING_RULE_REQUIRED' for i in issues)
                     else 'complete_inputs' if issues else 'confirm_inputs',
         contract={'program': product or 'python3 PROGRAM PROMPT INPUT OUTPUT',
-                  'grader': 'python3 SCORER LABEL OUTPUT -> {"score": number}',
+                  'grader': 'weighted-strings-v1' if weighted else 'python3 SCORER LABEL OUTPUT -> {"score": number}',
                   'reference': 'label file itself', 'wrong': 'required: valid format but incorrect content',
-                  'agent_args': [] if product else DEFAULT_ARGS, 'grader_args': GRADE_ARGS,
+                  'agent_args': [] if product else DEFAULT_ARGS, 'grader_args': [] if weighted else GRADE_ARGS,
                   'scores': ['reference', 'wrong', 'empty'], 'model_env': 'url, key, model: names only'})
 
 
@@ -163,7 +166,8 @@ def describe(row):
     lines = ['Paired cases (read only). Confirm these commands and groups:',
              f"  Agent: {entry[1:]} with input.txt -> {grading['artifact']}" if entry.startswith('@') else
              f"  python3 {entry} {' '.join(agent['editable'])} INPUT {grading['artifact']}",
-             f"  python3 {grading['rule']} LABEL {grading['artifact']} -> JSON score",
+             (f"  weighted-strings-v1: {grading['rule']}" if grading['rule'].endswith('.score.json') else
+              f"  python3 {grading['rule']} LABEL {grading['artifact']} -> JSON score"),
              f"  Inputs: {tasks['path']}; label = reference; mapping: {tasks.get('table', tasks.get('labels'))}",
              f"  Practice ({len(tasks['practice'])}): " + ' '.join(tasks['practice']),
              f"  Reserved ({len(tasks['exam'])}): " + ' '.join(tasks['exam']),
@@ -303,7 +307,12 @@ def prepare(root, data, layout, path, trial_id=None):
     args = _args(agent, DEFAULT_ARGS, ['{harness}' if folder else '{prompt}',
                                       '{stdin}' if '{stdin}' in tokens else '{input}',
                                       '{stdout}' if '{stdout}' in tokens else '{output}'])
-    grade_args = _args(grade, GRADE_ARGS, GRADE_ARGS)
+    weighted = grade['rule'].endswith('.score.json')
+    if weighted:
+        if grade.pop('args', []) or 'field' in grade:
+            raise ConfigError('Weighted rules accept no scorer arguments or field override.')
+    else:
+        grade_args = _args(grade, GRADE_ARGS, GRADE_ARGS)
     scores = grade['scores']
     if not _valid_scores(scores):
         raise ConfigError('SAMPLE_SCORES_INVALID: require higher-is-better reference, wrong and empty scores. Do not change the metric.')
@@ -330,7 +339,13 @@ def prepare(root, data, layout, path, trial_id=None):
                 raise ConfigError('agent.files must be beside the program and not replace the fixed entry.')
             layout.copy(dep, Path('runtime') / dep.relative_to(program.parent))
     scorer = path(root, grade['rule'], directory=False)
-    if scorer.suffix != '.py' or not scorer.read_bytes().strip():
+    if weighted:
+        from .simple_grader import weights_from
+        try:
+            weights_from(scorer)
+        except ValueError as error:
+            raise ConfigError(f'Invalid weighted scoring rule: {error}') from None
+    elif scorer.suffix != '.py' or not scorer.read_bytes().strip():
         raise ConfigError('Provide a nonempty fixed Python scorer.')
     if table is not None:
         actual, records, sources = input_table.read(root, tasks['path'], table)
@@ -380,7 +395,7 @@ def prepare(root, data, layout, path, trial_id=None):
         raise ConfigError('The output cannot replace input.txt')
     if not product:
         _python_adapter(layout, program, env, grade, args)
-    grade['command'] = ['python3', 'score.py', *grade_args]
+    grade['command'] = ['@weighted-strings-v1'] if weighted else ['python3', 'score.py', *grade_args]
     grade['checks'] = {tid: dict(score=scores[0], wrong_score=scores[1], empty_score=scores[2]) for tid in rows}
     agent['command'] = ['run', '{harness}' if folder else '{harness}/' + agent['editable'][0]]
     del agent['env'], grade['scores'], grade['wrong'], data['mode']

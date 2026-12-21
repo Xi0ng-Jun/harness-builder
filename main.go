@@ -21,19 +21,21 @@ import (
 	"harness-builder/internal/identity"
 	"harness-builder/internal/ledger"
 	"harness-builder/internal/portable"
+	"harness-builder/internal/project"
 	"harness-builder/internal/worker"
 	"harness-builder/internal/workflow"
 )
 
 var version = "dev"
 
-//go:embed src/harness_builder/examples/tickets
+//go:embed src/harness_builder/examples/tickets src/harness_builder/examples/tickets-native
 var examples embed.FS
 
 const help = `hb-host [--json] COMMAND [OPTIONS]
 
   system                     Inspect the host and bundled engine
   new NAME --example tickets Create a sample project without overwriting files
+  new NAME --example tickets-native  Use the built-in solver and weighted JSON rule
   prepare --local --apply    Register this installation for the project
   connect                    Preview project inputs and grading rules
   optimize --test            Validate known answers without model calls
@@ -47,6 +49,10 @@ Trusted projects only. Programs run as your user, with host files and network
 access. No isolation. Review code before setting HB_TRUSTED_NATIVE=1.`
 
 func create(name string) (string, error) {
+	return createExample(name, "tickets")
+}
+
+func createExample(name, example string) (string, error) {
 	if !regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`).MatchString(name) {
 		return "", fmt.Errorf("choose a simple directory name")
 	}
@@ -63,6 +69,30 @@ func create(name string) (string, error) {
 	}
 	if err = os.Mkdir(dest, 0700); err != nil {
 		return "", err
+	}
+	if example == "tickets-native" {
+		for _, item := range []string{"answers", "tickets", "notes"} {
+			sub, err := fs.Sub(files, item)
+			if err != nil {
+				return "", err
+			}
+			if err = os.CopyFS(filepath.Join(dest, item), sub); err != nil {
+				return "", err
+			}
+		}
+		for _, item := range []string{"prompt.txt", "wrong.json"} {
+			raw, err := fs.ReadFile(files, item)
+			if err != nil {
+				return "", err
+			}
+			if err = os.WriteFile(filepath.Join(dest, item), raw, 0600); err != nil {
+				return "", err
+			}
+		}
+		files, err = fs.Sub(examples, "src/harness_builder/examples/tickets-native")
+		if err != nil {
+			return "", err
+		}
 	}
 	return dest, os.CopyFS(dest, files)
 }
@@ -182,12 +212,20 @@ func run(args []string) error {
 			return output(data, fmt.Sprintf("%s/%s %s | glibc target 2.17 | no isolation\nEngine present: %t (%s)", runtime.GOOS, runtime.GOARCH, release, ready, python))
 		}
 	}
-	if (len(cmd) == 2 && !strings.HasPrefix(cmd[1], "-") || len(cmd) == 4 && cmd[2] == "--example" && cmd[3] == "tickets") && cmd[0] == "new" {
-		dir, err := create(cmd[1])
+	if (len(cmd) == 2 && !strings.HasPrefix(cmd[1], "-") || len(cmd) == 4 && cmd[2] == "--example" && (cmd[3] == "tickets" || cmd[3] == "tickets-native")) && cmd[0] == "new" {
+		example := "tickets"
+		if len(cmd) == 4 {
+			example = cmd[3]
+		}
+		dir, err := createExample(cmd[1], example)
 		if err != nil {
 			return err
 		}
-		return output(map[string]any{"stage": "new", "created": true, "cwd": dir, "ready": false, "issues": []string{}, "next_action": "connect", "next_command": []string{"hb-host", "connect"}}, "Created "+dir+". Next: cd "+cmd[1]+" && hb-host prepare --local --apply")
+		next := []string{"hb-host", "connect"}
+		if example == "tickets-native" {
+			next = append(next, "--agent", "portable")
+		}
+		return output(map[string]any{"stage": "new", "created": true, "cwd": dir, "ready": false, "issues": []string{}, "next_action": "connect", "next_command": next}, "Created "+dir+". Next: cd "+cmd[1]+" && hb-host prepare --local --apply")
 	}
 	os.Setenv("PATH", filepath.Dir(python)+":"+os.Getenv("PATH"))
 	os.Unsetenv("PYTHONHOME")
@@ -198,6 +236,9 @@ func run(args []string) error {
 }
 
 func main() {
+	if code, handled := connectPreview(os.Args[1:]); handled {
+		os.Exit(code)
+	}
 	if opts, args, ok := prepareArgs(os.Args[1:]); ok {
 		os.Exit(prepareCLI(opts, args, slices.Contains(os.Args[1:], "--json")))
 	}
@@ -222,4 +263,42 @@ func main() {
 		}
 		os.Exit(1)
 	}
+}
+
+func connectPreview(args []string) (int, bool) {
+	if _, limited := os.LookupEnv("HB_INTAKE_DEADLINE"); limited {
+		return 0, false
+	}
+	if len(args) == 0 || args[0] != "--json" {
+		return 0, false
+	}
+	args = args[1:]
+	given := ""
+	if len(args) >= 2 && args[0] == "--site" {
+		given = args[1]
+		args = args[2:]
+	}
+	if !slices.Equal(args, []string{"connect", "--agent", "portable"}) {
+		return 0, false
+	}
+	root, err := os.Getwd()
+	var result project.Object
+	if err == nil {
+		result, err = project.DiscoverPortable(root, given)
+	}
+	if err == nil && result == nil {
+		return 0, false
+	}
+	if err != nil {
+		code, action := "REQUEST_REFUSED", "resolve_issues"
+		if strings.HasPrefix(err.Error(), "PROJECT_EXISTS:") {
+			code, action = "PROJECT_EXISTS", "plan"
+		}
+		result = project.Object{"stage": "connect", "ready": false, "next_action": action, "issues": []project.Object{{"code": code, "path": "connect", "message": err.Error(), "requires_user": false}}}
+	}
+	result["schema_version"] = 1
+	if json.NewEncoder(os.Stdout).Encode(result) != nil || len(result["issues"].([]project.Object)) != 0 {
+		return 1, true
+	}
+	return 0, true
 }

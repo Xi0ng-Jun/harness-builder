@@ -432,16 +432,23 @@ def _verify(ns) -> int:
 
 
 def _new(ns) -> int:
-    if ns.example == 'tickets':
+    if ns.example in ('tickets', 'tickets-native'):
         import shutil
         if not project.IDENTIFIER.fullmatch(ns.name) or Path(project.PROJECT_NAME).exists():
             raise Refused('Choose a new directory name outside an existing project.')
         root = Path.cwd() / ns.name
-        shutil.copytree(Path(__file__).parent / 'examples/tickets', root,
-                        ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        examples = Path(__file__).parent / 'examples'
+        native = ns.example == 'tickets-native'
+        exclude = ['*.py', 'README.md'] if native else []
+        shutil.copytree(examples / 'tickets', root,
+                        ignore=shutil.ignore_patterns('__pycache__', '*.pyc', *exclude))
+        if native:
+            shutil.copytree(examples / ns.example, root, dirs_exist_ok=True)
+        args = ['--agent', 'portable'] if native else []
         _emit(ns, dict(created=True, cwd=str(root), ready=False, next_action='connect',
-                       next_command=[PROG, 'connect']),
-              lambda: f'Created example business files. Next: cd {ns.name} && hb-host connect')
+                       next_command=[PROG, 'connect', *args]),
+              lambda: f'Created example business files. Next: cd {ns.name} && hb-host connect' +
+                      (' --agent portable' if native else ''))
         return 0
 
 def _doctor(ns) -> int:
@@ -759,7 +766,7 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument('--taskset', metavar='NAME', help='use the established packaged split and verifier (e.g. alw)')
     c = command("new", _new, "create a local project with example configuration")
     c.add_argument("name")
-    c.add_argument("--example", choices=('tickets',), default='tickets', help='raw Python support tickets')
+    c.add_argument("--example", choices=('tickets', 'tickets-native'), default='tickets', help='support ticket examples')
     c = command("doctor", _doctor, "check the site file and this machine")
     c.add_argument("--model", nargs="?", const="", default=None, metavar="NAME",
                    help="send one tiny request to test the model (default: project.toml models)")

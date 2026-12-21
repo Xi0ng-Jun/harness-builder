@@ -131,6 +131,79 @@ print(json.dumps({'score': -2 if not answer.exists() else int(label.read_bytes()
     print('PASS: Python and Go workers agree on all five actions and malformed scores')
 
 
+def compare_discovery(binary, root, project):
+    python = binary.parent / 'runtime/bin/python3'
+    standalone = Path(shutil.copy2(binary, root / 'standalone'))
+    env = dict(HOME=str(root), PATH='/no-tools')
+
+    def compare(folder, code=0):
+        rows = []
+        for prefix in ([python, '-I', '-B', '-m', 'harness_builder'], [standalone]):
+            proc = subprocess.run([*prefix, '--json', 'connect', '--agent', 'portable'], cwd=folder,
+                                  env=env, capture_output=True, timeout=10)
+            assert proc.returncode == code, proc
+            rows.append(json.loads(proc.stdout))
+        assert rows[0] == rows[1], rows
+        assert not (folder / 'project.toml').exists()
+        return rows[0]
+
+    compare(project)
+    copy = root / 'test discovery'
+    shutil.copytree(project, copy)
+    (copy / 'tickets/dev/D01.txt').rename(copy / 'tickets/dev/工单一.txt')
+    (copy / 'tickets/unused').mkdir()
+    assert compare(copy)['cases'][1].startswith('case-')
+    rule = copy / 'weights.score.json'
+    rule.unlink()
+    assert compare(copy, 1)['next_action'] == 'request_scoring_rule'
+    (copy / 'score.py').write_text('raise AssertionError()')
+    assert compare(copy)['draft']['evaluation']['rule'] == 'score.py'
+    rule.write_text('{}')
+    assert compare(copy, 1)['issues'][0]['code'] == 'SCORER_UNRESOLVED'
+    print('PASS: standalone read-only portable discovery matches Python, including Unicode and ambiguous rules')
+
+
+def compare_weighted(binary, root, project):
+    # Exercise the extracted static executable without the bundled engine or tools on PATH.
+    standalone = root / 'standalone'
+    scene = root / 'weighted'
+    tests = scene / 'tasks/D01/tests'
+    for name in ('case', 'grading'):
+        (tests / name).mkdir(parents=True)
+    label = project / 'answers/dev/D01.json'
+    shutil.copyfile(label, tests / 'case/label')
+    shutil.copyfile(project / 'weights.score.json', tests / 'grading/rule.json')
+    (tests / 'grading.json').write_text(json.dumps(dict(artifact='result.json', command=['@weighted-strings-v1'])))
+    (scene / 'site.json').write_text(json.dumps(dict(backend='trusted-native', tasks_dir='tasks',
+        product_runtime=str(root), native_artifacts={'D01': 'result.json'})))
+    (scene / 'product.json').write_text(json.dumps(dict(version_command=['/opt/hb/product/standalone', '--version'])))
+    for name, src in [('reference', label), ('wrong', project / 'wrong.json')]:
+        target = scene / name / 'artifacts/work'
+        target.mkdir(parents=True)
+        shutil.copyfile(src, target / 'result.json')
+    env = dict(PATH='/no-tools', HB_TASK='D01', HB_REFERENCE_PRODUCT=str(scene / 'reference'),
+               HB_WRONG_PRODUCT=str(scene / 'wrong'), HB_OUT=str(scene))
+    subprocess.run([standalone, '_worker', 'qualify'], cwd=scene, env=env, check=True, timeout=10)
+    row = json.loads((scene / 'result.json').read_bytes())
+    assert row['passed'] and [row[k] for k in ('reference', 'wrong', 'nop', 'replay')] == [1, 0, 0, 1], row
+    original = Path(__file__).resolve().parents[1] / 'src/harness_builder/examples/tickets/score.py'
+    for index, content in enumerate([None, '{}', 'bad JSON', label.read_text(),
+                                     '{"queue":"PAY","priority":"other"}',
+                                     '{"queue":"other","priority":"P1"}',
+                                     '{"queue":"PAY","priority":"P1","extra":1}']):
+        run = scene / str(index)
+        answer = run / 'artifacts/work/result.json'
+        answer.parent.mkdir(parents=True)
+        if content is not None:
+            answer.write_text(content)
+        expected = subprocess.check_output([binary.parent / 'runtime/bin/python3', '-I', '-B', original,
+                                            label, answer], env=env, timeout=10)
+        subprocess.run([standalone, '_worker', 'score'], cwd=scene, check=True, timeout=10,
+                       env=dict(env, HB_PRODUCT=str(run), HB_PRIVATE_SCORE=str(run), HB_OUT=str(run)))
+        assert json.loads((run / 'score.json').read_bytes()) == json.loads(expected)
+    print('PASS: standalone qualification and seven weighted scores match original ticket scorer')
+
+
 def compare_approval(binary, frozen, root):
     ledger = frozen.parent / 'ledger/ledger.jsonl'
     entries = {e['kind']: e['data'] for e in map(json.loads, ledger.read_bytes().splitlines())}
@@ -203,7 +276,7 @@ def verify(archive, root, model, *, builtin=False):
     subprocess.run([binary.parent / 'runtime/bin/python3', '-I', '-B', '-c',
                     'from harness_builder.gateway import Gateway; assert Gateway.__name__ == "NativeGateway"'],
                    check=True, cwd=cwd, env=env)
-    cli('new', 'demo', '--example', 'tickets')
+    cli('new', 'demo', '--example', 'tickets-native' if builtin else 'tickets')
     cwd = root / 'demo'
     site = cli('prepare', '--local', '--apply', '--model', 'offline')
     assert Path(site['host']['executable']) == binary and site['host']['libc'] == 'static'
@@ -218,6 +291,12 @@ def verify(archive, root, model, *, builtin=False):
         compare_workers(binary, root)
     agent = ['--agent', 'portable'] if builtin else []
     draft = cli('connect', *agent)['draft']
+    if builtin:
+        assert not list(cwd.rglob('*.py'))
+        assert draft['evaluation']['rule'] == 'weights.score.json'
+        assert draft['agent']['runtime'] == '@portable'
+        compare_discovery(binary, root, cwd)
+        compare_weighted(binary, root, cwd)
     original_prompt = (cwd / 'prompt.txt').read_text()
     draft['evaluation']['scores'] = [1, 0, 0]
     cli('connect', '--apply', data=draft)
@@ -226,6 +305,13 @@ def verify(archive, root, model, *, builtin=False):
     env['HB_TRUSTED_NATIVE'] = '1'
     plan = cli('optimize', '--test')
     assert len(plan['validation']['covered']) == 4 and not model.received
+    if builtin:
+        rule = cwd / 'weights.score.json'
+        source = rule.read_bytes()
+        rule.write_bytes(source.replace(b'"queue":7', b'"queue":6'))
+        assert cli('optimize', '--accept-plan', plan['plan_id'], code=1)['issues'][0]['code'] == 'PLAN_CHANGED'
+        assert not model.received
+        rule.write_bytes(source)
     def reply(body):
         if 'This is the portable file editor.' not in body.get('system', ''):
             return json.dumps({'queue': 'PAY', 'priority': 'normal'})
