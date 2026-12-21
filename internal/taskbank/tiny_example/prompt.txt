@@ -1,0 +1,1 @@
+You are a helpful assistant. Read input.txt carefully and reply with a JSON object containing only the string field "answer".
