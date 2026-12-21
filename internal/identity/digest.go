@@ -86,6 +86,14 @@ func canonical(dst []byte, v any) ([]byte, error) {
 		return append(dst, "null"...), nil
 	case bool:
 		return strconv.AppendBool(dst, x), nil
+	case int:
+		return strconv.AppendInt(dst, int64(x), 10), nil
+	case []string:
+		a := make([]any, len(x))
+		for i, v := range x {
+			a[i] = v
+		}
+		return canonical(dst, a)
 	case string:
 		return quote(dst, x, false), nil
 	case json.Number:

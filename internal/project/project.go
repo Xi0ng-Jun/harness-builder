@@ -19,13 +19,14 @@ import (
 )
 
 type Project struct {
-	Root    string     `json:"-"`
-	Station *site.Site `json:"-"`
-	Cases   []Case     `json:"-"`
-	Format  int        `json:"format"`
-	Name    string     `json:"name"`
-	Mode    string     `json:"mode"`
-	Tasks   struct {
+	SourceDigest string     `json:"-"`
+	Root         string     `json:"-"`
+	Station      *site.Site `json:"-"`
+	Cases        []Case     `json:"-"`
+	Format       int        `json:"format"`
+	Name         string     `json:"name"`
+	Mode         string     `json:"mode"`
+	Tasks        struct {
 		Path        string            `json:"path"`
 		Labels      string            `json:"labels"`
 		PracticeDir string            `json:"practice_dir"`
@@ -317,5 +318,8 @@ func Load(root, given string) (*Project, error) {
 		return nil, err
 	}
 	p, _, err := parseDraft(root, given, encoded)
+	if p != nil {
+		p.SourceDigest = literal(string(raw)).digest
+	}
 	return p, err
 }

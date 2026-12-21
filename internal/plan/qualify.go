@@ -1,0 +1,138 @@
+package plan
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"harness-builder/internal/configfile"
+	"harness-builder/internal/identity"
+)
+
+type verifier struct {
+	*Plan
+	scene  string
+	notify func(int, string)
+}
+
+func (p *Plan) Qualify(ctx context.Context, only string, notify func(int, string)) (Object, error) {
+	if os.Getenv("HB_TRUSTED_NATIVE") != "1" {
+		return nil, errors.New("Set HB_TRUSTED_NATIVE=1 explicitly to allow host execution.")
+	}
+	if only == "" && len(p.Project.Tasks.Exam) == 0 {
+		return nil, errors.New("Use plan --test-one for a single public trial.")
+	}
+	run := &verifier{Plan: p, notify: notify}
+	defer func() {
+		if run.scene != "" {
+			os.RemoveAll(run.scene)
+		}
+	}()
+	session := p.Session
+	session.Only = only
+	return session.Run(ctx, run)
+}
+
+func (v *verifier) Prepare(ctx context.Context, dest string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var err error
+	v.scene, err = v.Layout.Stage(dest)
+	if err != nil {
+		return err
+	}
+	artifacts := Object{}
+	for _, id := range v.Session.Order {
+		artifacts[id] = v.Project.Evaluation.Artifact
+	}
+	settings := Object{"backend": "trusted-native", "tasks_dir": "tasks", "native_artifacts": artifacts, "product_runtime": filepath.Dir(v.Executable), "native_solver": []string{v.Executable, "_solver", v.Prompt}}
+	product := Object{"version_command": []string{"/opt/hb/product/" + filepath.Base(v.Executable), "--version"}}
+	for name, data := range map[string]Object{"site.json": settings, "product.json": product} {
+		raw, err := json.Marshal(data)
+		if err != nil {
+			return err
+		}
+		if err = configfile.Create(filepath.Join(v.scene, name), raw); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (v *verifier) Execute(ctx context.Context, dest string, index int, id string) error {
+	if v.notify != nil {
+		v.notify(index, id)
+	}
+	folder := filepath.Join(dest, id)
+	if err := os.Mkdir(folder, 0700); err != nil {
+		return err
+	}
+	log := func(suffix string) (*os.File, error) {
+		return os.OpenFile(filepath.Join(folder, "qualify."+suffix), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	}
+	stdout, err := log("stdout")
+	if err != nil {
+		return err
+	}
+	defer stdout.Close()
+	stderr, err := log("stderr")
+	if err != nil {
+		return err
+	}
+	defer stderr.Close()
+	seconds := 4*v.Project.Limits.ScoreSeconds + 65
+	if seconds >= float64((1<<63-1)/int64(time.Second)) {
+		return errors.New("score timeout too large")
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(seconds*float64(time.Second)))
+	defer cancel()
+	cmd := exec.CommandContext(ctx, v.Executable, "_worker", "qualify")
+	private := filepath.Join(v.scene, "private", id)
+	cmd.Dir, cmd.Stdout, cmd.Stderr = v.scene, stdout, stderr
+	cmd.Env = []string{"PATH=/no-tools", "TMPDIR=" + v.scene, "HB_TASK=" + id, "HB_OUT=" + folder, "HB_REFERENCE_PRODUCT=" + filepath.Join(private, "reference"), "HB_WRONG_PRODUCT=" + filepath.Join(private, "wrong")}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	if err = cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("%s: qualification worker failed: %w", id, err)
+	}
+	return ctx.Err()
+}
+
+func (v *verifier) Recheck(ctx context.Context) error {
+	for _, id := range v.Session.Order {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		task := v.Layout.Tasks[id].(Object)
+		sample := v.Layout.Checks[id].(Object)
+		for path, want := range map[string]any{filepath.Join("tasks", id): task["tree"], filepath.Join("private", id, "reference"): sample["reference"], filepath.Join("private", id, "wrong"): sample["wrong"]} {
+			got, err := identity.Tree(filepath.Join(v.scene, path))
+			if err != nil || got != want {
+				return errors.New("staged inputs changed during qualification")
+			}
+		}
+	}
+	current, err := Resolve(v.Project.Root, v.Project.Station.Path, v.Method)
+	if err != nil {
+		return err
+	}
+	if v.Experiment != nil {
+		if err = current.BindExperiment(v.Experiment); err != nil {
+			return err
+		}
+	}
+	if current.ID != v.ID || current.Project.SourceDigest != v.Project.SourceDigest || current.Project.Station.Digest != v.Project.Station.Digest {
+		return errors.New("Inputs changed during qualification; preview and test again.")
+	}
+	return ctx.Err()
+}

@@ -1,0 +1,134 @@
+package plan
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+
+	"harness-builder/internal/identity"
+)
+
+var durationPattern = regexp.MustCompile(`^[1-9][0-9]{0,6}[smh]$`)
+var experimentPattern = regexp.MustCompile(`^[0-9]{6}$`)
+
+func duration(text string) (int, error) {
+	if !durationPattern.MatchString(text) {
+		return 0, errors.New("Use --time-limit 30m, 2h or 90s.")
+	}
+	n, _ := strconv.Atoi(text[:len(text)-1])
+	return n * map[byte]int{'s': 1, 'm': 60, 'h': 3600}[text[len(text)-1]], nil
+}
+
+func nextNumber(root string) (string, error) {
+	dir := root
+	for _, part := range []string{".hb", "experiments"} {
+		dir = filepath.Join(dir, part)
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			return "000001", nil
+		}
+		if err != nil || !info.IsDir() {
+			return "", errors.New("Use a real .hb/experiments directory, not a link.")
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	number := 0
+	for _, e := range entries {
+		if experimentPattern.MatchString(e.Name()) {
+			number, _ = strconv.Atoi(e.Name())
+		}
+	}
+	if number >= 999999 {
+		return "", errors.New("experiment ID range exhausted")
+	}
+	return fmt.Sprintf("%06d", number+1), nil
+}
+
+// Experiment budgets are separate from the reusable project. Preview does not
+// create a directory, start the clock or consume the next experiment number.
+func (p *Plan) Configure(total, development string) error {
+	if len(p.Project.Tasks.Exam) == 0 {
+		return errors.New("SPLIT_REQUIRED: independent reserved cases are required. For one case use plan --test-one.")
+	}
+	if total == "" {
+		total = "30m"
+	}
+	if development == "" {
+		development = total
+	}
+	seconds, err := duration(total)
+	if err != nil {
+		return err
+	}
+	dev, err := duration(development)
+	if err != nil {
+		return err
+	}
+	if dev > seconds {
+		return errors.New("Development time cannot exceed the optimization window.")
+	}
+	number, err := nextNumber(p.Project.Root)
+	if err != nil {
+		return err
+	}
+	return p.BindExperiment(Object{"id": number, "seconds": seconds, "development_seconds": dev})
+}
+
+func (p *Plan) BindExperiment(exp Object) error {
+	id, _ := exp["id"].(string)
+	total, _ := exp["seconds"].(int)
+	dev, _ := exp["development_seconds"].(int)
+	if !experimentPattern.MatchString(id) || total < 1 || dev < 1 || dev > total || len(exp) != 3 {
+		return errors.New("invalid experiment settings")
+	}
+	p.Experiment = exp
+	p.Inputs["experiment"] = exp
+	p.Inputs["limits"].(Object)["dev_seconds"] = float64(dev)
+	digest, err := identity.Digest(p.Inputs)
+	if err != nil {
+		return err
+	}
+	p.ID = digest
+	p.Summary["experiment"], p.Summary["plan_id"] = exp, digest
+	p.Summary["budget"].(Object)["developer"].(Object)["seconds"] = dev
+	return nil
+}
+
+func (p *Plan) Optimization(given, total, dev string) (Object, int) {
+	result, _ := p.Preview(given, nil)
+	delete(result, "optimization")
+	if total == "" {
+		total = "30m"
+	}
+	cmd := []string{"hb-host"}
+	if given != "" {
+		cmd = append(cmd, "--site", given)
+	}
+	cmd = append(cmd, "optimize", "--time-limit", total)
+	if result["ready"] != true {
+		cmd = append(cmd, "--test")
+	}
+	if dev != "" {
+		cmd = append(cmd, "--development-time", dev)
+	}
+	result["next_command"] = cmd
+	for _, issue := range result["issues"].([]Object) {
+		if issue["code"] == "VALIDATION_REQUIRED" || issue["code"] == "VALIDATION_DAMAGED" {
+			issue["message"] = "Validate the fixed scorer with optimize --test before launch."
+		}
+	}
+	if result["launch_ready"] == true {
+		result["next_action"] = "confirm_plan"
+		return result, 0
+	}
+	if result["ready"] == true {
+		result["next_action"] = "configure_model"
+	}
+	return result, 1
+}

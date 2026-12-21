@@ -12,6 +12,7 @@ import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
 from stub_model import StubModel
+from verify_static import verify as verify_static
 
 
 def compare_prepare(binary, root):
@@ -372,6 +373,8 @@ def verify(archive, root, model, *, builtin=False):
     if not builtin:
         compare_prepare(binary, root)
         compare_workers(binary, root)
+        with tempfile.TemporaryDirectory(dir=root) as folder:
+            verify_static(binary, Path(folder), reference=binary)
     agent = ['--agent', 'portable'] if builtin else []
     draft = cli('connect', *agent)['draft']
     if builtin:

@@ -9,7 +9,7 @@ import (
 	"harness-builder/internal/configfile"
 )
 
-func (p *Project) budget() Object {
+func (p *Project) Budget() Object {
 	attempts := func(n int) Object { return Object{"runs": n, "max_runs": 2 * n} }
 	run := Object{"seconds": p.Agent.HoursPerTask * 3600}
 	for k, v := range p.Limits.RunBudget {
@@ -64,17 +64,25 @@ func Connect(root, given string, in io.Reader, apply bool) (Object, []byte, erro
 		}
 		return result, nil, nil
 	}
-	editable := p.Agent.Editable
-	if editable[0] == "@task" {
-		editable = []string{"task.md"}
-	}
-	result["program"] = Object{"entry": p.Agent.Runtime, "editable": editable, "artifact": p.Evaluation.Artifact, "harness_args": []int{}, "mode": p.Mode, "product": "portable", "dependencies": []string{}, "score_field": "score"}
-	result["budget"] = p.budget()
+	result["program"] = p.Program()
+	result["budget"] = p.Budget()
 	result["split"] = Object{"practice": p.Tasks.Practice, "exam": p.Tasks.Exam}
-	result["scoring"] = Object{"aggregate": "mean", "failure_score": 0, "invalid_reruns": 1, "direction": "higher", "rule": p.Evaluation.Rule, "grader": p.Evaluation.Rule}
+	result["scoring"] = p.Scoring()
 	result["next_action"], result["next_command"] = "confirm_inputs", append(prefix, "connect", "--apply")
 	if info != nil {
 		result["next_command"] = append(prefix, "plan")
 	}
 	return result, nil, nil
+}
+
+func (p *Project) Program() Object {
+	editable := p.Agent.Editable
+	if editable[0] == "@task" {
+		editable = []string{"task.md"}
+	}
+	return Object{"entry": p.Agent.Runtime, "editable": editable, "artifact": p.Evaluation.Artifact, "harness_args": []int{}, "mode": p.Mode, "product": "portable", "dependencies": []string{}, "score_field": "score"}
+}
+
+func (p *Project) Scoring() Object {
+	return Object{"aggregate": "mean", "failure_score": 0, "invalid_reruns": 1, "direction": "higher", "rule": p.Evaluation.Rule, "grader": p.Evaluation.Rule}
 }

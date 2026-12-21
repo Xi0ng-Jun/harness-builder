@@ -89,6 +89,12 @@ func progress(dest string, order []string) object {
 // Python compares an integer with the exact binary value of a float. Do not
 // round a large integer score to float64 when validating a replay.
 func number(value any) *big.Rat {
+	switch x := value.(type) {
+	case int64:
+		return new(big.Rat).SetInt64(x)
+	case float64:
+		return new(big.Rat).SetFloat64(x)
+	}
 	n, ok := value.(json.Number)
 	if !ok {
 		return nil
@@ -108,6 +114,11 @@ func number(value any) *big.Rat {
 }
 
 func display(v any) string {
+	if n, ok := v.(float64); ok {
+		if b, err := identity.Canonical(n); err == nil {
+			return string(b)
+		}
+	}
 	if v == nil {
 		return "None"
 	}

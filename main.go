@@ -39,6 +39,7 @@ const help = `hb-host [--json] COMMAND [OPTIONS]
   new NAME --example tickets-native  Use the built-in solver and weighted JSON rule
   prepare --local --apply    Register this installation for the project
   connect                    Preview project inputs and grading rules
+  plan [--test | --test-one ID]  Review a plan or check its samples offline
   optimize --test            Validate known answers without model calls
   optimize --accept-plan ID  Run an approved optimization
   status | results           Inspect progress or delivery
@@ -252,6 +253,9 @@ func run(args []string) error {
 }
 
 func main() {
+	if code, handled := standaloneCLI(os.Args[1:]); handled {
+		os.Exit(code)
+	}
 	if code, handled := connectCLI(os.Args[1:]); handled {
 		os.Exit(code)
 	}

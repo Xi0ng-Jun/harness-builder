@@ -1,0 +1,216 @@
+// Package plan builds static-engine approval inputs from an explicit paired
+// project. It does not invoke a product, initialize an experiment or use a key.
+package plan
+
+import (
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+
+	"github.com/pelletier/go-toml/v2"
+	"harness-builder/internal/identity"
+	"harness-builder/internal/project"
+	"harness-builder/internal/qualification"
+	"harness-builder/internal/site"
+)
+
+type Object = project.Object
+
+type Plan struct {
+	Project                             *project.Project
+	Layout                              *project.TaskLayout
+	Session                             qualification.Session
+	Method, Evaluation, Inputs, Summary Object
+	ID, Executable, Prompt              string
+	Experiment                          Object
+}
+
+func Method(resources fs.FS) (Object, error) {
+	data, err := fs.ReadFile(resources, "method.toml")
+	if err != nil {
+		return nil, err
+	}
+	var m Object
+	if err = toml.Unmarshal(data, &m); err != nil {
+		return nil, err
+	}
+	if m["protocol"] != int64(1) || len(m) != 2 {
+		return nil, errors.New("invalid method")
+	}
+	brief, err := fs.ReadFile(resources, "brief.md")
+	if err != nil {
+		return nil, err
+	}
+	m["name"], m["templates"] = "default", Object{"brief.md": string(brief)}
+	id, err := identity.Digest(m)
+	if err != nil {
+		return nil, err
+	}
+	m["method_id"] = id
+	return m, nil
+}
+
+const TaskPrompt = "Follow the task described in input.txt.\n"
+
+func textHash(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
+
+func harness(p *project.Project) (string, string, error) {
+	name := filepath.Clean(p.Agent.Editable[0])
+	prompt := identity.FileEntry{Digest: textHash(TaskPrompt)}
+	if name == "@task" {
+		name = "task.md"
+	} else {
+		path := filepath.Join(p.Root, name)
+		info, err := os.Lstat(path)
+		if err != nil {
+			return "", "", err
+		}
+		prompt.Digest, err = identity.File(path)
+		if err != nil {
+			return "", "", err
+		}
+		prompt.Executable = info.Mode()&0111 != 0
+	}
+	digest, err := identity.ProjectedTree(map[string]identity.FileEntry{name: prompt, "MANIFEST.md": {Digest: textHash(Manifest(name))}})
+	return name, digest, err
+}
+
+func Manifest(name string) string { return "File program. Editable paths: " + name + "\n" }
+
+func materials(p *project.Project) ([]any, []any, error) {
+	hashes, files := []any{}, []any{}
+	seen := map[string]bool{}
+	for _, path := range p.Materials.Paths {
+		path = filepath.Join(p.Root, path)
+		if seen[path] {
+			continue
+		}
+		seen[path] = true
+		info, err := os.Lstat(path)
+		if err != nil {
+			return nil, nil, err
+		}
+		var hash string
+		if info.IsDir() {
+			hash, err = identity.Tree(path)
+		} else {
+			sum, e := identity.File(path)
+			if e != nil {
+				return nil, nil, e
+			}
+			hash, err = identity.ProjectedTree(map[string]identity.FileEntry{info.Name(): {Digest: sum, Executable: info.Mode()&0111 != 0}})
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		hashes = append(hashes, hash)
+		files = append(files, Object{"hash": hash, "name": info.Name()})
+	}
+	return hashes, files, nil
+}
+
+func Resolve(root, given string, method Object) (*Plan, error) {
+	p, err := project.Load(root, given)
+	if err != nil {
+		return nil, err
+	}
+	if p == nil {
+		return nil, errors.New("project needs the compatibility engine")
+	}
+	if _, err = os.Lstat(filepath.Join(root, "state")); !errors.Is(err, os.ErrNotExist) {
+		return nil, errors.New("existing state requires its original engine")
+	}
+	layout, err := p.Layout()
+	if err != nil {
+		return nil, err
+	}
+	name, initial, err := harness(p)
+	if err != nil {
+		return nil, err
+	}
+	hashes, files, err := materials(p)
+	if err != nil {
+		return nil, err
+	}
+	host := site.Host()
+	exe := host["executable"].(string)
+	binary, err := identity.File(exe)
+	if err != nil {
+		return nil, err
+	}
+	engine, err := identity.Digest(Object{"native_sha256": binary, "host": host})
+	if err != nil {
+		return nil, err
+	}
+	rule, err := identity.File(filepath.Join(root, p.Evaluation.Rule))
+	if err != nil {
+		return nil, err
+	}
+	adapter := Object{}
+	for _, key := range []string{"backend", "reserve_seconds", "stop_grace_seconds", "gateway_wait_share_max"} {
+		if v, ok := p.Station.Raw[key]; ok {
+			adapter[key] = v
+		}
+	}
+	groups := Object{}
+	order := []string{}
+	sides, verifiers := map[string]string{}, map[string]string{}
+	samples := Object{}
+	for _, item := range p.Cases {
+		id := item.ID
+		group := item.Group
+		if group == "" {
+			group = id
+		}
+		groups[id] = group
+		order = append(order, id)
+		sides[id] = item.Side
+		verifiers[id] = layout.Tasks[id].(Object)["verifier"].(string)
+		check := layout.Checks[id].(Object)
+		digest, err := identity.Digest(check)
+		if err != nil {
+			return nil, err
+		}
+		samples[id] = Object{"digest": digest, "expected": Object{"reference": check["score"], "wrong": check["wrong_score"], "nop": check["empty_score"]}}
+	}
+	split := Object{"practice": p.Tasks.Practice, "exam": p.Tasks.Exam}
+	grading := Object{"aggregate": "mean", "failure_score": 0, "invalid_reruns": 1}
+	evaluation := Object{"rule": rule, "direction": "higher", "tasks": layout.Tasks, "options": Object{}, "split": split, "groups": groups, "catalog": nil, "adapter": adapter, "grading": grading, "score_seconds": p.Limits.ScoreSeconds, "engine": engine}
+	eid, err := identity.Digest(evaluation)
+	if err != nil {
+		return nil, err
+	}
+	exam := maps.Clone(grading)
+	exam["repeats"], exam["uses"], exam["without_model"], exam["compare"] = 1, 1, false, Object{"baseline": "harness"}
+	service, err := identity.Digest(p.Station.Models)
+	if err != nil {
+		return nil, err
+	}
+	solver := Object{"product": "hb-file-program", "runtime": binary, "adapter": initial, "model": p.Agent.Model}
+	developer := Object{"product": "portable", "runtime": binary, "adapter": binary, "model": p.Developer.Model}
+	budget := Object{}
+	for key, n := range p.Limits.RunBudget {
+		budget[key] = n
+	}
+	limits := Object{"score_seconds": p.Limits.ScoreSeconds, "enter_seconds": p.Limits.EnterSeconds, "parallel_runs": p.Limits.Parallel, "run_seconds": p.Agent.HoursPerTask * 3600, "dev_seconds": p.Developer.Hours * 3600, "run_budget": budget, "dev_budget": Object{"requests": p.Developer.Requests}}
+	target := "deliver"
+	if len(p.Tasks.Exam) == 0 {
+		target = "try"
+	}
+	scope := Object{"sandbox": site.Backend, "tasks": nil, "repeats": 1}
+	inputs := Object{"evaluation_id": eid, "products": Object{"solver": solver, "developer": developer}, "harness": initial, "method_id": method["method_id"], "materials": hashes, "settings": Object{}, "developer": p.Station.Raw["developer"], "limits": limits, "exam": exam, "target": target, "checks": layout.Checks, "new_verifier": true, "model_service": service, "scope": scope, "material_files": files, "registered": []any{}}
+	id, err := identity.Digest(inputs)
+	if err != nil {
+		return nil, err
+	}
+	binding := Object{"evaluation": eid, "checks": layout.Checks, "new_verifier": true, "solver": solver, "harness": initial, "run_seconds": limits["run_seconds"]}
+	session := qualification.Session{Resume: true, Request: qualification.Request{Root: filepath.Join(root, "task-check"), Binding: binding, Order: order, Tasks: order, Verifiers: verifiers, Sides: sides}}
+	scoring := p.Scoring()
+	scoring["field"] = "score.json:score"
+	summary := Object{"schema_version": 1, "stage": "evaluation", "name": p.Name, "target": target, "method": "default", "site": p.Station.Path, "launch_issues": p.Station.LaunchIssues(), "method_id": method["method_id"], "tasks": Object{"practice": len(p.Tasks.Practice), "exam": len(p.Tasks.Exam)}, "models": Object{"solver": p.Agent.Model, "developer": p.Developer.Model}, "solver": "hb-file-program", "developer": "portable", "isolation": false, "warning": site.Warning, "host": host, "budget": p.Budget(), "plan_id": id, "evaluation_id": eid, "scoring": scoring, "initial_harness": initial, "checks": order, "scope": scope, "materials": files, "check_samples": samples, "not_selected": []string{}, "program": p.Program(), "split": split}
+	return &Plan{Project: p, Layout: layout, Session: session, Method: method, Evaluation: evaluation, Inputs: inputs, Summary: summary, ID: id, Executable: exe, Prompt: name}, nil
+}

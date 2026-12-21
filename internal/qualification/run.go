@@ -233,7 +233,11 @@ func (s Session) Run(ctx context.Context, runner Runner) (object, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = write(filepath.Join(dest, "summary.json"), record); err != nil {
+	raw, err := identity.Canonical(record)
+	if err != nil {
+		return nil, err
+	}
+	if err = configfile.Replace(filepath.Join(dest, "summary.json"), append(raw, '\n')); err != nil {
 		return nil, err
 	}
 	if err = ctx.Err(); err != nil {

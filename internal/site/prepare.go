@@ -81,7 +81,7 @@ func issue(code, path, message string, user bool) table {
 	return table{"code": code, "path": path, "message": message, "requires_user": user}
 }
 
-func host() table {
+func Host() table {
 	kernel, _ := os.ReadFile("/proc/sys/kernel/osrelease")
 	exe, _ := os.Executable()
 	arch := runtime.GOARCH
@@ -157,7 +157,7 @@ func Prepare(root string, o Options) (table, error) {
 		urlEnv = address[2 : len(address)-1]
 	}
 	return table{"stage": "prepare", "site": path, "created": created, "ready": len(issues) == 0, "issues": issues, "next_action": action,
-		"backend": Backend, "isolation": false, "warning": Warning, "host": host(), "default_model": s.Raw["default_model"], "next_command": cmd, "products": rows,
+		"backend": Backend, "isolation": false, "warning": Warning, "host": Host(), "default_model": s.Raw["default_model"], "next_command": cmd, "products": rows,
 		"key_env": key, "key_configured": os.Getenv(key) != "", "url_env": urlEnv, "url_configured": URLConfigured(address)}, nil
 }
 

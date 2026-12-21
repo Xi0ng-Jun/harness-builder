@@ -63,7 +63,11 @@ hb-host --json events 000001 --from 0 --limit 100
 
 配对目录可保留原 Python 脚本，也可以在 `evaluation.rule` 显式选择 `*.score.json`，如 `{"type":"weighted-strings-v1","weights":{"queue":7,"priority":3}}`。标签必须恰好包含声明的字符串字段。权重是正整数，总和不超过十亿。得分为匹配字段的权重之和除以总权重。缺交、非 JSON、重复键、字段多余或缺失得零分；标签或规则错误则验题失败。不会从样例倒推权重。
 
-静态程序独立支持环境信息、`--help`、版本、示例创建、`prepare` 和普通会话的 `results --list`、`events`。新站点以 `builtin = true` 标记内置产品，兼容读取原有的路径配置。受限接入会话禁止 `prepare`、`events`，列表沿用原引擎的截止时间检查。其余命令通过 `exec` 进入随包 CPython 引擎，保留进程信号与退出码。构建机需要 Go 1.24+、Python 3.12+、GNU tar、readelf 和干净的 python-build-standalone 3.13 x86_64 GNU 安装目录（本版使用 uv 管理的 3.13.15）。不要用个人虚拟环境做发行前缀。仅构建机需预先缓存 `go.sum` 锁定的 TOML 解析库，目标服务器无需安装。
+静态程序独立支持环境信息、`--help`、版本、示例创建、`prepare` 和普通会话的 `results --list`、`events`。新站点以 `builtin = true` 标记内置产品，兼容读取原有的路径配置。受限接入会话禁止 `prepare`、`events`，列表沿用原引擎的截止时间检查。
+
+不带 `runtime/` 的单文件程序还可在 `tickets-native` 这类内置双 Agent、默认方法、加权 JSON 规则的配对项目中执行 `--json connect --agent portable`、`--json connect --check` 和 `--json connect --apply`（后两者从标准输入读取已确认的草稿）、`plan`、`plan --test-one D02`、`plan --test` 和 `optimize --test`。验题要求显式设置 `HB_TRUSTED_NATIVE=1`，不调用模型。`optimize --time-limit 30m --development-time 10m` 仅预览实验，不创建实验、不开始计时。验题通过不代表模型配置齐备。正式启动仍需完整发行包，须在该引擎重新验题并确认，不能混用两个引擎的计划 ID。
+
+发行包的兼容命令通过 `exec` 进入随包 CPython 引擎，保留进程信号与退出码。构建机需要 Go 1.24+、Python 3.12+、GNU tar、readelf 和干净的 python-build-standalone 3.13 x86_64 GNU 安装目录（本版使用 uv 管理的 3.13.15）。不要用个人虚拟环境做发行前缀。仅构建机需预先缓存 `go.sum` 锁定的 TOML 解析库，目标服务器无需安装。
 
 ```sh
 go mod download

@@ -40,19 +40,53 @@ var variable = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 var expansion = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(:-([^}]*))?\}`)
 
 func URLConfigured(address string) bool {
-	ok := true
+	return URLProblem(address) == ""
+}
+
+func URLProblem(address string) string {
+	problem := ""
 	expanded := expansion.ReplaceAllStringFunc(address, func(match string) string {
 		parts := expansion.FindStringSubmatch(match)
 		if value, found := os.LookupEnv(parts[1]); found {
 			return value
 		}
-		if parts[2] == "" {
-			ok = false
+		if parts[2] == "" && problem == "" {
+			problem = "environment variable " + parts[1] + " is not set"
 		}
 		return parts[3]
 	})
 	u, err := url.Parse(expanded)
-	return ok && err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.User == nil
+	if problem != "" {
+		return problem
+	}
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
+		return "upstream_url is not an http(s):// address without credentials"
+	}
+	return ""
+}
+
+func (s *Site) LaunchIssues() []table {
+	issues := []table{}
+	seen := map[string]bool{}
+	for _, prefix := range []string{"", "developer_"} {
+		field := func(k string) string {
+			v, _ := s.Models[prefix+k].(string)
+			if v == "" {
+				v, _ = s.Models[k].(string)
+			}
+			return v
+		}
+		key := field("upstream_key_env")
+		if os.Getenv(key) == "" && !seen[key] {
+			seen[key] = true
+			issues = append(issues, issue("KEY_REQUIRED", key, "Set $"+key+" in the launch environment.", true))
+		}
+		if msg := URLProblem(field("upstream_url")); msg != "" && !seen[msg] {
+			seen[msg] = true
+			issues = append(issues, issue("SERVICE_REQUIRED", "models", msg, true))
+		}
+	}
+	return issues
 }
 
 func regular(path string) bool {

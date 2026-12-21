@@ -1,0 +1,199 @@
+package main
+
+import (
+	"context"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+
+	"harness-builder/internal/plan"
+	"harness-builder/internal/qualification"
+)
+
+//go:embed src/harness_builder/methods/default
+var methods embed.FS
+
+func resolveStatic(given string) (*plan.Plan, error) {
+	root, err := os.Getwd()
+	if err != nil {
+		return nil, err
+	}
+	resources, err := fs.Sub(methods, "src/harness_builder/methods/default")
+	if err != nil {
+		return nil, err
+	}
+	method, err := plan.Method(resources)
+	if err != nil {
+		return nil, err
+	}
+	return plan.Resolve(root, given, method)
+}
+
+type staticOptions struct {
+	test                     bool
+	only, total, dev, accept string
+}
+
+func parseStatic(args []string) (staticOptions, error) {
+	var opts staticOptions
+	usage := errors.New("Use plan [--test | --test-one TASK].")
+	if args[0] == "plan" {
+		switch {
+		case len(args) == 1:
+		case slices.Equal(args, []string{"plan", "--test"}):
+			opts.test = true
+		case len(args) == 3 && args[1] == "--test-one" && args[2] != "" && !strings.HasPrefix(args[2], "-"):
+			opts.only = args[2]
+		default:
+			return opts, usage
+		}
+		return opts, nil
+	}
+	usage = errors.New("Use optimize [--test] [--time-limit 30m] [--development-time 10m] [--accept-plan ID].")
+	values := map[string]*string{"--time-limit": &opts.total, "--development-time": &opts.dev, "--accept-plan": &opts.accept}
+	for i := 1; i < len(args); i++ {
+		if args[i] == "--test" && !opts.test {
+			opts.test = true
+			continue
+		}
+		key, value, inline := strings.Cut(args[i], "=")
+		dest := values[key]
+		if dest == nil || *dest != "" {
+			return opts, usage
+		}
+		if !inline {
+			i++
+			if i >= len(args) {
+				return opts, usage
+			}
+			value = args[i]
+		}
+		if value == "" || strings.HasPrefix(value, "-") {
+			return opts, usage
+		}
+		*dest = value
+	}
+	return opts, nil
+}
+
+func standaloneCLI(args []string) (int, bool) {
+	jsonMode := len(args) > 0 && args[0] == "--json"
+	if jsonMode {
+		args = args[1:]
+	}
+	given := ""
+	if len(args) > 1 && args[0] == "--site" {
+		given = args[1]
+		args = args[2:]
+	}
+	if len(args) == 0 || (args[0] != "plan" && args[0] != "optimize") {
+		return 0, false
+	}
+	// A bundled project must keep the engine identity used by its approval and
+	// its later optimization. Never issue an interchangeable authorization.
+	exe, err := os.Executable()
+	if err != nil {
+		return 0, false
+	}
+	if _, err = os.Lstat(filepath.Join(filepath.Dir(exe), "runtime")); !errors.Is(err, os.ErrNotExist) {
+		return 0, false
+	}
+	problem := func(code, message string, status int) (int, bool) {
+		if jsonMode {
+			json.NewEncoder(os.Stdout).Encode(plan.Object{"schema_version": 1, "stage": "evaluation", "ready": false, "launch_ready": false, "plan_id": nil, "evaluation_id": nil, "next_action": "resolve_issues", "issues": []plan.Object{plan.Issue(code, "project", message)}})
+		} else {
+			fmt.Fprintln(os.Stderr, "hb-host:", message)
+		}
+		return status, true
+	}
+	if _, limited := os.LookupEnv("HB_INTAKE_DEADLINE"); limited {
+		return problem("INTAKE_ONLY", "Limited intake requires the compatibility engine.", 1)
+	}
+	if slices.Contains(args, "--exam") {
+		return problem("CONFIG_INVALID", "Blind exams require an isolated backend; trusted-native cannot run exams.", 1)
+	}
+	opts, err := parseStatic(args)
+	if err != nil {
+		return problem("USAGE_ERROR", err.Error(), 2)
+	}
+	optimize := args[0] == "optimize"
+	p, err := resolveStatic(given)
+	if err == nil && optimize {
+		err = p.Configure(opts.total, opts.dev)
+	}
+	if err != nil {
+		code := "CONFIG_INVALID"
+		if strings.HasPrefix(err.Error(), "EXAM_EXPOSED:") {
+			code = "EXAM_EXPOSED"
+		} else if strings.HasPrefix(err.Error(), "SPLIT_REQUIRED:") {
+			code = "SPLIT_REQUIRED"
+		}
+		return problem(code, err.Error(), 1)
+	}
+	if opts.accept != "" && opts.accept != p.ID {
+		return problem("PLAN_CHANGED", "Preview optimize again; do not reuse an earlier approval.", 1)
+	}
+	var sample plan.Object
+	only := opts.only
+	if only != "" || (opts.test && opts.accept == "" && (!optimize || p.Session.Read().Reason != "")) {
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancel()
+		sample, err = p.Qualify(ctx, only, func(i int, id string) {
+			if !jsonMode {
+				total := len(p.Session.Order)
+				if only != "" {
+					i, total = 1, 1
+				}
+				fmt.Fprintf(os.Stderr, "Validating %d/%d %s (no model calls)\n", i, total, id)
+			}
+		})
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				return problem("VALIDATION_INTERRUPTED", "Validation interrupted. Check the remaining time before retrying.", 130)
+			}
+			if errors.Is(err, qualification.ErrBusy) {
+				return problem("BUSY", err.Error(), 1)
+			}
+			return problem("CONFIG_INVALID", err.Error(), 1)
+		}
+	}
+	var result plan.Object
+	var code int
+	if optimize {
+		result, code = p.Optimization(given, opts.total, opts.dev)
+		if opts.accept != "" && result["launch_ready"] == true {
+			return problem("ENGINE_REQUIRED", "Approved execution still requires the complete distribution and its own plan.", 1)
+		}
+	} else {
+		result, code = p.Preview(given, sample)
+	}
+	if !optimize && opts.test && result["ready"] != true {
+		code = 1
+	}
+	if jsonMode {
+		if err = json.NewEncoder(os.Stdout).Encode(result); err != nil {
+			return 1, true
+		}
+	} else {
+		fmt.Printf("%s\n%s | %d practice, %d reserved | %s\nPlan: %s\n", result["warning"], p.Project.Name, len(p.Project.Tasks.Practice), len(p.Project.Tasks.Exam), p.Project.Evaluation.Rule, p.ID)
+		if optimize {
+			fmt.Printf("Experiment %s | Total after approval: %d s\n", p.Experiment["id"], p.Experiment["seconds"])
+		}
+		fmt.Printf("Solver: %s | Developer: %s | Development: %v s, %d requests | Per run: %g h\n", p.Project.Agent.Model, p.Project.Developer.Model, result["budget"].(plan.Object)["developer"].(plan.Object)["seconds"], p.Project.Developer.Requests, p.Project.Agent.HoursPerTask)
+		for _, key := range []string{"issues", "launch_issues"} {
+			for _, issue := range result[key].([]plan.Object) {
+				fmt.Println(issue["message"])
+			}
+		}
+		fmt.Printf("Ready: %t | Next: %s\n", result["ready"], result["next_action"])
+	}
+	return code, true
+}
