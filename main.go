@@ -17,6 +17,7 @@ import (
 	"syscall"
 
 	"harness-builder/internal/gateway"
+	"harness-builder/internal/portable"
 )
 
 var version = "dev"
@@ -91,6 +92,12 @@ func progress(args []string) (map[string]any, string, error) {
 }
 
 func run(args []string) error {
+	if len(args) == 1 && args[0] == "_developer" {
+		return portable.Develop()
+	}
+	if len(args) == 2 && args[0] == "_solver" {
+		return portable.Solve(args[1], os.Stdin)
+	}
 	if len(args) == 1 && args[0] == "_gateway" {
 		return gateway.Control(os.Stdin, os.Stdout)
 	}

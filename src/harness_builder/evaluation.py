@@ -117,8 +117,10 @@ def manifest(config: Project, site: Site, *, layout=None) -> dict:
     # An existing Harbor project can present the versioned verifier itself for approval.
     engine = tree_hash_filtered(Path(__file__).parent / 'harbor/files', ignore_suffixes=('.pyc', '.pyo'))
     if site.native:
-        from .portable import capabilities
-        engine = digest({'shared': engine, 'host': capabilities(), 'files': {
+        from .portable import NATIVE_BINARY, capabilities
+        engine = digest({'shared': engine, 'host': capabilities(),
+                         **({'native_sha256': sha256(NATIVE_BINARY.read_bytes()).hexdigest()} if NATIVE_BINARY else {}),
+                         'files': {
             name: sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
             for name in ('portable.py', 'native_worker.py', 'simple_grader.py')}})
     return {'rule': rule or 'task_verifiers', 'direction': 'higher', 'tasks': tasks,

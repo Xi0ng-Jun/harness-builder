@@ -100,8 +100,9 @@ class _Handler(BaseHTTPRequestHandler):
         model = self.stub.reply_model or body.get("model")
         stream = bool(body.get("stream"))
         if self.path == "/v1/messages":
+            text = self.stub.reply_text
             msg = {"type": "message", "model": model, "role": "assistant",
-                   "content": [{"type": "text", "text": self.stub.reply_text}]}
+                   "content": [{"type": "text", "text": text(body) if callable(text) else text}]}
             if not stream:
                 self._send(200, dict(msg, usage=ANTHROPIC_USAGE))
                 return

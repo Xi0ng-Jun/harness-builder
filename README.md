@@ -11,13 +11,13 @@
 在发行目录执行以下命令。先通过可信渠道核对校验文件；校验和不能替代来源验证。
 
 ```sh
-sha256sum -c hb-0.6.0a2-linux-amd64.tar.gz.sha256
-tar -xzf hb-0.6.0a2-linux-amd64.tar.gz
-export PATH="$PWD/hb-0.6.0a2-linux-amd64:$PATH"
+sha256sum -c hb-0.6.0a3-linux-amd64.tar.gz.sha256
+tar -xzf hb-0.6.0a3-linux-amd64.tar.gz
+export PATH="$PWD/hb-0.6.0a3-linux-amd64:$PATH"
 hb-host system
 ```
 
-也可以执行 `sh install.sh --archive hb-0.6.0a2-linux-amd64.tar.gz`，将命令安装到 `~/.local/bin`。安装程序不会替换已有安装。卸载使用 `sh install.sh --uninstall`。运行完整工作流需要同目录的 `runtime/`，登记站点后不要移动运行目录。
+也可以执行 `sh install.sh --archive hb-0.6.0a3-linux-amd64.tar.gz`，将命令安装到 `~/.local/bin`。安装程序不会替换已有安装。卸载使用 `sh install.sh --uninstall`。运行完整工作流需要同目录的 `runtime/`，登记站点后不要移动运行目录。新版将原生程序摘要纳入验题身份；已授权的旧实验仍用原版本和原目录恢复，新版在新目录重新预览和授权。
 
 ## 试用工单示例
 
@@ -53,7 +53,7 @@ hb-host --json events 000001 --from 0 --limit 100
 
 ## 构建和验证
 
-发行包中，模型网关及连通性检查由同一份静态 `hb-host` 执行，调度引擎通过私有管道交接配置，不通过命令行传递上游密钥。源码下保留 Python 网关作为行为对照。迁移验收规则和剩余工作见 [原生迁移](docs/native-migration.md)。
+发行包中，模型网关、连通性检查、内置做题和开发 Agent 由同一份静态 `hb-host` 执行，调度引擎通过私有管道向网关交接配置，不通过命令行传递上游密钥。源码下保留 Python 实现作为行为对照。迁移验收规则和剩余工作见 [原生迁移](docs/native-migration.md)。
 
 Go 标准库实现静态命令入口、环境信息、`--help`、版本、示例创建和普通会话的 `results --list`、`events`。受限接入会话禁止 `events`，列表沿用原引擎的截止时间检查。其余命令通过 `exec` 进入随包 CPython 引擎，保留进程信号与退出码。构建机需要 Go 1.24+、Python 3.12+、GNU tar、readelf 和干净的 python-build-standalone 3.13 x86_64 GNU 安装目录（本版使用 uv 管理的 3.13.15）。不要用个人虚拟环境做发行前缀。
 
@@ -63,8 +63,8 @@ CGO_ENABLED=0 GOAMD64=v1 go build -o /tmp/hb-host .
 python3 -B tools/test_native_gateway.py /tmp/hb-host -q tests/test_gateway.py tests/test_gateway_migration.py tests/test_develop.py
 PYTHONPATH=src python3 -B -m pytest -q
 python3 tools/build_native.py /path/to/standalone-prefix
-python3 tools/verify_native.py dist-release/hb-0.6.0a2-linux-amd64.tar.gz
-python3 tools/bench_history.py dist-release/hb-0.6.0a2-linux-amd64.tar.gz
+python3 tools/verify_native.py dist-release/hb-0.6.0a3-linux-amd64.tar.gz
+python3 tools/bench_history.py dist-release/hb-0.6.0a3-linux-amd64.tar.gz
 ```
 
 构建时限制 `GOAMD64=v1` 并逐个检查 ELF 依赖与符号版本。`verify_native.py` 在临时目录用本机模拟模型检查未授权拒绝、验题、后台运行和交付，并脱离解释器复查列表和事件。另可传入第二个参数指定含 `ld-2.17.so` 和匹配的共享库及其 SONAME 链接的 `lib64` 目录；此时需要 `patchelf`，仅对临时解压副本切换加载器，并断言解释器实际加载 glibc 2.17。这不模拟旧内核或服务器本地限制。

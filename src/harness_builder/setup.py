@@ -315,11 +315,16 @@ def setup(project: Project, site: Site, *, qualification=False, trial=False) -> 
                'developer': dev, 'solver_settings': project.settings, 'exam': project.exam}
         if site.native:
             import sys
+            from .portable import ADAPTER, NATIVE_BINARY
             if (solver != 'hb-file-program' or not desc.get('file_editable') or
                     any(not tomllib.loads((stage / 'tasks' / t['id'] / 'task.toml').read_text())
                         ['environment'].get('hb_native') for t in tasks)):
                 raise ConfigError('trusted-native requires generated file-program tasks.')
             dev['backend'] = 'trusted-native'
+            if NATIVE_BINARY and dev_where == ADAPTER:
+                dev['command'] = [str(NATIVE_BINARY), '_developer']
+            if NATIVE_BINARY and desc.get('file_product') == 'portable':
+                site_json['native_solver'] = [str(NATIVE_BINARY), '_solver', desc['file_editable'][0]]
             cfg['commands'] = {cmd: [sys.executable, '-B', 'native_worker.py', cmd] for cmd in cfg['commands']}
             shutil.copyfile(PACKAGE / 'native_worker.py', stage / 'native_worker.py')
             shutil.copyfile(PACKAGE / 'simple_grader.py', stage / 'simple_grader.py')

@@ -7,6 +7,8 @@ import sys
 from .project_paths import ConfigError
 
 ADAPTER = Path(__file__).parent / 'products/portable'
+NATIVE_BINARY = (Path(sys.executable).absolute().parents[2] / 'hb-host'
+                 if Path(__file__).with_name('_native_distribution').is_file() else None)
 WARNING = ('TRUSTED NATIVE: programs and graders run as your user with host filesystem and network '
            'access. No isolation or blind exams. Use only reviewed projects and non-sensitive data.')
 

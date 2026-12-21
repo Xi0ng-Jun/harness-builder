@@ -62,7 +62,7 @@ def run(site, task, spec, out):
         shutil.copytree(task / 'environment', work)
         work.chmod(0o700)
         with (task / 'instruction.md').open('rb') as prompt:
-            proc = subprocess.run([harness / 'start'], cwd=work, env=env, stdin=prompt)
+            proc = subprocess.run(site.get('native_solver') or [harness / 'start'], cwd=work, env=env, stdin=prompt)
         name = Path(spec['artifacts'][0]).name
         with opened(work, os.O_RDONLY | os.O_DIRECTORY) as fd:
             present = copy_path(fd, (name,), out / 'artifacts/work' / name)

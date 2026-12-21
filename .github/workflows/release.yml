@@ -17,7 +17,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: uv python install 3.13.15
       - run: CGO_ENABLED=0 go test ./...
-      - run: go test -race ./internal/gateway
+      - run: go test -race ./...
       - run: CGO_ENABLED=0 GOAMD64=v1 go build -o "$RUNNER_TEMP/hb-host" .
       - run: uv run --no-project --python 3.13.15 --with pytest python -B tools/test_native_gateway.py "$RUNNER_TEMP/hb-host" -q tests/test_gateway.py tests/test_gateway_migration.py tests/test_batches.py tests/test_report.py tests/test_exam.py tests/test_develop.py tests/test_delivery.py
       - run: uv run --no-project --python 3.13.15 --with pytest python -B -m pytest -q

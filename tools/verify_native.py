@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
 from stub_model import StubModel
 
 
-def verify(archive, root, model):
+def verify(archive, root, model, *, builtin=False):
     with tarfile.open(archive) as tar:
         tar.extractall(root, filter='data')
     binary, = root.glob('*/hb-host')
@@ -43,7 +43,9 @@ def verify(archive, root, model):
     print('Interpreter libc:', site['host']['libc'], flush=True)
     if len(sys.argv) > 2:
         assert site['host']['libc'] == 'glibc 2.17'
-    draft = cli('connect')['draft']
+    agent = ['--agent', 'portable'] if builtin else []
+    draft = cli('connect', *agent)['draft']
+    original_prompt = (cwd / 'prompt.txt').read_text()
     draft['evaluation']['scores'] = [1, 0, 0]
     cli('connect', '--apply', data=draft)
     refusal = cli('optimize', '--test', code=1)
@@ -51,7 +53,15 @@ def verify(archive, root, model):
     env['HB_TRUSTED_NATIVE'] = '1'
     plan = cli('optimize', '--test')
     assert len(plan['validation']['covered']) == 4 and not model.received
-    model.reply_text = json.dumps({'files': {'prompt.txt': 'Revised'}, 'reason': 'test', 'queue': 'PAY'})
+    def reply(body):
+        if 'This is the portable file editor.' not in body.get('system', ''):
+            return json.dumps({'queue': 'PAY', 'priority': 'normal'})
+        context = json.loads(body['messages'][0]['content'])
+        if 'feedback' not in context:
+            return json.dumps({'files': {'prompt.txt': 'Candidate'}, 'reason': 'trial', 'test': 'D01'})
+        return json.dumps({'files': {'prompt.txt': 'Revised'}, 'reason': 'after practice'})
+
+    model.reply_text = reply
     cli('optimize', '--accept-plan', plan['plan_id'])
     for _ in range(60):
         result = cli('results')
@@ -60,6 +70,22 @@ def verify(archive, root, model):
         time.sleep(.25)
     assert result['stage'] == 'delivered' and not result['exams'], result
     assert (Path(result['output']) / 'harness/prompt.txt').read_text() == 'Revised'
+    assert (cwd / 'prompt.txt').read_text() == original_prompt
+    frozen = cwd / '.hb/experiments/000001/state/frozen/scenario'
+    config = json.loads((frozen / 'scenario.json').read_bytes())
+    assert config['developer']['command'] == [str(binary), '_developer']
+    site_data = json.loads((frozen / 'site.json').read_bytes())
+    if builtin:
+        assert site_data['native_solver'] == [str(binary), '_solver', 'prompt.txt']
+        assert any(r['body'].get('system', '').startswith('Revised\n\n') for r in model.received)
+    else:
+        assert 'native_solver' not in site_data
+    edits = [json.loads(r['body']['messages'][0]['content']) for r in model.received
+             if 'This is the portable file editor.' in r['body'].get('system', '')]
+    assert len(edits) == 2 and {key.split('/')[0] for key in edits[0]['practice']} == {'D01', 'D02'}
+    assert edits[1]['files']['prompt.txt'] == 'Candidate'
+    assert edits[1]['feedback']['task'] == 'D01' and 'score.json' in edits[1]['feedback']['score']
+    assert result['development_runs'] == 1
     original = subprocess.check_output([binary.parent / 'runtime/bin/python3', '-I', '-B', '-m',
                                         'harness_builder', '--json', 'results', '--list'], cwd=cwd, env=env)
     binary = Path(shutil.copy2(binary, root / 'standalone'))
@@ -74,13 +100,15 @@ def verify(archive, root, model):
     assert page['events'][0]['seq'] == 1
     assert all(set(row) == {'seq', 'kind', 'time'} for row in page['events'])
     print('PASS: standalone binary, matching experiment list, paged event metadata')
-    print('PASS: bundled runtime, consent, 4 cases, detached optimization, delivery')
+    print('PASS: native developer,', 'native solver' if builtin else 'external Python solver',
+          'consent, 4 cases, detached optimization, delivery')
 
 
 if __name__ == '__main__':
-    stub = StubModel().start()
-    try:
-        with tempfile.TemporaryDirectory(prefix='hb native ') as folder:
-            verify(Path(sys.argv[1]).resolve(), Path(folder), stub)
-    finally:
-        stub.stop()
+    for builtin in (False, True):
+        stub = StubModel().start()
+        try:
+            with tempfile.TemporaryDirectory(prefix='hb native ') as folder:
+                verify(Path(sys.argv[1]).resolve(), Path(folder), stub, builtin=builtin)
+        finally:
+            stub.stop()
