@@ -11,13 +11,13 @@
 在发行目录执行以下命令。先通过可信渠道核对校验文件；校验和不能替代来源验证。
 
 ```sh
-sha256sum -c hb-0.6.0a1-linux-amd64.tar.gz.sha256
-tar -xzf hb-0.6.0a1-linux-amd64.tar.gz
-export PATH="$PWD/hb-0.6.0a1-linux-amd64:$PATH"
+sha256sum -c hb-0.6.0a2-linux-amd64.tar.gz.sha256
+tar -xzf hb-0.6.0a2-linux-amd64.tar.gz
+export PATH="$PWD/hb-0.6.0a2-linux-amd64:$PATH"
 hb-host system
 ```
 
-也可以执行 `sh install.sh --archive hb-0.6.0a1-linux-amd64.tar.gz`，将命令安装到 `~/.local/bin`。安装程序不会替换已有安装。卸载使用 `sh install.sh --uninstall`。不要单独移动 `hb-host`，也不要在登记站点后移动整个运行目录。
+也可以执行 `sh install.sh --archive hb-0.6.0a2-linux-amd64.tar.gz`，将命令安装到 `~/.local/bin`。安装程序不会替换已有安装。卸载使用 `sh install.sh --uninstall`。运行完整工作流需要同目录的 `runtime/`，登记站点后不要移动运行目录。
 
 ## 试用工单示例
 
@@ -41,15 +41,28 @@ hb-host results
 
 第一条命令只验题，不调用模型。核对范围、模型、预算和 `launch_ready` 后，将 `PLAN_ID` 替换为返回的 `plan_id`。第二条开始付费模型调用，默认后台运行；终端任务不能驻留的服务器可加 `--foreground`。交付文件位于结果的 `output` 目录，回退时继续使用原始提示词。`hb-host guide` 提供接入细节。
 
+## Agent 读取进度
+
+在文件项目根目录，`hb-host --json results --list` 按新到旧列出实验。用返回的六位 `id` 查询，例如：
+
+```sh
+hb-host --json events 000001 --from 0 --limit 100
+```
+
+检查退出码及 `ready`。`events` 只返回 `seq`、`time`、`kind`，不返回事件正文。下一次将同一实验的 `next_seq` 原样传给 `--from`。`has_more=false` 表示读完当前快照，不表示实验成功；最终以 `results` 为准。每页默认 100 条，最多 1000 条。每次都会流式核对整份标准格式的记录及其末尾摘要，分页限制输出大小，不减少校验量。校验仅检查一致性，不能证明记录未被有写权限的人整体改写。
+
 ## 构建和验证
 
-Go 标准库实现静态命令入口、环境信息、帮助、版本和示例创建；其余命令通过 `exec` 进入随包 CPython 引擎，保留进程信号与退出码。构建机需要 Go 1.24+、Python 3.12+、GNU tar、readelf 和干净的 python-build-standalone 3.13 x86_64 GNU 安装目录（本版使用 uv 管理的 3.13.15）。不要用个人虚拟环境做发行前缀。
+Go 标准库实现静态命令入口、环境信息、`--help`、版本、示例创建和普通会话的 `results --list`、`events`。受限接入会话禁止 `events`，列表沿用原引擎的截止时间检查。其余命令通过 `exec` 进入随包 CPython 引擎，保留进程信号与退出码。构建机需要 Go 1.24+、Python 3.12+、GNU tar、readelf 和干净的 python-build-standalone 3.13 x86_64 GNU 安装目录（本版使用 uv 管理的 3.13.15）。不要用个人虚拟环境做发行前缀。
 
 ```sh
 CGO_ENABLED=0 go test ./...
 PYTHONPATH=src python3 -B -m pytest -q
 python3 tools/build_native.py /path/to/standalone-prefix
-python3 tools/verify_native.py dist-release/hb-0.6.0a1-linux-amd64.tar.gz
+python3 tools/verify_native.py dist-release/hb-0.6.0a2-linux-amd64.tar.gz
+python3 tools/bench_history.py dist-release/hb-0.6.0a2-linux-amd64.tar.gz
 ```
 
-构建时限制 `GOAMD64=v1` 并逐个检查 ELF 依赖与符号版本。最后一步在临时目录用本机模拟模型检查未授权拒绝、验题、后台运行和交付。另可传入第二个参数指定含 `ld-2.17.so` 和匹配的共享库及其 SONAME 链接的 `lib64` 目录；此时需要 `patchelf`，仅对临时解压副本切换加载器，并断言解释器实际加载 glibc 2.17。这不模拟旧内核或服务器本地限制。
+构建时限制 `GOAMD64=v1` 并逐个检查 ELF 依赖与符号版本。`verify_native.py` 在临时目录用本机模拟模型检查未授权拒绝、验题、后台运行和交付，并脱离解释器复查列表和事件。另可传入第二个参数指定含 `ld-2.17.so` 和匹配的共享库及其 SONAME 链接的 `lib64` 目录；此时需要 `patchelf`，仅对临时解压副本切换加载器，并断言解释器实际加载 glibc 2.17。这不模拟旧内核或服务器本地限制。
+
+`bench_history.py` 对同一份模拟记录交替启动 Go 命令和随包 Python 命令，检查 JSON 结果相同，预热后报告七次完整查询的中位耗时，包含启动和校验，不包含模型推理。

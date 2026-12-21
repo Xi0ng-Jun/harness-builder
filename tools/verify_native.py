@@ -1,5 +1,6 @@
 """Black-box test of the extracted distribution. No user site, credentials or external model."""
 import json
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -56,6 +57,20 @@ def verify(archive, root, model):
         time.sleep(.25)
     assert result['stage'] == 'delivered' and not result['exams'], result
     assert (Path(result['output']) / 'harness/prompt.txt').read_text() == 'Revised'
+    original = subprocess.check_output([binary.parent / 'runtime/bin/python3', '-I', '-B', '-m',
+                                        'harness_builder', '--json', 'results', '--list'], cwd=cwd, env=env)
+    binary = Path(shutil.copy2(binary, root / 'standalone'))
+    assert not cli('system')['runtime_present']
+    listing = cli('results', '--list')
+    assert listing == json.loads(original), listing
+    number = listing['experiments'][0]['id']
+    first = cli('events', number, '--limit', '1')
+    assert first['has_more'] and first['next_seq'] == 1
+    assert first['events'][0]['kind'] == 'experiment_started'
+    page = cli('events', number, '--from', '1')
+    assert page['events'][0]['seq'] == 1
+    assert all(set(row) == {'seq', 'kind', 'time'} for row in page['events'])
+    print('PASS: standalone binary, matching experiment list, paged event metadata')
     print('PASS: bundled runtime, consent, 4 cases, detached optimization, delivery')
 
 

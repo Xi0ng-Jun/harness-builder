@@ -5,7 +5,9 @@ package main
 import (
 	"embed"
 	"encoding/json"
+	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -29,6 +31,8 @@ const help = `hb-host [--json] COMMAND [OPTIONS]
   optimize --test            Validate known answers without model calls
   optimize --accept-plan ID  Run an approved optimization
   status | results           Inspect progress or delivery
+  results --list             List verified local experiments
+  events ID [--from N] [--limit N]  Read verified event metadata
   help                       Show all engine commands
 
 Trusted projects only. Programs run as your user, with host files and network
@@ -55,6 +59,35 @@ func create(name string) (string, error) {
 	return dest, os.CopyFS(dest, files)
 }
 
+func progress(args []string) (map[string]any, string, error) {
+	const usage = "use events ID [--from N] [--limit 1..1000]"
+	if len(args) == 0 {
+		return nil, "", fmt.Errorf(usage)
+	}
+	flags := flag.NewFlagSet("events", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	from := flags.Int("from", 0, "first sequence number")
+	limit := flags.Int("limit", 100, "maximum page size")
+	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || *from < 0 || *limit < 1 || *limit > 1000 {
+		return nil, "", fmt.Errorf(usage)
+	}
+	h, err := readHistory(args[0], *from, *limit)
+	if err != nil {
+		return nil, "", err
+	}
+	next := *from + len(h.Events)
+	data := map[string]any{"stage": "events", "ready": true, "issues": []string{}, "next_action": "results", "experiment": args[0], "events": h.Events, "next_seq": next, "has_more": next < h.Count}
+	if next < h.Count {
+		data["next_action"] = "events"
+	}
+	var text strings.Builder
+	for _, e := range h.Events {
+		fmt.Fprintf(&text, "%d  %s  %s\n", e.Seq, e.Time, e.Kind)
+	}
+	fmt.Fprintf(&text, "Next sequence: %d", next)
+	return data, text.String(), nil
+}
+
 func run(args []string) error {
 	exe, err := os.Executable()
 	if err != nil {
@@ -73,6 +106,31 @@ func run(args []string) error {
 		}
 		_, err := fmt.Println(text)
 		return err
+	}
+	_, intake := os.LookupEnv("HB_INTAKE_DEADLINE")
+	if len(cmd) > 0 && cmd[0] == "events" {
+		if intake {
+			return fmt.Errorf("events unavailable during intake")
+		}
+		data, text, err := progress(cmd[1:])
+		if err != nil {
+			return err
+		}
+		return output(data, text)
+	}
+	if !intake && len(cmd) == 2 && cmd[0] == "results" && cmd[1] == "--list" {
+		rows, err := listExperiments()
+		if err != nil {
+			return err
+		}
+		lines := []string{}
+		for _, row := range rows {
+			lines = append(lines, fmt.Sprintf("%s  %s  %s", row.ID, row.Stage, row.Deadline))
+		}
+		if len(lines) == 0 {
+			lines = append(lines, "No optimize experiments yet.")
+		}
+		return output(map[string]any{"stage": "results", "ready": true, "issues": []string{}, "next_action": "results", "experiments": rows}, strings.Join(lines, "\n"))
 	}
 	if len(cmd) == 1 {
 		switch cmd[0] {
@@ -110,7 +168,12 @@ func run(args []string) error {
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		if len(os.Args) > 1 && os.Args[1] == "--json" {
-			json.NewEncoder(os.Stdout).Encode(map[string]any{"schema_version": 1, "stage": "native", "ready": false, "issues": []any{map[string]string{"message": err.Error()}}, "next_action": "resolve_issues"})
+			stage := "native"
+			if len(os.Args) > 2 && (os.Args[2] == "events" || os.Args[2] == "results") {
+				stage = os.Args[2]
+			}
+			issue := map[string]any{"code": "REQUEST_REFUSED", "path": stage, "message": err.Error(), "requires_user": false}
+			json.NewEncoder(os.Stdout).Encode(map[string]any{"schema_version": 1, "stage": stage, "ready": false, "issues": []any{issue}, "next_action": "resolve_issues"})
 		} else {
 			fmt.Fprintln(os.Stderr, "hb-host:", err)
 		}
