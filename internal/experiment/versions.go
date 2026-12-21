@@ -102,6 +102,10 @@ func candidateTree(path string, expected map[string]bool, editable []string) (st
 
 func (s *Session) saveCandidate(note string) (string, string, error) {
 	src := filepath.Join(s.State, "workspace/harness")
+	return s.saveTree(src, note)
+}
+
+func (s *Session) saveTree(src, note string) (string, string, error) {
 	hash, err := s.candidate(src)
 	if err != nil {
 		return "", "", err

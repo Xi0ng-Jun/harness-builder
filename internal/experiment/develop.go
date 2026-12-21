@@ -124,6 +124,11 @@ func (r *Runtime) develop() (workflow.Response, error) {
 		return reply, err
 	}
 	d := developer{Runtime: r}
+	if r.Plan.Method["name"] != "default" {
+		if err := d.recoverBatches(); err != nil {
+			return reply, err
+		}
+	}
 	err := r.history(func(kind string, _ int, data Object) error {
 		if kind == "dev_session_finished" {
 			n, ok := data["seconds"].(json.Number)

@@ -212,12 +212,15 @@ func develop(model func(string, string) (string, error), call func(string, objec
 	canInspect := research || status["method"] == "research-v1"
 	if canInspect {
 		brief += `
-Instead of a file edit you may request one operation with no other fields: {"op":"history","args":{"task":"D01","offset":0,"limit":20}} or {"op":"score","args":{"task":"D01","submission":"exact artifact text"}}. Use the actual practice ID. Results appear under observation. These requests count toward the eight-turn limit; they never deliver or edit files.`
+Instead of a file edit you may request one operation with no other fields: {"op":"history","args":{"task":"D01","offset":0,"limit":20}} or {"op":"score","args":{"task":"D01","submission":"exact artifact text"}}. Use the actual practice ID. Results appear under observation. Each request counts toward the eight-turn limit.
+Compare practice evidence with {"op":"compare","args":{"left":"v0","right":"v1"}} or inspect files with diff using the same args. Restore a separate copy with {"op":"restore","args":{"version":"v1","to":"candidates/copy"}}. Test a saved version with {"op":"run","args":{"task":"D01","version":"v1"}}. Optional seconds on run or test shortens the probe and excludes it from full comparisons. Only {"op":"deliver","args":{"version":"v1"}} ends the session by nominating that saved version without changing files.
+Batch distinct practice tasks with {"op":"run-many","args":{"version":"v1","tasks":["D01","D02"]}}. Add "no_wait":true inside args for a background batch. Retrieve it with {"op":"wait","args":{"id":"returned batch id"}}.`
 	}
 	if research {
 		brief += "\nFor this portable editor, optionally include a fallback field naming an already saved version (e.g. v0) alongside test. It is used only if development expires. Never assume a fallback."
 		brief += `
 Optional research-v2 JSON fields alongside files and reason:
+"save":true instead of test saves without running or delivering. You can also request {"op":"save","args":{}} for the current workspace.
 "expect":{"why":"hypothesis","min":0.5} optionally accompanies test, or goes inside score args. You may use max, metric, alternatives and revises as in the brief. Inspect with {"op":"predictions","args":{"limit":5}} (optional task and offset).
 "share":{"note":"observation","scope":"where applicable","recheck":"when to reconsider","sources":["r0001"]} saves one note for operator review. Cite completed practice run IDs from recent_runs or feedback.run. Do not include task answers, private IDs, or credentials in the note.
 "review":{"material":"000000","decision":"adapt","why":"reason"} assesses one material folder shown in the snapshot. Choose use, adapt, set-aside or unsure. Sources are optional for review. These fields never execute code or authorize future reuse.`
@@ -246,19 +249,36 @@ Optional research-v2 JSON fields alongside files and reason:
 		if _, query := fields["op"]; query {
 			op, _ := fields["op"].(string)
 			args, ok := fields["args"].(object)
-			if len(fields) != 2 || !ok || !canInspect || !(op == "history" || op == "score" || research && op == "predictions") {
+			if len(fields) != 2 || !ok || !canInspect {
+				return errors.New("unsupported portable request")
+			}
+			switch op {
+			case "history", "score", "diff", "compare", "restore", "run-many", "wait":
+			case "save", "predictions":
+				if !research {
+					return errors.New("operation requires research-v2")
+				}
+			case "run", "deliver":
+				if version, _ := args["version"].(string); version == "" {
+					return errors.New("expected a saved version")
+				}
+			default:
 				return errors.New("unsupported portable request")
 			}
 			result, err := call(op, args)
-			if err != nil {
+			if err != nil || op == "deliver" {
 				return err
 			}
-			if op == "score" {
+			if op == "score" || op == "run" {
 				record, ok := result["record"].(object)
 				if !ok {
 					return errors.New("missing score record")
 				}
-				result = object{"id": record["score"], "task": record["task"], "score": result["score_output"], "prediction": record["prediction"]}
+				if op == "score" {
+					result = object{"id": record["score"], "task": record["task"], "score": result["score_output"], "prediction": record["prediction"]}
+				} else {
+					result = runFeedback(record, result, true)
+				}
 			}
 			context["observation"] = object{"op": op, "result": result}
 			continue
@@ -276,6 +296,12 @@ Optional research-v2 JSON fields alongside files and reason:
 		}
 		if edit.Test != "" && !tasks[edit.Test] {
 			return errors.New("unknown practice task")
+		}
+		if save, ok := fields["save"]; ok && (!research || save != true || edit.Test != "") {
+			return errors.New("save requires research-v2 and no test")
+		}
+		if _, ok := fields["seconds"]; ok && edit.Test == "" {
+			return errors.New("seconds requires a practice test")
 		}
 		if _, ok := fields["expect"]; ok && (!research || edit.Test == "") {
 			return errors.New("prediction requires a research-v2 test")
@@ -324,11 +350,22 @@ Optional research-v2 JSON fields alongside files and reason:
 		if err := replace(root, "MANIFEST.md", edit.Reason+"\n"); err != nil {
 			return err
 		}
+		if fields["save"] == true {
+			meta, err := call("save", object{"harness": "harness"})
+			if err != nil {
+				return err
+			}
+			context["observation"] = object{"op": "save", "result": meta}
+			continue
+		}
 		if edit.Test == "" {
 			_, err = call("deliver", object{"harness": "harness"})
 			return err
 		}
 		args := object{"task": edit.Test, "harness": "harness"}
+		if seconds, ok := fields["seconds"]; ok {
+			args["seconds"] = seconds
+		}
 		if expect, ok := fields["expect"]; ok {
 			args["expect"] = expect
 		}
@@ -340,19 +377,24 @@ Optional research-v2 JSON fields alongside files and reason:
 		if !ok {
 			return errors.New("missing run record")
 		}
-		context["feedback"] = object{"task": edit.Test, "score": result["score_output"], "invalid": record["invalid"]}
-		if research {
-			feedback := context["feedback"].(object)
-			feedback["run"] = record["run"]
-			if prediction, ok := record["prediction"]; ok {
-				feedback["prediction"] = prediction
-			}
-			if review, ok := result["practice_review"]; ok {
-				feedback["practice_review"] = review
-			}
-		}
+		context["feedback"] = runFeedback(record, result, canInspect)
 	}
 	return errors.New("portable edit limit reached without a nomination")
+}
+
+func runFeedback(record, result object, detailed bool) object {
+	feedback := object{"task": record["task"], "score": result["score_output"], "invalid": record["invalid"]}
+	if detailed {
+		for _, key := range []string{"version", "run", "shortened", "prediction"} {
+			if value, ok := record[key]; ok {
+				feedback[key] = value
+			}
+		}
+		if review, ok := result["practice_review"]; ok {
+			feedback["practice_review"] = review
+		}
+	}
+	return feedback
 }
 
 func replace(root *os.Root, name, value string) error {

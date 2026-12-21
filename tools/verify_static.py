@@ -1006,6 +1006,105 @@ def drafts(cli, work, reference):
     print('PASS: scoring-first draft, task creation, named splits, reopen, legacy and plan diagnostics')
 
 
+def batch_cycle(cli, env, work, draft):
+    from harness_builder.ledger import Ledger
+    stub = StubModel(key='private-canary').start()
+    env['ANTHROPIC_BASE_URL'] = stub.url
+    dev = dict(draft['developer'], method='research-v2')
+    cli('connect', '--apply', data=dict(draft, developer=dev))
+    requests = []
+    tasks = ['D02', 'D01']
+
+    def reply(body):
+        if 'This is the portable file editor.' not in body.get('system', ''):
+            return '{}'
+        requests.append(json.loads(body['messages'][0]['content']))
+        if len(requests) == 1:
+            return json.dumps(dict(files={'prompt.txt': 'Batch'}, reason='batch', save=True))
+        if len(requests) == 2:
+            return json.dumps(dict(op='run-many', args=dict(version='v1', tasks=tasks, no_wait=True)))
+        if len(requests) in (3, 4):
+            return json.dumps(dict(op='wait', args=dict(id=requests[2]['observation']['result']['id'])))
+        if len(requests) == 5:
+            return json.dumps(dict(op='run-many', args=dict(version='v1', tasks=tasks[:1])))
+        return json.dumps(dict(op='deliver', args=dict(version='v1')))
+
+    stub.reply_text = reply
+    try:
+        plan = cli('optimize', '--test')
+        result = cli('optimize', '--accept-plan', plan['plan_id'], '--foreground')
+        assert result['reached'] and len(requests) == 6, result
+        state = work / '.hb/experiments/000001/state'
+        ledger = Ledger(state / 'ledger')
+        assert requests[2]['observation']['result']['status'] == 'queued'
+        first = requests[3]['observation']['result']
+        second = requests[5]['observation']['result']
+        assert requests[4]['observation']['result'] == first
+        assert [entry['data'] for entry in ledger.entries('batch_done')] == [first, second]
+        assert [child['task'] for child in first['children']] == tasks
+        assert first['practice_review']['common'] == 2 and len(second['children']) == 1
+        children = first['children'] + second['children']
+        assert all(row['status'] == 'finished' and row['score'] == 0 for row in children)
+        assert len({row['run'] for row in children}) == 3
+        stats = cli('results')
+        assert stats['development_runs'] == 3
+        compare_history(state, stats, json.loads(Path(result['report']['json']).read_text()))
+        assert not any(cli('verify').values())
+        print('PASS: ordered practice batches, async wait, repeat receipt, synchronous batch and accounting')
+    finally:
+        stub.stop()
+
+
+def candidate_cycle(cli, env, work, draft):
+    from harness_builder import evidence
+    from harness_builder.ledger import Ledger
+    stub = StubModel(key='private-canary').start()
+    env['ANTHROPIC_BASE_URL'] = stub.url
+    dev = dict(draft['developer'], method='research-v2')
+    cli('connect', '--apply', data=dict(draft, developer=dev))
+    requests = []
+    pair = dict(left='v1', right='v2')
+    replies = [dict(files={'prompt.txt': 'First'}, reason='one', save=True),
+               dict(op='run', args=dict(version='v1', task='D01')),
+               dict(files={'prompt.txt': 'Second'}, reason='two', test='D01', seconds=1),
+               dict(op='run', args=dict(version='v2', task='D01')),
+               dict(op='compare', args=pair), dict(op='diff', args=pair),
+               dict(op='restore', args=dict(version='v1', to='candidates/first')),
+               dict(op='deliver', args=dict(version='v1'))]
+
+    def reply(body):
+        if 'This is the portable file editor.' not in body.get('system', ''):
+            return '{}'
+        requests.append(json.loads(body['messages'][0]['content']))
+        return json.dumps(replies[min(len(requests), len(replies)) - 1])
+
+    stub.reply_text = reply
+    try:
+        plan = cli('optimize', '--test')
+        result = cli('optimize', '--accept-plan', plan['plan_id'], '--foreground')
+        assert result['reached'] and len(requests) == len(replies), result
+        state = work / '.hb/experiments/000001/state'
+        ledger = Ledger(state / 'ledger')
+        versions = state / 'harness/versions'
+        assert requests[1]['observation']['result']['version'] == 'v1'
+        assert requests[2]['observation']['result']['version'] == 'v1'
+        assert requests[3]['feedback']['shortened'] and requests[3]['feedback']['version'] == 'v2'
+        review = requests[5]['observation']['result']
+        assert review['common'] == 1 and review['excluded']['D01']['v2']['shortened'] == [requests[3]['feedback']['run']]
+        assert review == evidence.review(ledger.entries(), ['D01', 'D02'], **pair), review
+        assert requests[6]['observation']['result'] == evidence.diff(versions / 'v1', versions / 'v2')
+        assert requests[7]['observation']['result'] == ledger.last('version_restored')['data']
+        assert (state / 'workspace/candidates/first/prompt.txt').read_text() == 'First'
+        assert (state / 'workspace/harness/prompt.txt').read_text() == 'Second'
+        stats = cli('results')
+        assert stats['candidate'] == 'v1' and stats['development_runs'] == 3
+        compare_history(state, stats, json.loads(Path(result['report']['json']).read_text()))
+        assert not any(cli('verify').values())
+        print('PASS: saved versions, shortened probe, arbitrary comparison, diff, restore and earlier nomination')
+    finally:
+        stub.stop()
+
+
 def prediction_cycle(cli, env, work, draft):
     from harness_builder.ledger import Ledger
     stub = StubModel(key='private-canary').start()
@@ -1401,6 +1500,16 @@ def verify(binary, root, reference=None):
     work = root / 'predictions'
     cli('prepare', '--local', '--apply', '--model', 'offline')
     prediction_cycle(cli, env, work, draft)
+    work = root
+    cli('new', 'candidates', '--example', 'tickets-native')
+    work = root / 'candidates'
+    cli('prepare', '--local', '--apply', '--model', 'offline')
+    candidate_cycle(cli, env, work, draft)
+    work = root
+    cli('new', 'batch', '--example', 'tickets-native')
+    work = root / 'batch'
+    cli('prepare', '--local', '--apply', '--model', 'offline')
+    batch_cycle(cli, env, work, draft)
     work = root
     cli('new', 'timed', '--example', 'tickets-native')
     work = root / 'timed'

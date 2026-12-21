@@ -42,6 +42,10 @@ func (c cell) summary() Object {
 }
 
 func comparisons(tasks []string, rows []observation, candidate string) (Object, Object) {
+	return compareVersions(tasks, rows, "v0", candidate)
+}
+
+func compareVersions(tasks []string, rows []observation, reference, candidate string) (Object, Object) {
 	byTask := map[string]map[key]cell{}
 	baseline := map[string]map[key]cell{}
 	for _, o := range rows {
@@ -79,7 +83,7 @@ func comparisons(tasks []string, rows []observation, candidate string) (Object, 
 		var x, y key
 		matches := 0
 		for a := range byTask[id] {
-			if a.version != "v0" {
+			if a.version != reference {
 				continue
 			}
 			for b := range byTask[id] {
@@ -109,7 +113,7 @@ func comparisons(tasks []string, rows []observation, candidate string) (Object, 
 	if candidate == "" {
 		return summary, nil
 	}
-	pair := Object{"left": "v0", "right": candidate, "tasks": pairs, "common": len(pairs), "total": len(ids), "unverified": unknown, "regressions": regressions, "left_mean": nil, "right_mean": nil, "delta": nil}
+	pair := Object{"left": reference, "right": candidate, "tasks": pairs, "common": len(pairs), "total": len(ids), "unverified": unknown, "regressions": regressions, "left_mean": nil, "right_mean": nil, "delta": nil}
 	if n := float64(len(pairs)); n > 0 {
 		pair["left_mean"], pair["right_mean"], pair["delta"] = left/n, right/n, right/n-left/n
 	}

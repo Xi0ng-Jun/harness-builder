@@ -127,13 +127,45 @@ func practiceCounts(counts map[string]int) Object {
 // against candidate, matching evidence.summary(evidence.review(...)). Rows are
 // already deduplicated evidence.history rows; predictions are not included.
 func practiceReview(tasks []string, rows []Object, hashes map[string]string, candidate string) Object {
-	const left = "v0"
+	return reviewVersions(tasks, rows, hashes, "v0", candidate, false)
+}
+
+func (p *practiceLog) compare(tasks []string, left, right string, researchV2 bool) Object {
+	if researchV2 {
+		result := reviewVersions(tasks, p.rows, p.hashes, left, right, true)
+		result["misses_without_rerun"] = p.predictions.misses(right)
+		return result
+	}
+	// v1 reports only tasks actually attempted on either side, even if excluded.
+	seen := map[string]bool{}
+	var comparable []observation
+	for _, row := range p.rows {
+		o := practiceObservation(row)
+		if o.Version == left || o.Version == right {
+			seen[o.Task] = true
+			if practiceExclusion(o, practiceText(row, "status")) == "" {
+				comparable = append(comparable, o)
+			}
+		}
+	}
+	_, pair := compareVersions(slices.Collect(maps.Keys(seen)), comparable, left, right)
+	delete(pair, "total")
+	return pair
+}
+
+func addRunID(parent Object, key, run string) {
+	ids, _ := parent[key].([]string)
+	parent[key] = append(ids, run)
+}
+
+func reviewVersions(tasks []string, rows []Object, hashes map[string]string, left, candidate string, detail bool) Object {
 	practice := map[string]bool{}
 	for _, task := range tasks {
 		practice[task] = true
 	}
 	conditions := map[string]map[string]map[string]bool{}
-	others := map[string]map[string]bool{}
+	others := map[string]Object{}
+	excluded := map[string]map[string]Object{}
 	excludedRuns := map[string]int{}
 	comparable := []observation{}
 	for _, row := range rows {
@@ -150,12 +182,21 @@ func practiceReview(tasks []string, rows []Object, hashes map[string]string, can
 		if version != left && version != candidate {
 			if reason == "" {
 				if others[task] == nil {
-					others[task] = map[string]bool{}
+					others[task] = Object{}
 				}
-				others[task][version] = true
+				addRunID(others[task], version, obs.Run)
 			}
 		} else if reason != "" {
 			excludedRuns[reason]++
+			if detail {
+				if excluded[task] == nil {
+					excluded[task] = map[string]Object{}
+				}
+				if excluded[task][version] == nil {
+					excluded[task][version] = Object{}
+				}
+				addRunID(excluded[task][version], reason, obs.Run)
+			}
 		} else {
 			if conditions[version] == nil {
 				conditions[version] = map[string]map[string]bool{}
@@ -169,7 +210,7 @@ func practiceReview(tasks []string, rows []Object, hashes map[string]string, can
 	}
 
 	practiceIDs := slices.Sorted(maps.Keys(practice))
-	_, comparison := comparisons(practiceIDs, comparable, candidate)
+	_, comparison := compareVersions(practiceIDs, comparable, left, candidate)
 	paired := comparison["tasks"].(Object)
 	regressions, crossing := comparison["regressions"].([]string), []string{}
 	singleEach, missingScores := 0, 0
@@ -186,7 +227,7 @@ func practiceReview(tasks []string, rows []Object, hashes map[string]string, can
 	}
 
 	gapCounts := map[string]int{}
-	othersOnly := 0
+	gaps, othersOnly := Object{}, Object{}
 	for _, task := range practiceIDs {
 		if paired[task] != nil {
 			continue
@@ -210,9 +251,18 @@ func practiceReview(tasks []string, rows []Object, hashes map[string]string, can
 			reason = "ambiguous"
 		}
 		gapCounts[reason]++
+		gaps[task] = reason
 		if len(rightConditions) == 0 && len(others[task]) > 0 {
-			othersOnly++
+			othersOnly[task] = others[task]
 		}
+	}
+	if detail {
+		delete(comparison, "total")
+		comparison["practice_total"] = len(practice)
+		comparison["right_tested"] = append([]string{}, slices.Sorted(maps.Keys(conditions[candidate]))...)
+		comparison["gaps"], comparison["excluded"] = gaps, excluded
+		comparison["ranges_cross"], comparison["other_version_runs"] = crossing, othersOnly
+		return comparison
 	}
 
 	shownRegressions := regressions
@@ -230,7 +280,7 @@ func practiceReview(tasks []string, rows []Object, hashes map[string]string, can
 		"common":              len(paired),
 		"delta":               comparison["delta"],
 		"right_tested":        len(conditions[candidate]),
-		"other_versions_only": othersOnly,
+		"other_versions_only": len(othersOnly),
 		"gaps":                practiceCounts(gapCounts),
 		"excluded_runs":       practiceCounts(excludedRuns),
 		"single_each":         singleEach,

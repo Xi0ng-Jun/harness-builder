@@ -22,6 +22,8 @@ type attempt struct {
 	completion                               func(Object) event
 }
 
+var errRunBudget = errors.New("development pool exhausted")
+
 func (r *Runtime) initial(area, pool, task string) attempt {
 	return attempt{area: area, pool: pool, task: task, version: "v0", hash: r.Plan.Inputs["harness"].(string), harness: filepath.Join(r.State, "harness/versions/v0")}
 }
@@ -139,7 +141,10 @@ func (r *Runtime) run(ctx context.Context, a attempt) (Object, error) {
 	}
 	if over := r.proxy.Exceeded(a.pool); len(over) > 0 {
 		reason := "budget of pool '" + a.pool + "' reached: " + strings.Join(over, "; ")
-		return nil, errors.Join(errors.New(reason), r.append(event{"run_refused", Object{"area": a.area, "task": a.task, "version": a.version, "reason": reason}}))
+		if err := r.append(event{"run_refused", Object{"area": a.area, "task": a.task, "version": a.version, "reason": reason}}); err != nil {
+			return nil, err
+		}
+		return nil, errors.Join(errors.New(reason), errRunBudget)
 	}
 	dir, err := allocate(r.State, filepath.Join(a.area, "runs"), "r")
 	if err != nil {
