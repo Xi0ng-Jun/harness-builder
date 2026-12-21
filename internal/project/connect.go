@@ -18,8 +18,12 @@ func (p *Project) Budget() Object {
 	for k, v := range p.Limits.RunBudget {
 		run[k] = v
 	}
+	dev := Object{"seconds": p.Developer.Hours * 3600}
+	if n := p.Developer.Requests; n > 0 {
+		dev["requests"] = n
+	}
 	return Object{"check": Object{"runs": 1}, "baseline": attempts(len(p.Tasks.Practice)),
-		"developer": Object{"seconds": p.Developer.Hours * 3600, "requests": p.Developer.Requests},
+		"developer": dev,
 		"per_run":   run, "parallel_runs": p.Limits.Parallel, "delivery_per_nomination": attempts(1),
 		"exam": attempts(2 * len(p.Tasks.Exam))}
 }

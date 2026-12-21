@@ -23,7 +23,7 @@ import (
 	"harness-builder/internal/window"
 )
 
-//go:embed src/harness_builder/methods/default
+//go:embed src/harness_builder/methods/*/*.md src/harness_builder/methods/*/method.toml
 var methods embed.FS
 
 func resolveStatic(given string) (*plan.Plan, error) {
@@ -31,19 +31,31 @@ func resolveStatic(given string) (*plan.Plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	method, err := defaultMethod()
+	p, method, err := staticProject(root, given)
 	if err != nil {
 		return nil, err
 	}
-	return plan.Resolve(root, given, method)
+	return plan.ResolveDraft(p, method)
 }
 
-func defaultMethod() (plan.Object, error) {
-	resources, err := fs.Sub(methods, "src/harness_builder/methods/default")
+func staticProject(root, given string) (*project.Project, plan.Object, error) {
+	p, err := project.Load(root, given)
+	if err != nil {
+		return nil, nil, err
+	}
+	if p == nil {
+		return nil, nil, errors.New("project needs the compatibility engine")
+	}
+	method, err := packagedMethod(p.Developer.Method)
+	return p, method, err
+}
+
+func packagedMethod(name string) (plan.Object, error) {
+	resources, err := fs.Sub(methods, "src/harness_builder/methods/"+name)
 	if err != nil {
 		return nil, err
 	}
-	return plan.Method(resources)
+	return plan.LoadMethod(resources, name)
 }
 
 type staticOptions struct {
@@ -494,7 +506,11 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 		} else if optimize {
 			fmt.Printf("Experiment %s | Total after approval: %d s\n", p.Experiment["id"], p.Experiment["seconds"])
 		}
-		fmt.Printf("Solver: %s | Developer: %s | Development: %v s, %d requests | Per run: %g h\n", p.Project.Agent.Model, p.Project.Developer.Model, result["budget"].(plan.Object)["developer"].(plan.Object)["seconds"], p.Project.Developer.Requests, p.Project.Agent.HoursPerTask)
+		requests := "no request cap"
+		if n := p.Project.Developer.Requests; n > 0 {
+			requests = fmt.Sprintf("%d requests", n)
+		}
+		fmt.Printf("Solver: %s | Developer: %s (%s) | Development: %v s, %s | Per run: %g h\n", p.Project.Agent.Model, p.Project.Developer.Model, p.Project.Developer.Method, result["budget"].(plan.Object)["developer"].(plan.Object)["seconds"], requests, p.Project.Agent.HoursPerTask)
 		for _, key := range []string{"issues", "launch_issues"} {
 			for _, issue := range result[key].([]plan.Object) {
 				fmt.Println(issue["message"])

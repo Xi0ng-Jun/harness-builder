@@ -156,7 +156,7 @@ func createGuided(root, given string, o startOptions, seconds int, reader *bufio
 	if !ok || err != nil {
 		return nil, err
 	}
-	method, err := defaultMethod()
+	method, err := packagedMethod("default")
 	if err != nil {
 		return nil, err
 	}

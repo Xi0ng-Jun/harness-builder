@@ -138,16 +138,23 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 			var approval struct {
 				Inputs struct {
 					Limits struct {
-						Dev struct{ Requests int64 } `json:"dev_budget"`
+						Dev *struct{ Requests int64 } `json:"dev_budget"`
 					}
 				}
 			}
 			if err = json.Unmarshal(e.Data, &approval); err != nil {
 				return err
 			}
-			cap = approval.Inputs.Limits.Dev.Requests
-			if cap <= 0 {
+			inputs, _ := data["inputs"].(Object)
+			limits, _ := inputs["limits"].(Object)
+			if _, ok := limits["dev_budget"]; !ok {
 				return errors.New("invalid development budget")
+			}
+			if dev := approval.Inputs.Limits.Dev; dev != nil {
+				cap = dev.Requests
+				if cap <= 0 {
+					return errors.New("invalid development budget")
+				}
 			}
 		case "dev_session_finished":
 			agentResult, _ := data["agent_result"].(Object)
@@ -231,7 +238,10 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 		facts.seconds = seconds
 	}
 	costs := Object{"development": Object{"developer_agent": agent, "runs": dev, "total": total}, "baseline": base, "delivery_trials": trial, "access_checks": check}
-	budget := Object{"seconds": max(0, float64(limit)-seconds), "requests": max(0, cap-total["requests"].(int64))}
+	budget := Object{"seconds": max(0, float64(limit)-seconds)}
+	if cap > 0 {
+		budget["requests"] = max(0, cap-total["requests"].(int64))
+	}
 	baseline, pair := comparisons(tasks, rows, candidate)
 	stage, action := "not_nominated", "resume"
 	var output, done, version any

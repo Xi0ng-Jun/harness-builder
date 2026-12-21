@@ -89,6 +89,7 @@ func (r *Runtime) Optimize() (Object, error) {
 	actions := map[string]bool{}
 	accepted := false
 	cfg := workflow.Config{Ledger: r.Log, Target: "deliver", Bounded: true, Reruns: r.Plan.Inputs["exam"].(Object)["invalid_reruns"].(int)}
+	cfg.Research = r.Plan.Method["name"] == "research-v2"
 	err = workflow.Run(cfg, func(action workflow.Action) (workflow.Response, error) {
 		actions[action.Op] = true
 		var reply workflow.Response
@@ -125,6 +126,9 @@ func (r *Runtime) Optimize() (Object, error) {
 			return reply, r.recheck()
 		case "develop":
 			return r.develop()
+		case "fallback":
+			ok, err := r.useFallback()
+			return workflow.Response{OK: ok}, err
 		case "delivery":
 			outcome, err := r.delivery(action.Version)
 			accepted = err == nil && outcome == "passed"

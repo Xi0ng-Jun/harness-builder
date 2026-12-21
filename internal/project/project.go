@@ -157,14 +157,14 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 	dev, _ := data["developer"].(Object)
 	grade, _ := data["evaluation"].(Object)
 	rule, _ := grade["rule"].(string)
-	// Leave other project modes, research methods and external materials to their
+	// Leave other project modes, external products and external materials to their
 	// existing adapters. Never reinterpret a user-supplied program as built in.
 	python := standalone && filepath.Ext(rule) == ".py"
 	entry, _ := agent["runtime"].(string)
 	_, hasMode := data["mode"]
 	fileProgram := standalone && !hasMode && entry != "" && agent["command"] != nil
 	paired := data["mode"] == "paired" && (entry == "@portable" || standalone && filepath.Ext(entry) == ".py") && (strings.HasSuffix(rule, ".score.json") || python) && (standalone || tasks["table"] == nil)
-	if (!fileProgram && !paired) || dev["product"] != "portable" || dev["method"] != nil && dev["method"] != "default" {
+	if (!fileProgram && !paired) || dev["product"] != "portable" || !standalone && dev["method"] != nil && dev["method"] != "default" {
 		return nil, nil, nil
 	}
 	if _, ok := data["deadline"]; ok {
@@ -191,7 +191,7 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 		{"tasks", taskFields, "groups"},
 		{"agent", programFields, programOptions},
 		{"evaluation", gradeFields, gradeOptions},
-		{"developer", "product model hours requests", "method"},
+		{"developer", "product model hours", "method requests"},
 		{"materials", "paths", ""}, {"limits", "", "score_seconds enter_seconds parallel_runs run_budget"},
 	} {
 		if _, ok := data[s.name]; !ok && (s.name == "materials" || s.name == "limits") {
@@ -210,6 +210,16 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 	p.Developer.Method = "default"
 	if err = json.Unmarshal(raw, p); err != nil {
 		return nil, nil, fmt.Errorf("invalid draft field: %w", err)
+	}
+	switch p.Developer.Method {
+	case "default", "research-v1", "research-v2":
+	default:
+		return nil, nil, fmt.Errorf("unknown developer method %q", p.Developer.Method)
+	}
+	if _, supplied := dev["requests"]; !supplied && p.Developer.Method != "research-v2" {
+		return nil, nil, errors.New("missing developer requests")
+	} else if supplied && p.Developer.Requests <= 0 {
+		return nil, nil, errors.New("LIMIT_INVALID: expected positive developer requests")
 	}
 	if fileProgram {
 		p.Evaluation.Checks, _ = grade["checks"].(Object)
@@ -325,7 +335,7 @@ func (p *Project) validateLimits() error {
 		}
 	}
 	limits := p.Limits
-	if p.Developer.Requests <= 0 || limits.Parallel <= 0 || limits.ScoreSeconds <= 0 || limits.EnterSeconds <= 0 || p.Developer.Hours <= 0 || math.IsInf(p.Developer.Hours*3600, 0) || math.IsInf(p.Agent.HoursPerTask*3600, 0) {
+	if limits.Parallel <= 0 || limits.ScoreSeconds <= 0 || limits.EnterSeconds <= 0 || p.Developer.Hours <= 0 || math.IsInf(p.Developer.Hours*3600, 0) || math.IsInf(p.Agent.HoursPerTask*3600, 0) {
 		return errors.New("LIMIT_INVALID: use positive finite budgets")
 	}
 	reserve, _ := p.Station.Raw["reserve_seconds"].(float64)

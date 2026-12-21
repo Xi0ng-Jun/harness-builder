@@ -6,12 +6,10 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
 
-	"github.com/pelletier/go-toml/v2"
 	"harness-builder/internal/identity"
 	"harness-builder/internal/project"
 	"harness-builder/internal/qualification"
@@ -29,31 +27,6 @@ type Plan struct {
 	ID, Executable                      string
 	editable, runtime                   *projection
 	Experiment                          Object
-}
-
-func Method(resources fs.FS) (Object, error) {
-	data, err := fs.ReadFile(resources, "method.toml")
-	if err != nil {
-		return nil, err
-	}
-	var m Object
-	if err = toml.Unmarshal(data, &m); err != nil {
-		return nil, err
-	}
-	if m["protocol"] != int64(1) || len(m) != 2 {
-		return nil, errors.New("invalid method")
-	}
-	brief, err := fs.ReadFile(resources, "brief.md")
-	if err != nil {
-		return nil, err
-	}
-	m["name"], m["templates"] = "default", Object{"brief.md": string(brief)}
-	id, err := identity.Digest(m)
-	if err != nil {
-		return nil, err
-	}
-	m["method_id"] = id
-	return m, nil
 }
 
 const TaskPrompt = "Follow the task described in input.txt.\n"
@@ -134,6 +107,9 @@ func ResolveDraft(p *project.Project, method Object) (*Plan, error) {
 }
 
 func resolveProject(p *project.Project, method Object) (*Plan, error) {
+	if method["name"] != p.Developer.Method {
+		return nil, errors.New("PLAN_CHANGED: developer method changed")
+	}
 	root := p.Root
 	layout, err := p.Layout()
 	if err != nil {
@@ -228,7 +204,10 @@ func resolveProject(p *project.Project, method Object) (*Plan, error) {
 	for key, n := range p.Limits.RunBudget {
 		budget[key] = n
 	}
-	limits := Object{"score_seconds": p.Limits.ScoreSeconds, "enter_seconds": p.Limits.EnterSeconds, "parallel_runs": p.Limits.Parallel, "run_seconds": p.Agent.HoursPerTask * 3600, "dev_seconds": p.Developer.Hours * 3600, "run_budget": budget, "dev_budget": Object{"requests": p.Developer.Requests}}
+	limits := Object{"score_seconds": p.Limits.ScoreSeconds, "enter_seconds": p.Limits.EnterSeconds, "parallel_runs": p.Limits.Parallel, "run_seconds": p.Agent.HoursPerTask * 3600, "dev_seconds": p.Developer.Hours * 3600, "run_budget": budget, "dev_budget": nil}
+	if n := p.Developer.Requests; n > 0 {
+		limits["dev_budget"] = Object{"requests": n}
+	}
 	target := "deliver"
 	if len(p.Tasks.Exam) == 0 {
 		target = "try"
@@ -243,7 +222,7 @@ func resolveProject(p *project.Project, method Object) (*Plan, error) {
 	session := qualification.Session{Resume: true, Request: qualification.Request{Root: filepath.Join(root, "task-check"), Binding: binding, Order: order, Tasks: all, Verifiers: verifiers, Sides: sides}}
 	scoring := p.Scoring()
 	scoring["field"] = "score.json:score"
-	summary := Object{"schema_version": 1, "stage": "evaluation", "name": p.Name, "target": target, "method": "default", "site": p.Station.Path, "launch_issues": p.Station.LaunchIssues(), "method_id": method["method_id"], "tasks": Object{"practice": len(p.Tasks.Practice), "exam": len(p.Tasks.Exam)}, "models": Object{"solver": p.Agent.Model, "developer": p.Developer.Model}, "solver": "hb-file-program", "developer": "portable", "isolation": false, "warning": site.Warning, "host": host, "budget": p.Budget(), "plan_id": id, "evaluation_id": eid, "scoring": scoring, "initial_harness": initial, "checks": order, "scope": scope, "materials": files, "check_samples": samples, "not_selected": []string{}, "program": p.Program(), "split": split}
+	summary := Object{"schema_version": 1, "stage": "evaluation", "name": p.Name, "target": target, "method": p.Developer.Method, "site": p.Station.Path, "launch_issues": p.Station.LaunchIssues(), "method_id": method["method_id"], "tasks": Object{"practice": len(p.Tasks.Practice), "exam": len(p.Tasks.Exam)}, "models": Object{"solver": p.Agent.Model, "developer": p.Developer.Model}, "solver": "hb-file-program", "developer": "portable", "isolation": false, "warning": site.Warning, "host": host, "budget": p.Budget(), "plan_id": id, "evaluation_id": eid, "scoring": scoring, "initial_harness": initial, "checks": order, "scope": scope, "materials": files, "check_samples": samples, "not_selected": []string{}, "program": p.Program(), "split": split}
 	summary["not_selected"] = skipped
 	return &Plan{Project: p, Layout: layout, Session: session, Method: method, Evaluation: evaluation, Inputs: inputs, Summary: summary, ID: id, Executable: exe, editable: editable, runtime: runtime}, nil
 }

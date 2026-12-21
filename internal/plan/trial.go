@@ -28,6 +28,10 @@ func ResolveTrial(root, given string, method Object, task string) (*Trial, error
 	if p == nil {
 		return nil, errors.New("project needs the compatibility engine")
 	}
+	return TrialDraft(p, method, task)
+}
+
+func TrialDraft(p *project.Project, method Object, task string) (*Trial, error) {
 	hasExam := len(p.Tasks.Exam) > 0
 	candidate, prior, err := p.SelectTrial(task)
 	if err != nil {

@@ -1,7 +1,6 @@
 package experiment
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -210,14 +209,10 @@ func (r *Runtime) delivery(version string) (string, error) {
 		data["task"], data["area"], data["run"] = nil, nil, nil
 		return "failed", r.append(event{"delivery_checked", data})
 	}
-	if hash, err := r.candidate(path); err != nil || hash != named {
-		return fail("the stored version differs from the nomination")
+	if err := r.checkedChoice(version, named); err != nil {
+		return fail(err.Error())
 	}
 	manifest := filepath.Join(path, "MANIFEST.md")
-	raw, err := os.ReadFile(manifest)
-	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
-		return fail("MANIFEST.md is missing or empty")
-	}
 	data["manifest_sha256"], err = identity.File(manifest)
 	if err != nil {
 		return "", err

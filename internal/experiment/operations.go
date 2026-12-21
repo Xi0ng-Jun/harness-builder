@@ -24,13 +24,15 @@ func (d *developer) status() (Object, error) {
 	tasks := slices.Clone(d.Plan.Project.Tasks.Practice)
 	slices.Sort(tasks)
 	versions, baseline, checks, materials := []any{}, []any{}, []any{}, []any{}
-	var named any
+	var named, fallback any
 	err := d.history(func(kind string, _ int, data Object) error {
 		switch kind {
 		case "harness_saved":
 			versions = append(versions, data)
 		case "delivery_designated":
 			named = data
+		case "delivery_fallback":
+			fallback = data
 		case "delivery_checked":
 			checks = append(checks, data)
 		case "baseline_run":
@@ -48,12 +50,19 @@ func (d *developer) status() (Object, error) {
 	limits := d.Plan.Inputs["limits"].(Object)
 	used := d.proxy.PoolUsage("dev")
 	inflight := d.proxy.Inflight("dev")
-	remaining := max(0, p.Developer.Requests-used["requests"].(int64)-int64(inflight))
+	remaining := Object{}
+	if n := p.Developer.Requests; n > 0 {
+		remaining["requests"] = max(0, n-used["requests"].(int64)-int64(inflight))
+	}
 	elapsed := time.Since(d.start).Seconds()
-	return Object{"practice_tasks": tasks, "versions": versions, "baseline_runs": baseline, "delivered": named, "delivery_checks": checks, "materials": materials,
+	status := Object{"practice_tasks": tasks, "versions": versions, "baseline_runs": baseline, "delivered": named, "delivery_checks": checks, "materials": materials,
 		"slots": Object{"total": p.Limits.Parallel, "free": p.Limits.Parallel}, "solver_settings": d.Plan.Inputs["settings"], "run_seconds": limits["run_seconds"],
-		"per_run": d.Plan.Summary["budget"].(Object)["per_run"], "budget": Object{"caps": limits["dev_budget"], "used": used, "in_flight": inflight, "remaining": Object{"requests": remaining}},
-		"dev_time": Object{"limit_seconds": limits["dev_seconds"], "used_seconds": d.used + elapsed, "remaining_seconds": max(0, d.remaining-elapsed)}, "now": time.Now().UTC().Format(time.RFC3339)}, nil
+		"per_run": d.Plan.Summary["budget"].(Object)["per_run"], "budget": Object{"caps": limits["dev_budget"], "used": used, "in_flight": inflight, "remaining": remaining},
+		"dev_time": Object{"limit_seconds": limits["dev_seconds"], "used_seconds": d.used + elapsed, "remaining_seconds": max(0, d.remaining-elapsed)}, "now": time.Now().UTC().Format(time.RFC3339)}
+	if d.Plan.Method["name"] == "research-v2" {
+		status["researcher"], status["fallback"] = "r0", fallback
+	}
+	return status, nil
 }
 
 func (d *developer) operate(op string, args Object) (Object, error) {
@@ -65,6 +74,24 @@ func (d *developer) operate(op string, args Object) (Object, error) {
 	}
 	if op == "status" && len(args) == 0 {
 		return d.status()
+	}
+	if op == "fallback" && d.Plan.Method["name"] == "research-v2" && len(args) == 1 {
+		version, _ := args["version"].(string)
+		var hash string
+		err := d.history(func(kind string, _ int, data Object) error {
+			if kind == "harness_saved" && data["version"] == version {
+				hash, _ = data["hash"].(string)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if err := d.checkedChoice(version, hash); err != nil {
+			return nil, err
+		}
+		choice := Object{"version": version, "hash": hash}
+		return choice, d.begin(event{"delivery_fallback", choice})
 	}
 	if args["harness"] != "harness" {
 		return nil, errors.New("unexpected workspace path")
@@ -90,6 +117,11 @@ func (d *developer) operate(op string, args Object) (Object, error) {
 		return nil, err
 	}
 	if op == "deliver" {
+		if d.Plan.Method["name"] == "research-v2" {
+			if err := d.checkedChoice(version, hash); err != nil {
+				return nil, err
+			}
+		}
 		named := Object{"version": version, "hash": hash}
 		return named, d.begin(event{"delivery_designated", named})
 	}

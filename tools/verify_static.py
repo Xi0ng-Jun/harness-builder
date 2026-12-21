@@ -1006,6 +1006,87 @@ def drafts(cli, work, reference):
     print('PASS: scoring-first draft, task creation, named splits, reopen, legacy and plan diagnostics')
 
 
+def research_methods(cli, env, work, draft):
+    from harness_builder import method
+    stub = StubModel(key='private-canary').start()
+    env['ANTHROPIC_BASE_URL'] = stub.url
+    config = work / 'project.toml'
+    dev = dict(draft['developer'])
+    dev.pop('requests', None)
+    for name in ('default', 'research-v1', 'other'):
+        assert cli('connect', '--check', data=dict(draft, developer=dict(dev, method=name)), code=1)['issues']
+    dev['method'] = 'research-v2'
+    assert cli('connect', '--check', data=dict(draft, developer=dict(dev, requests=0)), code=1)['issues']
+    cli('connect', '--apply', data=dict(draft, developer=dev))
+    original = config.read_text()
+    requests = []
+
+    def reply(body):
+        if 'This is the portable file editor.' not in body.get('system', ''):
+            return '{}'
+        requests.append(body)
+        edit = dict(files={'prompt.txt': 'Changed'}, reason='practice review')
+        if mode == 'time' and len(requests) == 1:
+            edit['test'] = 'D01'
+        if mode == 'time' and len(requests) == 2:
+            (work / '.hb/experiments' / plan['experiment']['id'] / 'state/workspace/research/progress.md').write_text('handoff')
+            return 'invalid edit'
+        if mode in ('fallback', 'exhausted'):
+            edit['test'] = 'D01'
+        if mode == 'fallback':
+            edit['fallback'] = 'v0'
+        return json.dumps(edit)
+
+    stub.reply_text = reply
+    try:
+        prev = None
+        for mode in ('v1', 'time', 'fallback', 'exhausted'):
+            name = 'research-v1' if mode == 'v1' else 'research-v2'
+            text = original.replace('research-v2', name)
+            if mode != 'time':
+                text = text.replace('[developer]', '[developer]\nrequests = 2')
+            config.write_text(text)
+            plan = cli('optimize', '--test')
+            assert plan['method'] == name and plan['method_id'] == method.load(name)['method_id']
+            assert ('requests' not in plan['budget']['developer']) == (mode == 'time')
+            if prev:
+                assert cli('optimize', '--accept-plan', prev, '--foreground', code=1)['issues'][0]['code'] == 'PLAN_CHANGED'
+            prev = plan['plan_id']
+            requests.clear()
+            result = cli('optimize', '--accept-plan', prev, '--foreground', code=1 if mode == 'exhausted' else 0)
+            assert len(requests) == (3 if mode == 'time' else 1), len(requests)
+            context = json.loads(requests[0]['messages'][0]['content'])
+            assert context['status']['practice_tasks'] == ['D01', 'D02']
+            assert {s.split('/')[0] for s in context['practice']} == {'D01', 'D02'}
+            for task in draft['tasks']['exam']:
+                assert (work / 'tickets/holdout' / f'{task}.txt').read_text().strip() not in str(requests)
+            state = work / '.hb/experiments' / plan['experiment']['id'] / 'state'
+            assert json.loads((state / 'frozen/method.json').read_text()) == method.load(name)
+            notes = (state / 'workspace/research/progress.md').read_text()
+            assert notes == ('handoff' if mode == 'time' else method.load(name)['templates']['progress.md'])
+            brief = (state / 'sessions/s0001/BRIEF.md').read_text()
+            assert '{snapshot}' not in brief and '{bin}' not in brief and brief in requests[0]['system']
+            snapshot = json.loads(next(line for line in brief.splitlines() if line.startswith('{"baseline_gaps"')))
+            assert snapshot['baseline_gaps'] == [] and snapshot['workspace_version'] == 'v0'
+            assert len(snapshot['recent_runs']) == 2 and snapshot['prior_sessions'] == 0
+            if mode != 'v1':
+                assert '{{"why"' not in brief and (state / 'sessions/s0001/engineering.md').is_file()
+            summary = cli('results')
+            if mode == 'exhausted':
+                assert not result['reached'] and 'no eligible nomination' in result['reason'], result
+            else:
+                assert result['reached'] and summary['candidate'] == ('v0' if mode == 'fallback' else 'v1'), summary
+            if mode == 'time':
+                assert 'requests' not in summary['remaining_after_settled_usage'] and snapshot['remaining'] == {}
+                resumed = (state / 'sessions/s0002/BRIEF.md').read_text()
+                handoff = json.loads(next(line for line in resumed.splitlines() if line.startswith('{"baseline_gaps"')))
+                assert handoff['prior_sessions'] == 1 and handoff['used_seconds'] > 0
+                assert handoff['workspace_version'] == 'v1' and handoff['practice_reviews']['v1']['common'] == 1
+        print('PASS: frozen research methods, practice snapshots, time-only budget and explicit fallback')
+    finally:
+        stub.stop()
+
+
 def verify(binary, root, reference=None):
     binary = Path(shutil.copy2(binary, root / 'hb-host'))
     env = dict(PATH='/no-tools', HOME=str(root))
@@ -1172,6 +1253,11 @@ def verify(binary, root, reference=None):
     work = root / 'single'
     cli('prepare', '--local', '--apply', '--model', 'offline')
     single_trial(cli, env, work, draft)
+    work = root
+    cli('new', 'research', '--example', 'tickets-native')
+    work = root / 'research'
+    cli('prepare', '--local', '--apply', '--model', 'offline')
+    research_methods(cli, env, work, draft)
     work = root
     cli('new', 'timed', '--example', 'tickets-native')
     work = root / 'timed'

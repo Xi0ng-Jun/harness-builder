@@ -65,11 +65,11 @@ func trialCLI(args []string, given string, machine bool) int {
 	if err != nil {
 		return fail("CONFIG_INVALID", err.Error(), 1)
 	}
-	method, err := defaultMethod()
+	p, method, err := staticProject(root, given)
 	if err != nil {
 		return fail("CONFIG_INVALID", err.Error(), 1)
 	}
-	t, err := plan.ResolveTrial(root, given, method, task)
+	t, err := plan.TrialDraft(p, method, task)
 	if err != nil {
 		code := errorCode(err)
 		if code == "CONFIG_INVALID" {

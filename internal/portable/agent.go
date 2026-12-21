@@ -206,6 +206,10 @@ func develop(model func(string, string) (string, error), call func(string, objec
 		return err
 	}
 	context := object{"files": editable, "practice": practice, "materials": materials, "status": status}
+	_, research := status["fallback"]
+	if research {
+		brief += "\nFor this portable editor, optionally include a fallback field naming an already saved version (e.g. v0) alongside test. It is used only if development expires. Never assume a fallback."
+	}
 	root, err := os.OpenRoot(harness)
 	if err != nil {
 		return err
@@ -223,9 +227,10 @@ func develop(model func(string, string) (string, error), call func(string, objec
 			return err
 		}
 		var edit struct {
-			Files  map[string]*string
-			Reason string
-			Test   string
+			Files    map[string]*string
+			Reason   string
+			Test     string
+			Fallback string
 		}
 		if json.Unmarshal([]byte(reply), &edit) != nil || edit.Files == nil || strings.TrimSpace(edit.Reason) == "" {
 			return errors.New("invalid portable edit")
@@ -237,6 +242,16 @@ func develop(model func(string, string) (string, error), call func(string, objec
 			if _, ok := editable[name]; !ok || value == nil {
 				return errors.New("invalid portable edit")
 			}
+		}
+		if research && edit.Fallback != "" {
+			if edit.Test == "" {
+				return errors.New("fallback requires a practice test")
+			}
+			choice, err := call("fallback", object{"version": edit.Fallback})
+			if err != nil {
+				return err
+			}
+			status["fallback"] = choice
 		}
 		for name, value := range edit.Files {
 			if err := replace(root, name, *value); err != nil {

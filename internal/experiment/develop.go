@@ -44,7 +44,8 @@ func (d *developer) prepare() error {
 	} else if err != nil {
 		return err
 	}
-	if _, err = d.candidate(harness); err != nil {
+	current, err := d.candidate(harness)
+	if err != nil {
 		return err
 	}
 	d.dir, err = allocate(d.State, "sessions", "s")
@@ -55,12 +56,22 @@ func (d *developer) prepare() error {
 	d.brief = filepath.Join(d.dir, "BRIEF.md")
 	d.materials = filepath.Join(d.State, "frozen/materials")
 	limits := d.Plan.Inputs["limits"].(Object)
-	template := d.Plan.Method["templates"].(Object)["brief.md"].(string)
-	rendered := strings.NewReplacer("{tasks}", filepath.Join(d.scene, "practice"), "{materials}", d.materials,
+	templates := d.Plan.Method["templates"].(Object)
+	var snapshot string
+	if d.Plan.Method["name"] != "default" {
+		snapshot, err = d.researchWorkspace(templates, current)
+		if err != nil {
+			return err
+		}
+	}
+	devBudget, _ := limits["dev_budget"].(Object)
+	rendered := strings.NewReplacer("{{", "{", "}}", "}", "{bin}", d.dir, "{snapshot}", snapshot,
+		"{researcher}", "r0", "{guide}", "", "{delivery_check}", "trial",
+		"{tasks}", filepath.Join(d.scene, "practice"), "{materials}", d.materials,
 		"{practice}", strings.Join(d.Plan.Project.Tasks.Practice, ", "), "{records}", filepath.Join(d.State, "dev"),
 		"{versions}", d.versionPath(""), "{workspace}", d.workspace, "{solver_settings}", "none",
 		"{run_seconds}", fmt.Sprint(limits["run_seconds"]), "{dev_seconds}", fmt.Sprint(limits["dev_seconds"]),
-		"{run_budget}", caps(limits["run_budget"].(Object)), "{dev_budget}", caps(limits["dev_budget"].(Object))).Replace(template)
+		"{run_budget}", caps(limits["run_budget"].(Object)), "{dev_budget}", caps(devBudget)).Replace(templates["brief.md"].(string))
 	return configfile.Create(d.brief, []byte(rendered))
 }
 

@@ -128,7 +128,9 @@ func (s *Session) startGateway(ctx context.Context, scene string) (*Runtime, err
 		}
 	}
 	g.SetDeadline(s.Deadline)
-	g.SetCaps("dev", gateway.Caps{"requests": s.Plan.Project.Developer.Requests})
+	if n := s.Plan.Project.Developer.Requests; n > 0 {
+		g.SetCaps("dev", gateway.Caps{"requests": n})
+	}
 	url, err := g.Start()
 	if err != nil {
 		cancel()
