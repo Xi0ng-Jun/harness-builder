@@ -69,9 +69,23 @@ def read_task(config, side, tid) -> list[str]:
             declared(entries)
         except ValueError as e:
             problems.append(f'task.toml artifacts: {e}')
+    weighted = False
     if env.get('hb_native') is True and config.solver_product == 'hb-file-program':
-        if not (folder / 'tests/grading.json').is_file():
+        settings = folder / 'tests/grading.json'
+        if not settings.is_file():
             problems.append('missing native file-program grader')
+        elif not (folder / 'tests/test.sh').is_file():
+            from .simple_grader import weights_from
+            try:
+                spec_grading = json.loads(settings.read_bytes())
+                artifact = spec_grading['artifact']
+                if (spec_grading != dict(command=['@weighted-strings-v1'], artifact=artifact, field='')
+                        or not isinstance(artifact, str) or spec.get('artifacts') != ['/work/' + artifact]):
+                    raise ValueError
+                weights_from(folder / 'tests/grading/rule.json')
+                weighted = (folder / 'tests/case/label').is_file()
+            except (OSError, ValueError, TypeError, KeyError):
+                problems.append('invalid native weighted grader')
     elif not ((folder / 'environment/Dockerfile').is_file()
             or (folder / 'environment/docker-compose.yaml').is_file() or env.get('docker_image')):
         problems.append('no environment/Dockerfile, environment/docker-compose.yaml or '
@@ -80,7 +94,7 @@ def read_task(config, side, tid) -> list[str]:
     # A separate verifier environment may bring its own test script inside its image.
     own = mode == 'separate' and (_table(verifier, 'environment').get('docker_image') or any(
         (folder / 'tests' / name).is_file() for name in ('Dockerfile', 'docker-compose.yaml')))
-    if not own and not (folder / 'tests/test.sh').is_file():
+    if not own and not weighted and not (folder / 'tests/test.sh').is_file():
         problems.append('tests/test.sh not found; it is the verifier that scores the task')
     if config.reference_kind(side) == 'oracle' and not (folder / 'solution/solve.sh').is_file():
         problems.append("solution/solve.sh not found; this task set uses each task's own "

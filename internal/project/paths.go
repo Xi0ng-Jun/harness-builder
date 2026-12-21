@@ -2,10 +2,8 @@ package project
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -80,19 +78,6 @@ func index(dir string) (map[string]string, error) {
 		out[id] = filepath.Join(dir, item.Name())
 	}
 	return out, nil
-}
-
-func fileHash(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err = io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("%x", h.Sum(nil)), nil
 }
 
 type Case struct{ ID, Side, Source, Label, Wrong, Digest, Group string }
@@ -299,7 +284,7 @@ func (p *Project) validateFiles() error {
 			if _, err = safePath(root, source, false, true); err != nil {
 				return err
 			}
-			digest, err := fileHash(public[id])
+			digest, err := identity.File(public[id])
 			if err != nil {
 				return err
 			}

@@ -7,6 +7,7 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import time
 import tomllib
 from tempfile import TemporaryDirectory
@@ -15,6 +16,7 @@ from . import evaluation, intake, planning, project, qualification, runtime, tas
 from .harness_repo import _file_hash
 from .project_paths import ConfigError, disjoint, check_materials, resolve
 from .simple_grader import grade
+from .portable import NATIVE_BINARY as LAYOUT_BINARY
 
 
 NATIVE_START = '#!/bin/sh\nexec "$HB_PYTHON" -I -B "$HB_LAUNCHER"\n'
@@ -34,12 +36,21 @@ def _path(root, value, *, directory=True):
     return path
 
 
+def _project_tasks(root, site, **request):
+    process = subprocess.run([LAYOUT_BINARY, '_paired-layout'], cwd=root, env={}, capture_output=True,
+                             input=json.dumps(dict(request, site=str(site)), allow_nan=False).encode())
+    if process.returncode:
+        raise ConfigError(process.stderr.decode(errors='replace').strip() or 'Task staging failed')
+    return json.loads(process.stdout)
+
+
 class Layout:
     """A staged tree, keeping large files as source references until publication."""
     def __init__(self):
         self.files = {}
         self.directories = set()
         self.external_runtime = None
+        self.native_tasks = None
 
     def write(self, path, content, executable=False):
         self.directories.update(path.parents)
@@ -57,6 +68,8 @@ class Layout:
     def digest(self, folder):
         # Match harness_repo._tree_lines, including empty folders and executable bits.
         folder = Path(folder)
+        if self.native_tasks and len(folder.parts) == 3 and folder.parts[0] == 'private':
+            return self.native_tasks['checks'][folder.parts[1]][folder.parts[2]]
         h = sha256()
         for path in sorted(self.directories.union(self.files), key=lambda p: p.parts):
             if path == folder or not path.is_relative_to(folder):
@@ -74,6 +87,8 @@ class Layout:
         return h.hexdigest()
 
     def task_identity(self, tid):
+        if self.native_tasks:
+            return self.native_tasks['tasks'][tid]
         task = Path('tasks') / tid
         spec = tomllib.loads(self.files[task / 'task.toml'][0])
         verifier = {'files': self.digest(task / 'tests'), 'config': {},
@@ -83,6 +98,14 @@ class Layout:
 
     def publish(self, dest):
         dest.mkdir(mode=0o700)
+        if self.native_tasks:
+            staged = _project_tasks(*self.native_source, parent=str(dest.absolute()), **self.native_tasks)
+            if not staged or Path(staged['directory']).parent != dest.absolute():
+                raise ConfigError('Native task layout changed; review the new plan.')
+            folder = Path(staged['directory'])
+            for name in ('tasks', 'private'):
+                (folder / name).rename(dest / name)
+            folder.rmdir()
         for folder in self.directories:
             (dest / folder).mkdir(exist_ok=True, parents=True)
         for path, (content, executable) in self.files.items():
@@ -181,6 +204,9 @@ def _check_public(paths):
 def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None, experiment=None):
     layout = Layout()
     data = deepcopy(draft) if draft is not None else project._read(root / project.PROJECT_NAME)[1]
+    saved = (LAYOUT_BINARY and not trial_id and 'deadline' not in data and 'HB_INTAKE_DEADLINE' not in os.environ
+             and data.get('mode') == 'paired' and (root / project.PROJECT_NAME).is_file()
+             and (draft is None or draft == project._read(root / project.PROJECT_NAME)[1]))
     if 'deadline' in data:
         window.check(data.pop('deadline'))
     if experiment:
@@ -292,11 +318,21 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None, ex
     layout.write(Path('site.toml'), task_toml.dump_toml(site_data))
     layout.write(Path('rules.md'), rule.read_text(encoding='utf-8'))
     selected = [tid for ids in split.values() for tid in ids]
+    if saved and installed and weighted and labels is not None:
+        layout.native_source = root, site_path
+        layout.native_tasks = _project_tasks(*layout.native_source)
+        if layout.native_tasks and (set(layout.native_tasks['tasks']) != set(selected)
+                                    or set(layout.native_tasks['checks']) != set(selected)):
+            raise ConfigError('Native task split changed; review the new plan.')
     if set(grading['checks']) - set(selected):
         raise ConfigError('Unknown task in evaluation.checks')
     checks = {}
     seen = {}
     for tid in selected:
+        if layout.native_tasks:
+            checks[tid] = dict(grading['checks'][tid], reference=f'private/{tid}/reference',
+                               wrong=f'private/{tid}/wrong')
+            continue
         target = Path('tasks') / tid
         if pairs:
             inputs, label, incorrect = pairs[tid]
@@ -328,12 +364,13 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None, ex
                 layout.copy(case / 'private', tests / 'case')
             else:
                 layout.directories.add(tests / 'case')
-        layout.write(tests / 'verify.py', Path(__file__).with_name('simple_grader.py'))
+        if not weighted:
+            layout.write(tests / 'verify.py', Path(__file__).with_name('simple_grader.py'))
+            layout.write(tests / 'test.sh', '#!/bin/sh\nexec python3 -I -B /tests/verify.py\n', True)
         settings = {'command': grader, 'artifact': artifact}
         if pairs:
             settings['field'] = grading.get('field', '')
         layout.write(tests / 'grading.json', json.dumps(settings))
-        layout.write(tests / 'test.sh', '#!/bin/sh\nexec python3 -I -B /tests/verify.py\n', True)
         sample = grading['checks'].get(tid)
         if sample is None:
             continue

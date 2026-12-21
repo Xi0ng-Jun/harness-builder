@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
+	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -40,10 +42,10 @@ type Project struct {
 		HoursPerTask float64  `json:"hours_per_task"`
 	} `json:"agent"`
 	Evaluation struct {
-		Rule     string    `json:"rule"`
-		Artifact string    `json:"artifact"`
-		Wrong    string    `json:"wrong"`
-		Scores   []float64 `json:"scores"`
+		Rule     string `json:"rule"`
+		Artifact string `json:"artifact"`
+		Wrong    string `json:"wrong"`
+		Scores   []any  `json:"scores"`
 	} `json:"evaluation"`
 	Developer struct {
 		Product  string  `json:"product"`
@@ -177,6 +179,7 @@ func parseDraft(root, given string, raw []byte) (*Project, []byte, error) {
 	if err = json.Unmarshal(raw, p); err != nil {
 		return nil, nil, fmt.Errorf("invalid draft field: %w", err)
 	}
+	p.Evaluation.Scores = grade["scores"].([]any)
 	if p.Limits.RunBudget == nil {
 		p.Limits.RunBudget = map[string]int64{"requests": 1000}
 	}
@@ -245,7 +248,7 @@ func (p *Project) validate() error {
 		return errors.New("WRONG_SAMPLE_REQUIRED: supply a valid-format but incorrect submission file.")
 	}
 	scores := p.Evaluation.Scores
-	if len(scores) != 3 || scores[0] <= max(scores[1], scores[2]) {
+	if len(scores) != 3 || !higher(scores[0], scores[1]) || !higher(scores[0], scores[2]) {
 		return errors.New("SAMPLE_SCORES_INVALID: require higher-is-better reference, wrong and empty scores. Do not change the metric.")
 	}
 	for _, model := range []string{p.Agent.Model, p.Developer.Model} {
@@ -271,4 +274,48 @@ func (p *Project) validate() error {
 		}
 	}
 	return p.validateFiles()
+}
+
+func higher(a, b any) bool {
+	exact := func(v any) *big.Rat {
+		switch n := v.(type) {
+		case int64:
+			return new(big.Rat).SetInt64(n)
+		case float64:
+			return new(big.Rat).SetFloat64(n)
+		}
+		return nil
+	}
+	x, y := exact(a), exact(b)
+	return x != nil && y != nil && x.Cmp(y) > 0
+}
+
+// Load reads the same format accepted by Connect. Unsupported project types
+// return nil so their existing adapters can handle them without reinterpretation.
+func Load(root, given string) (*Project, error) {
+	path := filepath.Join(root, "project.toml")
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("expected an unlinked project.toml")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var data Object
+	if err = toml.Unmarshal(raw, &data); err != nil {
+		return nil, errors.New("invalid project.toml")
+	}
+	if _, limited := data["deadline"]; limited {
+		return nil, nil
+	}
+	encoded, err := identity.Canonical(data)
+	if err != nil {
+		return nil, err
+	}
+	p, _, err := parseDraft(root, given, encoded)
+	return p, err
 }

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/pelletier/go-toml/v2"
+	"harness-builder/internal/identity"
 	"harness-builder/internal/site"
 )
 
@@ -147,7 +148,7 @@ func TestProtectSplit(t *testing.T) {
 				case "source":
 					row["source"] = "inputs/holdout/H01.txt"
 				case "digest":
-					digest, err := fileHash(filepath.Join(root, "inputs/holdout/H01.txt"))
+					digest, err := identity.File(filepath.Join(root, "inputs/holdout/H01.txt"))
 					if err != nil {
 						t.Fatal(err)
 					}

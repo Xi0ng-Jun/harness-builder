@@ -128,6 +128,12 @@ func progress(args []string) (map[string]any, string, error) {
 }
 
 func run(args []string) error {
+	if len(args) == 1 && args[0] == "_paired-layout" {
+		if _, intake := os.LookupEnv("HB_INTAKE_DEADLINE"); intake {
+			return fmt.Errorf("staging unavailable during intake")
+		}
+		return project.LayoutControl(os.Stdin, os.Stdout)
+	}
 	if len(args) == 1 && (args[0] == "_read-qualification" || args[0] == "_qualify-session") {
 		if _, intake := os.LookupEnv("HB_INTAKE_DEADLINE"); intake {
 			return fmt.Errorf("qualification unavailable during intake")

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -89,6 +90,13 @@ func canonical(dst []byte, v any) ([]byte, error) {
 		return quote(dst, x, false), nil
 	case json.Number:
 		return appendNumber(dst, x)
+	case int64:
+		return strconv.AppendInt(dst, x, 10), nil
+	case float64:
+		if math.IsInf(x, 0) || math.IsNaN(x) {
+			return nil, errors.New("non-finite plan number")
+		}
+		return appendNumber(dst, json.Number(strconv.FormatFloat(x, 'e', -1, 64)))
 	case []any:
 		dst = append(dst, '[')
 		for i, item := range x {
@@ -195,6 +203,54 @@ func fileDigest(path string, info os.FileInfo, buf []byte) (string, error) {
 	h := sha256.New()
 	if _, err = io.CopyBuffer(h, struct{ io.Reader }{f}, buf); err != nil {
 		return "", err
+	}
+	return fmt.Sprintf("%x", h.Sum(nil)), nil
+}
+
+// File hashes a regular source without following a substituted link or opening
+// a blocking special file. Project previews retain this digest until staging.
+func File(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("expected a regular file")
+	}
+	return fileDigest(path, info, make([]byte, 32*1024))
+}
+
+// FileEntry represents a projected regular file. Directories are implicit.
+type FileEntry struct {
+	Digest     string
+	Executable bool
+}
+
+func ProjectedTree(files map[string]FileEntry) (string, error) {
+	entries := map[string]FileEntry{}
+	for path, f := range files {
+		if !filepath.IsLocal(path) || filepath.Clean(path) != path || path == "." || !utf8.ValidString(path) || len(f.Digest) != 64 {
+			return "", errors.New("invalid projected file")
+		}
+		entries[path] = f
+		for parent := filepath.Dir(path); parent != "."; parent = filepath.Dir(parent) {
+			if _, conflict := files[parent]; conflict {
+				return "", errors.New("projected file overlaps directory")
+			}
+			entries[parent] = FileEntry{}
+		}
+	}
+	paths := slices.Collect(maps.Keys(entries))
+	slices.SortFunc(paths, func(a, b string) int { return slices.Compare(strings.Split(a, "/"), strings.Split(b, "/")) })
+	h := sha256.New()
+	for _, path := range paths {
+		name := quote(nil, path, true)
+		f := entries[path]
+		if f.Digest == "" {
+			fmt.Fprintf(h, "[\"d\", %s]\n", name)
+		} else {
+			fmt.Fprintf(h, "[\"f\", %s, %t, \"%s\"]\n", name, f.Executable, f.Digest)
+		}
 	}
 	return fmt.Sprintf("%x", h.Sum(nil)), nil
 }

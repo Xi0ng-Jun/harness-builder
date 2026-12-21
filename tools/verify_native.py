@@ -179,6 +179,7 @@ def compare_discovery(binary, root, project):
     assert submit([standalone], project, '--apply', custom, 1)['issues'][0]['code'] == 'PROJECT_EXISTS'
     assert submit([standalone], project, '--check', custom) == submit(reference, project, '--check', custom)
     assert tomllib.loads((project / 'project.toml').read_text()) == draft
+    compare_layout(standalone, python, root, project, env)
     print('PASS: standalone check and exclusive apply match Python budgets, split, scoring and project TOML')
     single = root / 'one case'
     shutil.copytree(project, single)
@@ -207,6 +208,42 @@ def compare_discovery(binary, root, project):
     rule.write_text('{}')
     assert compare(copy, 1)['issues'][0]['code'] == 'SCORER_UNRESOLVED'
     print('PASS: standalone read-only portable discovery matches Python, including Unicode and ambiguous rules')
+
+
+def compare_layout(standalone, python, root, project, env):
+    def layout(**request):
+        return json.loads(subprocess.check_output([standalone, '_paired-layout'], cwd=project,
+                          env=env, input=json.dumps(request).encode(), timeout=10))
+
+    preview = layout()
+    directory = Path(layout(parent=str(root), **preview)['directory'])
+    # Force the reference implementation, even inside the native distribution.
+    compare = '''
+from pathlib import Path
+from harness_builder import simple, evaluation, project
+from harness_builder.harness_repo import tree_hash
+import json, sys
+simple.LAYOUT_BINARY = None
+root, folder = Path.cwd(), Path(sys.argv[1])
+layout, data, machine = simple.layout_for(root)
+assert not layout.native_tasks
+config = project.parse_project(root / 'project.toml', data, '', site_path=machine.path, generated=True)
+grading = evaluation.manifest(config, machine, layout=layout)
+checks = evaluation.checks(config, grading, layout=layout)
+for tid, item in grading['tasks'].items():
+    assert evaluation.task_identity(folder / 'tasks' / tid) == item
+    for key in ('reference', 'wrong'):
+        assert tree_hash(folder / 'private' / tid / key) == checks[tid][key]
+print(json.dumps(dict(tasks=grading['tasks'], checks=checks)))
+'''
+    actual = subprocess.check_output([python, '-I', '-B', '-c', compare, directory], cwd=project,
+                                     env=env, timeout=10)
+    assert json.loads(actual) == preview
+    invalid = dict(preview, tasks={}, parent=str(root))
+    proc = subprocess.run([standalone, '_paired-layout'], input=json.dumps(invalid).encode(),
+                          cwd=project, env=env, capture_output=True, timeout=10)
+    assert proc.returncode and list(root.glob('hb-tasks-*')) == [directory]
+    print('PASS: standalone projected tasks and samples match Python and staged trees, changed preview refused')
 
 
 def compare_weighted(binary, root, project):
@@ -437,6 +474,9 @@ def verify(archive, root, model, *, builtin=False):
     site_data = json.loads((frozen / 'site.json').read_bytes())
     if builtin:
         assert site_data['native_solver'] == [str(binary), '_solver', 'prompt.txt']
+        assert not list((frozen / 'tasks').rglob('verify.py'))
+        assert not list((frozen / 'tasks').rglob('test.sh'))
+        assert len(list((frozen / 'tasks').rglob('grading.json'))) == 4
         assert any(r['body'].get('system', '').startswith('Revised\n\n') for r in model.received)
     else:
         assert 'native_solver' not in site_data
