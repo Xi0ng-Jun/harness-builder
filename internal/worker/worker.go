@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"harness-builder/internal/distribution"
 )
 
 type site struct {
@@ -63,11 +65,7 @@ func load() (task, error) {
 	if p, err := filepath.EvalSymlinks(t.path); err != nil || p != t.path {
 		return t, errors.New("unexpected task directory")
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		return t, err
-	}
-	t.python = filepath.Join(filepath.Dir(exe), "runtime/bin/python3")
+	t.python = distribution.Python()
 	t.out = os.Getenv("HB_OUT")
 	return t, nil
 }

@@ -1,5 +1,4 @@
-// Native Linux entry point. Resolve the private engine relative to the real
-// executable, never the shell's working directory or an ambient Python.
+// Native Linux entry point. Only compatibility releases include a fallback engine.
 package main
 
 import (
@@ -19,6 +18,7 @@ import (
 	"strings"
 	"syscall"
 
+	"harness-builder/internal/distribution"
 	"harness-builder/internal/gateway"
 	"harness-builder/internal/identity"
 	"harness-builder/internal/ledger"
@@ -182,11 +182,7 @@ func run(args []string) error {
 	if len(args) == 1 && args[0] == "_gateway" {
 		return gateway.Control(os.Stdin, os.Stdout)
 	}
-	exe, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	python := filepath.Join(filepath.Dir(exe), "runtime/bin/python3")
+	python := distribution.Python()
 	cmd := args
 	machine := len(cmd) > 0 && cmd[0] == "--json"
 	if machine {
@@ -232,18 +228,22 @@ func run(args []string) error {
 		case "--help", "-h":
 			return output(map[string]any{"help": help}, help)
 		case "help":
-			if os.IsNotExist(syscall.Access(python, 1)) {
+			if python == "" || os.IsNotExist(syscall.Access(python, 1)) {
 				return output(map[string]any{"help": help}, help)
 			}
 			args = []string{"--help"}
 		case "system":
 			kernel, _ := os.ReadFile("/proc/sys/kernel/osrelease")
 			release := strings.TrimSpace(string(kernel))
-			ready := syscall.Access(python, 1) == nil
+			ready := python != "" && syscall.Access(python, 1) == nil
+			engine := "Standalone Go host"
+			if python != "" {
+				engine = fmt.Sprintf("Compatibility engine present: %t (%s)", ready, python)
+			}
 			data := map[string]any{"stage": "system", "version": version, "arch": runtime.GOARCH,
 				"os": runtime.GOOS, "kernel": release, "runtime": python, "runtime_present": ready,
 				"isolation": false, "backend": "trusted-native", "glibc_target": "2.17"}
-			return output(data, fmt.Sprintf("%s/%s %s | glibc target 2.17 | no isolation\nEngine present: %t (%s)", runtime.GOOS, runtime.GOARCH, release, ready, python))
+			return output(data, fmt.Sprintf("%s/%s %s | glibc target 2.17 | no isolation\n%s", runtime.GOOS, runtime.GOARCH, release, engine))
 		}
 	}
 	if (len(cmd) == 2 && !strings.HasPrefix(cmd[1], "-") || len(cmd) == 4 && cmd[2] == "--example" && (cmd[3] == "tickets" || cmd[3] == "tickets-native")) && cmd[0] == "new" {
@@ -261,7 +261,7 @@ func run(args []string) error {
 		}
 		return output(map[string]any{"stage": "new", "created": true, "cwd": dir, "ready": false, "issues": []string{}, "next_action": "connect", "next_command": next}, "Created "+dir+". Next: cd "+cmd[1]+" && hb-host prepare --local --apply")
 	}
-	if os.IsNotExist(syscall.Access(python, 1)) {
+	if python == "" || os.IsNotExist(syscall.Access(python, 1)) {
 		return fmt.Errorf("this command or project requires the complete distribution; see hb-host --help for standalone commands")
 	}
 	os.Setenv("PATH", filepath.Dir(python)+":"+os.Getenv("PATH"))

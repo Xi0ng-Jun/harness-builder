@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 
+	"harness-builder/internal/distribution"
 	"harness-builder/internal/experiment"
 	"harness-builder/internal/plan"
 	"harness-builder/internal/qualification"
@@ -178,12 +179,7 @@ func standaloneResults(args []string, jsonMode bool) (int, bool) {
 }
 
 func standalone() bool {
-	exe, err := os.Executable()
-	if err != nil {
-		return false
-	}
-	_, err = os.Lstat(filepath.Join(filepath.Dir(exe), "runtime"))
-	return errors.Is(err, os.ErrNotExist)
+	return distribution.Python() == ""
 }
 
 func standaloneCLI(args []string) (int, bool) {

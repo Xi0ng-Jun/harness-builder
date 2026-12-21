@@ -1,6 +1,7 @@
-"""Build an offline x86-64 Linux distribution using a clean standalone CPython prefix."""
+"""Build a static Linux CLI or a compatibility release with a private CPython prefix."""
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -40,37 +41,56 @@ def audit(root):
     print(f'Checked {count} ELF files; highest GLIBC requirement: {highest}')
 
 
+def bundle_runtime(prefix, runtime):
+    (runtime / 'bin').mkdir(parents=True)
+    python = runtime / 'bin/python3.13'
+    shutil.copy2(prefix / 'bin/python3.13', python)
+    for alias in ('python3', 'python'):
+        (python.parent / alias).symlink_to(python.name)
+    lib = runtime / 'lib/python3.13'
+    shutil.copytree(prefix / 'lib/python3.13', lib, ignore=shutil.ignore_patterns(
+        'site-packages', '__pycache__', '*.pyc', 'ensurepip', 'idlelib', 'tkinter', '_tkinter*', 'turtledemo'))
+    shutil.copytree(ROOT / 'src/harness_builder', lib / 'site-packages/harness_builder',
+                    ignore=shutil.ignore_patterns('__pycache__', '*.pyc', 'tiny', 'install'))
+    (lib / 'site-packages/harness_builder/_native_distribution').touch()
+    shutil.copytree(ROOT / 'skills/hb-operator', runtime / 'share/harness-builder')
+
+
 def build(prefix, dest):
-    name = f'hb-{VERSION}-linux-amd64'
+    compat = prefix is not None
+    name = f'hb-{VERSION}-linux-amd64' + ('' if compat else '-static')
     dest.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest) as tmp:
         root = Path(tmp) / name
         binary = root / 'hb-host'
         runtime = root / 'runtime'
-        (runtime / 'bin').mkdir(parents=True)
-        subprocess.run(['go', 'build', '-buildvcs=false', '-trimpath', '-ldflags',
+        root.mkdir()
+        tags = ['-tags=hb_compat'] if compat else []
+        subprocess.run(['go', 'build', *tags, '-buildvcs=false', '-trimpath', '-ldflags',
                         f'-s -w -X main.version={VERSION}', '-o', binary, '.'], cwd=ROOT, check=True,
                        env=dict(os.environ, GOOS='linux', GOARCH='amd64', GOAMD64='v1', CGO_ENABLED='0',
-                                GOTOOLCHAIN='local', GOPROXY='off'))
+                                GOTOOLCHAIN='local', GOPROXY='off', GOFLAGS=''))
         shutil.copyfile(Path(subprocess.check_output(['go', 'env', 'GOROOT'], text=True).strip()) / 'LICENSE',
                         root / 'GO-LICENSE')
         toml_source = subprocess.check_output(['go', 'list', '-m', '-f', '{{.Dir}}',
             'github.com/pelletier/go-toml/v2'], text=True, cwd=ROOT, env=dict(os.environ, GOPROXY='off')).strip()
         shutil.copyfile(Path(toml_source) / 'LICENSE', root / 'GO-TOML-LICENSE')
-        python = runtime / 'bin/python3.13'
-        shutil.copy2(prefix / 'bin/python3.13', python)
-        for alias in ('python3', 'python'):
-            (python.parent / alias).symlink_to(python.name)
-        lib = runtime / 'lib/python3.13'
-        shutil.copytree(prefix / 'lib/python3.13', lib, ignore=shutil.ignore_patterns(
-            'site-packages', '__pycache__', '*.pyc', 'ensurepip', 'idlelib', 'tkinter', '_tkinter*', 'turtledemo'))
-        shutil.copytree(ROOT / 'src/harness_builder', lib / 'site-packages/harness_builder',
-                        ignore=shutil.ignore_patterns('__pycache__', '*.pyc', 'tiny', 'install'))
-        (lib / 'site-packages/harness_builder/_native_distribution').touch()
-        shutil.copytree(ROOT / 'skills/hb-operator', runtime / 'share/harness-builder')
+        if compat:
+            bundle_runtime(prefix, runtime)
+        else:
+            # A project beside the binary may have its own runtime/ directory.
+            runtime.mkdir()
+        env = {'HOME': tmp, 'PATH': '/no-tools'}
+        info = json.loads(subprocess.check_output([binary, '--json', 'system'], cwd=tmp, env=env))
+        if info['runtime_present'] != compat or bool(info['runtime']) != compat:
+            raise SystemExit('Release selected the wrong engine')
+        if not compat:
+            subprocess.run([binary, '--json', 'start'], cwd=tmp, check=True, env=env, stdout=subprocess.DEVNULL)
+            runtime.rmdir()
         audit(root)
-        subprocess.run([binary, 'prepare', '--help'], check=True, cwd=tmp, stdout=subprocess.DEVNULL,
-                       env={'HOME': tmp, 'PATH': '/usr/bin:/bin'})
+        if compat:
+            subprocess.run([binary, 'prepare', '--help'], check=True, cwd=tmp, stdout=subprocess.DEVNULL,
+                           env={'HOME': tmp, 'PATH': '/usr/bin:/bin'})
         archive = dest / (name + '.tar.gz')
         subprocess.run(['tar', '--sort=name', '--mtime=@0', '--owner=0', '--group=0', '--numeric-owner',
                         '-czf', archive, '-C', tmp, name], check=True)
@@ -82,7 +102,10 @@ def build(prefix, dest):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('prefix', type=Path, help='python-build-standalone 3.13 install_only prefix')
+    parser.add_argument('prefix', type=Path, nargs='?', help='compatibility release: standalone CPython 3.13 prefix')
+    parser.add_argument('--static', action='store_true', help='standalone Go release without a bundled runtime')
     parser.add_argument('--output', type=Path, default=ROOT / 'dist-release')
     args = parser.parse_args()
-    build(args.prefix.resolve(), args.output.resolve())
+    if args.static == bool(args.prefix):
+        parser.error('select either --static or a CPython prefix')
+    build(args.prefix.resolve() if args.prefix else None, args.output.resolve())

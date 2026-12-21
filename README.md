@@ -8,7 +8,16 @@
 
 ## 离线安装
 
-在发行目录执行以下命令。先通过可信渠道核对校验文件；校验和不能替代来源验证。
+在发行目录执行以下命令。先通过可信渠道核对校验文件；校验和不能替代来源验证。配对项目可使用单文件版，压缩包内只有静态 `hb-host` 和两份许可证：
+
+```sh
+sha256sum -c hb-0.6.0a4-linux-amd64-static.tar.gz.sha256
+tar -xzf hb-0.6.0a4-linux-amd64-static.tar.gz
+export PATH="$PWD/hb-0.6.0a4-linux-amd64-static:$PATH"
+hb-host system
+```
+
+单文件版应显示 `Standalone Go host`，不会调用同目录下的 `runtime/`。内置示例请使用 `tickets-native` 和下文 JSON 接入流程。项目自带的 Python 代码仍需项目解释器。普通文件项目、研究流程或外部代理会话请继续使用兼容版：
 
 ```sh
 sha256sum -c hb-0.6.0a4-linux-amd64.tar.gz.sha256
@@ -100,12 +109,13 @@ hb-host --json events 000001 --from 0 --limit 100
 
 单文件版尚未覆盖普通文件项目的 `runtime/` 和 `grading/` 程序包、研究和经验复用。保留原发行包处理这些项目。两种本机方式都不提供权限隔离，交付试跑和练习成绩均不是盲考结果。
 
-发行包的兼容命令通过 `exec` 进入随包 CPython 引擎，保留进程信号与退出码。构建机需要 Go 1.24+、Python 3.12+、GNU tar、readelf 和干净的 python-build-standalone 3.13 x86_64 GNU 安装目录（本版使用 uv 管理的 3.13.15）。不要用个人虚拟环境做发行前缀。仅构建机需预先缓存 `go.sum` 锁定的 TOML 解析库，目标服务器无需安装。
+默认 `go build` 只构建单文件版，构建这个二进制只需 Go 1.24+ 和 `go.sum` 锁定的 TOML 解析库。下方打包和验证工具另用 Python 3.12+、GNU tar、readelf。只有兼容版打包会指定 `hb_compat` 构建标签，并通过 `exec` 进入随包 CPython 引擎，保留进程信号与退出码。兼容版需干净的 python-build-standalone 3.13 x86_64 GNU 安装目录（本版使用 uv 管理的 3.13.15），不要用个人虚拟环境做发行前缀。
 
 ```sh
 go mod download
 CGO_ENABLED=0 go test ./...
 CGO_ENABLED=0 GOAMD64=v1 go build -o /tmp/hb-host .
+python3 tools/build_native.py --static --output dist-release/static
 python3 -B tools/verify_static.py /tmp/hb-host
 python3 -B tools/test_native_gateway.py /tmp/hb-host -q tests/test_gateway.py tests/test_gateway_migration.py tests/test_develop.py
 python3 -B tools/test_native_qualification.py /tmp/hb-host -q tests/test_evaluation.py tests/test_assisted_program.py tests/test_paired.py
