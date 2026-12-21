@@ -84,7 +84,7 @@ func (p *Plan) BindExperiment(exp Object) error {
 	id, _ := exp["id"].(string)
 	total, _ := exp["seconds"].(int)
 	dev, _ := exp["development_seconds"].(int)
-	if !experimentPattern.MatchString(id) || total < 1 || dev < 1 || dev > total || len(exp) != 3 {
+	if !experimentPattern.MatchString(id) || id == "000000" || total < 1 || total > 9999999*3600 || dev < 1 || dev > total || len(exp) != 3 || len(p.Project.Tasks.Exam) == 0 {
 		return errors.New("invalid experiment settings")
 	}
 	p.Experiment = exp
@@ -97,6 +97,17 @@ func (p *Plan) BindExperiment(exp Object) error {
 	p.ID = digest
 	p.Summary["experiment"], p.Summary["plan_id"] = exp, digest
 	p.Summary["budget"].(Object)["developer"].(Object)["seconds"] = dev
+	return nil
+}
+
+func (p *Plan) CheckNumber() error {
+	number, err := nextNumber(p.Project.Root)
+	if err != nil {
+		return err
+	}
+	if number != p.Experiment["id"] {
+		return errors.New("PLAN_CHANGED: experiment number changed; preview again")
+	}
 	return nil
 }
 

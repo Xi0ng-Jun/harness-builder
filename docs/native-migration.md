@@ -21,6 +21,7 @@
 | 站点配置 | `prepare` 已接入 Go，新站点以 `builtin = true` 引用内置产品；旧路径仍可读 | `internal/site` 验证优先级、严格解析、冲突及并发发布；`tools/verify_native.py` 在新旧站点间交叉读取并检查受限会话、脱离解释器创建 |
 | 计划和快照校验 | 发行包在启动、恢复及阶段切换时由 Go 重算批准的计划、评分规则、开发方法及目录摘要 | `internal/identity` 和发行包对照验证数值和 Unicode 编码、目录摘要及修改后的拒绝行为；发行包的授权决策及快照构建仍由 Python 完成 |
 | 单文件计划与验题 | 内置配对项目的 `plan`、单题及全量验题、`optimize` 预算预览均由 Go 负责，不需要解释器；保留独立引擎身份，拒绝跨引擎复用授权 | `tools/verify_static.py` 在空工具路径下验证验题复用、损坏记录、错误分数、实验编号与时间上限；`tools/verify_native.py` 对照原引擎的评分、划分、方法、样例、模型和预算。预览不写实验目录、不启动模型，正式启动仍需完整发行包 |
+| 单文件冻结与恢复 | `optimize --resume NUMBER` 已接入只读预览。`internal/experiment.Open` 在独占锁下绑定原截止时间、冻结评分与开发资料、保存划分和 `v0`，只在正确授权后恢复中断的账本。正式启动入口仍待对接阶段执行和结果发布 | `standalone_test.go` 通过真实验题进程检查开发目录不含留出题和答案、初始版本独立、篡改拒绝、重复运行互斥、审批前抢号及中断恢复；`internal/identity` 对照 Python 划分摘要，`tools/verify_static.py` 检查无授权不修复、过期拒绝 |
 | 验题会话及记录 | 发行包中的 Go 会话管理互斥锁、逐题检查、断点复用、原子发布和只读复核；Python 仍负责组装运行场景、启动工作进程和发布前的输入复查 | `tools/test_native_qualification.py` 对照同一份历史，`internal/qualification` 检查争锁、断连、损坏记录、进度及数值精度。发行包验证单题检查不授权启动，完整验题只复用已核实的题目 |
 | 任务和样例暂存 | 已保存的内置双 Agent 配对项目（默认方法、显式加权规则、无截止时间）可由 Go 预览并按摘要复制任务和私有样例；加权任务不再生成 Python 和 shell 判卷脚本 | `internal/project` 验证输入修改后拒绝暂存并清理；`tools/verify_native.py` 对照独立程序预览、Python 参考清单和实际落盘的任务、评分器和样例摘要。规则或引擎内容变化需要重新验题和授权 |
 | 项目接入、冻结和审批 | Go 支持配对目录的 `--json connect --agent portable` 只读发现，内置双 Agent 和加权规则的 `--check` 与 `--apply` | `internal/project` 检查分组、曝光记录、样例和并发独占创建；发行包对照预算、分组、评分、单题试跑限制和 TOML。表格、外部资料、限时接入、冻结、试跑执行与审批仍待迁移 |

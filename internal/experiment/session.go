@@ -1,0 +1,316 @@
+// Package experiment owns the approved window, exclusive locks and recovery
+// of a standalone paired optimization. Previews never write to the ledger.
+package experiment
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"syscall"
+	"time"
+
+	"harness-builder/internal/identity"
+	"harness-builder/internal/ledger"
+	"harness-builder/internal/plan"
+)
+
+type Object = plan.Object
+
+type Session struct {
+	Plan           *plan.Plan
+	State, Log     string
+	Deadline       time.Time
+	snapshot, head string
+	locks          []*os.File
+}
+
+var idPattern = regexp.MustCompile(`^[0-9]{6}$`)
+var busy = errors.New("ALREADY_RUNNING: experiment is in use")
+var expired = errors.New("TIME_LIMIT: experiment expired; review results before a new optimize")
+var changed = errors.New("PLAN_CHANGED: cannot resume changed inputs; start a new experiment")
+
+func location(p *plan.Plan, id string) *Session {
+	state := filepath.Join(p.Project.Root, ".hb", "experiments", id, "state")
+	return &Session{Plan: p, State: state, Log: filepath.Join(state, "ledger")}
+}
+
+func (s *Session) Close() {
+	for _, f := range s.locks {
+		f.Truncate(0)
+		f.Close()
+	}
+	s.locks = nil
+}
+
+func (s *Session) lock(write bool) error {
+	flags, mode := os.O_RDONLY, syscall.LOCK_SH
+	if write {
+		flags = os.O_CREATE | os.O_RDWR
+		mode = syscall.LOCK_EX
+	}
+	for _, name := range []string{"go.lock", "busy.lock"} {
+		f, err := os.OpenFile(filepath.Join(s.State, name), flags|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0600)
+		if !write && errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		info, err := f.Stat()
+		if err != nil || !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 {
+			f.Close()
+			return errors.New("invalid experiment lock")
+		}
+		if err = syscall.Flock(int(f.Fd()), mode|syscall.LOCK_NB); err != nil {
+			f.Close()
+			if errors.Is(err, syscall.EWOULDBLOCK) {
+				return busy
+			}
+			return err
+		}
+		if !write {
+			f.Close()
+			continue
+		}
+		s.locks = append(s.locks, f)
+		if err = f.Truncate(0); err != nil {
+			return err
+		}
+		if err = json.NewEncoder(f).Encode(Object{"pid": os.Getpid(), "what": "optimize"}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Resume reads the logical head including any journaled suffix. Binding that
+// exact head again under lock prevents approval racing a later writer.
+func Resume(p *plan.Plan, id string) (*Session, error) {
+	if !idPattern.MatchString(id) {
+		return nil, errors.New("expected a six-digit experiment ID")
+	}
+	s := location(p, id)
+	if path, err := filepath.EvalSymlinks(s.Log); err != nil || path != s.Log {
+		return nil, errors.New("experiment unavailable or linked")
+	}
+	if err := s.lock(false); err != nil {
+		return nil, err
+	}
+	if err := s.inspect(id); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Session) inspect(id string) error {
+	var saved struct {
+		PlanID     string `json:"plan_id"`
+		Deadline   int64
+		Experiment struct {
+			ID      string
+			Seconds int
+			Dev     int `json:"development_seconds"`
+		}
+	}
+	var hash string
+	accepted, delivered := false, false
+	head, err := ledger.Read(s.Log, func(r ledger.Record) error {
+		switch r.Kind {
+		case "experiment_started":
+			if r.Seq != 0 || json.Unmarshal(r.Data, &saved) != nil || saved.Experiment.ID != id || saved.Deadline <= 0 || saved.Deadline >= 253402300799 {
+				return errors.New("invalid experiment approval")
+			}
+		case "evaluation_frozen":
+			var v struct {
+				Hash string `json:"snapshot_hash"`
+			}
+			if hash != "" || json.Unmarshal(r.Data, &v) != nil || len(v.Hash) != 64 {
+				return errors.New("invalid frozen snapshot record")
+			}
+			hash = v.Hash
+		case "plan_accepted":
+			data, err := identity.Decode(r.Data)
+			obj, _ := data.(Object)
+			if err != nil || accepted || hash == "" || obj["plan_id"] != saved.PlanID {
+				return changed
+			}
+			if digest, err := identity.Digest(obj["inputs"]); err != nil || digest != saved.PlanID {
+				return changed
+			}
+			accepted = true
+		case "workflow_finished":
+			var v struct{ Reached *bool }
+			if json.Unmarshal(r.Data, &v) != nil || v.Reached == nil {
+				return errors.New("invalid workflow result")
+			}
+			delivered = delivered || *v.Reached
+		case "delivery_checked":
+			var v struct{ Outcome string }
+			if err := json.Unmarshal(r.Data, &v); err != nil {
+				return err
+			}
+			delivered = delivered || v.Outcome == "passed"
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if saved.PlanID == "" || (!accepted && head.Count != 1) {
+		return errors.New("missing or incomplete experiment approval")
+	}
+	if s.head != "" && s.head != head.Hash {
+		return changed
+	}
+	if delivered {
+		return errors.New("ALREADY_DELIVERED: review results")
+	}
+	if saved.Deadline <= time.Now().Unix() {
+		return expired
+	}
+	exp := Object{"id": id, "seconds": saved.Experiment.Seconds, "development_seconds": saved.Experiment.Dev}
+	if err = s.Plan.BindExperiment(exp); err != nil {
+		return err
+	}
+	if s.Plan.ID != saved.PlanID {
+		return changed
+	}
+	s.head, s.snapshot, s.Deadline = head.Hash, hash, time.Unix(saved.Deadline, 0)
+	if accepted {
+		return s.verifySnapshot()
+	}
+	if _, err = os.Lstat(filepath.Join(s.State, "frozen")); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("incomplete snapshot; preserve this state and start a new experiment")
+	}
+	return nil
+}
+
+func (s *Session) verifySnapshot() error {
+	if err := s.verifyInitial(); err != nil {
+		return err
+	}
+	_, err := identity.Check(filepath.Join(s.State, "frozen"), s.Plan.Inputs, s.Plan.ID, s.snapshot)
+	return err
+}
+
+func (s *Session) reserve() error {
+	if err := s.Plan.CheckNumber(); err != nil {
+		return err
+	}
+	s.Deadline = time.Unix(time.Now().Unix()+int64(s.Plan.Experiment["seconds"].(int)), 0)
+	base := filepath.Dir(s.State)
+	for _, path := range []string{filepath.Join(s.Plan.Project.Root, ".hb"), filepath.Dir(base)} {
+		if err := os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if info, err := os.Lstat(path); err != nil || !info.IsDir() {
+			return errors.New("invalid experiment parent")
+		}
+	}
+	for _, path := range []string{base, s.State, s.Log} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			return err
+		}
+	}
+	if err := s.lock(true); err != nil {
+		return err
+	}
+	return s.append(event{"experiment_started", Object{"plan_id": s.Plan.ID, "experiment": s.Plan.Experiment, "deadline": s.Deadline.Unix()}})
+}
+
+type event struct {
+	kind string
+	data Object
+}
+
+func (s *Session) append(batch ...event) error {
+	entries := make([]ledger.Entry, len(batch))
+	for i, e := range batch {
+		raw, err := identity.Canonical(e.data)
+		if err != nil {
+			return err
+		}
+		entries[i] = ledger.Entry{Kind: e.kind, Data: raw}
+	}
+	_, err := ledger.Append(s.Log, entries)
+	return err
+}
+
+func (s *Session) recover() error {
+	if err := s.lock(true); err != nil {
+		return err
+	}
+	id := s.Plan.Experiment["id"].(string)
+	if err := s.inspect(id); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(filepath.Join(s.Log, "pending.jsonl")); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if _, err := ledger.Pending(s.Log, s.head, nil); err != nil {
+		return err
+	}
+	return s.inspect(id)
+}
+
+// Open never grants extra time on resume. Caller keeps the locks until all
+// workers and model requests have stopped.
+func Open(ctx context.Context, p *plan.Plan, accepted, version string, saved *Session) (*Session, error) {
+	if accepted == "" || accepted != p.ID || p.Experiment == nil || p.Inputs["target"] != "deliver" {
+		return nil, changed
+	}
+	if os.Getenv("HB_TRUSTED_NATIVE") != "1" {
+		return nil, errors.New("Set HB_TRUSTED_NATIVE=1 explicitly to allow host execution.")
+	}
+	if err := p.Recheck(ctx); err != nil {
+		return nil, err
+	}
+	if r := p.Session.Read(); r.Reason != "" {
+		return nil, errors.New(r.Reason)
+	}
+	if len(p.Project.Station.LaunchIssues()) != 0 {
+		return nil, errors.New("MODEL_ENV_REQUIRED: configure model access")
+	}
+	s := location(p, p.Experiment["id"].(string))
+	var err error
+	if saved == nil {
+		err = s.reserve()
+	} else {
+		if saved.State != s.State || saved.head == "" {
+			return nil, changed
+		}
+		s.head = saved.head
+		err = s.recover()
+	}
+	if err != nil {
+		s.Close()
+		return nil, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			s.Close()
+		}
+	}()
+	ctx, cancel := context.WithDeadline(ctx, s.Deadline)
+	defer cancel()
+	if s.snapshot == "" {
+		if s.snapshot, err = p.Freeze(ctx, s.State, accepted); err != nil {
+			return nil, err
+		}
+		if err = s.initialize(version); err != nil {
+			return nil, fmt.Errorf("initialize experiment: %w", err)
+		}
+	}
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+	ok = true
+	return s, nil
+}

@@ -81,8 +81,8 @@ func harness(p *project.Project) (string, string, error) {
 
 func Manifest(name string) string { return "File program. Editable paths: " + name + "\n" }
 
-func materials(p *project.Project) ([]any, []any, error) {
-	hashes, files := []any{}, []any{}
+func materialPaths(p *project.Project) []string {
+	var paths []string
 	seen := map[string]bool{}
 	for _, path := range p.Materials.Paths {
 		path = filepath.Join(p.Root, path)
@@ -90,6 +90,14 @@ func materials(p *project.Project) ([]any, []any, error) {
 			continue
 		}
 		seen[path] = true
+		paths = append(paths, path)
+	}
+	return paths
+}
+
+func materials(p *project.Project) ([]any, []any, error) {
+	hashes, files := []any{}, []any{}
+	for _, path := range materialPaths(p) {
 		info, err := os.Lstat(path)
 		if err != nil {
 			return nil, nil, err

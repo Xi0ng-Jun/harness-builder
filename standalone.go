@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 
+	"harness-builder/internal/experiment"
 	"harness-builder/internal/plan"
 	"harness-builder/internal/qualification"
 )
@@ -38,8 +39,8 @@ func resolveStatic(given string) (*plan.Plan, error) {
 }
 
 type staticOptions struct {
-	test                     bool
-	only, total, dev, accept string
+	test                             bool
+	only, total, dev, accept, resume string
 }
 
 func parseStatic(args []string) (staticOptions, error) {
@@ -57,8 +58,8 @@ func parseStatic(args []string) (staticOptions, error) {
 		}
 		return opts, nil
 	}
-	usage = errors.New("Use optimize [--test] [--time-limit 30m] [--development-time 10m] [--accept-plan ID].")
-	values := map[string]*string{"--time-limit": &opts.total, "--development-time": &opts.dev, "--accept-plan": &opts.accept}
+	usage = errors.New("Use optimize [--test] [--time-limit 30m] [--development-time 10m] [--accept-plan ID] or optimize --resume NUMBER.")
+	values := map[string]*string{"--time-limit": &opts.total, "--development-time": &opts.dev, "--accept-plan": &opts.accept, "--resume": &opts.resume}
 	for i := 1; i < len(args); i++ {
 		if args[i] == "--test" && !opts.test {
 			opts.test = true
@@ -125,16 +126,22 @@ func standaloneCLI(args []string) (int, bool) {
 		return problem("USAGE_ERROR", err.Error(), 2)
 	}
 	optimize := args[0] == "optimize"
+	if opts.resume != "" && (opts.total != "" || opts.dev != "") {
+		return problem("CONFIG_INVALID", "Resume keeps the original budget. Omit new limits or start a new experiment.", 1)
+	}
+	var saved *experiment.Session
 	p, err := resolveStatic(given)
-	if err == nil && optimize {
+	if err == nil && opts.resume != "" {
+		saved, err = experiment.Resume(p, opts.resume)
+	} else if err == nil && optimize {
 		err = p.Configure(opts.total, opts.dev)
 	}
 	if err != nil {
 		code := "CONFIG_INVALID"
-		if strings.HasPrefix(err.Error(), "EXAM_EXPOSED:") {
-			code = "EXAM_EXPOSED"
-		} else if strings.HasPrefix(err.Error(), "SPLIT_REQUIRED:") {
-			code = "SPLIT_REQUIRED"
+		tag, _, _ := strings.Cut(err.Error(), ":")
+		switch tag {
+		case "EXAM_EXPOSED", "SPLIT_REQUIRED", "PLAN_CHANGED", "ALREADY_RUNNING", "ALREADY_DELIVERED", "TIME_LIMIT":
+			code = tag
 		}
 		return problem(code, err.Error(), 1)
 	}
@@ -143,7 +150,7 @@ func standaloneCLI(args []string) (int, bool) {
 	}
 	var sample plan.Object
 	only := opts.only
-	if only != "" || (opts.test && opts.accept == "" && (!optimize || p.Session.Read().Reason != "")) {
+	if only != "" || (opts.test && saved == nil && opts.accept == "" && (!optimize || p.Session.Read().Reason != "")) {
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
 		sample, err = p.Qualify(ctx, only, func(i int, id string) {
@@ -168,7 +175,20 @@ func standaloneCLI(args []string) (int, bool) {
 	var result plan.Object
 	var code int
 	if optimize {
+		if saved == nil {
+			if err = p.CheckNumber(); err != nil {
+				return problem("PLAN_CHANGED", err.Error(), 1)
+			}
+		}
 		result, code = p.Optimization(given, opts.total, opts.dev)
+		if saved != nil {
+			result["resume_until"] = saved.Deadline.UTC().Format("2006-01-02T15:04:05-07:00")
+			cmd := []string{"hb-host"}
+			if given != "" {
+				cmd = append(cmd, "--site", given)
+			}
+			result["next_command"] = append(cmd, "optimize", "--resume", opts.resume)
+		}
 		if opts.accept != "" && result["launch_ready"] == true {
 			return problem("ENGINE_REQUIRED", "Approved execution still requires the complete distribution and its own plan.", 1)
 		}
@@ -184,7 +204,9 @@ func standaloneCLI(args []string) (int, bool) {
 		}
 	} else {
 		fmt.Printf("%s\n%s | %d practice, %d reserved | %s\nPlan: %s\n", result["warning"], p.Project.Name, len(p.Project.Tasks.Practice), len(p.Project.Tasks.Exam), p.Project.Evaluation.Rule, p.ID)
-		if optimize {
+		if saved != nil {
+			fmt.Printf("Experiment %s | Resume until: %s (no extra time or requests)\n", opts.resume, result["resume_until"])
+		} else if optimize {
 			fmt.Printf("Experiment %s | Total after approval: %d s\n", p.Experiment["id"], p.Experiment["seconds"])
 		}
 		fmt.Printf("Solver: %s | Developer: %s | Development: %v s, %d requests | Per run: %g h\n", p.Project.Agent.Model, p.Project.Developer.Model, result["budget"].(plan.Object)["developer"].(plan.Object)["seconds"], p.Project.Developer.Requests, p.Project.Agent.HoursPerTask)

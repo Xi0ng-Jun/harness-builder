@@ -122,6 +122,14 @@ func (v *verifier) Recheck(ctx context.Context) error {
 			}
 		}
 	}
+	return v.Plan.Recheck(ctx)
+}
+
+// Recheck binds the original experiment number, even after its reservation.
+func (v *Plan) Recheck(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	current, err := Resolve(v.Project.Root, v.Project.Station.Path, v.Method)
 	if err != nil {
 		return err
@@ -132,7 +140,7 @@ func (v *verifier) Recheck(ctx context.Context) error {
 		}
 	}
 	if current.ID != v.ID || current.Project.SourceDigest != v.Project.SourceDigest || current.Project.Station.Digest != v.Project.Station.Digest {
-		return errors.New("Inputs changed during qualification; preview and test again.")
+		return errors.New("PLAN_CHANGED: inputs changed; preview and test again.")
 	}
 	return ctx.Err()
 }

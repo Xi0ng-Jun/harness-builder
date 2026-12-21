@@ -80,7 +80,7 @@ func (p *Project) Program() Object {
 	if editable[0] == "@task" {
 		editable = []string{"task.md"}
 	}
-	return Object{"entry": p.Agent.Runtime, "editable": editable, "artifact": p.Evaluation.Artifact, "harness_args": []int{}, "mode": p.Mode, "product": "portable", "dependencies": []string{}, "score_field": "score"}
+	return Object{"entry": p.Agent.Runtime, "editable": editable, "artifact": p.Evaluation.Artifact, "harness_args": []any{}, "mode": p.Mode, "product": "portable", "dependencies": []string{}, "score_field": "score"}
 }
 
 func (p *Project) Scoring() Object {

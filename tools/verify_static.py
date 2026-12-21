@@ -5,6 +5,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from datetime import datetime, timezone
 
 
 def verify(binary, root, reference=None):
@@ -77,6 +79,35 @@ def verify(binary, root, reference=None):
         assert cli('optimize', *bad, code=2)['issues'][0]['code'] == 'USAGE_ERROR'
     history = work / '.hb/experiments'
     assert not history.exists()
+    def start(number, deadline):
+        folder = history / number / 'state/ledger'
+        folder.mkdir(parents=True)
+        data = dict(plan_id=preview['plan_id'], experiment={**preview['experiment'], 'id': number}, deadline=deadline)
+        payload = dict(action='append', dir=str(folder), entries=[dict(kind='experiment_started', data=data)])
+        subprocess.run([binary, '_ledger'], cwd=work, env=env, input=json.dumps(payload).encode(),
+                       capture_output=True, check=True, timeout=10)
+        return folder
+
+    end = int(time.time()) + 90
+    log = start('000001', end)
+    path = log / 'ledger.jsonl'
+    raw = path.read_bytes()
+    head = log / 'head.json'
+    pending = log / 'pending.jsonl'
+    pending.write_bytes(json.dumps(dict(offset=0, final=json.loads(head.read_bytes())), separators=(',', ':')).encode()
+                        + b'\n' + raw)
+    head.unlink()
+    path.write_bytes(raw[:10])
+    resume = ('optimize', '--resume', '000001')
+    restored = cli(*resume)
+    assert restored['plan_id'] == preview['plan_id'] and restored['budget'] == preview['budget']
+    assert restored['next_command'] == ['hb-host', *resume]
+    assert restored['resume_until'] == datetime.fromtimestamp(end, timezone.utc).isoformat()
+    assert 'original budget' in str(cli(*resume, '--time-limit', '90s', code=1))
+    assert cli(*resume, '--accept-plan', 'wrong', code=1)['issues'][0]['code'] == 'PLAN_CHANGED'
+    assert pending.exists() and not head.exists() and path.read_bytes() == raw[:10]
+    start('000002', int(time.time()) - 1)
+    assert cli('optimize', '--resume', '000002', code=1)['issues'][0]['code'] == 'TIME_LIMIT'
     (history / '000007').mkdir(parents=True)
     assert cli(*flags)['experiment']['id'] == '000008'
     assert cli(*flags, '--accept-plan', preview['plan_id'], code=1)['issues'][0]['code'] == 'PLAN_CHANGED'
