@@ -32,7 +32,7 @@ hb-host connect --apply
 
 本分支源码构建的新版可改用 `hb-host new demo --example tickets-native`。新示例不含 Python 程序，使用内置做题 Agent 和 `weights.score.json`。完整发行包支持交互式 `hb-host connect --agent portable --apply`；单文件版使用下方的 JSON 接入流程，可独立完成从验题到交付的优化。
 
-自动接入时，独立二进制可用 `hb-host --json connect --agent portable` 发现配对目录。取返回的 `draft` 对象，确认模型和 `evaluation.scores` 后，通过标准输入交给 `hb-host --json connect --check` 核对预算、分组与评分，再将同一份草稿交给 `hb-host --json connect --apply`。检查不写文件，创建不会覆盖 `project.toml`，两者都不会调用模型。仅一道公开题时只提示确认试跑，不授权正式实验。此路径支持内置双 Agent、默认开发方法、项目内资料和显式加权规则或自备 Python 评分脚本。
+自动接入时，独立二进制用 `hb-host --json connect` 发现配对目录中的自备 Python 程序（如 `tickets`），或用 `hb-host --json connect --agent portable` 选择内置做题 Agent。取返回的 `draft` 对象，确认模型和 `evaluation.scores` 后，通过标准输入交给 `hb-host --json connect --check` 核对预算、分组与评分，再将同一份草稿交给 `hb-host --json connect --apply`。检查不写文件，创建不会覆盖 `project.toml`，两者都不会调用模型。仅一道公开题时只提示确认试跑，不授权正式实验。
 
 审阅程序和评分脚本后再授权执行：
 
@@ -67,7 +67,11 @@ hb-host --json events 000001 --from 0 --limit 100
 
 不带 `runtime/` 的单文件程序可在 `tickets-native` 这类内置双 Agent、默认方法的配对项目中运行。`plan --test-one D02` 只检查公开练习，`plan --test` 和 `--json optimize --test` 可完成全量验题；要求显式设置 `HB_TRUSTED_NATIVE=1`，验题不调用模型。
 
-内置 `.score.json` 规则不需要 Python。若 `evaluation.rule` 指向项目内的 `.py` 评分器，则仅由该脚本使用外部 Python 3。可设置 `HB_PROJECT_PYTHON=/绝对路径/python3`，未设置时从 `PATH` 查找 `python3`。默认参数为 `['{label}', '{submission}']`，允许在 `evaluation.args` 中调整顺序或添加选项，两个占位符都必须是独立参数。默认输出为 `{"score": 数值}`；`evaluation.field` 可指定其他字段，`$` 表示直接输出数值。缺交时提交路径不存在。评分脚本、参数、字段、解释器路径或二进制变化都需要重新验题和授权。外部解释器及第三方依赖不随单文件程序打包，依赖版本和目标系统兼容性由项目维护。
+内置做题 Agent 配合 `.score.json` 规则不需要 Python。使用项目自备的 `.py` 程序或评分器时，可设置 `HB_PROJECT_PYTHON=/绝对路径/python3`，未设置时从 `PATH` 查找 `python3`。自备做题程序的接入检查通过此解释器解析源码，不导入或执行入口。脚本、声明的依赖、参数、模型变量映射、评分字段、解释器路径或二进制变化都需要重新验题和授权。外部解释器及第三方库不随单文件程序打包，依赖版本和目标系统兼容性由项目维护。
+
+`agent.runtime` 指向项目内的 `.py` 入口，`agent.files` 声明入口所在目录下的本地依赖（填写项目相对路径，目录以 `/` 结尾）。`agent.args` 默认为 `['{prompt}', '{input}', '{output}']`。多文件或目录编辑时使用 `{harness}` 代替 `{prompt}`；可分别用 `{stdin}`、`{stdout}` 代替输入、输出文件参数。`agent.env` 只填写 `url`、`key`、`model` 对应的变量名，留空时尝试从源码识别。运行时注入本次网关的地址、临时凭据和模型名。交付只导出可编辑内容和清单，恢复原参数即可回退。
+
+`evaluation.rule` 指向 `.py` 评分器时，默认参数为 `['{label}', '{submission}']`，允许在 `evaluation.args` 中调整顺序或添加选项，两个占位符都必须是独立参数。默认输出为 `{"score": 数值}`；`evaluation.field` 可指定其他字段，`$` 表示直接输出数值。缺交时提交路径不存在。
 
 `hb-host --json optimize --time-limit 30m --development-time 10m` 仅预览实验，不创建实验、不开始计时。授权时保留相同的时间参数，追加 `--accept-plan ID`。交互终端中的 `optimize` 会先询问是否验题（尚未验题且未指定 `--test` 时），再单独展示评分、分组、模型和预算并请求授权。回车默认拒绝，管道输入 `yes` 不算授权。默认后台执行，`--foreground` 等待结束。不得跨引擎复用计划 ID。
 
@@ -79,7 +83,7 @@ hb-host --json events 000001 --from 0 --limit 100
 
 只想试一道公开题时，用 `hb-host --json try D01` 获取一次性授权 ID（等待确认时退出码为 1），再用 `HB_TRUSTED_NATIVE=1 hb-host --json try D01 --accept-plan ID` 执行。它只跑一次初始做题版本，不创建正式实验。做题时间最多 180 秒，模型请求最多 3 次，用户设置更低时沿用更低的上限。调用前写入 `.hb/exposures.jsonl`；失败或中断仍保留记录，不能把已公开的题目及关联题改作盲考题。仅一道公开题时可试跑，不可正式优化。
 
-单文件版尚未覆盖自备做题程序、普通文件项目的 `grading/` 评分包、表格接入、研究和经验复用。保留原发行包处理这些项目。两种本机方式都不提供权限隔离，交付试跑和练习成绩均不是盲考结果。
+单文件版尚未覆盖普通文件项目的 `runtime/` 和 `grading/` 程序包、表格接入、研究和经验复用。保留原发行包处理这些项目。两种本机方式都不提供权限隔离，交付试跑和练习成绩均不是盲考结果。
 
 发行包的兼容命令通过 `exec` 进入随包 CPython 引擎，保留进程信号与退出码。构建机需要 Go 1.24+、Python 3.12+、GNU tar、readelf 和干净的 python-build-standalone 3.13 x86_64 GNU 安装目录（本版使用 uv 管理的 3.13.15）。不要用个人虚拟环境做发行前缀。仅构建机需预先缓存 `go.sum` 锁定的 TOML 解析库，目标服务器无需安装。
 

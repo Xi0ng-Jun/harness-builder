@@ -65,7 +65,15 @@ func (v *verifier) Prepare(ctx context.Context, dest string) error {
 	for _, id := range v.Session.Order {
 		artifacts[id] = v.Project.Evaluation.Artifact
 	}
-	settings := Object{"backend": "trusted-native", "tasks_dir": "tasks", "native_artifacts": artifacts, "product_runtime": filepath.Dir(v.Executable), "native_solver": []string{v.Executable, "_solver", v.Prompt}}
+	settings := Object{"backend": "trusted-native", "tasks_dir": "tasks", "native_artifacts": artifacts, "product_runtime": filepath.Dir(v.Executable)}
+	if v.runtime != nil {
+		if err = v.runtime.stage(filepath.Join(v.scene, "runtime")); err != nil {
+			return err
+		}
+		settings["paired_program"] = v.pairedProgram()
+	} else {
+		settings["native_solver"] = []string{v.Executable, "_solver", filepath.Clean(v.Project.Program()["editable"].([]string)[0])}
+	}
 	product := Object{"version_command": []string{"/opt/hb/product/" + filepath.Base(v.Executable), "--version"}}
 	for name, data := range map[string]Object{"site.json": settings, "product.json": product} {
 		raw, err := json.Marshal(data)
@@ -129,6 +137,11 @@ func (v *verifier) Recheck(ctx context.Context) error {
 }
 
 func (v *verifier) checkStaged(ctx context.Context) error {
+	if v.runtime != nil {
+		if err := matchTree(filepath.Join(v.scene, "runtime"), v.runtime.hash); err != nil {
+			return err
+		}
+	}
 	for _, id := range v.Session.Order {
 		if err := ctx.Err(); err != nil {
 			return err

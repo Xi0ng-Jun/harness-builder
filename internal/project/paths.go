@@ -231,11 +231,27 @@ func (p *Project) validateFiles() error {
 			return err
 		}
 	}
-	if name := p.Agent.Editable[0]; name != "@task" {
+	if p.Agent.Runtime != "@portable" {
+		if _, err := add(p.Agent.Runtime, false, true); err != nil {
+			return err
+		}
+		for _, name := range p.Agent.Files {
+			if _, err := add(name, strings.HasSuffix(name, "/"), true); err != nil {
+				return err
+			}
+		}
+		if err := p.checkProgram(); err != nil {
+			return err
+		}
+	}
+	for _, name := range p.Agent.Editable {
+		if name == "@task" && p.Agent.Runtime == "@portable" {
+			continue
+		}
 		if first := strings.Split(filepath.Clean(name), "/")[0]; first == "start" || first == "MANIFEST.md" {
 			return errors.New("Reserved harness path")
 		}
-		if _, err := add(name, false, true); err != nil {
+		if _, err := add(name, strings.HasSuffix(name, "/"), true); err != nil {
 			return err
 		}
 	}

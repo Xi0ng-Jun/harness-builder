@@ -26,7 +26,8 @@ type Plan struct {
 	Layout                              *project.TaskLayout
 	Session                             qualification.Session
 	Method, Evaluation, Inputs, Summary Object
-	ID, Executable, Prompt              string
+	ID, Executable                      string
+	editable, runtime                   *projection
 	Experiment                          Object
 }
 
@@ -58,27 +59,6 @@ func Method(resources fs.FS) (Object, error) {
 const TaskPrompt = "Follow the task described in input.txt.\n"
 
 func textHash(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
-
-func harness(p *project.Project) (string, string, error) {
-	name := filepath.Clean(p.Agent.Editable[0])
-	prompt := identity.FileEntry{Digest: textHash(TaskPrompt)}
-	if name == "@task" {
-		name = "task.md"
-	} else {
-		path := filepath.Join(p.Root, name)
-		info, err := os.Lstat(path)
-		if err != nil {
-			return "", "", err
-		}
-		prompt.Digest, err = identity.File(path)
-		if err != nil {
-			return "", "", err
-		}
-		prompt.Executable = info.Mode()&0111 != 0
-	}
-	digest, err := identity.ProjectedTree(map[string]identity.FileEntry{name: prompt, "MANIFEST.md": {Digest: textHash(Manifest(name))}})
-	return name, digest, err
-}
 
 func Manifest(name string) string { return "File program. Editable paths: " + name + "\n" }
 
@@ -154,10 +134,11 @@ func resolveProject(p *project.Project, method Object) (*Plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	name, initial, err := harness(p)
+	editable, err := projectFiles(p, false)
 	if err != nil {
 		return nil, err
 	}
+	initial := editable.hash
 	hashes, files, err := materials(p)
 	if err != nil {
 		return nil, err
@@ -217,6 +198,16 @@ func resolveProject(p *project.Project, method Object) (*Plan, error) {
 		return nil, err
 	}
 	solver := Object{"product": "hb-file-program", "runtime": binary, "adapter": initial, "model": p.Agent.Model}
+	var runtime *projection
+	if p.Agent.Runtime != "@portable" {
+		runtime, err = projectFiles(p, true)
+		if err != nil {
+			return nil, err
+		}
+		py := p.Interpreter
+		solver["runtime"], solver["entry"], solver["args"], solver["env"], solver["files"] = runtime.hash, p.Agent.Runtime, p.ProgramArgs(), p.Agent.Env, p.Agent.Files
+		solver["python"] = Object{"path": py.Path, "target": py.Target, "sha256": py.SHA256}
+	}
 	developer := Object{"product": "portable", "runtime": binary, "adapter": binary, "model": p.Developer.Model}
 	budget := Object{}
 	for key, n := range p.Limits.RunBudget {
@@ -238,5 +229,5 @@ func resolveProject(p *project.Project, method Object) (*Plan, error) {
 	scoring := p.Scoring()
 	scoring["field"] = "score.json:score"
 	summary := Object{"schema_version": 1, "stage": "evaluation", "name": p.Name, "target": target, "method": "default", "site": p.Station.Path, "launch_issues": p.Station.LaunchIssues(), "method_id": method["method_id"], "tasks": Object{"practice": len(p.Tasks.Practice), "exam": len(p.Tasks.Exam)}, "models": Object{"solver": p.Agent.Model, "developer": p.Developer.Model}, "solver": "hb-file-program", "developer": "portable", "isolation": false, "warning": site.Warning, "host": host, "budget": p.Budget(), "plan_id": id, "evaluation_id": eid, "scoring": scoring, "initial_harness": initial, "checks": order, "scope": scope, "materials": files, "check_samples": samples, "not_selected": []string{}, "program": p.Program(), "split": split}
-	return &Plan{Project: p, Layout: layout, Session: session, Method: method, Evaluation: evaluation, Inputs: inputs, Summary: summary, ID: id, Executable: exe, Prompt: name}, nil
+	return &Plan{Project: p, Layout: layout, Session: session, Method: method, Evaluation: evaluation, Inputs: inputs, Summary: summary, ID: id, Executable: exe, editable: editable, runtime: runtime}, nil
 }

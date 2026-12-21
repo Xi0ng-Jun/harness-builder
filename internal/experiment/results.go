@@ -360,10 +360,22 @@ func copyAccepted(state, dir string, report, program Object) (int, error) {
 		return 0, errors.New("export differs from accepted version")
 	}
 	editable, _ := program["editable"].([]any)
-	if program["mode"] != "paired" || program["entry"] != "@portable" || len(editable) != 1 {
+	entry, _ := program["entry"].(string)
+	if program["mode"] != "paired" || len(editable) == 0 || !(entry == "@portable" && len(editable) == 1 || filepath.Ext(entry) == ".py" && filepath.IsLocal(entry)) {
 		return 0, errors.New("export this program using its original engine")
 	}
-	note := fmt.Sprintf("# Delivery %s\n\nUse harness/%s as the solver prompt. Restore the original prompt to roll back.\n\nPractice results only; no blind exam was performed.\n\nHarness SHA-256: %s\n", version, editable[0], digest)
+	usage := fmt.Sprintf("Use harness/%s as the solver prompt. Restore the original prompt to roll back.", editable[0])
+	if entry != "@portable" {
+		target := "harness/" + fmt.Sprint(editable[0])
+		args, _ := program["args"].([]any)
+		for _, arg := range args {
+			if arg == "{harness}" {
+				target = "harness/"
+			}
+		}
+		usage = fmt.Sprintf("Run the original %s with %s at harness argument positions %v. Restore the original arguments to roll back.", entry, target, program["harness_args"])
+	}
+	note := fmt.Sprintf("# Delivery %s\n\n%s\n\nPractice results only; no blind exam was performed.\n\nHarness SHA-256: %s\n", version, usage, digest)
 	if err = configfile.Create(filepath.Join(dir, "README.md"), []byte(note)); err != nil {
 		return 0, err
 	}

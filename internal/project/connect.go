@@ -122,14 +122,29 @@ func readDraft(ctx context.Context, in io.Reader) ([]byte, error) {
 
 func (p *Project) Program() Object {
 	editable := p.Agent.Editable
-	if editable[0] == "@task" {
+	if editable[0] == "@task" && p.Agent.Runtime == "@portable" {
 		editable = []string{"task.md"}
 	}
 	field := p.Evaluation.Field
 	if field == "" {
 		field = "score"
 	}
-	return Object{"entry": p.Agent.Runtime, "editable": editable, "artifact": p.Evaluation.Artifact, "harness_args": []any{}, "mode": p.Mode, "product": "portable", "dependencies": []string{}, "score_field": field}
+	row := Object{"entry": p.Agent.Runtime, "editable": editable, "artifact": p.Evaluation.Artifact, "harness_args": []any{}, "mode": p.Mode, "dependencies": append([]string{}, p.Agent.Files...), "score_field": field}
+	if p.Agent.Runtime == "@portable" {
+		row["product"] = "portable"
+	} else {
+		positions := []any{}
+		for i, arg := range p.ProgramArgs() {
+			if arg == "{harness}" || arg == "{prompt}" {
+				positions = append(positions, i+1)
+			}
+		}
+		row["harness_args"] = positions
+		if p.Agent.Args != nil {
+			row["args"] = p.Agent.Args
+		}
+	}
+	return row
 }
 
 func (p *Project) Scoring() Object {

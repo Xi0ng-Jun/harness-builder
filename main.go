@@ -340,7 +340,8 @@ func connectCLI(args []string) (int, bool) {
 	}
 	single := standalone()
 	end, err := window.Intake()
-	preview := slices.Equal(args, []string{"connect", "--agent", "portable"})
+	portable := slices.Equal(args, []string{"connect", "--agent", "portable"})
+	preview := portable || single && len(args) == 1
 	if !single && (end != 0 || err != nil || !preview && !(len(args) == 2 && (args[1] == "--check" || args[1] == "--apply"))) {
 		return 0, false
 	}
@@ -354,7 +355,7 @@ func connectCLI(args []string) (int, bool) {
 	}
 	var result project.Object
 	if err == nil && preview {
-		result, err = project.DiscoverPortable(root, given)
+		result, err = project.Discover(root, given, portable)
 	} else if err == nil {
 		if terminalInput() {
 			err = fmt.Errorf("Pass the confirmed draft as a JSON object on stdin.")

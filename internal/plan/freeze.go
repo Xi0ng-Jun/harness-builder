@@ -51,23 +51,7 @@ func matchTree(path string, want any) error {
 }
 
 func (p *Plan) initial(dir string) error {
-	if err := os.Mkdir(dir, 0700); err != nil {
-		return err
-	}
-	target := filepath.Join(dir, p.Prompt)
-	var err error
-	if p.Project.Agent.Editable[0] == "@task" {
-		err = configfile.Create(target, []byte(TaskPrompt))
-	} else {
-		err = copyFile(filepath.Join(p.Project.Root, p.Prompt), target)
-	}
-	if err != nil {
-		return err
-	}
-	if err = configfile.Create(filepath.Join(dir, "MANIFEST.md"), []byte(Manifest(p.Prompt))); err != nil {
-		return err
-	}
-	return matchTree(dir, p.Inputs["harness"])
+	return p.editable.stage(dir)
 }
 
 func (p *Plan) copyMaterials(ctx context.Context, stage string) error {

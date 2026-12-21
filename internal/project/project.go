@@ -17,10 +17,12 @@ import (
 	"harness-builder/internal/identity"
 	"harness-builder/internal/site"
 	"harness-builder/internal/window"
+	"harness-builder/internal/worker"
 )
 
 type Project struct {
-	Deadline     int64 `json:"-"`
+	Interpreter  worker.Python `json:"-"`
+	Deadline     int64         `json:"-"`
 	prior        int
 	SourceDigest string     `json:"-"`
 	Root         string     `json:"-"`
@@ -42,6 +44,8 @@ type Project struct {
 		Runtime      string   `json:"runtime"`
 		Model        string   `json:"model"`
 		Editable     []string `json:"editable"`
+		Args         []string `json:"args"`
+		Files        []string `json:"files"`
 		Env          Object   `json:"env"`
 		HoursPerTask float64  `json:"hours_per_task"`
 	} `json:"agent"`
@@ -152,7 +156,8 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 	// Leave other project modes, research methods and external materials to their
 	// existing adapters. Never reinterpret a user-supplied program as built in.
 	python := standalone && filepath.Ext(rule) == ".py"
-	if data["mode"] != "paired" || agent["runtime"] != "@portable" || dev["product"] != "portable" || (!strings.HasSuffix(rule, ".score.json") && !python) || tasks["table"] != nil || dev["method"] != nil && dev["method"] != "default" {
+	entry, _ := agent["runtime"].(string)
+	if data["mode"] != "paired" || (entry != "@portable" && !(standalone && filepath.Ext(entry) == ".py")) || dev["product"] != "portable" || (!strings.HasSuffix(rule, ".score.json") && !python) || tasks["table"] != nil || dev["method"] != nil && dev["method"] != "default" {
 		return nil, nil, nil
 	}
 	if _, ok := data["deadline"]; ok {
@@ -161,7 +166,7 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 	for _, s := range []struct{ name, required, optional string }{
 		{"", "format name mode tasks agent evaluation developer", "materials limits"},
 		{"tasks", "path labels practice_dir exam_dir practice exam", "groups"},
-		{"agent", "runtime model editable env", "hours_per_task files"},
+		{"agent", "runtime model editable env", "hours_per_task files args"},
 		{"evaluation", "rule artifact wrong scores", "args field"},
 		{"developer", "product model hours requests", "method"},
 		{"materials", "paths", ""}, {"limits", "", "score_seconds enter_seconds parallel_runs run_budget"},
@@ -171,11 +176,6 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 		}
 		if err = fields(data, s.name, s.required, s.optional); err != nil {
 			return nil, nil, err
-		}
-	}
-	if v, ok := agent["files"]; ok {
-		if list, ok := v.([]any); !ok || len(list) != 0 {
-			return nil, nil, errors.New("portable products take no additional files")
 		}
 	}
 	if _, err = tomlValue(data); err != nil {
@@ -248,8 +248,11 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 func (p *Project) trial() bool { return len(p.Tasks.Practice) == 1 && len(p.Tasks.Exam) == 0 }
 
 func (p *Project) validate() error {
-	if p.Format != 2 || !identifier.MatchString(p.Name) || len(p.Agent.Editable) != 1 || strings.HasSuffix(p.Agent.Editable[0], "/") || len(p.Agent.Env) != 0 || !artifactName.MatchString(p.Evaluation.Artifact) || p.Evaluation.Artifact == "input.txt" {
-		return errors.New("Use format 2, one editable prompt, empty agent.env and a single output filename.")
+	if p.Format != 2 || !identifier.MatchString(p.Name) || len(p.Agent.Editable) == 0 || !artifactName.MatchString(p.Evaluation.Artifact) || p.Evaluation.Artifact == "input.txt" {
+		return errors.New("Use format 2, editable paths and a single output filename.")
+	}
+	if err := p.programOptions(); err != nil {
+		return err
 	}
 	if !p.trial() && (len(p.Tasks.Exam) == 0 || strings.TrimSpace(p.Tasks.ExamDir) == "") {
 		return errors.New("SPLIT_REQUIRED: reserve independent cases or select one public trial")

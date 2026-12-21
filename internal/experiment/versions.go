@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"syscall"
 	"time"
 
@@ -32,12 +31,12 @@ func (s *Session) versionPath(version string) string {
 	return filepath.Join(s.State, "harness/versions", version)
 }
 
-// The portable solver is built into this executable. Its prompt and manifest
-// are the complete editable tree; no replacement launchers are accepted.
+// Only the paths from the approved initial tree may be edited.
 func (s *Session) candidate(path string) (string, error) {
 	if real, err := filepath.EvalSymlinks(path); err != nil || real != path {
 		return "", errors.New("invalid harness directory")
 	}
+	expected := s.Plan.EditableTree()
 	err := filepath.WalkDir(path, func(file string, e os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -49,14 +48,19 @@ func (s *Session) candidate(path string) (string, error) {
 		if err != nil {
 			return err
 		}
-		if e.IsDir() && strings.HasPrefix(s.Plan.Prompt, rel+"/") {
+		dir, ok := expected[rel]
+		if !ok || dir != e.IsDir() {
+			return errors.New("unexpected path in portable candidate")
+		}
+		delete(expected, rel)
+		if dir {
 			return nil
 		}
 		info, err := e.Info()
 		if err != nil {
 			return err
 		}
-		if !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 || rel != s.Plan.Prompt && rel != "MANIFEST.md" {
+		if !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 {
 			return errors.New("unexpected path in portable candidate")
 		}
 		return nil
@@ -64,10 +68,8 @@ func (s *Session) candidate(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	for _, name := range []string{s.Plan.Prompt, "MANIFEST.md"} {
-		if _, err = identity.File(filepath.Join(path, name)); err != nil {
-			return "", err
-		}
+	if len(expected) != 0 {
+		return "", errors.New("incomplete editable tree")
 	}
 	return identity.Tree(path)
 }

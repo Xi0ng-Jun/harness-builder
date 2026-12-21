@@ -391,6 +391,105 @@ print(json.dumps({'exact': value, 'detail': 'private detail'}))
         stub.stop()
 
 
+def project_program(cli, env, work, reference, custom):
+    env['HB_PROJECT_PYTHON'] = sys.executable
+    stub = StubModel(key='private-canary').start()
+    env['ANTHROPIC_BASE_URL'] = stub.url
+    original = (work / 'prompt.txt').read_bytes()
+    script = work / 'route.py'
+    preview = cli('connect')
+    draft = preview['draft']
+    agent = draft['agent']
+    assert agent['runtime'] == 'route.py' and agent['env'] == dict(
+        url='SUPPORT_BASE_URL', key='SUPPORT_KEY', model='SUPPORT_MODEL'), preview
+    if reference:
+        old = cli('connect', exe=reference)
+        for k in ('draft', 'candidates', 'contract', 'issues', 'available_agents'):
+            assert preview[k] == old[k], (k, preview[k], old[k])
+    draft['evaluation']['scores'] = [1, 0, 0]
+    extra = 'instructions/extra.txt'
+    marker = work / 'invoked'
+    changed = script
+    if custom:
+        (work / 'instructions/empty').mkdir(parents=True)
+        (work / extra).write_text('initial')
+        (work / 'support').mkdir()
+        changed = work / 'support/__init__.py'
+        changed.write_bytes(script.read_bytes())
+        script.write_text(f'''import argparse, os, sys, support
+from pathlib import Path
+Path({str(marker)!r}).touch()
+assert 'ANTHROPIC_AUTH_TOKEN' not in os.environ
+assert os.getenv('SUPPORT_KEY') == os.environ['HB_MODEL_KEY']
+parser = argparse.ArgumentParser()
+parser.add_argument('-d', '--dir', required=True)
+root = Path(parser.parse_args().dir)
+assert (root / 'instructions/empty').is_dir()
+assert (root / 'instructions/extra.txt').read_text() in ['initial', 'updated']
+assert sys.stdin.read() == Path('input.txt').read_text()
+support.main(root / 'prompt.txt', Path('input.txt'), Path('output'))
+print(Path('output').read_text())
+''')
+        assert 'DEPENDENCY_REQUIRED' in str(cli('connect', '--check', data=draft, code=1))
+        agent['files'] = ['support/']
+        assert 'ARGUMENTS_REQUIRED' in str(cli('connect', '--check', data=draft, code=1))
+        agent.update(editable=['prompt.txt', 'instructions/'], args=['--dir', '{harness}', '{stdin}', '{stdout}'])
+        for path in ('answers/', 'route.py', 'support/', 'instructions/extra.txt'):
+            invalid = dict(draft, agent=dict(agent, editable=agent['editable'] + [path]))
+            assert cli('connect', '--check', data=invalid, code=1)['issues']
+    source = changed.read_bytes()
+    checked = cli('connect', '--check', data=draft)
+    assert checked['program']['harness_args'] == ([2] if custom else [1])
+    if reference:
+        old = cli('connect', '--check', data=draft, exe=reference)
+        for k in ('budget', 'scoring', 'program', 'split'):
+            assert checked[k] == old[k], (k, checked[k], old[k])
+    assert cli('connect', '--apply', data=draft)['created']
+
+    def reply(body):
+        if 'This is the portable file editor.' in body.get('system', ''):
+            files = json.loads(body['messages'][0]['content'])['files']
+            assert set(files) == ({'prompt.txt', extra} if custom else {'prompt.txt'})
+            return json.dumps(dict(files={name: 'updated' for name in files}, reason='nominate'))
+        return (work / 'answers/dev/D01.json').read_text()
+
+    stub.reply_text = reply
+    try:
+        proposal = cli('optimize', '--test')
+        assert proposal['launch_ready'] and not marker.exists() and not stub.received
+        launch = ('optimize', '--accept-plan', proposal['plan_id'], '--foreground')
+        changed.write_bytes(source + b'\n# changed\n')
+        assert cli(*launch, code=1)['issues'][0]['code'] == 'PLAN_CHANGED'
+        changed.write_bytes(source)
+        config = work / 'project.toml'
+        saved = config.read_bytes()
+        for before, after in [(b'SUPPORT_KEY', b'NEW_KEY')] + ([(b'--dir', b'-d')] if custom else []):
+            config.write_bytes(saved.replace(before, after))
+            assert cli(*launch, code=1)['issues'][0]['code'] == 'PLAN_CHANGED'
+        config.write_bytes(saved)
+        assert not marker.exists() and not stub.received
+        trial = cli('try', 'D01', code=1)
+        assert cli('try', 'D01', '--accept-plan', trial['plan_id'])['score'] == 1
+        done = cli(*launch)
+        assert done['reached'] and len(stub.received) == 6, done
+        state = work / '.hb/experiments/000001/state'
+        assert not (state / 'frozen/scenario/runtime/run').exists()
+        assert (work / 'prompt.txt').read_bytes() == original and changed.read_bytes() == source
+        assert not any(cli('verify').values())
+        compare_history(state, cli('results'), json.loads(Path(done['report']['json']).read_bytes()))
+        target = work / 'exported'
+        assert cli('export', str(target))['version'] == 'v1'
+        assert (target / 'harness/prompt.txt').read_text() == 'updated'
+        assert 'route.py' in (target / 'README.md').read_text()
+        if custom:
+            assert marker.exists() and (target / 'harness' / extra).read_text() == 'updated'
+            assert (work / extra).read_text() == 'initial'
+        print('PASS: project program, validation, trial, delivery, export, custom arguments:', custom)
+    finally:
+        del env['HB_PROJECT_PYTHON']
+        stub.stop()
+
+
 def compare_history(state, result, actual):
     # The reference reader is used only by this test, never by the CLI.
     from harness_builder import report, results
@@ -684,6 +783,13 @@ def verify(binary, root, reference=None):
     work = root / 'scorer'
     cli('prepare', '--local', '--apply', '--model', 'offline')
     project_scorer(cli, env, work, reference)
+    for custom in (False, True):
+        work = root
+        name = 'custom' if custom else 'original'
+        cli('new', name, '--example', 'tickets')
+        work = root / name
+        cli('prepare', '--local', '--apply', '--model', 'offline')
+        project_program(cli, env, work, reference, custom)
 
 
 if __name__ == '__main__':

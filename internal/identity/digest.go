@@ -235,7 +235,23 @@ type FileEntry struct {
 }
 
 func ProjectedTree(files map[string]FileEntry) (string, error) {
+	return ProjectedLayout(files, nil)
+}
+
+// Include explicit directories for program bundles that rely on empty folders.
+func ProjectedLayout(files map[string]FileEntry, dirs []string) (string, error) {
 	entries := map[string]FileEntry{}
+	for _, dir := range dirs {
+		if !filepath.IsLocal(dir) || filepath.Clean(dir) != dir || dir == "." || !utf8.ValidString(dir) {
+			return "", errors.New("invalid projected directory")
+		}
+		for d := dir; d != "."; d = filepath.Dir(d) {
+			if _, conflict := files[d]; conflict {
+				return "", errors.New("projected directory overlaps file")
+			}
+			entries[d] = FileEntry{}
+		}
+	}
 	for path, f := range files {
 		if !filepath.IsLocal(path) || filepath.Clean(path) != path || path == "." || !utf8.ValidString(path) || len(f.Digest) != 64 {
 			return "", errors.New("invalid projected file")

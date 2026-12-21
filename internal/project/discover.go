@@ -171,6 +171,10 @@ func response() Object {
 // DiscoverPortable handles paired directory projects. Unmapped tables, other
 // program types and explicit mappings stay with their respective adapters.
 func DiscoverPortable(root, given string) (Object, error) {
+	return Discover(root, given, true)
+}
+
+func Discover(root, given string, portable bool) (Object, error) {
 	result := response()
 	prefix := []string{"hb-host"}
 	if given != "" {
@@ -288,7 +292,15 @@ func DiscoverPortable(root, given string) (Object, error) {
 		}
 	}
 	prompt := unique(editable)
-	if len(editable) == 0 {
+	program, env := unique(programs), Object{}
+	if portable {
+		program = "@portable"
+	} else if program != "" {
+		if info, _, e := inspectProgram(root, program); e == nil {
+			env = info.aliases()
+		}
+	}
+	if portable && len(editable) == 0 {
 		prompt = "@task"
 	}
 	agentFiles := []string{}
@@ -336,11 +348,16 @@ func DiscoverPortable(root, given string) (Object, error) {
 			issue("SCORING_RULE_REQUIRED", "evaluation.rule", "Identify the fixed scorer. Do not invent a scoring rule.", true)
 		}
 	}
-	if prompt == "" || label == "" || source.path == "" {
+	if program == "" || prompt == "" || label == "" || source.path == "" {
 		issue("PROGRAM_INPUT_REQUIRED", "draft", "Confirm program, prompt and input/label trees. Without a program use connect --agent portable.", false)
 	}
-	if !exists {
+	if program == "" && len(available) > 0 {
+		result["agent_options"] = [][]string{append(prefix, "connect", "--agent", "portable")}
+	}
+	if !exists && portable {
 		issue("PRODUCT_REQUIRED", "agent.runtime", "Register the built-in portable runtime in the site.", false)
+	}
+	if !exists {
 		issue("SITE_REQUIRED", "site.toml", "Run hb-host prepare --local --apply.", false)
 	}
 	practice, err := names(root, source.path, source.practice)
@@ -371,7 +388,7 @@ func DiscoverPortable(root, given string) (Object, error) {
 	}
 	result["draft"] = Object{"format": 2, "name": name, "mode": "paired", "materials": Object{"paths": notes},
 		"tasks":      Object{"path": source.path, "labels": label, "practice_dir": source.practice, "exam_dir": source.exam, "practice": practice, "exam": exam},
-		"agent":      Object{"runtime": "@portable", "model": model, "editable": agentFiles, "env": Object{}},
+		"agent":      Object{"runtime": program, "model": model, "editable": agentFiles, "env": env},
 		"evaluation": Object{"rule": grader, "artifact": "result.json", "wrong": unique(wrong), "scores": []int{}},
 		"developer":  Object{"product": developer, "model": model, "hours": 0.5, "requests": 40}}
 	result["candidates"] = Object{"programs": programs, "graders": graders, "editable": editable, "labels": answers, "inputs": inputs, "materials": notes}
@@ -380,6 +397,9 @@ func DiscoverPortable(root, given string) (Object, error) {
 		result["cases"] = []string{}
 	}
 	contract := Object{"program": "portable", "grader": `python3 SCORER LABEL OUTPUT -> {"score": number}`, "reference": "label file itself", "wrong": "required: valid format but incorrect content", "agent_args": []string{}, "grader_args": []string{"{label}", "{submission}"}, "scores": []string{"reference", "wrong", "empty"}, "model_env": "url, key, model: names only"}
+	if !portable {
+		contract["program"], contract["agent_args"] = "python3 PROGRAM PROMPT INPUT OUTPUT", defaultArgs
+	}
 	if strings.HasSuffix(grader, ".score.json") {
 		contract["grader"], contract["grader_args"] = "weighted-strings-v1", []string{}
 	}

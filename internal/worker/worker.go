@@ -21,6 +21,7 @@ type site struct {
 	Runtime   string            `json:"product_runtime"`
 	Solver    []string          `json:"native_solver"`
 	Command   []string          `json:"file_command"`
+	Program   *PairedProgram    `json:"paired_program"`
 }
 
 type task struct {
@@ -80,6 +81,9 @@ func childEnv(tmp string) ([]string, error) {
 }
 
 func (t task) productVersion(tmp string) error {
+	if t.Program != nil {
+		return t.checkEntry(tmp)
+	}
 	var desc struct {
 		Version []string `json:"version_command"`
 	}
@@ -198,7 +202,6 @@ func (t task) execute(solve bool, argv []string) (int, error) {
 		return 1, err
 	}
 	work := filepath.Join(tmp, "work")
-	var input *os.File
 	if solve {
 		work = filepath.Join(t.out, "workdir")
 		argv = t.Solver
@@ -221,12 +224,15 @@ func (t task) execute(solve bool, argv []string) (int, error) {
 			}
 			env = append(env, k+"="+v)
 		}
-		env = append(env, "HB_PYTHON="+t.python, "HB_LAUNCHER="+filepath.Join(filepath.Dir(filepath.Dir(t.path)), "launch.py"), "HB_PRODUCT_RUNTIME="+t.Runtime, "HB_LOGS="+t.out, "HB_ARTIFACT="+t.artifact)
-		input, err = os.Open(filepath.Join(t.path, "instruction.md"))
-		if err != nil {
-			return 1, err
+		if t.Program != nil {
+			argv, env, err = t.programCommand(env)
+			if err != nil {
+				return 1, err
+			}
+		} else {
+			env = append(env, "HB_PYTHON="+t.python, "HB_LAUNCHER="+filepath.Join(filepath.Dir(filepath.Dir(t.path)), "launch.py"), "HB_PRODUCT_RUNTIME="+t.Runtime)
 		}
-		defer input.Close()
+		env = append(env, "HB_LOGS="+t.out, "HB_ARTIFACT="+t.artifact)
 	} else {
 		env = append(env, "HB_WORK="+os.Getenv("HB_WORK"))
 	}
@@ -241,8 +247,25 @@ func (t task) execute(solve bool, argv []string) (int, error) {
 	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = work, env, os.Stdout, os.Stderr
-	if input != nil {
+	if solve {
+		path := filepath.Join(t.path, "instruction.md")
+		if t.redirects("{stdin}") {
+			path = filepath.Join(work, "input.txt")
+		}
+		input, err := os.Open(path)
+		if err != nil {
+			return 1, err
+		}
+		defer input.Close()
 		cmd.Stdin = input
+		if t.redirects("{stdout}") {
+			output, err := os.OpenFile(filepath.Join(work, t.artifact), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+			if err != nil {
+				return 1, err
+			}
+			defer output.Close()
+			cmd.Stdout = output
+		}
 	}
 	code := 0
 	if err = cmd.Run(); err != nil {
