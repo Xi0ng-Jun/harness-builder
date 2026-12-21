@@ -304,28 +304,32 @@ def check(state: State, gateway, task: str | None = None) -> dict:
             return ledger.append('delivery_checked', **base, outcome='passed', problems=[],
                                  task=None, area=None, run=None, manifest_sha256=manifest_hash)['data']
 
+        checked = dict(base, task=task, area=TRIAL_AREA, manifest_sha256=manifest_hash)
+
+        def completed(record):
+            problems = []
+            if record['invalid']['verdict'] == 'invalid':
+                outcome = 'invalid'
+                problems.append('the trial run met the invalid-run condition: '
+                                + record['invalid'].get('reason', ''))
+            else:
+                for name in ('run', 'score'):
+                    result = record[name + '_result']
+                    if result['timed_out']:
+                        problems.append(f'the {name} command ran into its time limit')
+                    elif result['exit_code'] != 0:
+                        problems.append(f"the {name} command ended with exit code {result['exit_code']}")
+                outcome = 'failed' if problems else 'passed'
+            checked.update(run=record['run'], outcome=outcome, problems=problems)
+            return 'delivery_checked', checked
+
         fresh = Path(tempfile.mkdtemp(prefix="hb-trial-"))
         try:
             copy = fresh / "harness"
             shutil.copytree(state.repo.path(version), copy, symlinks=True)
             make_read_only(copy)
             runner = Runner(state, TRIAL_AREA, scenario.practice, gateway=gateway, pool=POOL)
-            record = runner.run(task, version, harness=copy)
+            runner.run(task, version, harness=copy, completion=completed)
         finally:
             remove_tree(fresh)
-
-        run, score = record["run_result"], record["score_result"]
-        if record["invalid"]["verdict"] == "invalid":
-            outcome = "invalid"
-            problems = ["the trial run met the invalid-run condition: "
-                        + record["invalid"].get("reason", "")]
-        else:
-            for name, r in (("run", run), ("score", score)):
-                if r["timed_out"]:
-                    problems.append(f"the {name} command ran into its time limit")
-                elif r["exit_code"] != 0:
-                    problems.append(f"the {name} command ended with exit code {r['exit_code']}")
-            outcome = "failed" if problems else "passed"
-        return ledger.append("delivery_checked", **base, outcome=outcome, problems=problems,
-                             task=task, area=TRIAL_AREA, run=record["run"],
-                             manifest_sha256=manifest_hash)["data"]
+        return checked

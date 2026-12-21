@@ -15,6 +15,7 @@ from pathlib import Path
 
 from . import baseline, check, delivery, exam, report
 from .develop import DevSession, add_materials, make_sandbox
+from .portable import NATIVE_BINARY as WORKFLOW_BINARY
 from .state import GO_NAME, Busy, State, exclusive, holder
 
 GO_LOCK = GO_NAME
@@ -131,6 +132,11 @@ def run(
                     "report": {"json": str(json_path), "text": str(text_path)},
                 }
                 return (0 if reached else 1), payload
+
+            if WORKFLOW_BINARY:
+                from .workflow_native import execute
+                return execute(WORKFLOW_BINARY, state, gateway, target, sandbox, materials,
+                               progress, steps, finish)
 
             # 1. Access check
             last_check = ledger.last("check_finished")
