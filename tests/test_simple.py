@@ -115,6 +115,28 @@ def test_bad_grade_rejected(signoff, tmp_path, payload):
         simple.grade(stage / 'tasks/a/tests', tmp_path)
 
 
+@pytest.mark.parametrize('command', [['./judge'], ['judge'], ['/bin/true'], ['./../runtime/bin/signoff-bot'],
+                                     ['./rules.md'], ['python3', '-c', 'pass']])
+def test_executable_grader(signoff, tmp_path, command):
+    judge = signoff / 'grading/judge'
+    judge.write_text('''#!/bin/sh
+test -f "$HB_CASE_DIR/limit" || exit 1
+test -d "$HB_SUBMISSION_DIR" || exit 1
+printf '{"score":-2}\\n'
+''')
+    judge.chmod(0o755)
+    cfg = signoff / 'project.toml'
+    data = tomllib.loads(cfg.read_text())
+    data['evaluation']['command'] = command
+    cfg.write_text(task_toml.dump_toml(data))
+    if command != ['./judge']:
+        with pytest.raises(ConfigError):
+            simple.stage(signoff, tmp_path / 'stage')
+        return
+    stage = simple.stage(signoff, tmp_path / 'stage')
+    assert simple.grade(stage / 'tasks/a/tests', tmp_path, python='/no-interpreter') == -2
+
+
 @pytest.mark.parametrize('bad', ['../grading', 'grading', 'cases/a/private', 'runtime/bin', 'private/good', 'start'])
 def test_bad_editable_paths(signoff, tmp_path, bad):
     cfg = signoff / 'project.toml'

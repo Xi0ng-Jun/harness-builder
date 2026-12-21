@@ -204,7 +204,7 @@ def _prepare(config, site, rows, out, reference, score, wrong=None):
 
 
 def _run(config, out, row, reference, score, wrong=None):
-    from .portable import environment, require_consent
+    from .portable import NATIVE_BINARY, environment, require_consent
     require_consent()
     if setup.site_data(config.scenario).get('backend') != 'trusted-native':
         raise ConfigError('Refusing legacy qualification commands on the host.')
@@ -216,8 +216,10 @@ def _run(config, out, row, reference, score, wrong=None):
         env.update(HB_REFERENCE_PRODUCT=str(reference), HB_REFERENCE_SCORE=repr(score))
     if wrong is not None:
         env['HB_WRONG_PRODUCT'] = str(wrong)
-    args, timeout = ['native_worker.py', 'qualify'], 4 * config.limits['score_seconds'] + 65
-    result = scenario.call([sys.executable, '-B', *args], cwd=config.scenario, env=env,
+    timeout = 4 * config.limits['score_seconds'] + 65
+    args = ([str(NATIVE_BINARY), '_worker', 'qualify'] if NATIVE_BINARY else
+            [sys.executable, '-B', 'native_worker.py', 'qualify'])
+    result = scenario.call(args, cwd=config.scenario, env=env,
                            logs=folder, name='qualify', timeout=timeout)
     try:
         row.update(json.loads((folder / 'result.json').read_bytes()))

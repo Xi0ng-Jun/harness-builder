@@ -43,9 +43,11 @@ def grade(tests: Path, work: Path, *, python=None):
             if 'field' in settings or command == ['python3', 'score.py', '{label}', '{submission}']:
                 paths = {'{label}': str(case / 'label'), '{submission}': str(submitted / artifact)}
                 command = [paths.get(a, a) for a in command]
-            if python:
+            if command[0].startswith('./') and '..' not in Path(command[0]).parts:
+                env['PATH'] = os.defpath
+            elif python:
                 if command[0] != 'python3':
-                    raise ValueError('native verification requires a Python scorer')
+                    raise ValueError('expected a project-local executable or Python scorer')
                 command = [python, '-B', *command[1:]]
                 env.update(PATH=str(Path(python).parent) + ':' + os.defpath, PYTHONNOUSERSITE='1', PYTHONUTF8='1')
             proc = subprocess.run(command, cwd=tests / 'grading', env=env,

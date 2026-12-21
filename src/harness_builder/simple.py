@@ -133,6 +133,7 @@ with tempfile.TemporaryFile() as task:
 '''
         layout.write(product / 'launch.py', prefix + (adapter / original['launcher']).read_text(encoding='utf-8'))
         return
+    descriptor['file_command'] = command
     layout.write(product / 'product.json', json.dumps(descriptor))
     layout.write(product / 'launch.py', f'''import os
 from pathlib import Path
@@ -223,10 +224,14 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None, ex
     if not pairs and not os.access(_path(source, command[0], directory=False), os.X_OK):
         raise ConfigError('The agent program must be executable')
     grader = _command(grading)
-    if grader[0] != 'python3' or len(grader) < 2 or grader[1].startswith('-'):
-        raise ConfigError('Use an offline python3 script in grading/')
-    if not pairs:
-        _path(package, grader[1], directory=False)
+    if grader[0] == 'python3':
+        if len(grader) < 2 or grader[1].startswith('-'):
+            raise ConfigError('Use an offline python3 script in grading/')
+        if not pairs:
+            _path(package, grader[1], directory=False)
+    elif (pairs or grader[0] != './' + str(Path(grader[0])) or
+          not os.access(_path(package, grader[0], directory=False), os.X_OK)):
+        raise ConfigError('Use python3 SCRIPT or ./EXECUTABLE inside grading/')
     artifact = grading['artifact']
     if not runtime.FILE_NAME.fullmatch(artifact):
         raise ConfigError('Declare a single output file name')
@@ -414,7 +419,11 @@ def program_plan(root, site, draft, digest, *, target, options=None, trial_id=No
         plan.summary['program']['dependencies'] = agent.get('files', [])
         plan.summary['program']['score_field'] = grading.get('field', 'score')
     if 'scoring' in plan.summary:
-        plan.summary['scoring'].update(rule=grading['rule'], grader=grading['rule'] if paired else 'grading/' + grading['command'][1])
+        grader = grading['rule']
+        if not paired:
+            argv = grading['command']
+            grader = str(Path('grading') / (argv[1] if argv[0] == 'python3' else argv[0]))
+        plan.summary['scoring'].update(rule=grading['rule'], grader=grader)
     return plan, layout
 
 

@@ -316,18 +316,33 @@ def setup(project: Project, site: Site, *, qualification=False, trial=False) -> 
         if site.native:
             import sys
             from .portable import ADAPTER, NATIVE_BINARY
-            if (solver != 'hb-file-program' or not desc.get('file_editable') or
-                    any(not tomllib.loads((stage / 'tasks' / t['id'] / 'task.toml').read_text())
-                        ['environment'].get('hb_native') for t in tasks)):
+            if solver != 'hb-file-program' or not desc.get('file_editable'):
                 raise ConfigError('trusted-native requires generated file-program tasks.')
+            artifacts = {}
+            for task in tasks:
+                tid = task['id']
+                spec = tomllib.loads((stage / 'tasks' / tid / 'task.toml').read_text())
+                if spec['environment'].get('hb_native') is not True:
+                    raise ConfigError('trusted-native requires generated file-program tasks.')
+                if NATIVE_BINARY:
+                    paths = list(declared(spec.get('artifacts')))
+                    if len(paths) != 1 or Path(paths[0]).parent != Path('/work') or not runtime.FILE_NAME.fullmatch(Path(paths[0]).name):
+                        raise ConfigError(f'{tid}: expected one file under /work')
+                    artifacts[tid] = Path(paths[0]).name
             dev['backend'] = 'trusted-native'
             if NATIVE_BINARY and dev_where == ADAPTER:
                 dev['command'] = [str(NATIVE_BINARY), '_developer']
             if NATIVE_BINARY and desc.get('file_product') == 'portable':
                 site_json['native_solver'] = [str(NATIVE_BINARY), '_solver', desc['file_editable'][0]]
-            cfg['commands'] = {cmd: [sys.executable, '-B', 'native_worker.py', cmd] for cmd in cfg['commands']}
-            shutil.copyfile(PACKAGE / 'native_worker.py', stage / 'native_worker.py')
-            shutil.copyfile(PACKAGE / 'simple_grader.py', stage / 'simple_grader.py')
+            elif NATIVE_BINARY and desc.get('file_command'):
+                site_json['file_command'] = desc['file_command']
+            if NATIVE_BINARY:
+                site_json['native_artifacts'] = artifacts
+                cfg['commands'] = {cmd: [str(NATIVE_BINARY), '_worker', cmd] for cmd in cfg['commands']}
+            else:
+                cfg['commands'] = {cmd: [sys.executable, '-B', 'native_worker.py', cmd] for cmd in cfg['commands']}
+                shutil.copyfile(PACKAGE / 'native_worker.py', stage / 'native_worker.py')
+                shutil.copyfile(PACKAGE / 'simple_grader.py', stage / 'simple_grader.py')
         _json(stage / 'site.json', site_json)
         _json(stage / scenario.CONFIG_NAME, cfg)
         built = scenario.load(stage, trial=trial)

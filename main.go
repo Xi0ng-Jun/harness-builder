@@ -18,6 +18,7 @@ import (
 
 	"harness-builder/internal/gateway"
 	"harness-builder/internal/portable"
+	"harness-builder/internal/worker"
 )
 
 var version = "dev"
@@ -178,6 +179,14 @@ func run(args []string) error {
 }
 
 func main() {
+	if len(os.Args) >= 3 && os.Args[1] == "_worker" {
+		code, err := worker.Run(os.Args[2:])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "hb-host:", err)
+			os.Exit(1)
+		}
+		os.Exit(code)
+	}
 	if err := run(os.Args[1:]); err != nil {
 		if len(os.Args) > 1 && os.Args[1] == "--json" {
 			stage := "native"

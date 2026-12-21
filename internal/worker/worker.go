@@ -1,0 +1,291 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"time"
+)
+
+type site struct {
+	Backend   string            `json:"backend"`
+	Tasks     string            `json:"tasks_dir"`
+	Artifacts map[string]string `json:"native_artifacts"`
+	Runtime   string            `json:"product_runtime"`
+	Solver    []string          `json:"native_solver"`
+	Command   []string          `json:"file_command"`
+}
+
+type task struct {
+	site
+	path, artifact, python, out string
+}
+
+func read(path string, v any) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, v)
+}
+
+func dump(path string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(b, '\n'), 0600)
+}
+
+func load() (task, error) {
+	var t task
+	if err := read("site.json", &t.site); err != nil {
+		return t, err
+	}
+	id := os.Getenv("HB_TASK")
+	t.artifact = t.Artifacts[id]
+	if t.Backend != "trusted-native" || t.Tasks != "tasks" || !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`).MatchString(id) || !regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`).MatchString(t.artifact) {
+		return t, errors.New("not a trusted native task")
+	}
+	here, err := os.Getwd()
+	if err != nil {
+		return t, err
+	}
+	t.path = filepath.Join(here, t.Tasks, id)
+	if p, err := filepath.EvalSymlinks(t.path); err != nil || p != t.path {
+		return t, errors.New("unexpected task directory")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return t, err
+	}
+	t.python = filepath.Join(filepath.Dir(exe), "runtime/bin/python3")
+	t.out = os.Getenv("HB_OUT")
+	return t, nil
+}
+
+func childEnv(tmp string) ([]string, error) {
+	home := filepath.Join(tmp, "home")
+	if err := os.Mkdir(home, 0700); err != nil {
+		return nil, err
+	}
+	return []string{"HOME=" + home, "TMPDIR=" + tmp, "PATH=" + os.Getenv("PATH"), "PYTHONNOUSERSITE=1", "PYTHONUTF8=1", "PYTHONDONTWRITEBYTECODE=1"}, nil
+}
+
+func (t task) productVersion(tmp string) error {
+	var desc struct {
+		Version []string `json:"version_command"`
+	}
+	if err := read("product.json", &desc); err != nil {
+		return err
+	}
+	if len(desc.Version) == 0 {
+		return errors.New("missing version command")
+	}
+	rel, ok := strings.CutPrefix(desc.Version[0], "/opt/hb/product/")
+	if !ok || !filepath.IsLocal(rel) {
+		return errors.New("invalid version command")
+	}
+	env, err := childEnv(tmp)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, filepath.Join(t.Runtime, rel), desc.Version[1:]...)
+	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = tmp, env, os.Stdout, os.Stderr
+	return cmd.Run()
+}
+
+func (t task) qualify() error {
+	result := map[string]any{"backend": "trusted-native", "isolation": false, "passed": false}
+	fail := func(step string, err error) error {
+		fmt.Fprintln(os.Stderr, err)
+		result["step"], result["error"], result["log"] = step, "native verification failed", filepath.Join(t.out, "qualify.stderr")
+		return dump(filepath.Join(t.out, "result.json"), result)
+	}
+	tmp, err := os.MkdirTemp("", "hb-qualify-")
+	if err != nil {
+		return fail("reference", err)
+	}
+	defer os.RemoveAll(tmp)
+	ref := os.Getenv("HB_REFERENCE_PRODUCT")
+	for _, s := range []struct{ name, product string }{{"reference", ref}, {"nop", tmp}, {"replay", ref}, {"wrong", os.Getenv("HB_WRONG_PRODUCT")}} {
+		value, err := t.score(s.product, os.Stderr)
+		if err != nil {
+			return fail(s.name, err)
+		}
+		result[s.name] = value
+	}
+	if err = t.productVersion(tmp); err != nil {
+		return fail("product", err)
+	}
+	result["product"], result["passed"] = "ok", true
+	return dump(filepath.Join(t.out, "result.json"), result)
+}
+
+func (t task) privateScore() (int, error) {
+	dir := os.Getenv("HB_PRIVATE_SCORE")
+	if dir == "" {
+		return 1, errors.New("missing private score folder")
+	}
+	log, err := os.OpenFile(filepath.Join(dir, "grader.log"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return 1, err
+	}
+	defer log.Close()
+	value, err := t.score(os.Getenv("HB_PRODUCT"), log)
+	if err == nil {
+		err = dump(filepath.Join(t.out, "score.json"), map[string]json.Number{"score": value})
+	}
+	if err != nil {
+		fmt.Fprintln(log, err)
+		return 1, nil
+	}
+	return 0, nil
+}
+
+func invalid() (int, error) {
+	folder := os.Getenv("HB_RUN")
+	var meta struct{ Model string }
+	var usage struct {
+		Success  int `json:"successful_responses"`
+		Requests int
+		Groups   []struct {
+			Requests int
+			Params   struct{ Model string }
+		} `json:"request_params"`
+	}
+	err := read(filepath.Join(folder, "out/meta.json"), &meta)
+	if err == nil {
+		err = read(filepath.Join(folder, "usage.json"), &usage)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		fmt.Println("Missing native execution or gateway receipt")
+		return 10, nil
+	}
+	if err != nil {
+		return 1, err
+	}
+	count := 0
+	valid := usage.Success > 0 && meta.Model != ""
+	for _, g := range usage.Groups {
+		count += g.Requests
+		valid = valid && g.Params.Model == meta.Model
+	}
+	if !valid || count != usage.Requests {
+		fmt.Println("No successful response or inconsistent model accounting")
+		return 10, nil
+	}
+	return 0, nil
+}
+
+func (t task) execute(solve bool, argv []string) (int, error) {
+	tmp, err := os.MkdirTemp("", "hb-task-")
+	if err != nil {
+		return 1, err
+	}
+	defer os.RemoveAll(tmp)
+	env, err := childEnv(tmp)
+	if err != nil {
+		return 1, err
+	}
+	work := filepath.Join(tmp, "work")
+	var input *os.File
+	if solve {
+		work = filepath.Join(t.out, "workdir")
+		argv = t.Solver
+		if len(t.Command) > 0 {
+			if !filepath.IsLocal(t.Command[0]) {
+				return 1, errors.New("invalid file program path")
+			}
+			argv = []string{filepath.Join(t.Runtime, t.Command[0])}
+			for _, arg := range t.Command[1:] {
+				argv = append(argv, strings.ReplaceAll(arg, "{harness}", os.Getenv("HB_HARNESS")))
+			}
+		}
+		if len(argv) == 0 {
+			argv = []string{filepath.Join(os.Getenv("HB_HARNESS"), "start")}
+		}
+		for _, k := range []string{"HB_MODEL_URL", "HB_MODEL_KEY", "HB_MODEL", "HB_HARNESS"} {
+			v, ok := os.LookupEnv(k)
+			if !ok {
+				return 1, fmt.Errorf("missing %s", k)
+			}
+			env = append(env, k+"="+v)
+		}
+		env = append(env, "HB_PYTHON="+t.python, "HB_LAUNCHER="+filepath.Join(filepath.Dir(filepath.Dir(t.path)), "launch.py"), "HB_PRODUCT_RUNTIME="+t.Runtime, "HB_LOGS="+t.out, "HB_ARTIFACT="+t.artifact)
+		input, err = os.Open(filepath.Join(t.path, "instruction.md"))
+		if err != nil {
+			return 1, err
+		}
+		defer input.Close()
+	} else {
+		env = append(env, "HB_WORK="+os.Getenv("HB_WORK"))
+	}
+	if len(argv) == 0 {
+		return 1, errors.New("missing task command")
+	}
+	if err = os.Mkdir(work, 0700); err != nil {
+		return 1, err
+	}
+	if err = os.CopyFS(work, os.DirFS(filepath.Join(t.path, "environment"))); err != nil {
+		return 1, err
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = work, env, os.Stdout, os.Stderr
+	if input != nil {
+		cmd.Stdin = input
+	}
+	code := 0
+	if err = cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			return 1, err
+		}
+		code = exit.ExitCode()
+		if code < 0 {
+			code = -int(exit.Sys().(syscall.WaitStatus).Signal())
+		}
+	}
+	if solve {
+		present, err := collect(work, []string{t.artifact}, filepath.Join(t.out, "artifacts/work", t.artifact))
+		if err != nil {
+			return 1, err
+		}
+		return code, dump(filepath.Join(t.out, "meta.json"), map[string]any{"backend": "trusted-native", "isolation_passed": false, "agent_started": true, "model": os.Getenv("HB_MODEL"), "exit_code": code, "submitted": present})
+	}
+	return code, nil
+}
+
+func Run(args []string) (int, error) {
+	t, err := load()
+	if err != nil {
+		return 1, err
+	}
+	switch args[0] {
+	case "invalid":
+		return invalid()
+	case "enter":
+		return t.execute(false, args[1:])
+	}
+	if t.out == "" {
+		return 1, errors.New("missing task output folder")
+	}
+	switch args[0] {
+	case "run":
+		return t.execute(true, nil)
+	case "score":
+		return t.privateScore()
+	case "qualify":
+		return 0, t.qualify()
+	}
+	return 1, errors.New("unknown native operation")
+}

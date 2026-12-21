@@ -39,7 +39,7 @@ def discover(root, site, table=None, **options):
     found = {'programs': [str(p.relative_to(source)) for p in programs if p.is_file() and os.access(p, os.X_OK)],
              'rules': [str(p.relative_to(root)) for p in grading
                        if p.suffix.lower() in RULE_EXTENSIONS and p.read_bytes().strip()],
-             'graders': [p.name for p in grading if p.suffix == '.py'],
+             'graders': [p.name for p in grading if p.suffix == '.py' or os.access(p, os.X_OK)],
              'samples': [str(p.relative_to(root)) for p in samples],
              'artifacts': sorted(name for name, count in names.items() if count >= 2),
              'editable': [p.name + ('/' if p.is_dir() else '') for p in _children(root)
@@ -54,7 +54,7 @@ def discover(root, site, table=None, **options):
         issues.append(planning.issue('SCORING_RULE_REQUIRED', 'evaluation.rule',
                       'Provide the fixed user scoring standard in grading/ (e.g. rules.md).', user=True))
     for key, field, hint in [('programs', 'agent.command', 'Add an executable in runtime/ or runtime/bin/.'),
-                             ('graders', 'evaluation.command', 'Add an offline Python grader in grading/.'),
+                             ('graders', 'evaluation.command', 'Add a Python script or executable grader in grading/.'),
                              ('artifacts', 'evaluation.checks', 'Use the same output filename in two private/<name>/ sample folders.')]:
         if not found[key]:
             issues.append(planning.issue('PROGRAM_INPUT_REQUIRED', field, hint))
@@ -162,8 +162,8 @@ def _ask(row):
     data, found = row['draft'], row['candidates']
     agent, tasks, dev, grading = intake._sections(data)
     grading['rule'] = ask('Fixed scoring rule', found['rules'])
-    grading['command'] = ask('Grader command in grading/', [shlex.join(['python3', p]) for p in found['graders']],
-                             parse=shlex.split)
+    graders = [shlex.join(['python3', p] if p.endswith('.py') else ['./' + p]) for p in found['graders']]
+    grading['command'] = ask('Grader command in grading/', graders, parse=shlex.split)
     grading['artifact'] = ask('Output filename', found['artifacts'], parse=artifact)
     agent['command'] = ask('Command in runtime/ (include {harness} for the config directory)', parse=command)
     agent['editable'] = ask('Editable paths only (space separated; end directories with /)', parse=shlex.split)
