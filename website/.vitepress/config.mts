@@ -3,7 +3,7 @@ import { defineConfig } from 'vitepress'
 export default defineConfig({
   lang: 'zh-CN',
   title: 'harness-builder',
-  description: '让 agent 自己改进外挂，再用没见过的题验证',
+  description: '让开发 Agent 帮做题 Agent 适应一个领域，用没见过的题验证效果',
   base: process.env.VITEPRESS_BASE || '/harness-builder/',
   head: [
     ['meta', { name: 'theme-color', content: '#00b48a' }]
@@ -11,7 +11,7 @@ export default defineConfig({
   themeConfig: {
     siteTitle: 'harness-builder',
     nav: [
-      { text: '开始', link: '/guide/overview', activeMatch: '^/guide/' },
+      { text: '开始', link: '/guide/core', activeMatch: '^/guide/' },
       { text: '教程', link: '/tutorials/quickstart', activeMatch: '^/tutorials/' },
       { text: '使用指南', link: '/modules/tasks', activeMatch: '^/modules/' },
       { text: '参考', link: '/reference/cli', activeMatch: '^/reference/' }
@@ -21,6 +21,7 @@ export default defineConfig({
         text: '开始',
         collapsed: false,
         items: [
+          { text: '我们为什么做这个项目', link: '/guide/core' },
           { text: '它是什么、怎么工作', link: '/guide/overview' },
           { text: '安装和配置', link: '/guide/installation' }
         ]

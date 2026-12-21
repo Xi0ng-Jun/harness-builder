@@ -2,20 +2,20 @@
 layout: home
 hero:
   name: harness-builder
-  text: 自动改进外挂<br>用没见过的题验证
-  tagline: 你确定评分标准，由开发 Agent 在隔离环境里修改、试跑并交付。你可以自己操作，也可以让 Agent 帮你接入。留出集考试需要另行确认。
+  text: 让通用 Agent<br>更擅长你的领域
+  tagline: 你确定评分标准，开发 Agent 研究做题 Agent 遇到的问题，尝试让它下次做得更好。没有自己的 Agent，也可以从内置产品开始。
   actions:
     - theme: brand
       text: 接入我的程序
       link: /tutorials/connect
     - theme: alt
-      text: 安装和配置
-      link: /guide/installation
+      text: 我们为什么做这个项目
+      link: /guide/core
 features:
-  - title: 自动改，不用人盯
-    details: 开发 Agent 读练习日志、修改外挂、再试跑。你可以后台运行，查看进度、用量和交付路径。
+  - title: 让 Agent 自己找办法
+    details: 开发 Agent 可以研究练习记录、查阅领域资料、编写工具，再试试做题 Agent 能否用上这些改进。
   - title: 用没见过的题验证
-    details: 考试题从不进入开发沙盒。交付的版本和原版在同样的模型、设置和预算下各做一遍考试题，报告里并排列出分数和花费。
+    details: 开发 Agent 看不到考试题。你可以授权考试，把交付版和原版放在同样的条件下比较，看新题上是否也有进步。
   - title: 结果能带走
     details: 导出的是一个普通文件夹。保留原件，按交付说明切换、试用或回退。
 ---

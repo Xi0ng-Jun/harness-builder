@@ -84,7 +84,14 @@ hours = 1
 requests = 100
 ```
 
-3. 程序支持 `--version`，从 stdin 读题，在工作目录生成约定文件。离线判卷读 `HB_CASE_DIR`（题下 `private/`）和 `HB_SUBMISSION_DIR`，只输出 `{"score": 数值}`。目录以 `/` 结尾。有关联题时在 `tasks.groups` 将题号映射到同一组，禁止跨组泄漏。开发方法默认 `default`，仅按委托指定 `research-v1` 或 `research-v2`。保留已有预算，不因切换方法而移除限制。
+3. 程序支持 `--version`，从 stdin 读题，在工作目录生成约定文件。离线判卷读 `HB_CASE_DIR`（题下 `private/`）和 `HB_SUBMISSION_DIR`，只输出 `{"score": 数值}`。目录以 `/` 结尾。有关联题时在 `tasks.groups` 将题号映射到同一组，禁止跨组泄漏。
+
+## 开发方法和预算
+
+保留用户已有的选择。新项目默认 `default`，可按委托设 `developer.method` 为 `research-v1` 或 `research-v2`。后者允许开发 Agent 改进自己的工作方式或分派子任务，不要求它这么做。只交付做题版本。
+
+切换方法不会移除模板里的上限。用户明确要求只限开发时间时，`research-v2` 可保留 `developer.hours` 并省略 `developer.requests`。单次做题的 `limits.run_budget` 另行核对，不擅自放宽。确认计划时分别报告开发总额、单题限制、交付检查方式和考试范围。交付不等于提分，缺少同题同条件的原版成绩时不能报告提升幅度。
+
 ## 检查与创建
 
 把**补齐的 draft 对象本身**作为 JSON 传入 `hb-host --json connect --check` 的 stdin，不是整个响应，不是 TOML。不要重复传表格参数，不在草稿里写 `deadline`。修正映射、参数和依赖，核对 `program`、`split`、`scoring` 和 `budget`。检查通过只表示静态可解析。获准后把同一份草稿交给 `hb-host --json connect --apply`，必要时附加 `--time-limit`。检查 `created=true`，此时 `ready=false` 是正常的。已有配置可以只校验候选草稿；`PROJECT_EXISTS` 时回到 `plan`，勿覆盖。可用 Python 标准库传值：

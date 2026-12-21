@@ -253,7 +253,7 @@ cp /solution/golden.json /work/result.json
 
 判卷脚本读交卷文件，把一个数字写到 `/logs/verifier/reward.txt`。也可以写 JSON 到 `/logs/verifier/reward.json`，形如 `{"reward": 0.75}`。分数必须是有限的数，不能是布尔值或 `NaN`。
 
-**尽量给部分分。** 只有 0 和 1 的判卷，会让开发 agent 在很长时间里看到的全是 0，看不出哪次修改更接近目标。把评分拆成几项，每项对了给一部分分数，它能更快找到方向。
+**按用户确定的标准判卷。** 如果要求全部正确才通过，就保留 0 和 1 两种结果。若原规则允许分项给分，按确认过的权重计算。不要为了让练习成绩看起来有变化而改评分。
 
 下面的模板检查四项指标，每项 0.25 分，任何意外情况都稳定地给 0 分：
 
@@ -332,7 +332,7 @@ groups = { ota-cap1 = "ota", ota-cap2 = "ota" }
 4. 任务和格式要求：<做题者要做什么；输入在容器的哪个路径；结果写到哪个绝对路径；字段和格式>
 5. 正确结果文件：<路径>
 6. 格式正确但内容错误的结果文件：<路径>
-7. 评分标准：<怎么打分；有多项指标时给 0 到 1 之间的部分分>
+7. 固定评分标准：<指标、计算方式、缺交和错误如何计分，附样例和预期分数>
 
 步骤：
 1. 运行 hb-host tasks new <题号>，并把题号加进 project.toml 的 [tasks]。
@@ -340,11 +340,11 @@ groups = { ota-cap1 = "ota", ota-cap2 = "ota" }
 3. 核对 task.toml 的 artifacts 与题面的交卷路径完全一致；不加任何联网设置。
 4. 把公开输入放进 environment/，写 Dockerfile；镜像保留 python3，不要 COPY solution/ 或 tests/。
 5. 写 solution/solve.sh，产出全部交卷文件。
-6. 写 tests/test.sh，按评分标准把分数写到 /logs/verifier/reward.txt，出错时写 0。
+6. 写 tests/test.sh，按固定标准把分数写到 /logs/verifier/reward.txt。遇到规则没说清楚的情况先问我，不要自行定分。
 7. 把错误结果放到 samples/<题号>-wrong/artifacts/ 下，路径是容器路径去掉开头的 /。不要放进 tasks/ 或 materials/。
 8. 依次运行 hb-host tasks check、hb-host setup、
    hb-host tasks check --run <题号> --wrong samples/<题号>-wrong。
-   有失败就看 task-check/<时间>/<题号>/ 下的日志并修正，直到五项都符合预期。
+   有失败就看 task-check/<时间>/<题号>/ 下的日志，核对实现。不要根据实测结果改规则或预期分数。
 ```
 
 ## 用现成的题集 {#taskset}

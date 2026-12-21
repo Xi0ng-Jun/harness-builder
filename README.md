@@ -1,10 +1,12 @@
 # harness-builder
 
-同一个模型，配上不同的提示词、工具、配置和脚本，做同一件事的成功率可以差很多。这些“模型以外、决定 agent 怎么做事”的文件，这里统称**外挂**（harness）。
+**先读 [core.md](core.md)**。它记录了我们为什么做这个项目。其他文档与它冲突时，以它为准。
 
-`harness-builder`（命令 `hb-host`）让一个 agent 在隔离沙盒里替你改进外挂。你提供固定的评分标准，工具保留原版，交付新版本和运行记录。是否在留出集上考试由你单独决定。
+我们想把「让通用 Agent 更擅长一个领域」这件事也交给 Agent。你定好评分标准，开发 Agent 研究做题 Agent 在练习中遇到的问题，尝试把领域经验变成它下次也能用的能力。
 
-开发 Agent 还可以改进自己的工具、源码、插件和研究流程，或并行委派子任务。见 [research-v2 与 ALW 实验](docs/research-v2.md)。默认方法不变。
+同一个模型，配上不同的说明、工具和脚本，做同一件事的表现可以差很多。我们把模型之外决定 Agent 怎样做事的这些东西叫作**外挂**（harness）。`hb-host` 是操作这个工具的命令。
+
+开发 Agent 能否在研究一个领域的过程中，也改进自己的工作方式？这是我们在 [research-v2](docs/research-v2.md) 里探索的问题。它可以改自己的工具，也可以找其他 Agent 分工。是否需要这样做，由它自己判断。
 
 ## 从自己的业务开始
 
@@ -66,8 +68,8 @@ hb-host results                     # 查看原版分数、开发试跑、停止
 ## 工作方式
 
 - 你决定：什么结果更好。可以采用已有基准的固定判卷，也可以给出业务评分规则。没有固定标准，不启动优化。没有自己的 Agent，可以从 `dsh`、`claude-code` 或 `codex` 开始。
-- 它去做：开发 agent 读练习题的运行日志、修改外挂、试跑，直到交付或预算用尽。另行授权考试后，交付版和原版在相同设置下比较。
-- 你得到：交付后的外挂文件夹、运行记录和回退方式。另行考试后才会得到留出集的并排分数和花费报告。
+- 它去做：开发 Agent 可以查看练习记录、修改做题外挂、试跑和比较结果，直到交付或预算用尽。它看不到考试题。
+- 你得到：运行记录，以及成功交付时的外挂和回退说明。考试需要你明确授权。要判断有没有进步，得看原版和交付版在同一批新题、相同条件下的成绩。
 
 ![工作流程](docs/assets/overview-flow.svg)
 
@@ -144,7 +146,7 @@ hb-host results            # 随时查看进度、用量、候选与交付路径
 `main` 是安装和开发的共同主干。新功能从最新 `main` 分支开发，测试通过后合回。`research-v2` 是主干内可选的开发方法，无需切换 Git 分支。复现实验时请记录 `git rev-parse HEAD` 的完整提交号，避免跟随移动的分支。
 
 - `website/`：文档站的源文件。本地预览：`cd website && npm install && npm run docs:dev`。
-- `docs/`：设计文档（`method-design.md`、`product-design.md`）和接口说明（`scenario-interface.md`、`harbor-adapter.md`），写给要改这个工具的人。
+- `docs/`：[当前研究实验](docs/research-v2.md)、[场景接口](docs/scenario-interface.md)和 [Harbor 接入](docs/harbor-adapter.md)。[早期方法设计](docs/method-design.md)和[早期产品设计](docs/product-design.md)保留当时的想法和取舍。
 - `tools/offline_demo.py`：不需要 Docker 和模型服务的全流程自测，`python3 tools/offline_demo.py <wheel 文件>`。
 - [首次使用评估](docs/assessments/first-use/README.md)：非工单场景的本地复现方法、测试结果和适用边界。
 - 测试：`PYTHONPATH=src python3 -m pytest -q tests`。

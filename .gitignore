@@ -5,3 +5,8 @@ __pycache__/
 website/node_modules/
 website/.vitepress/dist/
 website/.vitepress/cache/
+/.venv/
+/var/
+/.cc-history/
+/dist-release/
+/docs/field-notes/

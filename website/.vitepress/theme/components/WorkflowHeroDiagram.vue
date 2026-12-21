@@ -51,10 +51,10 @@ const STAGES: StageMeta[] = [
   {
     id: 'all',
     label: '全部',
-    heading: '从题目和程序，到报告和外挂',
+    heading: '从评分标准开始',
     summary:
-      '你准备要优化的程序、练习题和考试题。开发 agent 在断网沙盒里用练习题反复修改外挂；交付的版本再和原版一起做考试题；最后得到对比报告和导出的外挂。',
-    command: 'hb-host new demo --example tiny && cd demo && hb-host setup && hb-host go --exam --detach',
+      '你确定什么算好。开发 Agent 用练习题研究怎样改进做题 Agent。交付后，可以在没见过的题上验证效果。图中以包含考试的 Harbor 项目为例。',
+    command: 'hb-host plan',
     activeNodes: [
       'input-product',
       'input-tasks',
@@ -73,29 +73,29 @@ const STAGES: StageMeta[] = [
   {
     id: 'prepare',
     label: '① 准备',
-    heading: '准备程序、题目和参考材料',
+    heading: '按你的标准准备题目和判卷',
     summary:
-      '做题产品用内置的 dsh、claude-code、codex，或接入自己的程序。题目分成练习题和考试题两组。有文档、规范或经验笔记的话放进 materials/，没有可以不放。',
-    command: 'hb-host new my-proj && cd my-proj && hb-host tasks new case-01 && hb-host tasks check --run',
+      '可以委托 Agent 按你的规则准备案例和判卷。选内置产品或自己的程序做题，分开练习题和考试题。文档、规范或经验笔记可以作为参考材料。',
+    command: 'hb-host init --rule grading/rules.md',
     activeNodes: ['input-product', 'input-tasks', 'input-materials'],
     activeFlows: ['in-to-loop'],
   },
   {
     id: 'setup',
     label: '② 检查和组装',
-    heading: '检查环境，锁定划分，生成场景',
+    heading: '检查环境，核对评分和题目划分',
     summary:
-      'doctor 检查 Docker、Harbor、密钥和模型服务是否可用。setup 把配置和题目组装成场景，并锁定哪些是练习题、哪些是考试题。原始外挂记为 v0。',
-    command: 'hb-host doctor --model && hb-host setup',
+      '检查本地配置，用已知样例核对判卷结果。检查练习题和考试题的划分、模型与预算，确认计划后再开始正式运行。',
+    command: 'hb-host doctor && hb-host plan --test',
     activeNodes: ['input-product', 'input-tasks', 'loop-setup', 'loop-harness', 'guardrail'],
     activeFlows: ['in-to-loop'],
   },
   {
     id: 'loop',
     label: '③ 开发',
-    heading: '开发 agent 读日志、改外挂、试跑，直到交付',
+    heading: '开发 Agent 研究做题过程，尝试改进',
     summary:
-      'go 先做接入检查和基线，然后启动开发 agent。它在断网沙盒里只能看到练习题和运行日志，每次试跑存下一个外挂版本。它交付的版本要在干净环境里再试跑一次，通过才算数。',
+      '开发 Agent 可以看做题记录、读材料、试用工具，自己决定从哪里改。它选择一个做题版本交付。交付检查不要求提分。',
     command: 'hb-host go --detach && hb-host status',
     activeNodes: ['input-materials', 'loop-dev', 'loop-harness', 'loop-container', 'guardrail'],
     activeFlows: ['loop-cycle'],
@@ -103,10 +103,10 @@ const STAGES: StageMeta[] = [
   {
     id: 'exam',
     label: '④ 考试',
-    heading: '交付版和原版做同一批考试题',
+    heading: '获准后，用没见过的题验证',
     summary:
-      '考试题从未进过开发沙盒。交付的版本和原版 v0 用同样的模型、设置和预算各做一遍，报告并排列出两者的分数和花费。',
-    command: 'hb-host go --exam --detach',
+      '考试题从未进过开发沙盒。要判断是否提分，就让交付版和原版 v0 用同样的模型、设置和预算做同一批考试题。先核对考试计划，确认后再开考。',
+    command: 'hb-host plan --exam',
     activeNodes: ['input-tasks', 'loop-harness', 'loop-container', 'loop-exam', 'guardrail', 'out-report'],
     activeFlows: ['loop-to-report'],
   },
@@ -115,7 +115,7 @@ const STAGES: StageMeta[] = [
     label: '⑤ 导出',
     heading: '把交付的外挂导出成一个文件夹',
     summary:
-      'export 核对记录后，把交付的外挂复制成一个普通文件夹，附一份说明。可以直接用在生产环境，也可以作为下一轮优化的起点。',
+      'export 核对记录后，把交付的外挂复制成一个普通文件夹，附一份说明。可以先在公开案例上试用，也可以作为下一轮优化的起点。',
     command: 'hb-host export ./out',
     activeNodes: ['loop-harness', 'out-export'],
     activeFlows: ['loop-to-export'],
@@ -197,7 +197,7 @@ onBeforeUnmount(() => {
       <div class="hb-wf__col hb-wf__col--input">
         <div class="hb-wf__col-head">
           <span class="hb-wf__col-tag">INPUT</span>
-          <span class="hb-wf__col-title">你准备的</span>
+          <span class="hb-wf__col-title">实验需要的</span>
         </div>
 
         <div :class="['hb-node', { 'is-active': isNodeActive('input-product') }]">
@@ -211,7 +211,7 @@ onBeforeUnmount(() => {
         <div :class="['hb-node', { 'is-active': isNodeActive('input-tasks') }]">
           <div class="hb-node__head">
             <span class="hb-node__dot" aria-hidden="true" />
-            <span class="hb-node__title">练习题和考试题</span>
+            <span class="hb-node__title">固定评分标准和题目</span>
           </div>
           <p class="hb-node__meta">练习题给开发 agent 反复试；考试题它看不到</p>
         </div>
@@ -323,7 +323,7 @@ onBeforeUnmount(() => {
                 <span class="hb-node__dot" aria-hidden="true" />
                 <span class="hb-node__title">交付检查和考试</span>
               </div>
-              <p class="hb-node__meta">交付版先试跑一次，再和原版做考试题</p>
+              <p class="hb-node__meta">核对交付版本，获准后再考新题</p>
             </div>
           </div>
         </div>

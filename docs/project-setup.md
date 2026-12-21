@@ -19,7 +19,9 @@ hb-host go --detach
 hb-host results
 ```
 
-`tasks check` 只读题目，几秒钟，说出每道题能否接入；`tasks check --run` 在 `setup` 之后把每道题在 Harbor 里跑一遍，不调用模型，见 `task-preflight.md`。模板里每组键上面都有说明和例子。所有值都要写明，没有隐含的默认值；`<...>` 是待填的占位，两个题号列表起初是空的。`hb-host new 名字 --example tiny` 另带两道教学题，见项目里的 `README.md`。
+`tasks check` 只读题目，几秒钟，说出每道题能否接入；`tasks check --run` 在 `setup` 之后把每道题在 Harbor 里跑一遍，不调用模型，见[验题说明](task-preflight.md)。模板里的 `<...>` 是待填的占位，两个题号列表起初是空的。`hb-host new 名字 --example tiny` 另带两道教学题，见项目里的 `README.md`。
+
+`project.toml` 的 `[developer]` 选择开发产品、模型、方法和预算。`method` 默认是 `default`。选择 [research-v2](research-v2.md) 后可只按 `hours` 限制开发时间，但要明确删掉模板里的 `requests`。站点文件的同名小节只管开发环境和启动参数。
 
 ## site.toml：每台机器一份
 

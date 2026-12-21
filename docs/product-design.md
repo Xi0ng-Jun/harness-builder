@@ -1,6 +1,6 @@
 # harness-builder 产品化设计（2026-12-03 定稿）
 
-> 历史设计，保留当时的技术取舍。当前使用流程见[业务接入](../website/tutorials/connect.md)和[操作 Agent 手册](../skills/hb-operator/SKILL.md)。0.3.0 区分主机接入与隔离开发，正式运行和开考分别授权；下面的早期命令不作为操作指南。
+> 历史设计，保留当时的技术取舍。项目现在的想法以 [core.md](../core.md) 为准。用户要先确定评分标准，配置和案例可以委托 Agent 准备。当前流程见[业务接入](../website/tutorials/connect.md)和[操作 Agent 手册](../skills/hb-operator/SKILL.md)。下面的早期命令不作为操作指南。
 
 ## 1. 背景和目标
 

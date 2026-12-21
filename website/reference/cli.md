@@ -55,7 +55,7 @@
 
 `--json` 放在子命令前。以上命令及 `status` 的业务响应都包含 `schema_version`、`stage`、`ready`、`issues`、`next_action`。`next_command` 是可选的参数数组，不带 `--json`，不能视作执行授权。计划的 `launch_issues` 列出缺失的本地模型环境，`launch_ready` 不代表服务已经实测。`PLAN_CHANGED` 不能沿用旧批准，`SCORING_RULE_REQUIRED` 要向用户询问，`BUDGET_EXHAUSTED` 不自动追加额度。`plan --exam` 和默认 `plan` 的编号不同，必须分别确认。改变沙盒、材料、目标阶段等选项时也要按相同选项预览。
 
-`[developer] method` 默认是 `"default"`。显式选择 `"research-v1"` 可用练习历史、版本比较、还原、批量试跑和跨会话研究快照。`"research-v2"` 还支持独立保存研究工具版本、委派子任务。切换方法不会移除已有预算，冻结后换方法需新实验。离线发行包里的 `skills/hb-operator/SKILL.md` 只供主机操作者使用。
+`[developer] method` 默认是 `"default"`。`"research-v1"` 提供练习历史、版本比较、还原、批量试跑和跨会话研究快照。[`"research-v2"`](/modules/optimization#research-v2) 还允许开发 Agent 独立保存研究工具版本、分派子任务和指定保底交付版。切换方法不会移除已有预算，冻结后换方法需新实验。离线发行包里的 `skills/hb-operator/SKILL.md` 只供主机操作者使用。
 
 ### 准备
 
@@ -93,7 +93,7 @@
 | `hb-host exam [--close]` | 考试。`--close` 按现状结束一场没考完的考试 |
 | `hb-host status` | 当前在做什么、开发用量、交付和考试的结果 |
 | `hb-host stop` | 让正在进行的操作收尾并停止 |
-| `hb-host limits [键=值]...` | 不带参数时列出限额；带参数时修改，值是 JSON。键：`run_seconds`、`score_seconds`、`enter_seconds`、`run_budget`、`dev_budget`、`dev_seconds`、`parallel_runs` |
+| `hb-host limits [键=值]...` | 不带参数时列出限额。仅未冻结的场景允许用 JSON 值修改；已冻结计划不能直接改，用 `status` 查看实际用量 |
 
 `go` 和 `develop` 还接受 `--sandbox container|local`（默认 `container`；`local` 不用容器，只用于本机测试，没有隔离）和 `--materials <文件夹>`。
 
@@ -206,12 +206,13 @@ uses = 1
 | `[solver] settings` | 固定的做题设置，外挂改不了。可用的项取决于产品，没有就写 `{}` |
 | `[solver] harness` | 可选。用一个已有的外挂文件夹作为起点，代替产品自带的初始外挂 |
 | `[developer] product`、`model` | 开发 agent 和它用的模型 |
+| `[developer] method` | `default`（默认）、`research-v1` 或 `research-v2` |
 | `[developer] hours` | 整个开发阶段最多几小时 |
 | `[developer] requests` | 开发 Agent、子任务和开发试跑合计的请求上限。仅 `research-v2` 可省略，省略后不限制开发总请求数 |
 | `[limits] score_seconds` | 一次判卷最多几秒 |
 | `[limits] enter_seconds` | 开发 agent 进题目环境执行一条命令最多几秒 |
 | `[limits] parallel_runs` | 同时进行几个运行 |
-| `[limits] run_budget` | 一次做题的模型用量上限。可用 `requests`、`input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、`total_tokens` |
+| `[limits] run_budget` | 一次做题的模型用量上限。可用 `requests`、`input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、`total_tokens`。`{}` 表示不设单次用量上限，时间限制仍生效 |
 | `[exam] repeats` | 每道考试题、每个对比对象做几次 |
 | `[exam] aggregate` | 多个分数怎么合成一个：`mean`、`median`、`min`、`max`、`sum` |
 | `[exam] failure_score` | 一次运行没得到分数时记几分 |

@@ -123,12 +123,12 @@ time:     each run gives the solver at most 7180 s (7200 s - 20 s reserve); 2 of
 `hb-host status` 里 `last designated: none`，而时间或请求快用完了。
 
 - 看开发 agent 在做什么：`state/sessions/sNNNN/agent.stdout`，以及它在 `state/workspace/` 里留的笔记。
-- 预算确实不够：`hb-host limits dev_budget='{"requests":N}'` 或 `dev_seconds=N` 调大，再运行 `hb-host go`。
-- 练习题的分数一直是 0，看不出方向：判卷只有 0 和 1 时常这样。考虑改成给部分分，见[准备题目](/modules/tasks)。
+- 使用 `research-v2` 时，再看 `researcher` 行的 `solver fallback`。保底版不是正式提名，`none` 表示尚未选定。确认剩余时间和请求额度，不要擅自加额或重开实验。
+- 练习题一直是 0：先看是否交出了预期文件、判卷是否正常结束，再对照执行记录找原因。怀疑判卷有误时保留样例，交给用户核实。不要因为低分改变本轮标准。
 
 ### 交付检查没通过
 
-`hb-host status` 的 `delivery` 一段写着原因。常见的是外挂依赖了只在开发沙盒里才有的东西（工作区里的文件、沙盒里装的工具），到了干净的题目环境里就不能用。记录在 `state/dev/trial/runs/rNNNN/`，开发 agent 下一次会话能看到；`hb-host go` 会自动让它接着改。
+先看 `hb-host status` 的 `delivery`，核对提名版本、可执行的 `start` 和非空的 `MANIFEST.md`。只做静态检查时没有试跑记录。若已经试跑，查 `state/dev/trial/runs/rNNNN/`，看外挂是否依赖只在开发沙盒里才有的文件或工具。还有开发预算时，`go` 可以让开发 Agent 接着改。
 
 ### 强行终止后留下了容器或属主不对的文件
 
@@ -158,6 +158,7 @@ docker run --rm -v "$PWD/state:/s" python:3.12-bookworm chown -R "$(id -u):$(id 
 | 考试的运行 | `state/exam/xNNNN/runs/rNNNN/` |
 | 开发 agent 自己的输出 | `state/sessions/sNNNN/agent.stdout`、`agent.stderr` |
 | 开发 agent 的工作区和笔记 | `state/workspace/` |
+| `research-v2` 研究版本和子任务 | `state/researcher/versions/` 和 `state/workspace/research/workers/`；没有委派时可能没有子任务目录 |
 | 外挂的各个版本 | `state/harness/versions/vN/` |
 | 每个模型请求的记录 | `state/model-requests.jsonl` |
 | 验题（`tasks check --run`） | `task-check/<时间>/<题号>/` |
