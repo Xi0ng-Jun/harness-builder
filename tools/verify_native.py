@@ -130,6 +130,54 @@ print(json.dumps({'score': -2 if not answer.exists() else int(label.read_bytes()
     print('PASS: Python and Go workers agree on all five actions and malformed scores')
 
 
+def compare_approval(binary, frozen, root):
+    ledger = frozen.parent / 'ledger/ledger.jsonl'
+    entries = {e['kind']: e['data'] for e in map(json.loads, ledger.read_bytes().splitlines())}
+    approval = entries['plan_accepted']
+    expected = entries['evaluation_frozen']['snapshot_hash']
+    python = binary.parent / 'runtime/bin/python3'
+    old = subprocess.check_output([python, '-I', '-B', '-c',
+        'import sys; from harness_builder.harness_repo import tree_hash; print(tree_hash(sys.argv[1]))', frozen],
+        text=True, env={}).strip()
+    assert old == expected
+    request = dict(root=str(frozen), snapshot_hash=expected, inputs=approval['inputs'], plan_id=approval['plan_id'])
+
+    def verify_request(data, reason=None):
+        p = subprocess.run([binary, '_verify-approval'], env={}, capture_output=True, timeout=10,
+                           input=json.dumps(data), text=True)
+        if reason is None:
+            assert p.returncode == 0 and p.stdout.strip() == expected, p
+        else:
+            assert p.returncode == 1 and not p.stdout and reason in p.stderr, p
+
+    verify_request(request)
+    changed = json.loads(json.dumps(request))
+    changed['inputs']['limits']['dev_seconds'] += 1
+    verify_request(changed, 'PLAN_CHANGED')
+    changed = json.loads(json.dumps(request))
+    changed['inputs']['target'] = 'exam'
+    verify_request(changed, 'PLAN_CHANGED')
+    # Exercise mutations on a separate copy. The real experiment remains read-only.
+    copy = root / 'frozen copy'
+    shutil.copytree(frozen, copy, symlinks=True)
+    request['root'] = str(copy)
+    verify_request(request)
+    prompt = copy / 'scenario/harness/prompt.txt'
+    mode = prompt.stat().st_mode
+    prompt.chmod(mode ^ 0o100)
+    verify_request(request, 'Frozen snapshot changed')
+    prompt.chmod(mode)
+    request['snapshot_hash'] = ''
+    for name in ('method', 'evaluation'):
+        file = copy / f'{name}.json'
+        original = file.read_bytes()
+        file.chmod(0o600)
+        file.write_text(json.dumps(dict(json.loads(original), changed=True)))
+        verify_request(request, f'frozen {name} differs')
+        file.write_bytes(original)
+    print('PASS: matching approval and tree identities, rejected altered scope, budget, method, evaluation and executable bit')
+
+
 def verify(archive, root, model, *, builtin=False):
     with tarfile.open(archive) as tar:
         tar.extractall(root, filter='data')
@@ -197,6 +245,7 @@ def verify(archive, root, model, *, builtin=False):
     assert (Path(result['output']) / 'harness/prompt.txt').read_text() == 'Revised'
     assert (cwd / 'prompt.txt').read_text() == original_prompt
     frozen = cwd / '.hb/experiments/000001/state/frozen/scenario'
+    compare_approval(binary, frozen.parent, root)
     config = json.loads((frozen / 'scenario.json').read_bytes())
     assert config['developer']['command'] == [str(binary), '_developer']
     assert config['commands'] == {op: [str(binary), '_worker', op]

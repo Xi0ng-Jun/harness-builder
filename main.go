@@ -18,6 +18,7 @@ import (
 	"syscall"
 
 	"harness-builder/internal/gateway"
+	"harness-builder/internal/identity"
 	"harness-builder/internal/portable"
 	"harness-builder/internal/worker"
 )
@@ -94,6 +95,9 @@ func progress(args []string) (map[string]any, string, error) {
 }
 
 func run(args []string) error {
+	if len(args) == 1 && args[0] == "_verify-approval" {
+		return identity.Verify(os.Stdin, os.Stdout)
+	}
 	if len(args) == 1 && args[0] == "_developer" {
 		return portable.Develop()
 	}

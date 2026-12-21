@@ -6,6 +6,7 @@ from importlib.metadata import PackageNotFoundError, version
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
@@ -141,6 +142,26 @@ def _reject_legacy(ledger: Ledger) -> None:
             raise ConfigError('LEGACY_READ_ONLY: historical experiment has no frozen evaluation')
 
 
+def _snapshot_hash(frozen, plan, *, record=None):
+    from .portable import NATIVE_BINARY
+    expected = record['data'].get('snapshot_hash') if record is not None else None
+    if frozen.is_symlink() or (record is not None and (not isinstance(expected, str) or len(expected) != 64)):
+        raise ConfigError('Frozen snapshot changed; refusing to continue')
+    if not NATIVE_BINARY:
+        value = tree_hash(frozen)
+        if expected is not None and expected != value:
+            raise ConfigError('Frozen snapshot changed; refusing to continue')
+        return value
+    request = dict(root=str(frozen.absolute()), plan_id=plan.summary['plan_id'],
+                   inputs=plan.inputs, snapshot_hash=expected or '')
+    result = subprocess.run([NATIVE_BINARY, '_verify-approval'], env={}, capture_output=True,
+                            input=json.dumps(request, allow_nan=False).encode())
+    value = result.stdout.strip()
+    if result.returncode or len(value) != 64 or not all(c in b'0123456789abcdef' for c in value):
+        raise ConfigError(result.stderr.decode(errors='replace').strip() or 'Cannot verify frozen inputs')
+    return value.decode('ascii')
+
+
 def _start(ns, plan: planning.Plan) -> State:
     root = ns.state
     frozen = root / 'frozen'
@@ -152,13 +173,13 @@ def _start(ns, plan: planning.Plan) -> State:
     if record is None:
         _reject_legacy(ledger)
         _snapshot(ns, plan, frozen)
+        snapshot_hash = _snapshot_hash(frozen, plan)
     else:
         if last and last['data']['inputs']['material_files'] != plan.inputs['material_files']:
             raise ConfigError('Plan frozen; new materials are no longer accepted')
         if not last or _fixed(last['data']['inputs']) != _fixed(plan.inputs):
             raise ConfigError('Frozen inputs changed; start a new experiment')
-        if frozen.is_symlink() or tree_hash(frozen) != record['data']['snapshot_hash']:
-            raise ConfigError('Frozen snapshot changed; refusing to continue')
+        snapshot_hash = _snapshot_hash(frozen, plan, record=record)
         change = _budget_change(last['data']['inputs']['limits'], plan.inputs['limits'])
         if change and ledger.last('exam_started'):
             raise ConfigError('Cannot increase development limits after an exam has started')
@@ -173,26 +194,25 @@ def _start(ns, plan: planning.Plan) -> State:
             release = version('harness-builder')
         except PackageNotFoundError:
             release = 'source'
-        ledger.append('evaluation_frozen', evaluation_id=plan.inputs['evaluation_id'],
-                      hb_version=release,
-                      **({'program': plan.summary['program']} if 'program' in plan.summary else {}),
-                      method_id=plan.inputs['method_id'], snapshot_hash=tree_hash(frozen),
-                      protocol=method.load(plan.summary['method'])['protocol'],
-                      developer_command=scene.developer['command'], source=str(ns.scenario))
+        record = ledger.append(
+            'evaluation_frozen', evaluation_id=plan.inputs['evaluation_id'], hb_version=release,
+            **({'program': plan.summary['program']} if 'program' in plan.summary else {}),
+            method_id=plan.inputs['method_id'], snapshot_hash=snapshot_hash,
+            protocol=method.load(plan.summary['method'])['protocol'],
+            developer_command=scene.developer['command'], source=str(ns.scenario))
     if not last or last['data']['plan_id'] != plan.summary['plan_id']:
         ledger.append('plan_accepted', plan_id=plan.summary['plan_id'], inputs=plan.inputs,
                       target=plan.inputs['target'], budget_change=change)
     if imported := plan.inputs.get('baseline_import'):
         from . import baseline_import
         baseline_import.install(state, imported)
-    snapshot_hash = ledger.last('evaluation_frozen')['data']['snapshot_hash']
+
     def revalidate():
         latest = _resolve(ns)
         planning.authorize(latest.summary, plan.summary['plan_id'], exam=plan.inputs['target'] == 'exam')
         if ledger.last('plan_accepted')['data']['plan_id'] != plan.summary['plan_id']:
             raise ConfigError('Plan changed between stages')
-        if frozen.is_symlink() or tree_hash(frozen) != snapshot_hash:
-            raise ConfigError('Frozen snapshot changed; refusing to continue')
+        _snapshot_hash(frozen, latest, record=record)
     state.revalidate = revalidate
     state.approved_materials = tuple(sorted((frozen / 'materials').glob('*/*')))
     return state

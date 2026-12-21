@@ -12,6 +12,13 @@ from test_simple import signoff  # noqa: F401 - fixture needed by qualifying
 from project_support import approved, call, native_samples
 
 
+@pytest.mark.parametrize('data', [{}, {'snapshot_hash': None}, {'snapshot_hash': ''}, {'snapshot_hash': 0}])
+def test_resume_requires_recorded_snapshot_hash(tmp_path, data):
+    from harness_builder import authorization
+    with pytest.raises(authorization.ConfigError, match='Frozen snapshot changed'):
+        authorization._snapshot_hash(tmp_path, None, record={'data': data})
+
+
 def test_go_prepares_fresh_project_without_manual_setup(qualifying, capsys, monkeypatch):
     from contextlib import nullcontext
     monkeypatch.setenv('HB_UPSTREAM_KEY', 'test-only')

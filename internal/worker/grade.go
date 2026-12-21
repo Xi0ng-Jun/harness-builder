@@ -2,7 +2,6 @@
 package worker
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"unicode/utf8"
+
+	"harness-builder/internal/identity"
 )
 
 // Pin every component of a live submission. The leaf must be a single-link
@@ -60,51 +60,8 @@ func collect(root string, parts []string, dst string) (bool, error) {
 	return err == nil, err
 }
 
-// encoding/json normally keeps the last duplicate key. A score or any
-// nested detail with two interpretations must fail verification instead.
-func uniqueValue(d *json.Decoder) (any, error) {
-	token, err := d.Token()
-	if err != nil {
-		return nil, err
-	}
-	switch token {
-	case json.Delim('{'):
-		obj := map[string]any{}
-		for d.More() {
-			k, err := d.Token()
-			if err != nil {
-				return nil, err
-			}
-			name := k.(string)
-			if _, exists := obj[name]; exists {
-				return nil, errors.New("ambiguous duplicate score or detail field")
-			}
-			obj[name], err = uniqueValue(d)
-			if err != nil {
-				return nil, err
-			}
-		}
-		_, err = d.Token()
-		return obj, err
-	case json.Delim('['):
-		for d.More() {
-			if _, err := uniqueValue(d); err != nil {
-				return nil, err
-			}
-		}
-		_, err = d.Token()
-		return nil, err
-	}
-	return token, nil
-}
-
 func parseScore(data []byte, field string) (json.Number, error) {
-	if !utf8.Valid(data) || !json.Valid(data) {
-		return "", errors.New("expected a single JSON result")
-	}
-	d := json.NewDecoder(bytes.NewReader(data))
-	d.UseNumber()
-	value, err := uniqueValue(d)
+	value, err := identity.Decode(data)
 	if err != nil {
 		return "", err
 	}
