@@ -90,7 +90,7 @@ func TestDiscoverPackageFiles(t *testing.T) {
 	check("editable", []string{"config/", "config.json", "plugins/", "prompt.txt", "prompts/", "settings.toml"})
 
 	draft := row["draft"].(Object)
-	if draft["format"] != 2 || draft["name"] != filepath.Base(root) {
+	if draft["format"] != int64(2) || draft["name"] != filepath.Base(root) {
 		t.Fatal(draft)
 	}
 	agent := draft["agent"].(Object)
@@ -106,7 +106,7 @@ func TestDiscoverPackageFiles(t *testing.T) {
 		t.Fatal(evaluation)
 	}
 	developer := draft["developer"].(Object)
-	if developer["product"] != "portable" || developer["model"] != "" || developer["method"] != "default" || developer["hours"] != 0.75 || developer["requests"] != 200 {
+	if developer["product"] != "portable" || developer["model"] != "" || developer["method"] != "default" || developer["hours"] != 0.75 || developer["requests"] != int64(200) {
 		t.Fatal(developer)
 	}
 	wantSite, err := filepath.EvalSymlinks(filepath.Join(root, "site.toml"))
@@ -270,7 +270,7 @@ func TestDiscoverPackageEmptyRoot(t *testing.T) {
 		}
 	}
 	draft := row["draft"].(Object)
-	if draft["format"] != 2 || draft["name"] != "experiment" {
+	if draft["format"] != int64(2) || draft["name"] != "experiment" {
 		t.Fatal(draft)
 	}
 	agent := draft["agent"].(Object)
@@ -286,7 +286,7 @@ func TestDiscoverPackageEmptyRoot(t *testing.T) {
 		t.Fatal(evaluation)
 	}
 	developer := draft["developer"].(Object)
-	if developer["product"] != "claude-code" || developer["model"] != "" || developer["method"] != "default" || developer["hours"] != 0.75 || developer["requests"] != 200 {
+	if developer["product"] != "claude-code" || developer["model"] != "" || developer["method"] != "default" || developer["hours"] != 0.75 || developer["requests"] != int64(200) {
 		t.Fatal(developer)
 	}
 	sampleFields := row["sample_fields"].(Object)

@@ -69,6 +69,12 @@ hb-host results
 
 第一条命令只验题，不调用模型。核对范围、模型、预算和 `launch_ready` 后，将 `PLAN_ID` 替换为返回的 `plan_id`。第二条开始付费模型调用，默认后台运行；终端任务不能驻留的服务器可加 `--foreground`。交付文件位于结果的 `output` 目录，回退时继续使用原始提示词。`hb-host guide` 提供接入细节。
 
+## 从评分标准起步
+
+尚未准备好完整项目时，使用 `hb-host --json init --rule grading/rules.md` 建立草稿。没有有效评分标准时不会创建文件；已有 `project.toml` 时只列出选项差异，不覆盖配置。`hb-host --json plan` 会列出缺项。创建草稿不等于验题或授权执行。
+
+`hb-host tasks new a --tasks cases` 创建 `instruction.md`、`input/input.txt` 和权限为 `0600` 的 `private/label`。省略 `--tasks` 时读取当前项目的 `[tasks].path`；外部目录需显式指定。不会覆盖同名题目。`init --practice a --exam b` 只用于声明划分，不会启动盲考。
+
 ## Agent 读取进度
 
 在文件项目根目录，`hb-host --json results --list` 按新到旧列出实验。用返回的六位 `id` 查询，例如：

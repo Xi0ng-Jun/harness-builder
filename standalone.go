@@ -18,6 +18,7 @@ import (
 	"harness-builder/internal/distribution"
 	"harness-builder/internal/experiment"
 	"harness-builder/internal/plan"
+	"harness-builder/internal/project"
 	"harness-builder/internal/qualification"
 	"harness-builder/internal/window"
 )
@@ -200,13 +201,22 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 		given = args[1]
 		args = args[2:]
 	}
-	if len(args) == 0 || !slices.Contains([]string{"start", "guide", "plan", "try", "optimize", "results", "status", "stop", "report", "verify", "export"}, args[0]) {
+	if len(args) == 0 || !slices.Contains([]string{"init", "tasks", "start", "guide", "plan", "try", "optimize", "results", "status", "stop", "report", "verify", "export"}, args[0]) {
 		return 0, false
 	}
 	// A bundled project must keep the engine identity used by its approval and
 	// its later optimization. Never issue an interchangeable authorization.
 	if !standalone() {
 		return 0, false
+	}
+	if !background && args[0] == "init" {
+		return initCLI(args[1:], given, jsonMode), true
+	}
+	if !background && args[0] == "tasks" {
+		if len(args) < 2 || args[1] != "new" {
+			return 0, false
+		}
+		return newCaseCLI(args[2:], jsonMode), true
 	}
 	if !background && (args[0] == "start" || args[0] == "guide") {
 		return startCLI(args, given, jsonMode), true
@@ -344,6 +354,14 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 	}
 	var saved *experiment.Session
 	p, err := resolveStatic(given)
+	if err != nil && !optimize && opts.only == "" && !strings.HasPrefix(err.Error(), "EXAM_EXPOSED:") {
+		if root, e := os.Getwd(); e == nil {
+			if draft, e := project.DraftIssues(root, given); e == nil && draft != nil {
+				printDraft(draft, jsonMode)
+				return 1, true
+			}
+		}
+	}
 	if err == nil && approved != nil && (p.ID != approved.ID || p.Project.Station.Digest != approved.Project.Station.Digest) {
 		return problem("PLAN_CHANGED", "Project changed after confirmation. Review the plan again.", 1)
 	}

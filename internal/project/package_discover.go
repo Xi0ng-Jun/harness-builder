@@ -218,26 +218,11 @@ func DiscoverPackage(root, given string) (Object, error) {
 		result["site"] = machine
 	}
 
-	name := filepath.Base(root)
-	if !identifier.MatchString(name) {
-		name = "experiment"
-	}
-	draft := Object{
-		"format": 2,
-		"name":   name,
-		"agent": Object{
-			"runtime": "runtime", "command": []string{}, "editable": []string{}, "model": "",
-		},
-		"tasks": Object{
-			"path": "cases", "practice": []string{}, "exam": []string{},
-		},
-		"evaluation": Object{
-			"rule": "", "command": []string{}, "artifact": "", "checks": Object{},
-		},
-		"developer": Object{
-			"method": "default", "hours": 0.75, "requests": 200, "product": product, "model": "",
-		},
-	}
+	draft := emptyDraft(root, "cases", true)
+	draft["agent"].(Object)["model"] = ""
+	draft["evaluation"] = Object{"rule": "", "command": []string{}, "artifact": "", "checks": Object{}}
+	dev := draft["developer"].(Object)
+	dev["product"], dev["model"] = product, ""
 
 	action := "confirm_inputs"
 	if len(issues) > 0 {

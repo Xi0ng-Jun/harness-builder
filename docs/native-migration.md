@@ -35,6 +35,7 @@
 | 单题试跑 | 内置配对项目的 `try TASK` 只读预览，确认后只暂存所选公开题和初始做题版本，使用独立的一次性授权。持有曝光锁时复查输入，披露前同步记录，不增加正式实验 | `tools/verify_static.py` 对照原预览字段、读取曝光记录，检查抢锁、重复授权、请求失败、重命名、单题预算和零分；`TestCancelledTrialKeepsDisclosure` 验证取消不撤回曝光，`TestTrialSplitLocks` 检查历史留出题和同组冲突 |
 | 历史写入与恢复 | 发行包由 Go 批量追加兼容 JSONL，Python 调度器经私有管道调用；查询不修复磁盘 | `internal/ledger` 覆盖并发、部分写入、索引更新、拒绝损坏记录；`HB_TEST_BINARY=/绝对路径/hb-host pytest tests/test_ledger_migration.py` 对照旧历史、断连和基线请求数 |
 | 工作流调度和报告 | 发行包由 Go 读取历史，选择阶段、重试、回退、续考及停止条件；阶段执行、锁、超时和报告仍由 Python 管理 | `internal/workflow`、`tools/test_native_workflow.py` 对照原流程，包括已导入基线、重试耗尽、研究回退及考试续跑；发行包验证后台调度和交付 |
+| 评分优先的草稿与建题 | 单文件版支持 `init`、缺项诊断和 `tasks new`。命名题集从内嵌清单读取，只有已确认的划分可用于建稿；这不代表已支持对应运行环境 | `tools/verify_static.py` 对照原版 JSON、TOML、退出码、旧配置保留及题集拒绝条件。`internal/project` 检查目录链接、默认配置、文件权限及重复创建 |
 | 独立判卷与研究 | 待迁移 | 分离开发与判卷权限，验证开发期间不能获取留出数据、封存后不能继续开发、重复提交和断线恢复不多计分 |
 | 普通文件项目 | Go 直接启动 `runtime/` 中的固定程序，传入可编辑目录，支持 `grading/` 内可执行文件及项目自备 Python 评分器。固定判题内容相同的任务可共用验题样本 | `internal/project` 测试链接、重叠路径、分组、空目录、曝光和嵌套目录。`tools/verify_static.py` 对照原版发现、预算与样本，验证私有判题内容变化、试跑、交付、校验和导出 |
 | 单文件发行 | 默认 Go 构建与 `tools/build_native.py --static` 不使用兼容引擎，支持配对项目和普通文件项目；兼容版显式以 `hb_compat` 构建 | 打包时确认旁边有 `runtime/` 也不会改变单文件版的引擎，检查 ELF 无动态加载器及共享库依赖。最终替代兼容版前仍须完成其余项目类型、独立考试、无 root 目标服务器验证及内核范围确认 |

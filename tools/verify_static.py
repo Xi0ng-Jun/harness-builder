@@ -911,6 +911,59 @@ def deliveries(cli, env, work, flags):
         stub.stop()
 
 
+def drafts(cli, work, reference):
+    project = work / 'project.toml'
+
+    def compare(*args, code=0):
+        row = cli(*args, code=code)
+        if reference:
+            old = cli(*args, code=code, exe=reference)
+            assert old == row, (args, old, row)
+        return row
+
+    assert compare('init', '--hours', 'private-canary', code=2)['issues'][0]['code'] == 'USAGE_ERROR'
+    assert compare('init', '--model', 'test', code=1)['next_action'] == 'request_scoring_rule'
+    assert compare('plan', code=1)['plan_id'] is None
+    for taskset, issue in [('alw', 'TASKS_REQUIRED'), ('analog-design-bench', 'SPLIT_PROPOSED')]:
+        row = compare('init', '--tasks', 'cases', '--taskset', taskset, '--agent', 'portable', code=1)
+        assert row['issues'][0]['code'] == issue, row
+    assert not project.exists()
+    (work / 'runtime').mkdir()
+    (work / 'grading').mkdir()
+    (work / 'grading/rules.md').write_text('Exact match')
+    for tid in ['a', 'b', 'c']:
+        args = ('tasks', 'new', tid, '--tasks', 'cases')
+        row = cli(*args)
+        folder = work / 'cases' / tid
+        assert row['folder'] == str(folder) and row['files'] == ['instruction.md', 'input/input.txt', 'private/label']
+        assert (folder / 'private/label').stat().st_mode & 0o777 == 0o600
+        if reference:
+            folder.rename(work / 'saved')
+            assert cli(*args, exe=reference) == row
+            shutil.rmtree(folder)
+            (work / 'saved').rename(folder)
+        (folder / 'instruction.md').write_text('Solve ' + tid)
+    args = ('init', '--model', 'test', '--rule', 'grading/rules.md', '--hours', '0.5', '--requests', '23',
+            '--practice', 'a', '--practice=b', '--exam', 'c')
+    saved = cli(*args)
+    assert saved['created'] and saved['cases'] == ['a', 'b', 'c']
+    raw = project.read_bytes()
+    if reference:
+        project.unlink()
+        assert cli(*args, exe=reference) == saved
+        assert tomllib.loads(project.read_text()) == tomllib.loads(raw.decode())
+        project.write_bytes(raw)
+    assert compare(*args)['differences'] == []
+    assert compare('init', '--model', 'other')['differences'] == ['agent.model', 'developer.model']
+    assert 'agent.editable' in {i['path'] for i in compare('plan', code=1)['issues']}
+    assert project.read_bytes() == raw and not (work / 'state').exists()
+    assert cli('tasks', 'new', 'd')['folder'] == str(work / 'cases/d')
+    project.write_text('[solver]\nproduct = "legacy"\n')
+    assert compare('init', '--agent', 'portable')['differences'] == ['agent.product']
+    assert project.read_text() == '[solver]\nproduct = "legacy"\n'
+    print('PASS: scoring-first draft, task creation, named splits, reopen, legacy and plan diagnostics')
+
+
 def verify(binary, root, reference=None):
     binary = Path(shutil.copy2(binary, root / 'hb-host'))
     env = dict(PATH='/no-tools', HOME=str(root))
@@ -924,6 +977,10 @@ def verify(binary, root, reference=None):
         return json.loads(run.stdout)
 
     assert not cli('system')['runtime_present']
+    work = root / 'draft'
+    work.mkdir()
+    drafts(cli, work, reference)
+    work = root
     assert cli('results')['stage'] == 'not_started'
     assert cli('export', code=2)['issues'][0]['code'] == 'USAGE_ERROR'
     cli('new', 'tickets', '--example', 'tickets-native')
