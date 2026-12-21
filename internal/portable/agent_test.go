@@ -76,6 +76,7 @@ func TestRejectEdits(t *testing.T) {
 	for _, reply := range []string{
 		`{"files":{"../other":"x"},"reason":"why"}`,
 		`{"files":{"link":"x"},"reason":"why"}`,
+		`{"files":{"plugins/new.py":"x"},"reason":"why"}`,
 		`{"files":{"start":"x"},"reason":"why"}`,
 		`{"files":{"prompt.txt":null},"reason":"why"}`,
 		`{"files":{},"reason":" "}`,

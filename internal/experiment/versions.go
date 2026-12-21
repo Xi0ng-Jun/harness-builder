@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"syscall"
 	"time"
 
@@ -31,12 +32,35 @@ func (s *Session) versionPath(version string) string {
 	return filepath.Join(s.State, "harness/versions", version)
 }
 
-// Only the paths from the approved initial tree may be edited.
 func (s *Session) candidate(path string) (string, error) {
+	return candidateTree(path, s.Plan.EditableTree(), s.Plan.Project.Agent.Editable)
+}
+
+// A trailing slash authorizes a subtree. A file, or the parent of an
+// explicitly listed file, must never grant access to its siblings.
+func candidateTree(path string, expected map[string]bool, editable []string) (string, error) {
 	if real, err := filepath.EvalSymlinks(path); err != nil || real != path {
 		return "", errors.New("invalid harness directory")
 	}
-	expected := s.Plan.EditableTree()
+	editableDirs := map[string]bool{}
+	for _, name := range editable {
+		if strings.HasSuffix(name, "/") {
+			editableDirs[filepath.Clean(name)] = true
+		}
+	}
+	inside := func(name string) bool {
+		for parent := filepath.Dir(name); parent != "." && parent != "/"; parent = filepath.Dir(parent) {
+			if editableDirs[parent] {
+				return true
+			}
+		}
+		return false
+	}
+	for name := range expected {
+		if inside(name) {
+			delete(expected, name)
+		}
+	}
 	err := filepath.WalkDir(path, func(file string, e os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -49,11 +73,14 @@ func (s *Session) candidate(path string) (string, error) {
 			return err
 		}
 		dir, ok := expected[rel]
-		if !ok || dir != e.IsDir() {
+		if !ok && !inside(rel) || ok && dir != e.IsDir() {
 			return errors.New("unexpected path in portable candidate")
 		}
 		delete(expected, rel)
-		if dir {
+		if e.Name() == "__pycache__" || e.Name() == ".git" {
+			return errors.New("untracked metadata in candidate")
+		}
+		if e.IsDir() {
 			return nil
 		}
 		info, err := e.Info()
