@@ -137,7 +137,7 @@ func (r *Runtime) Check() (string, bool, error) {
 	id := filepath.Base(dir)
 	area := "check/" + id
 	task := r.Plan.Project.Tasks.Practice[0]
-	if err = r.append(event{"check_started", Object{"check": id, "task": task, "seconds": nil, "enter_command": []string{r.Plan.Executable, "--version"}, "sandbox": "trusted-native"}}); err != nil {
+	if err = r.begin(event{"check_started", Object{"check": id, "task": task, "seconds": nil, "enter_command": []string{r.Plan.Executable, "--version"}, "sandbox": "trusted-native"}}); err != nil {
 		return id, false, err
 	}
 	ok := true

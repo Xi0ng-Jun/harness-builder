@@ -200,7 +200,7 @@ func standaloneCLI(args []string) (int, bool) {
 		given = args[1]
 		args = args[2:]
 	}
-	if len(args) == 0 || !slices.Contains([]string{"plan", "try", "optimize", "results", "status", "report", "verify", "export"}, args[0]) {
+	if len(args) == 0 || !slices.Contains([]string{"plan", "try", "optimize", "results", "status", "stop", "report", "verify", "export"}, args[0]) {
 		return 0, false
 	}
 	// A bundled project must keep the engine identity used by its approval and
@@ -218,6 +218,35 @@ func standaloneCLI(args []string) (int, bool) {
 	}
 	if args[0] == "try" && !background {
 		return trialCLI(args[1:], given, jsonMode), true
+	}
+	if args[0] == "stop" && !background {
+		if len(args) > 2 || len(args) == 2 && !experimentID.MatchString(args[1]) {
+			return problem("USAGE_ERROR", "Use stop [NUMBER].", 2)
+		}
+		root, err := os.Getwd()
+		if err != nil {
+			return problem("CONFIG_INVALID", err.Error(), 1)
+		}
+		var id, state string
+		if len(args) == 2 {
+			id = args[1]
+			state = experiment.StatePath(root, id)
+		} else {
+			id, state, err = experiment.LatestState(root)
+		}
+		if err != nil || state == "" {
+			return problem("NO_EXPERIMENT", "No experiment available.", 1)
+		}
+		pid, err := experiment.RequestStop(state)
+		if err != nil {
+			return problem("REQUEST_REFUSED", err.Error(), 1)
+		}
+		if jsonMode {
+			json.NewEncoder(os.Stdout).Encode(plan.Object{"stage": "stop", "schema_version": 1, "ready": true, "issues": []any{}, "experiment": id, "pid": pid, "next_action": "status"})
+		} else {
+			fmt.Printf("Asked go (process %d) to stop; runs under way finish first.\n", pid)
+		}
+		return 0, true
 	}
 	if args[0] == "results" || args[0] == "status" {
 		return standaloneResults(args, jsonMode)
@@ -401,6 +430,9 @@ func standaloneCLI(args []string) (int, bool) {
 		if opts.accept != "" && result["launch_ready"] == true {
 			payload, status, err := launchStatic(p, saved, opts, args)
 			if err != nil {
+				if errors.Is(err, experiment.ErrStopped) {
+					return problem("STOPPED", err.Error(), status)
+				}
 				return problem(errorCode(err), err.Error(), 1)
 			}
 			if jsonMode {

@@ -110,11 +110,30 @@ func (s *Session) lock(write bool) error {
 		if err = f.Truncate(0); err != nil {
 			return err
 		}
-		if err = json.NewEncoder(f).Encode(Object{"pid": os.Getpid(), "what": "optimize"}); err != nil {
+		what := "preparing"
+		if name == "go.lock" {
+			what = "go"
+		}
+		if err = json.NewEncoder(f).Encode(Object{"pid": os.Getpid(), "what": what}); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *Session) activity(what string) error {
+	if len(s.locks) != 2 {
+		return errors.New("experiment lock released")
+	}
+	data, err := json.Marshal(Object{"pid": os.Getpid(), "what": what})
+	if err != nil {
+		return err
+	}
+	f := s.locks[1]
+	if _, err = f.WriteAt(append(data, '\n'), 0); err != nil {
+		return err
+	}
+	return f.Truncate(int64(len(data) + 1))
 }
 
 // Resume reads the logical head including any journaled suffix. Binding that

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -21,6 +22,10 @@ type Runtime struct {
 	cancel     context.CancelFunc
 	proxy      *gateway.Gateway
 	url, scene string
+	admit      sync.Mutex
+	stopping   context.Context
+	stopWork   context.CancelFunc
+	finished   bool
 }
 
 func endpoints(m Object) (gateway.Config, error) {
@@ -129,10 +134,12 @@ func (s *Session) startGateway(ctx context.Context, scene string) (*Runtime, err
 		cancel()
 		return nil, err
 	}
-	return &Runtime{Session: s, ctx: ctx, cancel: cancel, proxy: g, url: url, scene: scene}, nil
+	stopping, stopWork := context.WithCancel(context.Background())
+	return &Runtime{Session: s, ctx: ctx, cancel: cancel, proxy: g, url: url, scene: scene, stopping: stopping, stopWork: stopWork}, nil
 }
 
 func (r *Runtime) Stop() {
+	r.stopWork()
 	r.cancel()
 	r.proxy.Stop()
 	r.proxy.WaitIdle(5 * time.Second)

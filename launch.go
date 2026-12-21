@@ -111,6 +111,11 @@ func launchStatic(p *plan.Plan, saved *experiment.Session, opts staticOptions, a
 		return nil, 1, err
 	}
 	defer runtime.Stop()
+	closeControl, err := runtime.ListenStop()
+	if err != nil {
+		return nil, 1, err
+	}
+	defer closeControl()
 	deadline := s.Deadline.UTC().Format("2006-01-02T15:04:05-07:00")
 	if opts.background {
 		if err = announce(s, deadline); err != nil {
@@ -118,6 +123,10 @@ func launchStatic(p *plan.Plan, saved *experiment.Session, opts staticOptions, a
 		}
 	}
 	out, err := runtime.Optimize()
+	if errors.Is(err, experiment.ErrStopped) {
+		_, reportErr := experiment.WriteReport(s.State)
+		return nil, 130, errors.Join(err, reportErr)
+	}
 	if err != nil {
 		return nil, 1, err
 	}

@@ -239,6 +239,72 @@ def terminal_consent(cli, binary, env, work, draft):
         stub.stop()
 
 
+def stop_and_resume(cli, env, work, draft):
+    cli('connect', '--apply', data=draft)
+    stub = StubModel(key='private-canary').start()
+    env['ANTHROPIC_BASE_URL'] = stub.url
+    entered, release = threading.Event(), threading.Event()
+    pause_at = 2
+
+    def reply(body):
+        if len(stub.received) == pause_at:
+            entered.set()
+            assert release.wait(10)
+        if 'This is the portable file editor.' in body.get('system', ''):
+            return json.dumps(dict(files={'prompt.txt': 'Updated'}, reason='after resume'))
+        return '{}'
+
+    stub.reply_text = reply
+    try:
+        assert cli('stop', code=1)['issues'][0]['code'] == 'NO_EXPERIMENT'
+        assert cli('stop', '../other', code=2)['issues']
+        preview = cli('optimize', '--test')
+        launch = cli('optimize', '--accept-plan', preview['plan_id'])
+        assert entered.wait(8)
+        status = cli('status')
+        assert status['go'] == dict(pid=launch['pid'], what='go'), status
+        assert status['in_use']['what'] == 'baseline'
+        assert cli('stop', '000002', code=1)['issues'][0]['code'] == 'REQUEST_REFUSED'
+        assert cli('stop', '000001')['pid'] == cli('stop')['pid'] == launch['pid']
+        assert cli('results')['stage'] == 'running'
+        release.set()
+        for _ in range(160):
+            if cli('results', '--list')['experiments'][0]['stage'] != 'running':
+                break
+            time.sleep(.05)
+        assert cli('stop', code=1)['issues'][0]['code'] == 'REQUEST_REFUSED'
+        stopped = cli('results')
+        assert stopped['outcome']['code'] == 'INTERRUPTED', stopped
+        assert stopped['baseline']['covered'] == 1 and len(stub.received) == 2
+        assert 'stopped' in Path(launch['log']).read_text()
+        kinds = [e['kind'] for e in cli('events', '000001')['events']]
+        assert kinds.count('stop_requested') == 1 and kinds.index('stop_requested') < kinds.index('baseline_run')
+        assert 'run_started' not in kinds[kinds.index('stop_requested'):]
+        resume = cli('optimize', '--resume', '000001')
+        result = cli('optimize', '--resume', '000001', '--accept-plan', resume['plan_id'], '--foreground')
+        assert result['reached'] and result['deadline'] == launch['deadline']
+        costs = cli('results')['costs']
+        assert costs['baseline']['requests'] == 2 and costs['access_checks']['requests'] == 1
+        assert not any(cli('verify').values())
+        entered.clear()
+        release.clear()
+        pause_at = len(stub.received) + 5
+        preview = cli('optimize')
+        launch = cli('optimize', '--accept-plan', preview['plan_id'])
+        assert entered.wait(8) and cli('status')['in_use']['what'] == 'delivery'
+        assert cli('stop')['pid'] == launch['pid']
+        release.set()
+        for _ in range(160):
+            if cli('results', '--list')['experiments'][0]['stage'] != 'running':
+                break
+            time.sleep(.05)
+        assert cli('results')['output'] and len(stub.received) == pause_at
+        print('PASS: stop during baseline or delivery, single audit event, settlement and resume without replay')
+    finally:
+        release.set()
+        stub.stop()
+
+
 def compare_history(state, result, actual):
     # The reference reader is used only by this test, never by the CLI.
     from harness_builder import report, results
@@ -522,6 +588,11 @@ def verify(binary, root, reference=None):
     work = root / 'terminal'
     cli('prepare', '--local', '--apply', '--model', 'offline')
     terminal_consent(cli, binary, env, work, draft)
+    work = root
+    cli('new', 'stopping', '--example', 'tickets-native')
+    work = root / 'stopping'
+    cli('prepare', '--local', '--apply', '--model', 'offline')
+    stop_and_resume(cli, env, work, draft)
 
 
 if __name__ == '__main__':

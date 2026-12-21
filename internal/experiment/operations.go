@@ -57,6 +57,9 @@ func (d *developer) status() (Object, error) {
 }
 
 func (d *developer) operate(op string, args Object) (Object, error) {
+	if d.stopping.Err() != nil {
+		return nil, ErrStopped
+	}
 	if err := d.ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -88,7 +91,7 @@ func (d *developer) operate(op string, args Object) (Object, error) {
 	}
 	if op == "deliver" {
 		named := Object{"version": version, "hash": hash}
-		return named, d.append(event{"delivery_designated", named})
+		return named, d.begin(event{"delivery_designated", named})
 	}
 	record, err := d.run(d.ctx, attempt{area: "dev", pool: "dev", task: task, version: version, harness: d.versionPath(version), hash: hash})
 	if err != nil {

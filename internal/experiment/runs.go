@@ -155,7 +155,7 @@ func (r *Runtime) run(ctx context.Context, a attempt) (Object, error) {
 		}
 		base["condition_id"], base["shortened"], base["failure_score"] = condition, a.seconds != limit, inputs["exam"].(Object)["failure_score"]
 	}
-	if err = r.append(event{"run_started", base}); err != nil {
+	if err = r.begin(event{"run_started", base}); err != nil {
 		return nil, err
 	}
 	run, usage, err := r.solve(ctx, dir, a)

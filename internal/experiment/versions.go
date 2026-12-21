@@ -193,7 +193,7 @@ func (r *Runtime) delivery(version string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err = r.append(event{"delivery_frozen", data}); err != nil {
+	if err = r.begin(event{"delivery_frozen", data}); err != nil {
 		return "", err
 	}
 	tmp, err := os.MkdirTemp(r.State, ".trial-")

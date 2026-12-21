@@ -49,6 +49,7 @@ const help = `hb-host [--json] COMMAND [OPTIONS]
   optimize --accept-plan ID [--foreground]  Run an approved optimization
   optimize --resume NUMBER   Preview the remaining approved window
   status | results           Inspect progress or delivery
+  stop [NUMBER]              Stop scheduling work and finish active runs
   report | verify            Write a report or verify saved evidence
   export DIR [--experiment NUMBER]  Export an accepted version
   results --list             List verified local experiments

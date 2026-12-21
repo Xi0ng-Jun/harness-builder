@@ -71,7 +71,9 @@ hb-host --json events 000001 --from 0 --limit 100
 
 可用 `hb-host --json connect --apply --time-limit 30m` 为项目验题和试跑设定截止时间，读取草稿也计时。若同时设有 `HB_INTAKE_DEADLINE`（Unix 秒），取两者较早值。受限接入会话可以接入、验题、预览单题试跑和查询进度，不能授权模型调用。项目到期后，`plan` 仍能查看记录，验题和试跑返回 `124`。回到原终端另行批准的 `optimize` 使用独立的实验预算，不修改项目期限，恢复不会续时。接入限制是 CLI 审批规则，不是系统权限隔离。
 
-`status NUMBER` 查看进度，`results NUMBER` 查看成绩、成本和交付目录。`optimize --resume NUMBER` 只读预览，确认后追加 `--accept-plan ID`，沿用原截止时间、预算和已完成基线。`report --experiment NUMBER` 生成 JSON 和 Markdown；`verify --experiment NUMBER` 复核账本、冻结输入、划分和已存版本。交付副本丢失或被改动后，可用 `export DIR --experiment NUMBER` 从验收版本恢复到空目录，无需重新调用模型。上述查询、报告与导出省略编号时选最新实验。
+`status NUMBER` 查看进度，`results NUMBER` 查看成绩、成本和交付目录。`stop NUMBER` 请求正在运行的优化停止派发新任务，已开始的做题运行仍在原时限内结算，若最后的交付检查通过，仍会发布结果。收到停止确认后可用 `status` 查看是否已经退出。`--json optimize --resume NUMBER` 只读预览，确认后追加 `--accept-plan ID`，沿用原截止时间、预算和已完成基线。
+
+`report --experiment NUMBER` 生成 JSON 和 Markdown；`verify --experiment NUMBER` 复核账本、冻结输入、划分和已存版本。交付副本丢失或被改动后，可用 `export DIR --experiment NUMBER` 从验收版本恢复到空目录，无需重新调用模型。查询、停止、报告与导出省略编号时选最新实验。
 
 只想试一道公开题时，用 `hb-host --json try D01` 获取一次性授权 ID（等待确认时退出码为 1），再用 `HB_TRUSTED_NATIVE=1 hb-host --json try D01 --accept-plan ID` 执行。它只跑一次初始做题版本，不创建正式实验。做题时间最多 180 秒，模型请求最多 3 次，用户设置更低时沿用更低的上限。调用前写入 `.hb/exposures.jsonl`；失败或中断仍保留记录，不能把已公开的题目及关联题改作盲考题。仅一道公开题时可试跑，不可正式优化。
 

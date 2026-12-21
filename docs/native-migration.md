@@ -27,6 +27,7 @@
 | 任务和样例暂存 | 已保存的内置双 Agent 配对项目（默认方法、显式加权规则、无截止时间）可由 Go 预览并按摘要复制任务和私有样例；加权任务不再生成 Python 和 shell 判卷脚本 | `internal/project` 验证输入修改后拒绝暂存并清理；`tools/verify_native.py` 对照独立程序预览、Python 参考清单和实际落盘的任务、评分器和样例摘要。规则或引擎内容变化需要重新验题和授权 |
 | 项目接入、冻结和审批 | Go 支持配对目录的 `--json connect --agent portable` 只读发现，内置双 Agent 和加权规则的 `--check` 与 `--apply` | `internal/project` 检查分组、曝光记录、样例和并发独占创建；发行包对照预算、分组、评分、单题试跑限制和 TOML。表格、外部资料及其他项目的冻结与审批仍待迁移 |
 | 限时接入与终端审批 | 单文件版按接入和项目期限的较早值限制验题、读取草稿和试跑。受限会话不得批准模型调用。`optimize` 在终端分开确认验题和模型授权，单独计时；恢复沿用原期限 | `internal/window` 和 `internal/project` 检查时间格式、范围、写入和读取。`tools/verify_static.py` 验证管道阻塞、请求超时后保留曝光、限时计划身份、受限命令和伪终端批准、取消、恢复。接入限制不替代操作系统权限隔离 |
+| 停止与结算 | 单文件版 `stop [NUMBER]` 通过 Linux 抽象 Unix 套接字向同一用户的持锁进程请求停止，不直接向锁文件中的 PID 发送信号。成功确认表示已持久化请求，仍需等待正在运行的做题任务结算 | `TestStopOrdersAdmission` 检查并发停止与新任务准入的账本顺序；`tools/verify_static.py` 检查重复请求、基线中断后只补未完成题、最后一次交付检查通过后仍发布 |
 | 单题试跑 | 内置配对项目的 `try TASK` 只读预览，确认后只暂存所选公开题和初始做题版本，使用独立的一次性授权。持有曝光锁时复查输入，披露前同步记录，不增加正式实验 | `tools/verify_static.py` 对照原预览字段、读取曝光记录，检查抢锁、重复授权、请求失败、重命名、单题预算和零分；`TestCancelledTrialKeepsDisclosure` 验证取消不撤回曝光，`TestTrialSplitLocks` 检查历史留出题和同组冲突 |
 | 历史写入与恢复 | 发行包由 Go 批量追加兼容 JSONL，Python 调度器经私有管道调用；查询不修复磁盘 | `internal/ledger` 覆盖并发、部分写入、索引更新、拒绝损坏记录；`HB_TEST_BINARY=/绝对路径/hb-host pytest tests/test_ledger_migration.py` 对照旧历史、断连和基线请求数 |
 | 工作流调度和报告 | 发行包由 Go 读取历史，选择阶段、重试、回退、续考及停止条件；阶段执行、锁、超时和报告仍由 Python 管理 | `internal/workflow`、`tools/test_native_workflow.py` 对照原流程，包括已导入基线、重试耗尽、研究回退及考试续跑；发行包验证后台调度和交付 |

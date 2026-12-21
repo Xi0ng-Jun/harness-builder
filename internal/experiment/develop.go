@@ -70,7 +70,13 @@ func (d *developer) launch(key string) (int, error) {
 		return -1, err
 	}
 	defer stderr.Close()
-	cmd := exec.CommandContext(d.ctx, d.Plan.Executable, "_developer")
+	// The developer process stops immediately. Its outstanding practice run
+	// uses d.ctx, not this child context, so its result can still be recorded.
+	child, cancel := context.WithCancel(d.ctx)
+	defer cancel()
+	unhook := context.AfterFunc(d.stopping, cancel)
+	defer unhook()
+	cmd := exec.CommandContext(child, d.Plan.Executable, "_developer")
 	cmd.Dir, cmd.Stderr = d.workspace, stderr
 	cmd.Env = []string{"PATH=/no-tools", "HB_MODEL_KEY=" + key, "HB_MODEL_URL=" + d.url, "HB_MODEL=" + d.Plan.Project.Developer.Model,
 		"HB_OPS=@stdio", "HB_BRIEF=" + d.brief, "HB_TASKS=" + filepath.Join(d.scene, "practice"), "HB_WORKSPACE=" + d.workspace, "HB_MATERIALS=" + d.materials}
@@ -148,7 +154,7 @@ func (r *Runtime) develop() (workflow.Response, error) {
 	d.ctx, cancel = context.WithTimeout(r.ctx, time.Duration(min(d.remaining, time.Until(r.Deadline).Seconds())*float64(time.Second)))
 	defer cancel()
 	started := Object{"session": d.id, "sandbox": "trusted-native", "brief_sha256": hash, "command": []string{r.Plan.Executable, "_developer"}, "model": model, "remaining_seconds": d.remaining}
-	if err = r.append(event{"dev_session_started", started}); err != nil {
+	if err = r.begin(event{"dev_session_started", started}); err != nil {
 		r.proxy.CloseKey(key, 0)
 		return reply, err
 	}
@@ -176,6 +182,9 @@ func (r *Runtime) develop() (workflow.Response, error) {
 	}
 	if err = r.ctx.Err(); err != nil {
 		return reply, err
+	}
+	if r.stopping.Err() != nil {
+		return reply, ErrStopped
 	}
 	if launchErr != nil && !timedOut {
 		return reply, launchErr

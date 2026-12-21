@@ -87,12 +87,33 @@ func (r *Runtime) Optimize() (Object, error) {
 		return nil, err
 	}
 	actions := map[string]bool{}
+	accepted := false
 	cfg := workflow.Config{Ledger: r.Log, Target: "deliver", Bounded: true, Reruns: r.Plan.Inputs["exam"].(Object)["invalid_reruns"].(int)}
 	err = workflow.Run(cfg, func(action workflow.Action) (workflow.Response, error) {
 		actions[action.Op] = true
 		var reply workflow.Response
 		if err := r.ctx.Err(); err != nil {
 			return reply, err
+		}
+		if action.Op == "finish" {
+			r.admit.Lock()
+			r.finished = true
+			r.admit.Unlock()
+		}
+		// A passed in-flight delivery is already final and cannot be resumed.
+		// Finish its report and export without starting any new work.
+		if r.stopping.Err() != nil && !(accepted && (action.Op == "summarize" || action.Op == "finish")) {
+			return reply, ErrStopped
+		}
+		switch action.Op {
+		case "check", "baseline", "develop", "delivery":
+			label := action.Op
+			if label == "develop" {
+				label = "development session"
+			}
+			if err := r.activity(label); err != nil {
+				return reply, err
+			}
 		}
 		switch action.Op {
 		case "check":
@@ -106,6 +127,7 @@ func (r *Runtime) Optimize() (Object, error) {
 			return r.develop()
 		case "delivery":
 			outcome, err := r.delivery(action.Version)
+			accepted = err == nil && outcome == "passed"
 			return workflow.Response{Outcome: outcome}, err
 		case "skip_check", "skip_baseline", "skip_development", "summarize":
 			return reply, nil
