@@ -115,7 +115,9 @@ hb-host --json events 000001 --from 0 --limit 100
 
 单文件版也支持普通文件项目（`format = 2`，不设 `mode`，开发产品为 `portable`）。用 `hb-host --json connect` 只读发现 `runtime/`、`grading/`、`cases/` 和 `private/` 中的候选。`agent.command` 例如 `["bin/agent", "--config={harness}"]`，入口须支持 `--version`。做题程序从标准输入读取 `instruction.md`，工作目录来自该题的 `input/`。多个任务的评分程序和私有判题数据完全相同时可共用验题样本；不同判题内容必须分别验题。
 
-研究和经验复用仍需兼容版。两种本机方式都不提供权限隔离，交付试跑和练习成绩均不是盲考结果。
+`hb-host --json experience` 列出账本中的经验版本，`hb-host --json experience e0 --experiment 000001` 只读核对指定版本的元数据、内容、文件权限和引用。旧实验可用 `hb-host --json --state DIR experience e0`。查看不会执行快照内的程序，也不会把经验自动加入后续实验。
+
+研究、经验写入和跨实验复用仍需兼容版。两种本机方式都不提供权限隔离，交付试跑和练习成绩均不是盲考结果。
 
 默认 `go build` 只构建单文件版，构建这个二进制只需 Go 1.24+ 和 `go.sum` 锁定的 TOML 解析库。下方打包和验证工具另用 Python 3.12+、GNU tar、readelf。只有兼容版打包会指定 `hb_compat` 构建标签，并通过 `exec` 进入随包 CPython 引擎，保留进程信号与退出码。兼容版需干净的 python-build-standalone 3.13 x86_64 GNU 安装目录（本版使用 uv 管理的 3.13.15），不要用个人虚拟环境做发行前缀。
 

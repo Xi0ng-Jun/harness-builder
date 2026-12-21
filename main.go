@@ -58,6 +58,7 @@ const help = `hb-host [--json] COMMAND [OPTIONS]
   status | results           Inspect progress or delivery
   stop [NUMBER]              Stop scheduling work and finish active runs
   report | verify            Write a report or verify saved evidence
+  experience [eN] [--experiment NUMBER]  List saved experience or verify a snapshot
   export DIR [--experiment NUMBER]  Export an accepted version
   results --list             List verified local experiments
   events ID [--from N] [--limit N]  Read verified event metadata
@@ -281,6 +282,11 @@ func main() {
 	}
 	if _, limited := os.LookupEnv("HB_INTAKE_DEADLINE"); limited && standalone() {
 		if code := guardIntake(os.Args[1:]); code != 0 {
+			os.Exit(code)
+		}
+	}
+	if standalone() {
+		if code, handled := experienceCLI(os.Args[1:]); handled {
 			os.Exit(code)
 		}
 	}

@@ -1,0 +1,113 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/pelletier/go-toml/v2"
+	"harness-builder/internal/experiment"
+	"harness-builder/internal/plan"
+)
+
+func experienceState(explicit, number string) (string, error) {
+	if explicit != "" {
+		return filepath.Abs(explicit)
+	}
+	root, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	if number != "" {
+		return experiment.StatePath(root, number), nil
+	}
+	_, state, err := experiment.LatestState(root)
+	if err != nil || state != "" {
+		return state, err
+	}
+	info, err := os.Lstat("project.toml")
+	if err != nil || !info.Mode().IsRegular() {
+		return "", errors.New("No project.toml in current directory")
+	}
+	data, err := os.ReadFile("project.toml")
+	if err != nil {
+		return "", err
+	}
+	var cfg struct {
+		State string `toml:"state"`
+	}
+	cfg.State = "state"
+	if toml.Unmarshal(data, &cfg) != nil || strings.TrimSpace(cfg.State) == "" {
+		return "", errors.New("Invalid project state path")
+	}
+	return filepath.Abs(cfg.State)
+}
+
+func experienceCLI(args []string) (int, bool) {
+	var explicit, number, version string
+	machine := false
+	for len(args) > 0 && args[0] != "experience" {
+		switch args[0] {
+		case "--json":
+			machine = true
+			args = args[1:]
+		case "--state", "--site":
+			if len(args) < 2 {
+				return 0, false
+			}
+			if args[0] == "--state" {
+				explicit = args[1]
+			}
+			args = args[2:]
+		default:
+			return 0, false
+		}
+	}
+	if len(args) == 0 {
+		return 0, false
+	}
+	for i := 1; i < len(args); i++ {
+		if args[i] == "--experiment" && number == "" && explicit == "" && i+1 < len(args) && experimentID.MatchString(args[i+1]) {
+			i++
+			number = args[i]
+		} else if version == "" && args[i] != "" && !strings.HasPrefix(args[i], "-") {
+			version = args[i]
+		} else {
+			return draftUsage(machine), true
+		}
+	}
+	state, err := experienceState(explicit, number)
+	var row plan.Object
+	if err == nil {
+		row, err = experiment.Experience(state, version)
+	}
+	code := 0
+	if err != nil {
+		if !machine {
+			fmt.Fprintln(os.Stderr, "hb-host:", err)
+			return 1, true
+		}
+		code = 1
+		tag, action := "REQUEST_REFUSED", "resolve_issues"
+		if err.Error() == "No project.toml in current directory" {
+			tag, action = "PROJECT_REQUIRED", "init"
+		}
+		row = plan.Object{"issues": []plan.Object{plan.Issue(tag, "experience", err.Error())}, "next_action": action}
+	} else if machine {
+		row["issues"] = []plan.Object{}
+	}
+	if machine {
+		row["schema_version"], row["stage"], row["ready"] = 1, "experience", code == 0
+	}
+	enc := json.NewEncoder(os.Stdout)
+	if !machine {
+		enc.SetIndent("", "  ")
+	}
+	if enc.Encode(row) != nil {
+		return 1, true
+	}
+	return code, true
+}

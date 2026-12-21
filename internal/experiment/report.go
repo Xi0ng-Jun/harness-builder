@@ -23,6 +23,7 @@ type reportFacts struct {
 	seconds                          float64
 	refs                             map[string][]any
 	versions                         []Object
+	experiences, reviews             []Object
 	refused                          []any
 }
 
@@ -52,6 +53,11 @@ func (f *reportFacts) observe(e ledger.Record, d Object) {
 		f.planID, _ = d["plan_id"].(string)
 	case "harness_saved":
 		f.versions = append(f.versions, d)
+	case "experience_saved":
+		count("experience")
+		f.experiences = append(f.experiences, d)
+	case "experience_reviewed":
+		f.reviews = append(f.reviews, Object{"record": e.Seq, "material": d["material"], "hash": d["hash"], "decision": d["decision"], "sources": d["sources"]})
 	case "dev_session_finished":
 		count("sessions")
 	case "run_finished":
@@ -129,6 +135,12 @@ func (f *reportFacts) build(state string, result Object) Object {
 		dev[name] = Object{"count": len(refs), "records": refs}
 	}
 	dev["sessions"].(Object)["seconds"] = f.seconds
+	if len(f.experiences) > 0 {
+		dev["experience"] = Object{"count": len(f.experiences), "records": f.refs["experience"]}
+	}
+	if len(f.reviews) > 0 {
+		dev["experience_reviews"] = f.reviews
+	}
 	return Object{"generated": time.Now().UTC().Format(stamp), "ledger": result["ledger"], "scenario": f.scenario, "materials_problems": f.materials(state), "costs": result["costs"], "delivery": result["delivery"], "development": dev, "exams": result["exams"], "exams_refused": f.refused}
 }
 
@@ -186,6 +198,15 @@ func Verify(state string) (Object, error) {
 		broken = append(broken, v+": does not match its recorded hash")
 	}
 	problems := Object{"ledger": []string{}, "materials": materials, "harness_versions": broken}
+	if len(f.experiences) > 0 {
+		issues := []string{}
+		for _, entry := range f.experiences {
+			if _, err := verifyExperience(state, entry); err != nil {
+				issues = append(issues, fmt.Sprintf("%v: %v", entry["version"], err))
+			}
+		}
+		problems["experience_versions"] = issues
+	}
 	if len(frozen) > 0 {
 		problems["frozen"] = frozen
 	}

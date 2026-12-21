@@ -911,6 +911,48 @@ def deliveries(cli, env, work, flags):
         stub.stop()
 
 
+def experience_snapshots(cli, work, reference):
+    from harness_builder.experience import ExperienceRepo
+    from harness_builder.ledger import Ledger
+    from harness_builder.harness_repo import tree_hash
+
+    state = work / '.hb/experiments/000001/state'
+    log = Ledger(state / 'ledger')
+    repo = ExperienceRepo(state / 'knowledge', log)
+    workspace = state / 'workspace'
+    draft = workspace / 'experience'
+    draft.mkdir(parents=True)
+    (draft / 'GUIDE.md').write_text('Read the trace.')
+    first = repo.share(workspace)
+    log.append('experience_cited', version=first['version'], hash=first['hash'], sources=[dict(id='r0001')])
+    (draft / 'GUIDE.md').write_text('Changed')
+    (draft / 'probe').write_text('#!/bin/sh\nexit 1\n')
+    (draft / 'probe').chmod(0o755)
+    repo.share(workspace)
+    before = tree_hash(state)
+    for args in [(), ('e0',), ('e1',)]:
+        explicit = ('--state', str(state), 'experience', *args)
+        row = cli(*explicit)
+        assert row == cli('experience', *args, '--experiment', '000001') == cli('experience', *args)
+        if reference:
+            old = cli(*explicit, exe=reference)
+            assert row == old, (row, old)
+        if args == ('e0',):
+            assert row['hash'] == first['hash'] and row['citations'][0]['sources'][0]['id'] == 'r0001'
+        elif args == ('e1',):
+            assert row['files'][1]['executable']
+        else:
+            assert [v['version'] for v in row['versions']] == ['e0', 'e1']
+    assert tree_hash(state) == before
+    assert cli('experience', 'e2', code=1)['issues']
+    path = state / 'knowledge/versions/e0/GUIDE.md'
+    path.chmod(0o600)
+    path.write_text('Different')
+    assert cli('experience', 'e0', code=1)['issues']
+    assert cli('experience', 'e1')['ready']
+    print('PASS: verified read-only experience snapshots, citations and tamper rejection')
+
+
 def drafts(cli, work, reference):
     project = work / 'project.toml'
 
@@ -980,6 +1022,9 @@ def verify(binary, root, reference=None):
     work = root / 'draft'
     work.mkdir()
     drafts(cli, work, reference)
+    work = root / 'experience'
+    work.mkdir()
+    experience_snapshots(cli, work, reference)
     work = root
     assert cli('results')['stage'] == 'not_started'
     assert cli('export', code=2)['issues'][0]['code'] == 'USAGE_ERROR'
