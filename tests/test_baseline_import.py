@@ -137,7 +137,6 @@ def test_server_preparation(tmp_path, stub_dir, edit_config, monkeypatch):
     cfg = alw.read(root / 'scenario.json')
     cfg['limits']['dev_seconds'] = 172800
     alw.write(root / 'scenario.json', cfg)
-    monkeypatch.setattr(alw, 'check_environment', lambda *a: None)
     monkeypatch.setattr(alw, 'SPLIT', split_lock.split_hash(split_lock.split_of(scene)))
     monkeypatch.setattr(alw, 'V0', tree_hash(scene.initial_harness))
     monkeypatch.setattr(alw, 'REFERENCE', 'p1')
@@ -175,7 +174,7 @@ def test_server_preparation(tmp_path, stub_dir, edit_config, monkeypatch):
     alw.prepare(old, dest)
     assert tree_hash(old) == before
     copied = scenario.load(dest / 'scenario')
-    assert copied.limits['dev_seconds'] == 86400 and copied.developer['method'] == 'research-v1'
+    assert copied.limits['dev_seconds'] == scene.limits['dev_seconds']
     assert len(list(dest.rglob('dsh.ndjson'))) == 3 and not list(dest.rglob('hb/private'))
     assert not (dest / 'state').exists()
     assert cli.main(['--scenario', str(copied.root), 'plan']) == 0

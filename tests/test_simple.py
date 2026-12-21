@@ -15,7 +15,8 @@ from project_support import SITE, make_runtime
 
 
 @pytest.fixture
-def signoff(tmp_path):
+def signoff(tmp_path, monkeypatch):
+    monkeypatch.setenv('HB_TRUSTED_NATIVE', '1')
     root = tmp_path / 'signoff'
     for folder in ('runtime/bin', 'grading', 'plugins', 'private/good', 'private/bad'):
         (root / folder).mkdir(parents=True)
@@ -27,9 +28,11 @@ def signoff(tmp_path):
         (case / 'input/value').write_text('11')
         (case / 'instruction.md').write_text(f'Check {tid}')
     make_runtime(root / 'dev', 'claude-code')
-    image = 'python@sha256:' + '1' * 64
-    (root / 'site.toml').write_text(SITE.replace('study/runtimes/claude-code', 'dev')
-                                .replace('example-developer-image', image))
+    from harness_builder.portable import ADAPTER
+    site = tomllib.loads(SITE)
+    site['products']['claude-code']['path'] = 'dev'
+    site['products']['portable'] = dict(path=str(ADAPTER / 'harness'), adapter=str(ADAPTER))
+    (root / 'site.toml').write_text(task_toml.dump_toml(site))
     (root / 'grading/rules.md').write_text('Report only values strictly above the limit.')
     (root / 'grading/grade.py').write_text('''import os, json
 from pathlib import Path
@@ -75,7 +78,7 @@ def test_stage_and_execute(signoff, tmp_path, monkeypatch):
     site = project.load_site(staged / 'site.toml')
     task = staged / 'tasks/a'
     assert tomllib.loads((task / 'task.toml').read_text())['environment'] == {
-        'docker_image': site.developer['image'], 'workdir': '/work'}
+        'hb_native': True, 'workdir': '/work'}
     assert [p.name for p in (task / 'environment').iterdir()] == ['value']
     scene, _ = setup.setup(config, site, qualification=True)
     assert tree_hash(signoff) == before
@@ -87,7 +90,7 @@ def test_stage_and_execute(signoff, tmp_path, monkeypatch):
     launch = tmp_path / 'launch.py'
     launch.write_text((scene.root / 'launch.py').read_text().replace('/opt/hb/product', str(staged / 'runtime')))
     subprocess.run([sys.executable, '-I', '-B', str(launch)], input='Check a', text=True, cwd=work,
-                   env={**os.environ, 'HB_HARNESS': str(scene.initial_harness)}, check=True)
+                   env={**os.environ, 'HB_PRODUCT_RUNTIME': str(staged / 'runtime'), 'HB_HARNESS': str(scene.initial_harness)}, check=True)
     assert json.loads((work / 'signoff.json').read_text())['over'] is True
     monkeypatch.setenv('HOST_PRIVATE_TOKEN', 'secret')
     for value, over, expected in [(11, True, 1), (11, False, 0), (9, True, 0), (10, False, 1)]:
@@ -151,23 +154,7 @@ def test_staging_does_not_change_identity(signoff, tmp_path):
     assert planning.preview(signoff, None)['evaluation_id'] != direct['evaluation_id']
 
 
-def install_harbor_stub(signoff, tmp_path):
-    from test_tasks_check_run import HARBOR
-    harbor = tmp_path / 'harbor'
-    stub = (HARBOR.replace('inputs/work/answer', 'inputs/work/signoff.json')
-            .replace("answer == 'correct'", "json.loads(answer)['over']")
-            .replace('else 0.75', 'else 1').replace('score = 0.25', 'score = 0')
-            .replace("default_user = 'worker'", 'default_user = None')
-            .replace("args[-1] == 'worker'", "args[-1] == ''")
-            .replace('/bin/dsh', '/bin/signoff-bot'))
-    harbor.write_text(f'#!{sys.executable}\n{stub}')
-    harbor.chmod(0o755)
-    site = signoff / 'site.toml'
-    site.write_text(site.read_text().replace('/usr/bin/true', str(harbor)))
-
-
 def test_original_project_qualifies_with_private_evidence(signoff, tmp_path):
-    install_harbor_stub(signoff, tmp_path)
     first = planning.preview(signoff, None)
     tested = planning.preview(signoff, None, test=True)
     assert tested['ready'], tested
@@ -205,7 +192,6 @@ def test_original_project_go_uses_generated_snapshot(signoff, tmp_path, monkeypa
     from contextlib import nullcontext
     from harness_builder import cli
     monkeypatch.setenv('HB_UPSTREAM_KEY', 'test-only')
-    install_harbor_stub(signoff, tmp_path)
     monkeypatch.chdir(signoff)
     assert cli.main(['--json', 'plan']) == 0
     plan = json.loads(capsys.readouterr().out)

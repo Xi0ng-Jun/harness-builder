@@ -1,0 +1,8 @@
+{
+  "name": "portable",
+  "launcher": "launch.py",
+  "developer": "developer.py",
+  "harness": "harness",
+  "version_command": ["/opt/hb/product/start", "--version"],
+  "settings": {}
+}

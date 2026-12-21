@@ -115,13 +115,18 @@ def manifest(config: Project, site: Site, *, layout=None) -> dict:
             raise ConfigError(f'[evaluation] rule: missing or empty file {path}')
         rule = sha256(content).hexdigest()
     # An existing Harbor project can present the versioned verifier itself for approval.
+    engine = tree_hash_filtered(Path(__file__).parent / 'harbor/files', ignore_suffixes=('.pyc', '.pyo'))
+    if site.native:
+        from .portable import capabilities
+        engine = digest({'shared': engine, 'host': capabilities(), 'files': {
+            name: sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+            for name in ('portable.py', 'native_worker.py', 'simple_grader.py')}})
     return {'rule': rule or 'task_verifiers', 'direction': 'higher', 'tasks': tasks,
             'options': config.task_options, 'split': config.split, 'groups': config.groups,
             'catalog': config.manifest_sha256, 'adapter': site.adapter,
             'grading': {k: config.exam[k] for k in ('aggregate', 'failure_score', 'invalid_reruns')},
             'score_seconds': config.limits['score_seconds'],
-            'engine': tree_hash_filtered(Path(__file__).parent / 'harbor/files',
-                                         ignore_suffixes=('.pyc', '.pyo'))}
+            'engine': engine}
 
 
 def missing_references(config, grading):

@@ -1,4 +1,4 @@
-"""Product descriptions and the runtime folders that are mounted read-only into containers.
+"""Product descriptions and local runtime folders.
 
 A product description folder holds product.json, the launcher it names and the initial
 harness folder it names. The built-in ones are in the package; a site adds or replaces
@@ -24,6 +24,8 @@ FILE_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]*')
 
 
 def built_in(name: str) -> Path:
+    if name == 'portable':
+        return PACKAGE_PRODUCTS / name
     return PACKAGE_PRODUCTS / BUILT_IN[name]
 
 

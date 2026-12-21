@@ -5,7 +5,7 @@ import pytest
 
 from harness_builder import method, runtime
 from harness_builder.develop import DevSession, SessionRefused
-from harness_builder.sandbox import ContainerSandbox, LocalSandbox
+from harness_builder.sandbox import LocalSandbox
 from test_ops import request, server
 
 
@@ -17,11 +17,11 @@ def research(edit_config, open_stub_state):
 
 def test_snapshot_is_public_and_keeps_workspace(research, make_gateway):
     state = research
-    dev = DevSession(state, make_gateway(), ContainerSandbox('offline'))
+    dev = DevSession(state, make_gateway(), LocalSandbox())
     lay = dev.prepare()
     text = lay.brief.read_text()
-    assert 'baseline_gaps' in text and '/workspace/research/progress.md' in text
-    assert str(state.root) not in text and '"e1"' not in text
+    assert 'baseline_gaps' in text and str(lay.workspace / 'research/progress.md') in text
+    assert str(state.scenario.root) not in text and '"e1"' not in text
     for folder in ('candidates', 'research/experiments', 'tools'):
         assert (lay.workspace / folder).is_dir()
     notes = lay.workspace / 'research/progress.md'
@@ -78,7 +78,7 @@ def test_nomination_without_any_practice_run(server):
 def test_v2_resume_separates_unsaved_work_and_recomputes_fallback(edit_config, open_stub_state, make_gateway):
     edit_config(lambda c: c['developer'].update(method='research-v2'))
     state = open_stub_state()
-    dev = DevSession(state, make_gateway(), ContainerSandbox('offline'))
+    dev = DevSession(state, make_gateway(), LocalSandbox())
     lay = dev.prepare()
     folder = lay.workspace / 'harness'
     (folder / 'other').write_text('new version')

@@ -134,7 +134,7 @@ def _describe(draft):
 def _create(root, ns):
     path = project.find_site(ns.site, root, required=False)
     if not path:
-        raise ConfigError('No site. Run hb-host prepare --product claude-code or ./install.sh --program.')
+        raise ConfigError('No site. Run hb-host prepare --local --apply.')
     site = project.load_site(path)
     model = assist.intake_model(ns, site)
     count = 2 if ns.requests is None else ns.requests
@@ -194,7 +194,7 @@ def _create(root, ns):
             continue
         _describe(draft)
         if not _yes('Confirm original rule, correct/wrong/missing scores, inputs, editable scope and split; '
-                    'create project.toml and validate in containers?'):
+                    'create project.toml and validate as your user without isolation?'):
             return None
         with (root / project.PROJECT_NAME).open('x', encoding='utf-8') as out:
             out.write(text)
@@ -213,7 +213,7 @@ def start(ns):
         print('Keeping project.toml. No onboarding model call or changes to the existing project.')
         _, data, _ = project._read(project.PROJECT_NAME)
         if not isinstance(data.get('agent'), dict) or 'runtime' not in data['agent']:
-            print('Existing Harbor project: review hb-host plan, then hb-host go --detach.')
+            print('Legacy project: keep the original and use hb-host connect in a fresh directory.')
             return 0
         tasks = data.get('tasks', {})
         if not isinstance(tasks, dict) or not isinstance(tasks.get('practice'), list):
@@ -225,7 +225,7 @@ def start(ns):
             print('Cancelled. No project created.')
             return 0
     if isinstance(trial, str):
-        if existing and not _yes(f'Validate public case {trial} in containers?'):
+        if existing and not _yes(f'Validate public case {trial} on this host without isolation?'):
             return 0
         return cli.main(['--site', str(project.find_site(ns.site, root)), 'plan', '--test-one', trial])
     options = Namespace(cmd='optimize', json=False, scenario=None, state=None, site=ns.site, time_limit=ns.time_limit,

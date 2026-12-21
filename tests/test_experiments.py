@@ -8,14 +8,13 @@ import pytest
 from harness_builder import cli, experiments, window
 from harness_builder.ledger import Ledger
 from test_operator_flow import operator
-from test_simple import install_harbor_stub, signoff
+from test_simple import signoff
 
 
 @pytest.fixture
 def expired(operator, signoff, tmp_path, monkeypatch):
     monkeypatch.chdir(signoff)
     monkeypatch.setenv('HB_UPSTREAM_KEY', 'test-only')
-    install_harbor_stub(signoff, tmp_path)
     project = Path('project.toml')
     project.write_text('deadline = 1\n' + project.read_text())
     return project
@@ -114,7 +113,7 @@ def offline(state, *args, **kwargs):
     return {"ok": False, "check": "c0001"}
 go.check.run = offline
 ''')
-    monkeypatch.setenv('PYTHONPATH', str(hooks))
+    monkeypatch.setenv('PYTHONPATH', f'{hooks}:{Path(cli.__file__).resolve().parents[1]}')
     preview = operator('optimize', '--test')
     launched = operator('optimize', '--accept-plan', preview['plan_id'])
     state = experiments.location('000001')

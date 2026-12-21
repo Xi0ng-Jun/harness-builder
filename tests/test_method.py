@@ -5,13 +5,18 @@ import string
 
 import pytest
 
-from harness_builder import project, scenario
+from harness_builder import project, scenario, simple
 from harness_builder.project_paths import ConfigError
 from project_support import call
+from test_simple import signoff
 
 
-def test_default_preserves_original_brief(configured):
-    root, site = configured
+def test_default_preserves_original_brief(signoff, tmp_path, monkeypatch):
+    stage = simple.stage(signoff, tmp_path / 'staged')
+    monkeypatch.chdir(stage)
+    site = stage / 'site.toml'
+    config = stage / 'project.toml'
+    original = config.read_text()
     from harness_builder import method
     default = method.load('default')
     assert default['tools'] == ['run', 'score', 'enter', 'deliver', 'status']
@@ -21,21 +26,21 @@ def test_default_preserves_original_brief(configured):
     assert hashlib.sha256(brief.format(**values).encode()).hexdigest() == (
         '75b384bef65b260dd336ca71cb507eb0c811b2d8d32fa47f1a0ad288edf4f6d3')
     for setting in ('', 'method = "default"'):
-        path = root / 'project.toml'
-        path.write_text(path.read_text().replace('[developer]', '[developer]\n' + setting))
+        config.write_text(original.replace('[developer]', '[developer]\n' + setting))
         assert call(site, 'setup') == 0
-        dev = scenario.load(root / 'scenario').developer
+        dev = scenario.load(stage / 'scenario').developer
         assert dev['method'] == 'default'
         assert dev['method_id'] == default['method_id']
 
 
 @pytest.mark.parametrize('name', ['../default', 'other', 'research-v99'])
-def test_method_is_registered_not_a_path(configured, name):
-    root, site = configured
-    path = root / 'project.toml'
+def test_method_is_registered_not_a_path(signoff, tmp_path, name):
+    stage = simple.stage(signoff, tmp_path / 'staged')
+    site = stage / 'site.toml'
+    path = stage / 'project.toml'
     path.write_text(path.read_text().replace('[developer]', f'[developer]\nmethod = "{name}"'))
     with pytest.raises(ConfigError, match='unknown developer method'):
-        project.load_project(site_path=site)
+        project.load_project(path, site_path=site)
 
 
 def test_method_identity_depends_on_static_resources_only(tmp_path, monkeypatch):

@@ -26,7 +26,7 @@ from . import evidence, method, predictions, runtime, window
 from .researcher import Researchers
 from .ops import OpsServer
 from .runs import Runner, result_dict
-from .sandbox import ContainerSandbox, Layout, LocalSandbox, install_bin
+from .sandbox import Layout, LocalSandbox, install_bin
 from .state import State, exclusive
 
 POOL = "dev"
@@ -67,6 +67,7 @@ def copy_practice_tasks(scenario, dst: Path) -> None:
 
 
 def make_sandbox(scenario, kind: str):
+    scenario.check_host_execution()
     dev = scenario.developer
     product = dev.get("product_runtime")
     if product is not None:
@@ -85,14 +86,13 @@ def make_sandbox(scenario, kind: str):
             name = dev.get("product", "developer")
             raise SessionRefused(f"developer product runtime: {problem}; correct "
                                  f"[products.{name}] path in the site file and run setup again")
+    if dev.get('backend') == 'trusted-native':
+        from .portable import require_consent
+        from .sandbox import NativeWorkspace
+        require_consent()
+        return NativeWorkspace(product_runtime=product)
     if kind == "local":
         return LocalSandbox(python=dev.get("python"), product_runtime=product)
-    if kind == "container":
-        if not dev.get("image"):
-            raise SessionRefused("developer.image is needed for a container sandbox")
-        return ContainerSandbox(dev["image"], python=dev.get("python"),
-                                memory=dev.get("memory"), cpus=dev.get("cpus"),
-                                pids_limit=dev.get("pids_limit"), product_runtime=product)
     raise ValueError(f"unknown sandbox kind {kind!r}")
 
 

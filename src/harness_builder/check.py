@@ -129,6 +129,10 @@ def sandbox_probe(state: State, gateway, sandbox, root: Path) -> tuple[bool, dic
         found = json.loads((lay.workspace / "probe.json").read_text())
     except (OSError, ValueError):
         return False, {**facts, "error": "the probe left no result; see sandbox/logs"}
+    if sandbox.kind == 'trusted-native':
+        ok = (_went_through(out['result'].to_dict()) and found['tasks'] == sorted(scenario.practice)
+              and found['other_model']['status'] == 403 and usage['requests'] == 0)
+        return ok, {**facts, **found, 'backend': sandbox.kind, 'isolation': False, 'network': 'host'}
     ok = (_went_through(out["result"].to_dict())
           and found["tasks"] == sorted(scenario.practice)
           and not found["host_paths_present"]
@@ -190,7 +194,10 @@ def run(state: State, gateway, *, task: str | None = None, seconds: float | None
                         "same_score": facts["score"] == first["score"]}
         step("score_again", again)
         if sandbox is not None:
-            step("sandbox", lambda: sandbox_probe(state, gateway, sandbox, root))
+            if sandbox.kind == 'trusted-native':
+                step('workspace', lambda: sandbox_probe(state, gateway, sandbox, root))
+            else:
+                step("sandbox", lambda: sandbox_probe(state, gateway, sandbox, root))
         ok = all(s["ok"] for s in steps)
         ledger.append("check_finished", check=cid, ok=ok)
         return {"check": cid, "task": task, "ok": ok,

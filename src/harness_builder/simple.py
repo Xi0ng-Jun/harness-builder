@@ -17,7 +17,7 @@ from .project_paths import ConfigError, disjoint, check_materials, resolve
 from .simple_grader import grade
 
 
-START = '#!/bin/sh\nexec python3 -I -B /opt/hb/launch.py\n'
+NATIVE_START = '#!/bin/sh\nexec "$HB_PYTHON" -I -B "$HB_LAUNCHER"\n'
 PRODUCT = 'hb-file-program'
 
 
@@ -106,7 +106,7 @@ def _adapter(layout, source, command, editable, *, installed=None):
         layout.copy(source, Path('runtime'))
     product = Path('adapter')
     harness = product / 'harness'
-    layout.write(harness / 'start', START, True)
+    layout.write(harness / 'start', NATIVE_START, True)
     layout.write(harness / 'MANIFEST.md', 'File program. Editable paths: ' + ', '.join(editable) + '\n')
     for name, path in editable.items():
         if path is None:
@@ -137,7 +137,7 @@ with tempfile.TemporaryFile() as task:
     layout.write(product / 'launch.py', f'''import os
 from pathlib import Path
 args = {command!r}
-args[0] = str(Path({runtime.PRODUCT_MOUNT!r}) / args[0])
+args[0] = str(Path(os.environ['HB_PRODUCT_RUNTIME']) / args[0])
 args = [arg.replace('{{harness}}', os.environ['HB_HARNESS']) for arg in args]
 os.execv(args[0], args)
 ''')
@@ -151,7 +151,8 @@ def validate_candidate(scene, harness):
     if allowed is None:
         return
     start = harness / 'start'
-    if start.is_symlink() or not start.is_file() or start.read_bytes() != START.encode():
+    expected = NATIVE_START
+    if start.is_symlink() or not start.is_file() or start.read_bytes() != expected.encode():
         raise ConfigError('File program launcher must not be replaced')
     for entry in harness.rglob('*'):
         rel = entry.relative_to(harness)
@@ -204,7 +205,7 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None, ex
         split, _ = project._split(tasks, 'tasks')
     site_path = project.find_site(site, root)
     machine = project.load_site(site_path)
-    installed = agent['runtime'][1:] if pairs and agent['runtime'] in ('@claude-code', '@dsh') else None
+    installed = 'portable' if pairs and agent['runtime'] == '@portable' else None
     if installed:
         if machine.descriptions.get(installed) != runtime.built_in(installed):
             raise ConfigError(f'PRODUCT_REQUIRED: register the built-in {installed} runtime in the site.')
@@ -272,16 +273,12 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None, ex
         target = Path('materials') / str(index) / path.name
         layout.copy(path, target / path.name if path.is_file() else target)
     _, site_data, _ = project._read(site_path)
-    image = machine.developer['image']
-    if not evaluation.pinned(image):
-        raise ConfigError('Use an immutable Python image for this offline program')
     if PRODUCT in machine.products:
         raise ConfigError(f'{PRODUCT} is reserved for generated adapters')
     for name, item in site_data['products'].items():
         item['path'] = str(machine.products[name])
         if 'adapter' in item:
             item['adapter'] = str(machine.descriptions[name])
-    site_data['harbor'] = machine.harbor
     site_data['products'][PRODUCT] = {'path': str(source) if installed else 'runtime', 'adapter': 'adapter'}
     _adapter(layout, source, command, editable, installed=installed)
     layout.write(Path('site.toml'), task_toml.dump_toml(site_data))
@@ -307,8 +304,8 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None, ex
             raise ConfigError(f'{tid}: empty or shared practice and exam instruction')
         layout.write(target / 'instruction.md', text)
         layout.write(target / 'task.toml', task_toml.dump_toml({'schema_version': '1.4',
-               'artifacts': [f'/work/{artifact}'], 'environment': {'workdir': '/work', 'docker_image': image}}))
-        # Harbor uploads loose environment files to the workdir on a fresh prebuilt container.
+               'artifacts': [f'/work/{artifact}'], 'environment': {'workdir': '/work',
+                   'hb_native': True}}))
         tests = target / 'tests'
         if pairs:
             layout.write(target / 'environment/input.txt', inputs)
@@ -434,6 +431,8 @@ def resolve_plan(root, site, *, exam, test, options):
     target = 'try' if trial_id else 'exam' if exam else 'deliver'
     plan, layout = program_plan(root, site, draft, digest, target=target, options=options, trial_id=trial_id)
     if test and plan.inputs:
+        from .portable import require_consent
+        require_consent()
         with TemporaryDirectory(prefix='hb-files-') as tmp:
             dest = Path(tmp) / 'project'
             layout.publish(dest)

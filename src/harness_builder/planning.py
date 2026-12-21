@@ -77,7 +77,9 @@ def scoped(plan: Plan, options) -> Plan:
         practice = config.split['practice'] if config else plan.evaluation['split']['practice']
         if not set(tasks) <= set(practice):
             raise ConfigError('Select only practice tasks')
-    scope = {'sandbox': getattr(options, 'sandbox', 'container'), 'tasks': tasks, 'repeats': repeats}
+    scope = {'sandbox': getattr(options, 'sandbox', 'local'), 'tasks': tasks, 'repeats': repeats}
+    if plan.site and plan.site.native:
+        scope['sandbox'] = 'trusted-native'
     inputs = dict(plan.inputs, target=target, scope=scope, material_files=materials, registered=saved)
     runs = (len(tasks) if tasks else plan.summary['tasks']['practice']) * repeats
     baseline = {'runs': runs, 'max_runs': runs * (1 + inputs['exam']['invalid_reruns'])}
@@ -158,8 +160,6 @@ def _products(config: project.Project, site: project.Site, errors, layout=None) 
         folder, adapter = site.products[name], site.descriptions[name]
         if problem := runtime.problem(folder, adapter):
             hint = f'Set [products.{name}] path in {site.path}.'
-            if name in runtime.BUILT_IN and not folder.exists() and not project.PLACEHOLDER.search(str(folder)):
-                hint = shlex.join(['hb-host', 'product', 'install', name, str(folder)])
             errors.append(issue('PRODUCT_REQUIRED', f'site.products.{name}.path', f'{problem}. {hint}'))
             continue
         products[role] = {'product': name, 'runtime': tree_hash(folder),
@@ -179,9 +179,13 @@ def resolve(config: project.Project, site: project.Site, *, target: str, layout=
     errors = summary['issues']
     for row in ([] if layout else tasks_check.read(config)):
         errors.extend(issue('TASK_INVALID', row['id'], m) for m in row['problems'])
-    if not evaluation.pinned(site.developer['image']):
-        errors.append(issue('IMAGE_NOT_PINNED', 'developer.image',
-                            'Set an immutable developer image (image@sha256:digest) in site.toml.'))
+    if site.native:
+        from .portable import WARNING, capabilities
+        summary.update(isolation=False, warning=WARNING, host=capabilities())
+        if target == 'exam':
+            raise ConfigError('Blind exams require an isolated backend; trusted-native cannot run exams.')
+        if config.solver_product != 'hb-file-program':
+            raise ConfigError('trusted-native requires a file program via connect, not Docker/Harbor tasks.')
     if config.proposed:
         errors.append(issue('SPLIT_PROPOSED', 'tasks', 'Confirm the proposed split first.', user=True))
     if site.adapter['reserve_seconds'] >= config.limits['run_seconds']:
@@ -301,7 +305,7 @@ def _limits(values):
 
 
 def describe(plan: dict) -> str:
-    lines = []
+    lines = [plan['warning']] if plan.get('warning') else []
     if plan.get('site'):
         lines.append('Site: ' + plan['site'])
     if 'tasks' in plan:

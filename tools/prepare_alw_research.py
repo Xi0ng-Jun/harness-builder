@@ -57,117 +57,6 @@ def write(p, data):
     p.write_text(json.dumps(data, allow_nan=False, indent=1) + '\n')
 
 
-def check_benchmark(site):
-    def output(*args):
-        return subprocess.check_output(args, text=True).strip()
-    repo = site['alw_repo']
-    require(output('git', '-C', repo, 'rev-parse', 'HEAD') == ALW and not output(
-        'git', '--no-optional-locks', '-C', repo, 'status', '--porcelain', '--untracked-files=normal', '--', 'tasks'),
-        'ALW revision or task files differ from the original benchmark')
-    for key in ('alw', 'harbor'):
-        require(os.access(site[key], os.X_OK), f'Missing executable: {key}')
-    require(output('docker', 'image', 'inspect', '--format', '{{.Id}}', site['agent_image']) == IMAGE,
-            'Original ALW DSH image missing or changed')
-
-
-def check_environment(site, dev):
-    check_benchmark(site)
-    require(dev['image'] == 'ssap-alw-agent:2.1.302' and '/opt/claude-code/bin/claude' in
-            ' '.join(dev['command']), 'Unexpected Claude Code developer')
-    dev['image'] = subprocess.check_output(['docker', 'image', 'inspect', '--format', '{{.Id}}',
-                                             dev['image']], text=True).strip()
-
-
-def developer_image(user):
-    # Derive from the local image ID, without a registry, build context or host
-    # mounts. Only this disposable permission-fix step runs as container root.
-    def docker(*args):
-        return subprocess.check_output(['docker', *args], text=True, timeout=300).strip()
-
-    cid = docker('create', '--pull=never', '--network', 'none', '--no-healthcheck', '--user', '0:0',
-                 '--entrypoint', 'find', IMAGE, '/opt/hb-dsh', *DSH_PERMISSIONS)
-    require(re.fullmatch('[0-9a-f]{64}', cid), 'Unexpected Docker container ID')
-    tag = f'hb-alw-dev:{cid[:16]}'
-    try:
-        docker('start', '-a', cid)
-        require(docker('inspect', '--format', '{{.State.Status}} {{.State.ExitCode}}', cid) == 'exited 0',
-                'Cannot prepare DSH developer permissions')
-        image = docker('commit', '--change', f'USER {user}', '--change', 'ENTRYPOINT ["/bin/sh"]',
-                       '--change', 'CMD ["-i"]', cid, tag)
-    finally:
-        docker('rm', '-fv', cid)
-    require(re.fullmatch('sha256:[0-9a-f]{64}', image) and image != IMAGE and
-            docker('image', 'inspect', '--format', '{{.Id}}', image) == image,
-            'Cannot pin the local DSH developer image')
-    return image, tag
-
-
-def probe_dsh(root, python, user, image):
-    command = ['docker', 'run', '--rm', '--pull=never', '--network', 'none', '--user', user,
-               '--mount', f'type=bind,src={root / "harness"},dst=/stock,readonly',
-               '-e', 'HB_HARNESS=/stock', '-e', 'HOME=/tmp', '-e', 'DSH_TELEMETRY_DISABLED=1',
-               '-w', '/tmp', '--entrypoint', 'sh', image, '-ec',
-               '"$1" -B -V >&2\n/opt/hb-dsh/bin/dsh-from-snapshot --version\n'
-               'exec /opt/hb-dsh/bin/dsh-from-snapshot headless --help', 'probe', python]
-    try:
-        output = subprocess.check_output(command, text=True, stderr=subprocess.PIPE, timeout=120)
-    except subprocess.CalledProcessError as exc:
-        raise ConfigError(f'DSH developer probe failed as {user} in {image}: {exc.stderr[-2000:]}') from exc
-    version, _, help_text = output.partition('\n')
-    require(version.strip() == '0.2.2-rc.3', 'Unexpected DSH snapshot version: ' + version)
-    require('--approval-policy' in help_text, 'Expected DSH headless help')
-    print(f'Developer: DSH {version} headless OK as {user}, {image}', flush=True)
-
-
-def check_dsh(root, python):
-    require((root / 'harness/product/packages').is_dir(), 'Expected original DSH source in v0')
-    require(os.getuid() != 0, 'Start the ALW experiment as a non-root user')
-    user = f'{os.getuid()}:{os.getgid()}'
-    print(f'Preparing local developer image for {user} (offline)...', flush=True)
-    image, tag = developer_image(user)
-    try:
-        probe_dsh(root, python, user, image)
-    except (ConfigError, OSError, subprocess.SubprocessError):
-        subprocess.run(['docker', 'image', 'rm', tag], stdout=subprocess.DEVNULL, check=False)
-        raise
-    return image
-
-
-def configure_v2(root, cfg, site):
-    check_benchmark(site)
-    catalog = Path(scenario.__file__).parent / 'tasksets/alw.toml'
-    with catalog.open('rb') as stream:
-        data = tomllib.load(stream)
-    sets, groups = data['sets'], data['groups']
-    practice, exam, reserve = (sets[name] for name in ('practice', 'exam', 'reserve'))
-    require([len(practice), len(exam), len(reserve)] == [12, 14, 14] and
-            len(set(practice + exam + reserve)) == 40 and
-            set(cfg['split']['practice']) == set(practice) and set(cfg['split']['exam']) == set(exam)
-            and all(row['group'] == groups[row['id']] for row in cfg['tasks']),
-            'Expected original ALW 12/14 split and 14 separate reserve tasks')
-    for task in practice + exam + reserve:
-        regular(Path(site['alw_repo']) / 'tasks' / task / 'task.toml')
-    cfg['tasks'].extend(dict(id=task, group=groups[task]) for task in reserve)
-    cfg['split']['exam'].extend(reserve)
-    cfg['exam'].update(compare={}, without_model=False, repeats=1, uses=1)
-    cfg['limits'].update(dev_seconds=20*3600, dev_budget=None, run_budget=None)
-    dev = cfg['developer']
-    image = check_dsh(root, dev['python'])
-    adapter = root / 'developer'
-    adapter.mkdir()
-    for name in ('product.json', 'launch.py', 'developer.py'):
-        shutil.copyfile(runtime.built_in('dsh') / name, adapter / name)
-    # This pinned image ships only the snapshot loader. Both the developer and
-    # solver start from the audited DSH tree; later researcher revisions are separate.
-    command = '''export HB_DEVELOPER_RUNTIME=/opt/hb-dsh HB_DSH_STOCK="$HB_VERSIONS/v0"
-export PATH="$PATH:/opt/analog-layout/python/bin:/opt/analog-layout/tools/bin:/opt/analog-layout/agent/bin:/opt/hb-dsh/bin"
-export PYTHONPATH=/opt/analog-layout/pdks/sky130/python NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
-exec "$HB_PYTHON" -B "$HB_BIN/developer/developer.py" --effort max'''
-    dev.update(image=image, product='dsh', adapter='developer', method='research-v2',
-               method_id=method.load('research-v2')['method_id'], command=['sh', '-c', command],
-               delivery_check='static')
-
-
 def select(old, scene):
     state = old / 'state'
     for name in ('lock', 'ledger.jsonl', 'head.json'):
@@ -268,16 +157,8 @@ def prepare(old, dest, *, v2=False):
                 break
         else:
             raise ConfigError('Historical scenario files changed since baseline')
-        site = read(root / 'site.json')
         if v2:
-            configure_v2(root, cfg, site)
-        else:
-            check_environment(site, cfg['developer'])
-            cfg['developer'].update(method='research-v1', product='claude-code')
-            cfg['limits'].update(dev_seconds=86400, dev_budget={'requests': 12000})
-        cfg['models'] = dict(solver=model, developer=model, upstream_url='${ANTHROPIC_BASE_URL}',
-                             upstream_key_env='ANTHROPIC_AUTH_TOKEN', url_host='host.docker.internal')
-        write(root / 'scenario.json', cfg)
+            raise ConfigError('Only historical baseline export is supported.')
         archive = root / 'private/baseline'
         archive.mkdir(parents=True)
         fingerprints = {task: export_run(old, archive, row) for task, row in selected.items()}
@@ -294,10 +175,7 @@ def prepare(old, dest, *, v2=False):
             f'{product}rule = "analoglayoutworld-paper-v1"\nbaseline_sha256 = "{digest}"\n'
             f'[checks.{REFERENCE}]\nreference = "private/baseline/{runs[REFERENCE]}/out"\nscore = 0.3\n')
         work.rename(dest)
-    mode = ('research-v2, DSH / DSH max, 20h development only, no HB request/token caps, '
-            'static delivery, 28 delivered-only exam tasks with go --exam' if v2 else
-            'research-v1, 24h / 12000 requests')
-    print(f'Prepared {dest}: {len(runs)} reused DSH v0 runs, {mode}. No run started.')
+    print(f'Historical archive {dest}: {len(runs)} reused DSH v0 runs. No run started.')
 
 
 if __name__ == '__main__':

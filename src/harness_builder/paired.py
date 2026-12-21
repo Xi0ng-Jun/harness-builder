@@ -101,7 +101,7 @@ def discover(root, site, table=None, *, product=None, mapping=None):
     env = _environment(root / program) if program and not product else {}
     machine = project.find_site(site, root, required=False)
     station = project.load_site(machine) if machine else None
-    available = [name for name in ('claude-code', 'dsh') if station and name in station.products and
+    available = [name for name in ('portable',) if station and name in station.products and
                  station.descriptions[name] == runtime.built_in(name) and
                  not runtime.problem(station.products[name], station.descriptions[name])]
     if product:
@@ -117,11 +117,11 @@ def discover(root, site, table=None, *, product=None, mapping=None):
                                     'Identify the fixed Python scorer. Do not invent a scoring rule.', user=True))
     if not program or not prompt or not (table or label and inputs):
         issues.append(planning.issue('PROGRAM_INPUT_REQUIRED', 'draft',
-                                    'Confirm program, prompt and input/label trees. Without a program use connect --agent claude-code or --agent dsh.'))
+                                    'Confirm program, prompt and input/label trees. Without a program use connect --agent portable.'))
     if product and product not in available:
         issues.append(planning.issue('PRODUCT_REQUIRED', 'agent.runtime', f'Register the built-in {product} runtime in the site.'))
     if not machine:
-        issues.append(planning.issue('SITE_REQUIRED', 'site.toml', 'Run hb-host prepare --product claude-code.'))
+        issues.append(planning.issue('SITE_REQUIRED', 'site.toml', 'Run hb-host prepare --local --apply.'))
     split = {'path': str(inputs.relative_to(root)) if inputs else '', 'labels': label, 'practice_dir': practice, 'exam_dir': exam}
     for side in ('practice', 'exam'):
         folder = split[side + '_dir']
@@ -137,6 +137,8 @@ def discover(root, site, table=None, *, product=None, mapping=None):
              'agent': {'runtime': program, 'model': '', 'editable': [prompt] if prompt else [], 'env': env},
              'evaluation': {'rule': grader, 'artifact': 'result.json', 'wrong': wrong, 'scores': []},
              'developer': {'product': 'claude-code', 'model': '', 'hours': 0.5, 'requests': 40}}
+    if station and station.native:
+        draft['developer']['product'] = 'portable'
     if station and station.default_model:
         draft['agent']['model'] = draft['developer']['model'] = station.default_model
     return planning.incomplete(issues, stage='connect', created=False, draft=draft,
@@ -309,7 +311,7 @@ def prepare(root, data, layout, path, trial_id=None):
     if len(set(env.values())) != len(env) or not all(project.ENV_VAR.fullmatch(n) and
             n.endswith(('_URL', '_KEY', '_TOKEN', '_MODEL', '_MODEL_NAME')) for n in env.values()):
         raise ConfigError('Use distinct model variable names, never values.')
-    product = agent['runtime'] in ('@claude-code', '@dsh')
+    product = agent['runtime'] == '@portable'
     dependencies = []
     if product:
         if tokens or env or agent.pop('files', []):

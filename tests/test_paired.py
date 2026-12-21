@@ -15,7 +15,6 @@ from harness_builder import cli, go, scenario, simple, tasks_check, window
 from harness_builder.harness_repo import tree_hash
 from test_operator_flow import operator
 from test_simple import signoff
-from test_tasks_check_run import HARBOR
 
 
 @pytest.fixture
@@ -130,43 +129,7 @@ def test_paired_refuses_bad_inputs(tickets, operator, monkeypatch, case):
     assert not (tickets / 'project.toml').exists()
 
 
-def install_stub(tmp_path, entry='/run'):
-    harbor = tmp_path / 'harbor'
-    stub = (HARBOR.replace('inputs/work/answer', 'inputs/work/result.json')
-            .replace("answer == 'correct'", "json.loads(answer).get('queue') in ('PAY','ORD','LOG','INV')")
-            .replace('else 0.75', 'else 1').replace('score = 0.25', 'score = 0')
-            .replace("default_user = 'worker'", 'default_user = None')
-            .replace("args[-1] == 'worker'", "args[-1] == ''")
-            .replace('/bin/dsh', entry))
-    harbor.write_text(f'#!{sys.executable}\nimport sys\nif sys.argv[1:] == ["--version"]: print("0.24.0"); sys.exit()\n{stub}')
-    harbor.chmod(0o755)
-    site = Path(os.environ['HB_SITE'])
-    site.write_text(site.read_text().replace('/usr/bin/true', str(harbor)))
-
-
-@pytest.mark.parametrize('direct', [False, True])
-def test_server_acceptance_is_isolated(tickets, tmp_path, direct):
-    from project_support import make_runtime
-    install_stub(tmp_path, '/bin/claude' if direct else '/run')
-    docker = tmp_path / 'docker'
-    docker.write_text('#!/bin/sh\ncase "$1" in info|compose|image|ps) exit 0;; *) exit 9;; esac\n')
-    docker.chmod(0o755)
-    make_runtime(tmp_path / 'existing/claude-code', 'claude-code')
-    site = Path(os.environ['HB_SITE'])
-    before = site.read_bytes()
-    env = dict(os.environ, HOME=str(tmp_path), PATH=f'{tmp_path}:{os.environ["PATH"]}',
-               ANTHROPIC_AUTH_TOKEN='test-only', ANTHROPIC_BASE_URL='https://example.invalid')
-    script = Path(__file__).resolve().parents[1] / 'tools/verify_program.py'
-    result = subprocess.run([sys.executable, script, '--runtime-dir', tmp_path / 'existing',
-                             *(['--no-program'] if direct else [])],
-                            env=env, capture_output=True, text=True, timeout=60)
-    assert result.returncode == 0, (result.stdout, result.stderr)
-    assert 'PASS: 4/4' in result.stdout and site.read_bytes() == before
-    assert not (tickets / 'project.toml').exists()
-
-
 def test_verify_all(tickets, operator, monkeypatch, tmp_path):
-    install_stub(tmp_path)
     create(operator, monkeypatch)
     plan = operator('plan', '--test')
     assert plan['launch_ready'] and plan['validation']['covered'] == ['D01', 'D02', 'H01', 'H02']
@@ -176,7 +139,6 @@ def test_verify_all(tickets, operator, monkeypatch, tmp_path):
 
 @pytest.mark.parametrize('damage', [False, True])
 def test_resume_only_verified_cases(tickets, operator, monkeypatch, tmp_path, damage):
-    install_stub(tmp_path)
     create(operator, monkeypatch)
     run = tasks_check._run
     calls = []
@@ -229,7 +191,6 @@ def test_running_worker_bounded_by_project_window(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('individual,numbered', [(True, False), (False, False), (True, True)])
 def test_end_to_end(tickets, operator, monkeypatch, tmp_path, individual, numbered):
-    install_stub(tmp_path)
     monkeypatch.setattr(cli, '_gateway', lambda _: nullcontext())
     monkeypatch.setattr(go.check, 'sandbox_probe', lambda *_: (True, {}))
     monkeypatch.setattr(go.DevSession, 'exhausted', lambda self: None)

@@ -105,10 +105,12 @@ def test_locked_exam_stays_reserved_after_edit(single):
         trial._proposal(single, None, 'a')
 
 
-def test_harbor_trial_uses_only_the_selected_task(plannable, capsys, monkeypatch):
-    root, site = plannable
+def test_native_trial_uses_only_the_selected_task(signoff, capsys, monkeypatch):
+    root = signoff
+    monkeypatch.chdir(root)
+    site = root / 'site.toml'
     capsys.readouterr()
-    args = ['--site', str(site), '--json', 'try', 'example-practice']
+    args = ['--site', str(site), '--json', 'try', 'a']
     assert cli.main(args) == 1
     proposal = json.loads(capsys.readouterr().out)
     def execute(state, tid):

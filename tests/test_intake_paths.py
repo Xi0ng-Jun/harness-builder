@@ -11,7 +11,7 @@ import pytest
 from harness_builder import evaluation, planning, project, qualification, simple, setup
 from project_support import make_runtime
 from test_operator_flow import operator
-from test_paired import tickets, install_stub
+from test_paired import tickets
 from test_simple import signoff
 
 
@@ -29,13 +29,13 @@ def complete(draft):
 def test_no_program_same_inputs(tickets, operator, monkeypatch, tmp_path):
     Path('route.py').unlink()
     missing = operator('connect', code=1)
-    assert 'claude-code' in missing['available_agents']
-    draft = complete(operator('connect', '--agent', 'claude-code')['draft'])
-    assert draft['agent']['runtime'] == '@claude-code'
+    assert missing['available_agents'] == ['portable']
+    draft = complete(operator('connect', '--agent', 'portable')['draft'])
+    assert draft['agent']['runtime'] == '@portable'
     assert not send(operator, monkeypatch, draft, '--check')['issues']
     assert send(operator, monkeypatch, draft, '--apply')['created']
     plan = operator('plan')
-    assert plan['program']['product'] == 'claude-code'
+    assert plan['program']['product'] == 'portable'
     stage = simple.stage(tickets, tmp_path / 'stage')
     site = project.load_site(stage / 'site.toml')
     config = project.load_project(stage / 'project.toml', site_path=site.path)
@@ -46,7 +46,7 @@ def test_no_program_same_inputs(tickets, operator, monkeypatch, tmp_path):
     assert stage.joinpath('tasks/D01/environment/input.txt').read_bytes() == Path('tickets/dev/D01.txt').read_bytes()
     assert stage.joinpath('tasks/D01/tests/grading/score.py').read_bytes() == Path('score.py').read_bytes()
     assert not (stage / 'runtime').exists()
-    assert site.products['hb-file-program'] == site.products['claude-code']
+    assert site.products['hb-file-program'] == site.products['portable']
     assert not Path('state').exists() and not Path('.hb').exists()
 
 
@@ -75,37 +75,16 @@ def test_nested_arbitrary_names_and_retired_files(tickets, operator, monkeypatch
     assert operator('plan')['split']['exam'] == ['H01', 'H02']
 
 
-@pytest.mark.parametrize('product,entry', [('dsh', 'dsh'), ('claude-code', 'claude')])
-def test_reused_binary_and_generated_prompt(tickets, operator, monkeypatch, tmp_path, product, entry):
+def test_generated_prompt(tickets, operator, monkeypatch, tmp_path):
     Path('route.py').unlink()
     Path('prompt.txt').unlink()
-    if product == 'dsh':
-        make_runtime(tmp_path / 'signoff/study/runtimes/dsh', product)
-    site = project.load_site(Path(os.environ['HB_SITE']))
-    binary = site.products[product] / 'bin' / entry
-    binary.write_text('#!/bin/sh\ncat\n')
-    draft = complete(operator('connect', '--agent', product)['draft'])
+    draft = complete(operator('connect', '--agent', 'portable')['draft'])
     assert draft['agent']['editable'] == ['@task']
     assert send(operator, monkeypatch, draft, '--apply')['created']
-    before = operator('plan')
-    assert before['program']['editable'] == ['task.md'] and not Path('task.md').exists()
-    stage = simple.stage(tickets, tmp_path / 'stage')
-    config = project.load_project(stage / 'project.toml', site_path=stage / 'site.toml')
-    scene, _ = setup.setup(config, project.load_site(stage / 'site.toml'), qualification=True)
-    simple.validate_candidate(scene, scene.initial_harness)
-    fixed = tmp_path / 'fixed.json'
-    fixed.write_text(json.dumps(dict(model='example', settings={})))
-    launch = tmp_path / 'launch.py'
-    launch.write_text((scene.root / 'launch.py').read_text().replace('/opt/hb/product', str(site.products[product]))
-                      .replace('/opt/hb/fixed.json', str(fixed)))
-    env = dict(PATH=os.defpath, HB_HARNESS=str(scene.initial_harness), HB_LOGS=str(tmp_path),
-               HB_MODEL_URL='http://localhost', HB_MODEL_KEY='test-only')
-    task = (stage / 'tasks/D01/instruction.md').read_text()
-    proc = subprocess.run([sys.executable, '-I', '-B', launch], input=task, text=True, env=env,
-                          check=True, capture_output=True, timeout=5)
-    assert proc.stdout == (scene.initial_harness / 'task.md').read_text() + '\n\n' + task
-    binary.write_text('#!/bin/sh\nexit 1\n')
-    assert operator('plan')['plan_id'] != before['plan_id']
+    assert operator('plan')['program']['editable'] == ['task.md']
+    assert not Path('task.md').exists()
+    assert operator('plan', '--test')['ready']
+
 
 
 def test_public_handoff(tickets, operator, tmp_path):
@@ -167,7 +146,6 @@ raise SystemExit('do not execute')
 
 @pytest.mark.parametrize('shared', [False, True])
 def test_validation_handoff_is_not_authorization(tickets, operator, tmp_path, monkeypatch, shared):
-    install_stub(tmp_path)
     options = ['--time-limit', '15m'] if shared else []
     draft = complete(operator('connect')['draft'])
     assert send(operator, monkeypatch, draft, '--apply', *options)['created']

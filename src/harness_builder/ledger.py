@@ -82,8 +82,30 @@ class Ledger:
         return [e for e in out if kind is None or e["kind"] == kind]
 
     def last(self, kind: str) -> dict | None:
-        found = self.entries(kind)
-        return found[-1] if found else None
+        # Search backwards in bytes so UTF-8 may straddle a block. Keep long
+        # lines as fragments and join once, without rescanning each prefix.
+        try:
+            with self._locked(), self.path.open('rb') as stream:
+                pos = stream.seek(0, os.SEEK_END)
+                fragments = []
+                while pos:
+                    size = min(pos, 32768)
+                    pos -= size
+                    stream.seek(pos)
+                    parts = stream.read(size).split(b'\n')
+                    for line in reversed(parts[1:]):
+                        if fragments:
+                            line += b''.join(reversed(fragments))
+                            fragments.clear()
+                        if line.strip() and (entry := json.loads(line))['kind'] == kind:
+                            return entry
+                    fragments.append(parts[0])
+                first = b''.join(reversed(fragments))
+                if first.strip() and (entry := json.loads(first))['kind'] == kind:
+                    return entry
+        except FileNotFoundError:
+            pass
+        return None
 
     def verify(self) -> list[str]:
         """Problems found; an empty list means the ledger is intact."""

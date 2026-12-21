@@ -6,7 +6,7 @@ import pytest
 
 from harness_builder import cli, project
 from harness_builder.harness_repo import tree_hash
-from test_simple import install_harbor_stub, signoff
+from test_simple import signoff
 from test_operator_flow import operator
 from test_product_flow import _install_products
 
@@ -121,6 +121,7 @@ def test_guided_creation(app, monkeypatch, capsys, confirm):
     path = root / 'project.toml'
     if confirm == 'yes':
         data['developer']['method'] = 'default'
+        data['developer']['product'] = 'portable'
         assert tomllib.loads(path.read_text()) == data
         assert cli.main(['plan']) == 0
         text = capsys.readouterr().out
@@ -131,7 +132,6 @@ def test_guided_creation(app, monkeypatch, capsys, confirm):
 
 def test_operator_from_files_to_rollback(app, operator, monkeypatch, tmp_path):
     root, _ = app
-    install_harbor_stub(root, tmp_path)
     run_bot = _install_products(root, monkeypatch)
     sources = [root / p for p in ('runtime', 'grading', 'cases', 'private')]
     before = [tree_hash(p) for p in sources]

@@ -13,11 +13,12 @@ from pathlib import Path
 import pytest
 
 import harness_builder
-from harness_builder import baseline, cli, display, exam, go
+from harness_builder import baseline, cli, display, exam, go, simple
 from harness_builder.ledger import Ledger
 from harness_builder.state import exclusive, holder, open_state
 from harness_builder import scenario as sc
 from project_support import approved
+from test_simple import signoff
 
 HERE = Path(__file__).parent
 SRC = str(Path(harness_builder.__file__).parent.parent)
@@ -461,36 +462,26 @@ def test_check_failure_stops_go_and_writes_report(host):
     assert Path(res["report"]["text"]).is_file()
 
 
-def test_go_and_detach_do_not_reuse_stale_setup_to_bypass_preflight(tmp_path, monkeypatch, capsys):
-    from tests.test_project_setup import SITE, fill, make_runtime, make_task
-    from harness_builder import runtime
-
+def test_go_and_detach_do_not_reuse_stale_setup_to_bypass_preflight(
+        signoff, tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.delenv("HB_SITE", raising=False)
-    monkeypatch.setenv("DOCKER_HOST", f"unix://{tmp_path / 'no-docker.sock'}")
     monkeypatch.setenv("HB_UPSTREAM_KEY", "k")
-    monkeypatch.chdir(tmp_path)
-    site = tmp_path / "site.toml"
-    site.write_text(SITE)
-    assert cli.main(["--site", str(site), "new", "study"]) == 0
-    root = tmp_path / "study"
-    monkeypatch.chdir(root)
-    for name in runtime.BUILT_IN:
-        make_runtime(root / "runtimes" / name, name)
-    fill(root / "project.toml")
-    make_task(root / "tasks", "example-practice", "practice")
-    make_task(root / "tasks", "example-exam", "exam")
-    assert cli.main(["--site", str(site), "setup"]) == 0
+    staged = simple.stage(signoff, tmp_path / "staged")
+    monkeypatch.chdir(staged)
+    assert cli.main(["--site", str(staged / "site.toml"), "setup"]) == 0
+    shutil.copytree(staged / "scenario", signoff / "scenario")
     capsys.readouterr()
 
     # The current sources fail preflight even though an old setup directory exists.
-    cfg = root / "project.toml"
-    cfg.write_text(cfg.read_text().replace("score_seconds = 1800", "score_seconds = 900"))
+    (signoff / "grading/rules.md").unlink()
+    monkeypatch.chdir(signoff)
     for extra in ([], ["--detach"]):
-        assert cli.main(["--site", str(site), "go", "--sandbox", "local", *extra]) == 1
-        assert 'IMAGE_NOT_PINNED' in capsys.readouterr().err
-        assert not (root / "state" / "go.log").exists()
-
+        assert cli.main(["--site", str(signoff / "site.toml"), "go", "--sandbox", "local", *extra]) == 1
+        err = capsys.readouterr().err
+        assert 'grading/rules.md' in err
+        assert not (signoff / "state" / "go.log").exists()
+    assert not (signoff / "state").exists()
 
 def test_busy_and_sigterm_handling(host, tmp_path, edit_config):
     state = open_state(host.state, sc.load(host.scenario))
@@ -667,7 +658,7 @@ def _spawn_go_lock_holder(state_root: Path) -> subprocess.Popen:
 
 
 def test_go_lock_blocks_standalone_commands_and_setup_between_steps(
-    host, tmp_path, monkeypatch, capsys
+    host, tmp_path, monkeypatch, capsys, signoff
 ):
     open_state(host.state, sc.load(host.scenario))
     proc = _spawn_go_lock_holder(host.state)
@@ -691,26 +682,14 @@ def test_go_lock_blocks_standalone_commands_and_setup_between_steps(
     assert holder(host.state, go.GO_LOCK) is None
 
     # Also verify hb-host setup refuses when go.lock is held by another PID and busy.lock is unheld.
-    from project_support import SITE, fill, make_runtime, make_task
-    from harness_builder import runtime
-
     proj_parent = tmp_path / "proj_parent"
     proj_parent.mkdir()
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.delenv("HB_SITE", raising=False)
-    monkeypatch.setenv("DOCKER_HOST", f"unix://{tmp_path / 'no-docker.sock'}")
     monkeypatch.setenv("HB_UPSTREAM_KEY", "k")
-    monkeypatch.chdir(proj_parent)
-    site = proj_parent / "site.toml"
-    site.write_text(SITE)
-    assert cli.main(["--site", str(site), "new", "study"]) == 0
-    root = proj_parent / "study"
+    root = simple.stage(signoff, proj_parent / "study")
+    site = root / "site.toml"
     monkeypatch.chdir(root)
-    for name in runtime.BUILT_IN:
-        make_runtime(root / "runtimes" / name, name)
-    fill(root / "project.toml")
-    make_task(root / "tasks", "example-practice", "practice")
-    make_task(root / "tasks", "example-exam", "exam")
     assert cli.main(["--site", str(site), "setup"]) == 0
     capsys.readouterr()
 
@@ -730,7 +709,6 @@ def test_go_lock_blocks_standalone_commands_and_setup_between_steps(
         proc2.communicate("\n", timeout=10)
     assert proc2.returncode == 0
     assert cli.main(["--site", str(site), "setup"]) == 0
-
 
 def test_go_exam_continues_open_sitting_even_when_prior_sitting_ended(
     host, edit_config, make_harness, designate
@@ -812,4 +790,5 @@ def test_abbreviated_json_flag_detached_writes_plain_text_log(host):
 def test_stop_help_mentions_go_and_development_session():
     help_text = cli._parser().format_help()
     assert "stop the running go or development session" in help_text
-    assert "stop the running go or development session" in (cli.__doc__ or "")
+    assert "native host execution" in (cli.__doc__ or "")
+    assert "No filesystem or network isolation" in (cli.__doc__ or "")

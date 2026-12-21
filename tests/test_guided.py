@@ -11,7 +11,7 @@ from project_support import make_runtime
 from stub_model import StubModel
 from test_onboarding import host
 from test_operator_flow import operator
-from test_paired import tickets, install_stub
+from test_paired import tickets
 from test_simple import signoff
 
 
@@ -38,7 +38,6 @@ def session(monkeypatch, answers, replies):
 
 
 def test_project_first_no_formal_launch_or_timer(tickets, monkeypatch, tmp_path, capsys):
-    install_stub(tmp_path)
     Path('.env').write_text('secret-canary')
     Path('private.txt').write_text('secret-canary')
     calls = session(monkeypatch, ['y', 'y'], [MAPPING])
@@ -56,7 +55,6 @@ def test_project_first_no_formal_launch_or_timer(tickets, monkeypatch, tmp_path,
 
 @pytest.mark.parametrize('separate', [True, False])
 def test_table_intake_and_clarification(tickets, monkeypatch, tmp_path, capsys, separate):
-    install_stub(tmp_path)
     table = dict(path='build.jsonl', id='job', input='note', label='signed')
     rows = [dict(job=tid, signed=json.loads((Path('answers') / split / f'{tid}.json').read_text()),
                  note='secret-canary-' + tid, group=split) for split, tid in [('dev', 'D01'), ('holdout', 'H01')]]
@@ -94,9 +92,11 @@ def test_no_intake_without_approval_or_service(tickets, monkeypatch):
 
 
 def test_messages_with_two_tables_named_flags_and_custom_score(tickets, monkeypatch, tmp_path, capsys):
-    install_stub(tmp_path)
     Path('route.py').rename('dispatch.py')
     Path('score.py').rename('evaluate.py')
+    scorer = Path('evaluate.py')
+    scorer.write_text(scorer.read_text().replace('sys.argv[1:]', '[sys.argv[4], sys.argv[2]]')
+                      .replace("'score'", "'quality'"))
     Path('prompt.txt').rename('system_prompt.txt')
     Path('wrong.json').rename('rejected.json')
     Path('notes.md').write_text('private-canary')
@@ -132,8 +132,7 @@ def test_messages_with_two_tables_named_flags_and_custom_score(tickets, monkeypa
 
 
 def test_model_name_is_reusable_not_credentials(host, tmp_path):
-    make_runtime(tmp_path / 'runtime/claude-code', 'claude-code')
-    args = ['prepare', '--local', '--product', 'claude-code', '--runtime-dir', 'runtime', '--model', 'my-model']
+    args = ['prepare', '--local', '--model', 'my-model']
     response = host(*args, '--apply')
     assert response['default_model'] == project.load_site(response['site']).default_model == 'my-model'
     assert 'private-canary' not in Path(response['site']).read_text()

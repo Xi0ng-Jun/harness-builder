@@ -72,7 +72,7 @@ def inspect(root, site, *, discover=False, scripts=(), tables=()):
     return planning.incomplete([], stage='start', inventory=files, site=str(machine) if machine else None,
         next_action=action, guide_command=['hb-host', '--json', 'guide'], model_service=_service(machine),
         next_command=['hb-host', *(['--site', site] if site else []), '--json',
-                      *({'prepare': ['prepare', '--product', 'claude-code'], 'plan': ['plan'],
+                      *({'prepare': ['prepare'], 'plan': ['plan'],
                          'inspect': ['connect']}[action])],
         decisions=['fixed scoring rule and examples', 'public vs reserved cases', 'editable files and materials',
                    'model, limits and authorization'], deadline=window.intake_deadline(), **extra)
@@ -118,11 +118,11 @@ def launch(ns):
         raise ConfigError('Use start in a terminal, or hb-host --json start for an external operator.')
     path = project.find_site(ns.site, Path.cwd(), required=False)
     if not path:
-        raise ConfigError('Run hb-host prepare --product claude-code first. See hb-host guide for setup.')
+        raise ConfigError('Run hb-host prepare --local --apply first. See hb-host guide for setup.')
     machine = project.load_site(path)
     package = machine.products.get('claude-code')
     if not package or runtime.problem(package, runtime.built_in('claude-code')):
-        raise ConfigError('Register the Claude Code package with prepare --product claude-code, or use hb-host guide.')
+        raise ConfigError('No local Claude Code runtime. Omit --interactive to use native guided intake.')
     binary = package / 'bin/claude'
     cfg = upstream_settings(machine.models, 'developer')
     key = os.environ.get(cfg['key_env'])
@@ -148,7 +148,7 @@ def launch(ns):
     request = ns.request or 'Help me adapt this project for automatic optimization. Ask me about missing decisions.'
     with TemporaryDirectory(prefix='hb-intake-') as tmp, proxy:
         names = ('HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'COLORTERM',
-                 'TMPDIR', 'TZ', 'XDG_RUNTIME_DIR', 'DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_CONFIG')
+                 'TMPDIR', 'TZ', 'XDG_RUNTIME_DIR')
         env = {k: os.environ[k] for k in names if k in os.environ and k not in secret_envs(machine.models)}
         token = proxy.issue('intake', 'intake', model, {'requests': ns.requests})
         env.update(ANTHROPIC_BASE_URL=proxy.url, ANTHROPIC_API_KEY=token, ANTHROPIC_MODEL=model,

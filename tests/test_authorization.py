@@ -1,13 +1,14 @@
 """A query is not an experiment; an experiment needs an unchanged, confirmed plan."""
 import json
+from pathlib import Path
 
 import pytest
 
 from harness_builder import cli
 from harness_builder.harness_repo import tree_hash
 from harness_builder.ledger import Ledger
-from test_evaluation import qualifying
-from test_plan import read_plan
+from test_evaluation import qualifying, read_plan
+from test_simple import signoff  # noqa: F401 - fixture needed by qualifying
 from project_support import approved, call, native_samples
 
 
@@ -44,7 +45,7 @@ def test_cli_overrides_need_their_own_plan(stub_dir, tmp_path, monkeypatch, caps
         return json.loads(capsys.readouterr().out)
     original = preview('--test')
     monkeypatch.setattr(cli, '_gateway', lambda s: pytest.fail('unapproved execution'))
-    for cmd, opts in [('go', ['--sandbox', 'local']), ('go', ['--materials', str(notes)]),
+    for cmd, opts in [('go', ['--materials', str(notes)]),
                       ('baseline', ['--repeats', '3']), ('baseline', ['--task', 'p1']),
                       ('go', ['--until', 'baseline'])]:
         changed = preview(*opts)
@@ -134,25 +135,24 @@ def test_no_formal_entry_without_authorization(stub_dir, tmp_path, args, monkeyp
 
 def test_project_lifecycle_uses_snapshot_and_rejects_stale_plan(qualifying, capsys, monkeypatch):
     root, site = qualifying
-    assert call(site, 'setup') == 0
-    capsys.readouterr()
     plan = read_plan(site, capsys, '--test')
+    monkeypatch.setenv('HB_UPSTREAM_KEY', 'test-only')
     seen = []
     from contextlib import nullcontext
     monkeypatch.setattr(cli, '_gateway', lambda s: nullcontext())
-    def record(state, gateway, **kwargs):
+    def run(state, gateway, **kwargs):
         seen.append(state.scenario.root)
-        from pathlib import Path
         site_data = json.loads((state.scenario.root / 'site.json').read_text())
         for role in (site_data, state.scenario.developer):
             folder = Path(role['product_runtime'])
             assert folder.is_relative_to(state.root / 'frozen')
             assert tree_hash(folder) == role['product_runtime_sha256']
-        return {'runs': [], 'without_valid_run': []}
-    monkeypatch.setattr(cli.baseline, 'run', record)
-    assert call(site, 'baseline') == 1 and not (root / 'state').exists()
-    assert call(site, 'baseline', '--accept-plan', 'old') == 1
-    args = ['--json', 'baseline', '--accept-plan', plan['plan_id']]
+        state.revalidate()
+        return 0, {'runs': [], 'without_valid_run': []}
+    monkeypatch.setattr(cli.go, 'run', run)
+    assert call(site, 'go') == 1 and not (root / 'state').exists()
+    assert call(site, 'go', '--accept-plan', 'old') == 1
+    args = ['--json', 'go', '--accept-plan', plan['plan_id']]
     assert call(site, *args) == 0
     assert seen[0] != root / 'scenario' and seen[0].is_relative_to(root / 'state')
     assert call(site, *args) == 0
@@ -161,10 +161,9 @@ def test_project_lifecycle_uses_snapshot_and_rejects_stale_plan(qualifying, caps
     assert ledger.last('evaluation_frozen')['data']['evaluation_id'] == plan['evaluation_id']
     assert call(site, 'go', '--exam', '--accept-plan', plan['plan_id']) == 1
     before = tree_hash(root / 'state')
-    (root / 'tasks/example-practice/tests/test.sh').write_text('different')
-    assert call(site, *args) == 1
-    assert tree_hash(root / 'state') == before and len(seen) == 2
-    assert call(site, 'setup') == 0
+    (root / 'cases/a/private/limit').write_text('different')
+    capsys.readouterr()
+    assert not read_plan(site, capsys)['ready']
     assert call(site, *args) == 1
     assert tree_hash(root / 'state') == before and len(seen) == 2
 

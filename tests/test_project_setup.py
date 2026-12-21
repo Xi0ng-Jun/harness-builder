@@ -10,7 +10,7 @@ import tomllib
 
 import pytest
 
-from harness_builder import cli, project, runtime, scenario, setup
+from harness_builder import cli, project, runtime, scenario, setup, simple, task_toml
 from harness_builder.develop import copy_practice_tasks, make_sandbox, DevSession
 from harness_builder.harness_repo import tree_hash
 from harness_builder.ledger import Ledger
@@ -18,6 +18,69 @@ from harness_builder.sandbox import Layout, install_bin
 from harness_builder.state import exclusive, open_state
 
 from project_support import SITE, call, fill, make_runtime, make_task
+from test_simple import signoff
+
+
+LEGACY_PROJECT = '''# project configuration
+name = "study"
+state = "state"
+
+[tasks]
+path = "tasks"
+practice = []
+exam = []
+
+[materials]
+paths = ["materials"]
+
+[solver]
+product = "dsh"
+model = "<做题模型名>"
+hours_per_task = 2
+settings = { reasoning_effort = "high" }
+
+[developer]
+product = "claude-code"
+model = "<开发模型名>"
+hours = 24
+requests = 6000
+
+[limits]
+score_seconds = 1800
+enter_seconds = 600
+parallel_runs = 1
+run_budget = { requests = 1000 }
+
+[exam]
+repeats = 1
+aggregate = "mean"
+failure_score = 0
+invalid_reruns = 1
+uses = 1
+without_model = false
+'''
+
+
+@pytest.fixture
+def legacy_project(tmp_path, monkeypatch):
+    """An old-format project kept for pure configuration parsing and legacy data tests."""
+    monkeypatch.setenv('DOCKER_HOST', f'unix://{tmp_path / "no-docker.sock"}')
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.delenv('HB_SITE', raising=False)
+    monkeypatch.chdir(tmp_path)
+    site = tmp_path / 'standalone.toml'
+    site.write_text(SITE)
+    root = tmp_path / 'study'
+    root.mkdir()
+    (root / 'materials').mkdir()
+    (root / 'project.toml').write_text(LEGACY_PROJECT)
+    fill(root / 'project.toml')
+    for name in runtime.BUILT_IN:
+        make_runtime(root / 'runtimes' / name, name)
+    make_task(root / 'tasks', 'example-practice', 'practice')
+    make_task(root / 'tasks', 'example-exam', 'exam')
+    monkeypatch.chdir(root)
+    return root, site
 
 
 def test_reinstall_frozen_developer_for_next_session(tmp_path):
@@ -42,34 +105,27 @@ def test_tiny_first_use_offline(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
     monkeypatch.delenv('HB_SITE', raising=False)
     monkeypatch.chdir(tmp_path)
-    assert cli.main(['new', 'blank']) == 0
+    assert cli.main(['new', 'tickets']) == 0
     out = capsys.readouterr().out
-    assert 'template' in out and str(tmp_path / 'blank/site.toml') in out
-    blank = (tmp_path / 'blank/project.toml').read_text()
-    assert not (tmp_path / 'blank/tasks').exists() and 'example-practice' not in blank
-    assert 'practice = []' in blank and 'exam = []' in blank
-    site_text = (tmp_path / 'blank/site.toml').read_text()
-    assert '<做题模型名>' in blank and tomllib.loads(site_text)['developer']['image'] == project.PYTHON_IMAGE
-    assert 'hb-host product install' in site_text
-    assert cli.main(['new', 'tutorial', '--example', 'tiny']) == 0
-    assert cli.main(['new', 'tutorial', '--example', 'tiny']) == 1
-    assert 'already exists' in capsys.readouterr().err
-    monkeypatch.chdir(tmp_path / 'tutorial')
-    assert cli.main(['tasks', 'check']) == 0
-    assert capsys.readouterr().out.splitlines()[-1] == '2 tasks, 0 with problems'
-    assert 'hb-host baseline' in Path('README.md').read_text()
-    for task in Path('tasks').iterdir():
-        assert os.access(task / 'tests/test.sh', os.X_OK)
-        assert os.access(task / 'solution/solve.sh', os.X_OK)
-    assert not Path('state').exists() and not Path('scenario').exists()
-    monkeypatch.chdir(tmp_path / 'blank')
-    assert cli.main(['setup']) == 1
-    err = capsys.readouterr().err
-    assert '[tasks] practice is empty' in err and 'project.toml' in err
+    assert 'Created example business files' in out and 'cd tickets && hb-host connect' in out
+    tickets = tmp_path / 'tickets'
+    assert (tickets / 'route.py').is_file() and (tickets / 'score.py').is_file()
+    assert (tickets / 'prompt.txt').is_file() and (tickets / 'README.md').is_file()
+    assert not (tickets / 'project.toml').exists() and not (tickets / 'site.toml').exists()
+    assert cli.main(['new', 'tickets']) == 1
+    assert capsys.readouterr().err
+    monkeypatch.chdir(tickets)
+    assert cli.main(['--json', 'connect']) == 1
+    draft = json.loads(capsys.readouterr().out)
+    assert draft['stage'] == 'connect' and draft['next_action'] == 'complete_inputs'
+    assert draft['issues'][0]['code'] == 'SITE_REQUIRED'
+    assert not Path('project.toml').exists() and not Path('state').exists()
 
 
-def test_setup_builds_a_scenario_the_core_loads(configured, capsys, tmp_path, monkeypatch):
-    root, site = configured
+def test_setup_builds_a_scenario_the_core_loads(signoff, capsys, tmp_path, monkeypatch):
+    root = simple.stage(signoff, tmp_path / 'staged')
+    site = root / 'site.toml'
+    monkeypatch.chdir(root)
     monkeypatch.setenv('HB_UPSTREAM_KEY', 'upstream-canary')
     assert call(site, 'setup') == 0
     out = capsys.readouterr().out
@@ -80,17 +136,25 @@ def test_setup_builds_a_scenario_the_core_loads(configured, capsys, tmp_path, mo
     assert not (root / 'state').exists()
     scene = root / 'scenario'
     s = scenario.load(scene)
-    assert s.models['url_host'] == 'host.docker.internal' and 'listen_host' not in s.models
+    assert s.models['url_host'] == '127.0.0.1' and 'listen_host' not in s.models
     assert s.initial_harness == s.compare_folder('baseline')
-    assert s.exam_settings['repeats'] == 1 and s.limits['dev_budget'] == {'requests': 6000}
-    assert all((scene / argv[-1]).is_file() for argv in s.commands.values())
+    assert s.exam_settings['repeats'] == 1 and s.limits['dev_budget'] == {'requests': 200}
+    assert (scene / 'native_worker.py').is_file() and (scene / 'simple_grader.py').is_file()
+    assert all(tuple(argv[-2:]) == ('native_worker.py', cmd) for cmd, argv in s.commands.items())
     data = json.loads((scene / 'site.json').read_bytes())
-    dsh, claude = root / 'runtimes/dsh', root / 'runtimes/claude-code'
-    assert data['product_runtime'] == str(dsh) and data['product_runtime_sha256'] == tree_hash(dsh)
+    runtime_dir, adapter = root / 'runtime', root / 'adapter'
+    assert data['backend'] == 'trusted-native' and 'harbor' not in data
+    assert data['product'] == 'hb-file-program'
+    assert data['product_runtime'] == str(runtime_dir)
+    assert data['product_runtime_sha256'] == tree_hash(runtime_dir)
+    assert data['product_adapter'] == str(adapter)
+    assert data['product_adapter_sha256'] == tree_hash(adapter)
+    claude = signoff / 'dev'
     assert s.developer['product_runtime'] == str(claude)
     assert s.developer['product_runtime_sha256'] == tree_hash(claude)
     assert s.developer['product'] == 'claude-code'
     assert s.developer['adapter'] == 'developer'
+    assert s.developer['backend'] == 'trusted-native'
     assert (scene / 'developer/product.json').is_file()
     assert (scene / 'developer/developer.py').is_file()
     assert s.developer['command'] == [
@@ -98,72 +162,33 @@ def test_setup_builds_a_scenario_the_core_loads(configured, capsys, tmp_path, mo
     assert data['developer_product'] == 'claude-code'
     assert data['developer_adapter'] == str(runtime.built_in('claude-code'))
     assert data['developer_adapter_sha256'] == tree_hash(runtime.built_in('claude-code'))
-    assert s.developer['image'] == 'example-developer-image' and 'args' not in s.developer
-    builtin = runtime.built_in('dsh')
-    assert data['product'] == 'dsh' and data['product_adapter'] == str(builtin)
-    assert data['product_adapter_sha256'] == tree_hash(builtin)
     assert 'upstream-canary' not in (scene / 'scenario.json').read_text()
     # The practice task without tests/ and solution/; the exam task only in the private copy.
     visible = tmp_path / 'visible'
     copy_practice_tasks(s, visible)
     assert sorted(p.relative_to(visible).as_posix() for p in visible.rglob('*') if p.is_file()) == [
-        'example-practice/environment/canary', 'example-practice/instruction.md',
-        'example-practice/task.toml']
-    assert s.tasks['example-exam'].files is None
-    assert (scene / 'tasks/example-exam/solution/canary').is_file()
-    assert [p.relative_to(scene).as_posix() for p in scene.rglob('*')
-            if 'example-exam' in p.parts and p.parts[len(scene.parts)] != 'tasks'] == []
+        'a/environment/value', 'a/instruction.md', 'a/task.toml']
+    assert s.tasks['b'].files is None
+    assert (scene / 'tasks/b/tests/case/limit').is_file()
+    assert not (scene / 'practice/b').exists()
     assert cli.main(['status']) == 0
     assert not (root / 'state').exists()
     open_state(root / 'state', s)
     assert cli.main(['view', '--out', 'view.html']) == 0 and (root / 'view.html').is_file()
 
 
-def test_project_and_runtime_reached_through_links(tmp_path, monkeypatch, capsys):
-    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
-    monkeypatch.delenv('HB_SITE', raising=False)
-    (tmp_path / 'real').mkdir()
-    (tmp_path / 'link').symlink_to(tmp_path / 'real')
-    monkeypatch.chdir(tmp_path / 'link')
-    assert cli.main(['new', 'study']) == 0
-    project = tmp_path / 'link/study'
-    monkeypatch.chdir(project)
-    for name in runtime.BUILT_IN:
-        # The runtime folder is itself a link, and its program is a link inside it.
-        real = tmp_path / 'data' / name
-        entry = make_runtime(real, name)
-        entry.rename(real / 'program')
-        entry.symlink_to(os.path.relpath(real / 'program', entry.parent))
-        (tmp_path / f'{name}-link').symlink_to(real)
-    site = (project / 'site.toml').read_text()
-    for placeholder, value in [('<模型服务地址>', 'https://example.invalid'),
-                               (tomllib.loads(site)['developer']['image'], 'example-image'),
-                               ('<DSH 运行包文件夹>', '../../dsh-link'),
-                               ('<Claude Code 运行包文件夹>', str(tmp_path / 'claude-code-link'))]:
-        site = site.replace(placeholder, value)
-    (project / 'site.toml').write_text(site)
-    tools = tmp_path / 'tools'
-    tools.mkdir()
-    (tools / 'docker').write_text('#!/bin/sh\n')
-    (tools / 'docker').chmod(0o755)
-    (tools / 'harbor').write_text('#!/bin/sh\necho 0.24.0\n')
-    (tools / 'harbor').chmod(0o755)
-    monkeypatch.setenv('PATH', f'{tools}:{os.environ["PATH"]}')
-    monkeypatch.setenv('HB_UPSTREAM_KEY', 'key')
-    fill(project / 'project.toml')
-    make_task(project / 'tasks', 'example-practice', 'practice')
-    make_task(project / 'tasks', 'example-exam', 'exam')
-    capsys.readouterr()
-    assert cli.main(['doctor']) == 0, capsys.readouterr().out
-    out = capsys.readouterr().out
-    assert 'PROBLEM' not in out and 'ok  product dsh' in out
-    assert cli.main(['setup']) == 0, capsys.readouterr().err
-    s = scenario.load(project / 'scenario')
-    data = json.loads((project / 'scenario/site.json').read_bytes())
-    assert data['product_runtime'] == str(tmp_path / 'data/dsh')
-    assert s.developer['product_runtime'] == str(tmp_path / 'data/claude-code')
-    assert make_sandbox(s, 'local').product_runtime == tmp_path / 'data/claude-code'
-
+def test_native_file_program_rejects_linked_inputs(signoff, tmp_path):
+    real = tmp_path / 'real-runtime'
+    shutil.move(str(signoff / 'runtime'), real)
+    (signoff / 'runtime').symlink_to(real)
+    with pytest.raises(project.ConfigError, match='unsafe path|links'):
+        simple.stage(signoff, tmp_path / 'staged')
+    (signoff / 'runtime').unlink()
+    shutil.move(str(real), str(signoff / 'runtime'))
+    link = signoff / 'cases/a/input/link'
+    link.symlink_to(signoff / 'private/good/signoff.json')
+    with pytest.raises(project.ConfigError, match='links'):
+        simple.stage(signoff, tmp_path / 'staged')
 
 def test_site_lookup_order(tmp_path, monkeypatch, capsys):
     home = tmp_path / 'home'
@@ -174,17 +199,18 @@ def test_site_lookup_order(tmp_path, monkeypatch, capsys):
     for name in ('given', 'env', 'home'):
         sites[name] = tmp_path / name / 'site.toml'
         sites[name].parent.mkdir()
-        sites[name].write_text(SITE.replace('/usr/bin/true', f'/{name}/harbor'))
-    assert cli.main(['new', 'none-found']) == 0  # nothing found: the template is written
-    assert (tmp_path / 'none-found/site.toml').is_file()
-    sites['project'] = tmp_path / 'none-found/site.toml'
+        sites[name].write_text(SITE)
+    project_dir = tmp_path / 'project'
+    project_dir.mkdir()
+    sites['project'] = project_dir / 'site.toml'
+    sites['project'].write_text(SITE)
 
     def doctor(*args):
         capsys.readouterr()
         cli.main([*args, 'doctor'])
         return capsys.readouterr().out.splitlines()[0].removeprefix('site file: ')
 
-    monkeypatch.chdir(sites['project'].parent)
+    monkeypatch.chdir(project_dir)
     (home / '.config/harness-builder').mkdir(parents=True)
     sites['home'].rename(home / '.config/harness-builder/site.toml')
     sites['home'] = home / '.config/harness-builder/site.toml'
@@ -201,20 +227,37 @@ def test_site_lookup_order(tmp_path, monkeypatch, capsys):
     assert 'no site file found' in err and str(sites['project']) in err and str(sites['home']) in err
     assert cli.main(['--site', str(tmp_path / 'nowhere.toml'), 'doctor']) == 1
     assert 'nowhere.toml, which is not a file' in capsys.readouterr().err
-    # A site file that is found is used; new writes no template then.
+
+
+def test_legacy_site_is_rejected(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.delenv('HB_SITE', raising=False)
+    legacy = tmp_path / 'site.toml'
+    legacy.write_text('''harbor = "harbor"
+reserve_seconds = 20
+stop_grace_seconds = 10
+
+[models]
+upstream_url = "https://example.invalid"
+upstream_key_env = "HB_UPSTREAM_KEY"
+
+[developer]
+image = "example-developer-image"
+args = []
+
+[products.dsh]
+path = "dsh"
+''')
+    with pytest.raises(project.ConfigError, match='Legacy site'):
+        project.load_site(legacy)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv('HB_SITE', str(sites['env']))
-    assert cli.main(['new', 'with-env']) == 0
-    assert f'site:    {sites["env"]} (found' in capsys.readouterr().out
-    assert not (tmp_path / 'with-env/site.toml').exists()
-    monkeypatch.delenv('HB_SITE')
-    sites['env'].rename(sites['home'])
-    assert cli.main(['new', 'with-home']) == 0
-    assert not (tmp_path / 'with-home/site.toml').exists()
+    assert cli.main(['--site', str(legacy), 'doctor']) == 1
+    assert 'Legacy site' in capsys.readouterr().err
 
-
-def test_setup_again_after_a_changed_limit(configured, capsys):
-    root, site = configured
+def test_setup_again_after_a_changed_limit(signoff, capsys, tmp_path, monkeypatch):
+    root = simple.stage(signoff, tmp_path / 'staged')
+    site = root / 'site.toml'
+    monkeypatch.chdir(root)
     assert call(site, 'setup') == 0
     open_state(root / 'state', scenario.load(root / 'scenario'))
     config = root / 'project.toml'
@@ -229,16 +272,20 @@ def test_setup_again_after_a_changed_limit(configured, capsys):
     assert scenario.load(root / 'scenario').limits['score_seconds'] == 45
 
 
-def test_setup_again_after_moving_a_task_is_refused(configured, capsys):
-    root, site = configured
-    make_task(root / 'tasks', 'example-extra', 'extra')
-    fill_text = (root / 'project.toml').read_text()
-    (root / 'project.toml').write_text(fill_text.replace(
-        'practice = ["example-practice"]', 'practice = ["example-practice", "example-extra"]'))
+def test_setup_again_after_moving_a_task_is_refused(signoff, capsys, tmp_path, monkeypatch):
+    extra = signoff / 'cases/c'
+    shutil.copytree(signoff / 'cases/a', extra)
+    (extra / 'instruction.md').write_text('Check c')
+    manifest = signoff / 'project.toml'
+    manifest.write_text(manifest.read_text().replace('practice = ["a"]', 'practice = ["a", "c"]'))
+    root = simple.stage(signoff, tmp_path / 'staged')
+    site = root / 'site.toml'
+    monkeypatch.chdir(root)
     assert call(site, 'setup') == 0
     open_state(root / 'state', scenario.load(root / 'scenario'))
-    (root / 'project.toml').write_text(fill_text.replace(
-        'exam = ["example-exam"]', 'exam = ["example-exam", "example-extra"]'))
+    config = root / 'project.toml'
+    config.write_text(config.read_text().replace('practice = ["a", "c"]', 'practice = ["a"]')
+                      .replace('exam = ["b"]', 'exam = ["b", "c"]'))
     before = (root / 'scenario/scenario.json').read_text()
     capsys.readouterr()
     assert call(site, 'setup') == 1  # said at once, and the scenario in place is left alone
@@ -248,8 +295,10 @@ def test_setup_again_after_moving_a_task_is_refused(configured, capsys):
     assert cli.main(['status']) == 0
 
 
-def test_setup_waits_for_whatever_holds_the_state(configured, capsys):
-    root, site = configured
+def test_setup_waits_for_whatever_holds_the_state(signoff, capsys, tmp_path, monkeypatch):
+    root = simple.stage(signoff, tmp_path / 'staged')
+    site = root / 'site.toml'
+    monkeypatch.chdir(root)
     assert call(site, 'setup') == 0
     open_state(root / 'state', scenario.load(root / 'scenario'))
     capsys.readouterr()
@@ -260,8 +309,10 @@ def test_setup_waits_for_whatever_holds_the_state(configured, capsys):
 
 
 @pytest.mark.parametrize('kind', ['file', 'folder', 'link'])
-def test_setup_replaces_only_its_own_scenario(configured, capsys, tmp_path, kind):
-    root, site = configured
+def test_setup_replaces_only_its_own_scenario(signoff, capsys, tmp_path, monkeypatch, kind):
+    root = simple.stage(signoff, tmp_path / 'staged')
+    site = root / 'site.toml'
+    monkeypatch.chdir(root)
     scene = root / 'scenario'
     if kind == 'file':
         scene.write_text('old')
@@ -279,12 +330,14 @@ def test_setup_replaces_only_its_own_scenario(configured, capsys, tmp_path, kind
     assert kind != 'folder' or (scene / 'notes').read_text() == 'old'
 
 
-@pytest.mark.parametrize('target', ['tasks/example-exam', 'tasks', 'scenario', 'state', '.'])
-def test_materials_overlapping_tasks_scenario_or_state(configured, capsys, target):
-    root, site = configured
+@pytest.mark.parametrize('target', ['tasks/b', 'tasks', 'scenario', 'state', '.'])
+def test_materials_overlapping_tasks_scenario_or_state(signoff, capsys, tmp_path, monkeypatch, target):
+    root = simple.stage(signoff, tmp_path / 'staged')
+    site = root / 'site.toml'
+    monkeypatch.chdir(root)
     config = root / 'project.toml'
     text = config.read_text()
-    config.write_text(text.replace('paths = ["materials"]', f'paths = ["{target}"]'))
+    config.write_text(text.replace('paths = []', f'paths = ["{target}"]'))
     assert call(site, 'setup') == 1
     err = capsys.readouterr().err
     assert 'project.toml [materials] paths' in err and str((root / target).resolve()) in err
@@ -300,15 +353,14 @@ def test_materials_overlapping_tasks_scenario_or_state(configured, capsys, targe
         assert where in err and 'keep them apart' in err
     assert not (root / 'state').exists()
     # Also with --scenario and --state given outside a project.
-    os.chdir(root.parent)
+    monkeypatch.chdir(root.parent)
     args = ['--scenario', str(root / 'scenario'), '--state', str(root / 'state')]
     if target in ('scenario', 'state'):
         assert cli.main([*args, 'add-material', path]) == 1
-    os.chdir(root)
+    monkeypatch.chdir(root)
 
-
-def test_messages_name_the_file_the_key_and_the_value(configured, capsys):
-    root, site = configured
+def test_messages_name_the_file_the_key_and_the_value(legacy_project, capsys):
+    root, site = legacy_project
     config = root / 'project.toml'
     original = config.read_text()
 
@@ -349,24 +401,24 @@ def test_messages_name_the_file_the_key_and_the_value(configured, capsys):
     assert not (root / 'scenario').exists() and not (root / 'state').exists()
 
 
-def test_doctor_says_what_is_wrong_and_what_to_do(configured, capsys, monkeypatch):
-    root, site = configured
+def test_doctor_says_what_is_wrong_and_what_to_do(legacy_project, capsys, monkeypatch):
+    root, site = legacy_project
     monkeypatch.setenv('PATH', '/missing-local-tools')
     monkeypatch.delenv('HB_UPSTREAM_KEY', raising=False)
     (root / 'runtimes/claude-code' / runtime.executable(runtime.built_in('claude-code'))).chmod(0o644)
     assert call(site, 'doctor') == 1
     out = capsys.readouterr().out.splitlines()
     assert out[0] == f'site file: {site}'
-    assert any(line.startswith('PROBLEM  docker: not found') for line in out)
+    assert any('trusted-native (no isolation):' in line for line in out)
+    assert not any('docker' in line.lower() or 'harbor' in line.lower() for line in out)
     assert any('export HB_UPSTREAM_KEY' in line for line in out)
     assert f'ok  product dsh ({root / "runtimes/dsh"})' in out
     assert any(line.startswith('PROBLEM  product claude-code') and 'not executable' in line
                and '[products.claude-code] path' in line for line in out)
 
 
-def test_developer_launch_and_readonly_mount(configured, tmp_path, monkeypatch):
-    root, site = configured
-    entry = root / 'runtimes/claude-code' / runtime.executable(runtime.built_in('claude-code'))
+def test_developer_launch_in_trusted_native_workspace(signoff, tmp_path, monkeypatch):
+    entry = signoff / 'dev' / runtime.executable(runtime.built_in('claude-code'))
     entry.write_text(f'#!{sys.executable}\n' + '''import json, os, sys
 from pathlib import Path
 Path('launch.json').write_text(json.dumps({
@@ -374,17 +426,17 @@ Path('launch.json').write_text(json.dumps({
     'key': os.environ['ANTHROPIC_API_KEY'], 'model': os.environ['ANTHROPIC_MODEL'],
     'upstream': os.environ.get('HB_UPSTREAM_KEY'), 'sandbox': os.environ['IS_SANDBOX']}))
 ''')
+    site = signoff / 'site.toml'
     site.write_text(site.read_text().replace('args = []', 'args = ["--model", "ignored-model", "--debug"]'))
-    assert call(site, 'setup') == 0
+    root = simple.stage(signoff, tmp_path / 'staged')
+    monkeypatch.chdir(root)
+    assert call(root / 'site.toml', 'setup') == 0
     scene = scenario.load(root / 'scenario')
+    assert scene.developer['backend'] == 'trusted-native'
     layout = Layout(*(tmp_path / f'layout{i}' for i in range(9)))
     install_bin(layout.bin, developer=scene.root / scene.developer['adapter'])
     layout.brief.write_text('development brief')
     layout.workspace.mkdir()
-    sandbox = make_sandbox(scene, 'container')
-    argv = sandbox.docker_argv(layout, ['expected-command'], ['HB_MODEL_KEY'], 'example')
-    assert f'{root / "runtimes/claude-code"}:/opt/hb/product:ro' in argv
-    assert argv[argv.index('--network') + 1] == 'none' and 'HB_MODEL_KEY' in argv
 
     class State:
         def __init__(self, scene):
@@ -392,6 +444,7 @@ Path('launch.json').write_text(json.dumps({
             self.ledger = None
             self.scenario = scene
     local = make_sandbox(scene, 'local')
+    assert local.kind == 'trusted-native' and local.product_runtime == signoff / 'dev'
     session = DevSession(State(scene), None, local)
     monkeypatch.setenv('HB_UPSTREAM_KEY', 'host-secret-canary')
     out = local.run(layout, session.command, {'HB_MODEL_KEY': 'sandbox-key', 'HB_MODEL': 'actual-model'},
@@ -407,14 +460,14 @@ Path('launch.json').write_text(json.dumps({
         make_sandbox(scene, 'local')
 
 
-def test_setup_refuses_duplicate_instruction(configured, capsys):
-    root, site = configured
-    (root / 'tasks/example-exam/instruction.md').write_bytes(
-        (root / 'tasks/example-practice/instruction.md').read_bytes())
-    assert call(site, 'setup') == 1
+def test_setup_refuses_duplicate_instruction(signoff, capsys, tmp_path, monkeypatch):
+    root = simple.stage(signoff, tmp_path / 'staged')
+    monkeypatch.chdir(root)
+    (root / 'tasks/b/instruction.md').write_bytes(
+        (root / 'tasks/a/instruction.md').read_bytes())
+    assert call(root / 'site.toml', 'setup') == 1
     assert 'have the same instruction.md' in capsys.readouterr().err
     assert not (root / 'scenario').exists()
-
 
 MY_AGENT = {'name': 'informational only', 'launcher': 'run.py', 'harness': 'initial',
             'version_command': ['/opt/hb/product/bin/my-agent', '--version'],
@@ -433,9 +486,9 @@ def make_adapter(folder: Path, desc=MY_AGENT) -> Path:
 
 
 @pytest.fixture
-def my_agent(configured):
+def my_agent(legacy_project):
     """The project's solver is my-agent, a product the site defines by an adapter folder."""
-    root, site = configured
+    root, site = legacy_project
     entry = root / 'runtimes/my-agent/bin/my-agent'
     entry.parent.mkdir(parents=True)
     entry.write_text('#!/bin/sh\n')
@@ -455,30 +508,9 @@ def test_a_product_added_by_an_adapter_folder(my_agent, capsys):
     call(site, 'doctor')
     assert (f'ok  product my-agent ({root / "runtimes/my-agent"}; adapter {adapter})'
             in capsys.readouterr().out.splitlines())
-    assert call(site, 'setup') == 0, capsys.readouterr().err
-    scene = root / 'scenario'
-    s = scenario.load(scene)
-    assert s.solver_settings == {'mode': 'careful'}
-    assert (scene / 'launch.py').read_text() == '# my-agent launcher\n'
-    assert json.loads((scene / 'product.json').read_bytes()) == MY_AGENT
-    assert (scene / 'harness/MANIFEST.md').read_text() == 'my-agent harness\n'
-    assert os.access(scene / 'harness/start', os.X_OK) and s.initial_harness == scene / 'harness'
-    data = json.loads((scene / 'site.json').read_bytes())
-    assert data['product'] == 'my-agent'
-    assert data['product_runtime'] == str(root / 'runtimes/my-agent')
-    assert data['product_runtime_sha256'] == tree_hash(root / 'runtimes/my-agent')
-    assert data['product_adapter'] == str(adapter)
-    assert data['product_adapter_sha256'] == tree_hash(adapter)
-    # The developer side stays the built-in Claude Code.
-    assert s.developer['product'] == 'claude-code'
-    assert s.developer['adapter'] == 'developer'
-    assert (scene / 'developer/product.json').is_file()
-    assert (scene / 'developer/developer.py').is_file()
-    assert s.developer['command'] == [
-        'sh', '-c', 'exec "$HB_PYTHON" -B "$HB_BIN/developer/developer.py" "$@"', 'hb-developer']
-    assert data['developer_product'] == 'claude-code'
-    assert data['developer_adapter'] == str(runtime.built_in('claude-code'))
-    assert data['developer_adapter_sha256'] == tree_hash(runtime.built_in('claude-code'))
+    assert call(site, 'setup') == 1
+    assert 'trusted-native requires generated file-program tasks' in capsys.readouterr().err
+    assert not (root / 'scenario').exists()
     config = root / 'project.toml'
     config.write_text(config.read_text().replace('mode = "careful"', 'reasoning_effort = "high"'))
     assert call(site, 'setup') == 1
@@ -494,18 +526,21 @@ def test_a_product_added_by_an_adapter_folder(my_agent, capsys):
     assert 'no developer launcher in product.json' in err and 'claude-code, codex, dsh' in err
 
 
-def test_a_built_in_product_with_its_own_adapter(configured, capsys):
-    root, site = configured
-    changed = site.parent / 'adapters/dsh-changed'
-    shutil.copytree(runtime.built_in('dsh'), changed, ignore=shutil.ignore_patterns('__pycache__'))
+def test_a_built_in_product_with_its_own_adapter(signoff, capsys, tmp_path, monkeypatch):
+    changed = signoff / 'adapters/claude-changed'
+    shutil.copytree(runtime.built_in('claude-code'), changed,
+                    ignore=shutil.ignore_patterns('__pycache__'))
     (changed / 'launch.py').write_text((changed / 'launch.py').read_text() + '# changed\n')
-    site.write_text(site.read_text().replace('path = "study/runtimes/dsh"',
-                                             'path = "study/runtimes/dsh"\nadapter = "adapters/dsh-changed"'))
-    assert call(site, 'setup') == 0, capsys.readouterr().err
-    assert (root / 'scenario/launch.py').read_text().endswith('# changed\n')
+    site = signoff / 'site.toml'
+    site.write_text(site.read_text().replace('path = "dev"',
+                                             'path = "dev"\nadapter = "adapters/claude-changed"'))
+    root = simple.stage(signoff, tmp_path / 'staged')
+    monkeypatch.chdir(root)
+    assert call(root / 'site.toml', 'setup') == 0, capsys.readouterr().err
+    assert (root / 'scenario/developer/launch.py').read_text().endswith('# changed\n')
     data = json.loads((root / 'scenario/site.json').read_bytes())
-    assert data['product_adapter'] == str(changed) and data['product_adapter_sha256'] == tree_hash(changed)
-
+    assert data['developer_adapter'] == str(changed)
+    assert data['developer_adapter_sha256'] == tree_hash(changed)
 
 def _no_folder(adapter):
     shutil.rmtree(adapter)
@@ -567,16 +602,16 @@ def test_what_is_wrong_with_an_adapter_folder(my_agent, capsys, defect):
     assert not (root / 'scenario').exists()
 
 
-def test_a_site_product_without_adapter_must_be_built_in(configured, capsys):
-    root, site = configured
+def test_a_site_product_without_adapter_must_be_built_in(legacy_project, capsys):
+    root, site = legacy_project
     site.write_text(site.read_text() + '\n[products.my-agent]\npath = "study/runtimes/my-agent"\n')
     assert call(site, 'doctor') == 1
     err = capsys.readouterr().err
     assert f'{site} [products.my-agent]: my-agent is not a built-in product' in err and 'adapter' in err
 
 
-def test_built_in_products_need_no_site_file(configured, capsys):
-    root, _ = configured
+def test_built_in_products_need_no_site_file(legacy_project, capsys):
+    root, _ = legacy_project
     assert project.find_site(None, root, required=False) is None
     loaded = project.load_project(root / 'project.toml')
     assert loaded.solver_product == 'dsh' and loaded.settings == {'reasoning_effort': 'high'}
@@ -602,12 +637,16 @@ def test_unknown_product_lists_built_in_and_site_products(my_agent, capsys):
     assert '[products.aider] with path = "<runtime folder>" and adapter = ' in err
 
 
-def test_site_optional_gateway_wait_share_max(configured, capsys):
-    root, site = configured
+def test_site_optional_gateway_wait_share_max(signoff, tmp_path, monkeypatch, capsys):
+    site = tmp_path / 'site.toml'
     site.write_text(SITE.replace('gateway_wait_share_max = 0.9\n', ''))
     loaded = project.load_site(site)
     assert 'gateway_wait_share_max' not in loaded.adapter
-    assert call(site, 'setup') == 0, capsys.readouterr().err
+    source_site = signoff / 'site.toml'
+    source_site.write_text(source_site.read_text().replace('gateway_wait_share_max = 0.9\n', ''))
+    root = simple.stage(signoff, tmp_path / 'staged')
+    monkeypatch.chdir(root)
+    assert call(root / 'site.toml', 'setup') == 0, capsys.readouterr().err
     site_json = json.loads((root / 'scenario/site.json').read_bytes())
     assert 'gateway_wait_share_max' not in site_json
 
@@ -617,8 +656,8 @@ def test_site_optional_gateway_wait_share_max(configured, capsys):
             project.load_site(site)
 
 
-def test_site_models_auth_translation_and_conflicts(configured, capsys):
-    root, site = configured
+def test_site_models_auth_translation_and_conflicts(signoff, tmp_path, monkeypatch, capsys):
+    site = tmp_path / 'site.toml'
     site.write_text(SITE.replace(
         'upstream_key_env = "HB_UPSTREAM_KEY"',
         'upstream_key_env = "HB_UPSTREAM_KEY"\nauth = "bearer"',
@@ -627,7 +666,13 @@ def test_site_models_auth_translation_and_conflicts(configured, capsys):
     assert 'auth' not in loaded.models
     assert loaded.models['upstream_auth_header'] == 'authorization'
     assert loaded.models['upstream_auth_prefix'] == 'Bearer '
-    assert call(site, 'setup') == 0, capsys.readouterr().err
+    source_site = signoff / 'site.toml'
+    source_site.write_text(source_site.read_text().replace(
+        'upstream_key_env = "HB_UPSTREAM_KEY"',
+        'upstream_key_env = "HB_UPSTREAM_KEY"\nauth = "bearer"'))
+    root = simple.stage(signoff, tmp_path / 'staged')
+    monkeypatch.chdir(root)
+    assert call(root / 'site.toml', 'setup') == 0, capsys.readouterr().err
     scene = scenario.load(root / 'scenario')
     assert 'auth' not in scene.models
     assert scene.models['upstream_auth_header'] == 'authorization'
@@ -659,51 +704,33 @@ def test_site_models_auth_translation_and_conflicts(configured, capsys):
             project.load_site(site)
 
 
-def test_doctor_checks_local_docker_socket_permissions(configured, tmp_path):
-    _, site = configured
+def test_doctor_reports_trusted_native_without_docker_or_harbor(legacy_project, tmp_path):
+    _, site = legacy_project
     loaded = project.load_site(site)
-    tools = tmp_path / 'tools'
-    tools.mkdir()
-    for tool in ('docker', 'harbor'):
-        (tools / tool).write_text('#!/bin/sh\nexit 99\n')
-        (tools / tool).chmod(0o755)
-
-    sock = tmp_path / 'docker.sock'
-    sock.write_text('')
-    sock.chmod(0o660)
-    base_env = {'PATH': str(tools), 'HB_UPSTREAM_KEY': 'k', 'USER': 'colleague',
-                'DOCKER_HOST': f'unix://{sock}'}
-
-    rows = dict(project.doctor(loaded, base_env))
-    assert rows[f'docker socket ({sock})'] is None
-
-    if os.geteuid() != 0:
-        sock.chmod(0o444)
-        rows = dict(project.doctor(loaded, base_env))
-        problem = rows[f'docker socket ({sock})']
-        assert problem is not None
-        assert 'newgrp docker' in problem
-        assert 'sudo usermod -aG docker colleague' in problem
-
-    # Skipped when DOCKER_CONTEXT is set, DOCKER_HOST is tcp://, or socket doesn't exist
-    assert all('docker socket' not in k for k, _ in project.doctor(
-        loaded, {**base_env, 'DOCKER_CONTEXT': 'remote'}))
-    assert all('docker socket' not in k for k, _ in project.doctor(
-        loaded, {**base_env, 'DOCKER_HOST': 'tcp://127.0.0.1:2375'}))
-    sock.unlink()
-    assert all('docker socket' not in k for k, _ in project.doctor(loaded, base_env))
-
+    rows = project.doctor(loaded, {'PATH': str(tmp_path), 'HB_UPSTREAM_KEY': 'k'})
+    native = [(what, problem) for what, problem in rows
+              if what.startswith('trusted-native (no isolation):')]
+    assert len(native) == 1 and native[0][1] is None
+    assert "isolation': False" in native[0][0] and "network': 'host'" in native[0][0]
+    assert not any('docker' in what.lower() or 'harbor' in what.lower() for what, _ in rows)
+    missing = dict(rows)['model key $HB_UPSTREAM_KEY']
+    assert missing is None
+    missing = dict(project.doctor(loaded, {'PATH': str(tmp_path)}))['model key $HB_UPSTREAM_KEY']
+    assert missing is not None and 'export HB_UPSTREAM_KEY' in missing
 
 def test_setup_preserves_task_toml_bytes_without_defaults_and_merges_with_defaults(
-        configured, capsys):
-    root, site = configured
-    raw_text = "# header comment\n\nartifacts = ['/out/report']  # inline\n"
+        signoff, capsys, tmp_path, monkeypatch):
+    root = simple.stage(signoff, tmp_path / 'staged')
+    site = root / 'site.toml'
+    monkeypatch.chdir(root)
+    raw_text = ("# header comment\n\nartifacts = ['/out/report']  # inline\n"
+                "[environment]\nworkdir = '/work'\nhb_native = true\n")
     raw_bytes = raw_text.encode('utf-8')
-    (root / 'tasks/example-practice/task.toml').write_bytes(raw_bytes)
+    (root / 'tasks/a/task.toml').write_bytes(raw_bytes)
     assert call(site, 'setup') == 0, capsys.readouterr().err
     capsys.readouterr()
-    assert (root / 'scenario/tasks/example-practice/task.toml').read_bytes() == raw_bytes
-    assert (root / 'scenario/practice/example-practice/task.toml').read_bytes() == raw_bytes
+    assert (root / 'scenario/tasks/a/task.toml').read_bytes() == raw_bytes
+    assert (root / 'scenario/practice/a/task.toml').read_bytes() == raw_bytes
 
     defaults = root / 'tasks/defaults.toml'
     defaults.write_text(
@@ -711,32 +738,44 @@ def test_setup_preserves_task_toml_bytes_without_defaults_and_merges_with_defaul
         '[verifier]\n'
         'environment_mode = "separate"\n'
         '[environment]\n'
+        'hb_native = true\n'
+        'workdir = "/work"\n'
         'cpus = 8\n'
         'memory_mb = 4096\n',
         encoding='utf-8',
     )
-    (root / 'tasks/example-practice/task.toml').write_text(
+    (root / 'tasks/a/task.toml').write_text(
         'schema_version = "1.3"\n'
         'artifacts = ["/out/report"]\n'
         '[environment]\n'
         'cpus = 4\n',
         encoding='utf-8',
     )
+    (root / 'tasks/b/task.toml').write_text(
+        'artifacts = ["/out/report"]\n'
+        '[environment]\n'
+        'workdir = "/work"\n',
+        encoding='utf-8',
+    )
     assert call(site, 'setup') == 0, capsys.readouterr().err
     capsys.readouterr()
-    for path in (root / 'scenario/tasks/example-practice/task.toml',
-                 root / 'scenario/practice/example-practice/task.toml'):
+    for path in (root / 'scenario/tasks/a/task.toml',
+                 root / 'scenario/practice/a/task.toml'):
         parsed = tomllib.loads(path.read_text(encoding='utf-8'))
         assert parsed['schema_version'] == '1.3'
         assert parsed['verifier'] == {'environment_mode': 'separate'}
-        assert parsed['environment'] == {'cpus': 4, 'memory_mb': 4096}
-    exam_parsed = tomllib.loads((root / 'scenario/tasks/example-exam/task.toml').read_text('utf-8'))
+        assert parsed['environment'] == {
+            'hb_native': True, 'workdir': '/work', 'cpus': 4, 'memory_mb': 4096}
+    exam_parsed = tomllib.loads((root / 'scenario/tasks/b/task.toml').read_text('utf-8'))
     assert 'schema_version' not in exam_parsed
-    assert exam_parsed['environment'] == {'cpus': 8, 'memory_mb': 4096}
+    assert exam_parsed['environment'] == {
+        'hb_native': True, 'workdir': '/work', 'cpus': 8, 'memory_mb': 4096}
 
 
-def test_setup_reports_syntax_error_in_defaults_toml(configured, capsys):
-    root, site = configured
+def test_setup_reports_syntax_error_in_defaults_toml(signoff, capsys, tmp_path, monkeypatch):
+    root = simple.stage(signoff, tmp_path / 'staged')
+    site = root / 'site.toml'
+    monkeypatch.chdir(root)
     defaults = root / 'tasks/defaults.toml'
     defaults.write_text('a = 1\nb = = 2\n', encoding='utf-8')
     assert call(site, 'setup') == 1
@@ -754,12 +793,14 @@ def test_setup_reports_syntax_error_in_defaults_toml(configured, capsys):
     (['exam'], '_exam'),
 ])
 def test_commands_refuse_stale_config_or_tasks_until_setup_runs_again(
-        configured, monkeypatch, capsys, cmd_args, handler_name):
-    root, site = configured
+        signoff, tmp_path, monkeypatch, capsys, cmd_args, handler_name):
+    root = simple.stage(signoff, tmp_path / 'staged')
+    site = root / 'site.toml'
+    monkeypatch.chdir(root)
     called = []
     monkeypatch.setattr(cli, handler_name, lambda ns: called.append(ns.cmd) or 0)
 
-    # Before setup (even without --site, using built-in products), report missing scenario.
+    # Before setup (using the project's site), report missing scenario.
     assert cli.main(cmd_args) == 1
     assert 'no scenario built by setup' in capsys.readouterr().err
     assert not called
@@ -784,15 +825,15 @@ def test_commands_refuse_stale_config_or_tasks_until_setup_runs_again(
     assert call(site, 'setup') == 0
 
     # Same-length edit to a task file triggers refusal (catches same-tick shallow cmp).
-    instr = root / 'tasks/example-practice/instruction.md'
-    instr.write_text('PRACTICE')
+    instr = root / 'tasks/a/instruction.md'
+    instr.write_text('CHECK A')
     assert call(site, *cmd_args) == 1
     assert 'run hb-host setup again' in capsys.readouterr().err
     assert not called
 
     # Editing defaults.toml also triggers refusal.
     assert call(site, 'setup') == 0
-    (root / 'tasks/defaults.toml').write_text('[environment]\ncpus = 2\n', encoding='utf-8')
+    (root / 'tasks/defaults.toml').write_text('[environment]\nhb_native = true\nworkdir = "/work"\ncpus = 2\n', encoding='utf-8')
     assert call(site, *cmd_args) == 1
     assert 'run hb-host setup again' in capsys.readouterr().err
 
@@ -803,8 +844,10 @@ def test_commands_refuse_stale_config_or_tasks_until_setup_runs_again(
 
 
 def test_status_exam_close_and_legacy_flags_bypass_setup_freshness_check(
-        configured, monkeypatch, capsys, tmp_path):
-    root, site = configured
+        signoff, monkeypatch, capsys, tmp_path):
+    root = simple.stage(signoff, tmp_path / 'staged')
+    site = root / 'site.toml'
+    monkeypatch.chdir(root)
     assert call(site, 'setup') == 0
     cfg = root / 'project.toml'
     cfg.write_text(cfg.read_text().replace('score_seconds = 1800', 'score_seconds = 900'))
@@ -824,30 +867,35 @@ def test_status_exam_close_and_legacy_flags_bypass_setup_freshness_check(
     assert called == [(tmp_path / 'manual').resolve()]
 
 
-def test_setup_prints_solver_time_and_shorter_task_timeouts(configured, capsys):
-    root, site = configured
+def test_setup_prints_solver_time_and_shorter_task_timeouts(signoff, capsys, tmp_path, monkeypatch):
+    root = simple.stage(signoff, tmp_path / 'staged')
+    site = root / 'site.toml'
+    monkeypatch.chdir(root)
     assert call(site, 'setup') == 0
     out = capsys.readouterr().out
     assert 'time:     each run gives the solver at most 7180 s (7200 s - 20 s reserve)' in out
     assert 'shorter limit' not in out
 
     # Boolean, zero, or >= left timeout_sec are ignored as shorter limits.
-    (root / 'tasks/example-practice/task.toml').write_text(
-        'artifacts = ["/out/report"]\n[agent]\ntimeout_sec = true\n')
-    (root / 'tasks/example-exam/task.toml').write_text(
-        'artifacts = ["/out/report"]\n[agent]\ntimeout_sec = 7200\n')
+    (root / 'tasks/a/task.toml').write_text(
+        'artifacts = ["/out/report"]\n[environment]\nhb_native = true\nworkdir = "/work"\n'
+        '[agent]\ntimeout_sec = true\n')
+    (root / 'tasks/b/task.toml').write_text(
+        'artifacts = ["/out/report"]\n[environment]\nhb_native = true\nworkdir = "/work"\n'
+        '[agent]\ntimeout_sec = 7200\n')
     assert call(site, 'setup') == 0
     assert 'shorter limit' not in capsys.readouterr().out
 
     # <= 5 shorter tasks, including inheritance from defaults.toml.
-    (root / 'tasks/defaults.toml').write_text('[agent]\ntimeout_sec = 120\n')
-    (root / 'tasks/example-practice/task.toml').write_text('artifacts = ["/out/report"]\n')
-    (root / 'tasks/example-exam/task.toml').write_text(
+    (root / 'tasks/defaults.toml').write_text(
+        '[environment]\nhb_native = true\nworkdir = "/work"\n[agent]\ntimeout_sec = 120\n')
+    (root / 'tasks/a/task.toml').write_text('artifacts = ["/out/report"]\n')
+    (root / 'tasks/b/task.toml').write_text(
         'artifacts = ["/out/report"]\n[agent]\ntimeout_sec = 300\n')
     assert call(site, 'setup') == 0
     out = capsys.readouterr().out
     assert '2 of 2 tasks set a shorter limit of their own (task.toml [agent] timeout_sec): ' \
-           'example-practice 120 s, example-exam 300 s' in out
+           'a 120 s, b 300 s' in out
 
     # > 5 shorter tasks summarize from shortest to longest.
     (root / 'tasks/defaults.toml').unlink()
@@ -855,11 +903,15 @@ def test_setup_prints_solver_time_and_shorter_task_timeouts(configured, capsys):
     ids = [f't{i}' for i in range(1, 7)]
     for i, tid in enumerate(ids, 1):
         t = make_task(root / 'tasks', tid, f'prompt {tid}')
-        (t / 'task.toml').write_text(f'artifacts = ["/out/report"]\n[agent]\ntimeout_sec = {i * 100}\n')
+        (t / 'task.toml').write_text(
+            'artifacts = ["/out/report"]\n[environment]\nhb_native = true\nworkdir = "/work"\n'
+            f'[agent]\ntimeout_sec = {i * 100}\n')
     cfg = root / 'project.toml'
-    cfg.write_text(cfg.read_text()
-                   .replace('practice = ["example-practice"]', f'practice = {json.dumps(ids[:3])}')
-                   .replace('exam = ["example-exam"]', f'exam = {json.dumps(ids[3:])}'))
+    data = tomllib.loads(cfg.read_text())
+    data.pop('evaluation', None)
+    data['tasks']['practice'] = ids[:3]
+    data['tasks']['exam'] = ids[3:]
+    cfg.write_text(task_toml.dump_toml(data))
     assert call(site, 'setup') == 0
     out = capsys.readouterr().out
     assert '6 of 6 tasks set a shorter limit of their own (task.toml [agent] timeout_sec): ' \
@@ -867,17 +919,12 @@ def test_setup_prints_solver_time_and_shorter_task_timeouts(configured, capsys):
 
 
 def test_setup_refuses_placeholder_models_while_load_project_allows_offline_check(
-        tmp_path, monkeypatch, capsys):
-    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
-    monkeypatch.delenv('HB_SITE', raising=False)
-    monkeypatch.chdir(tmp_path)
-    site = tmp_path / 'site.toml'
-    site.write_text(SITE)
-    assert cli.main(['--site', str(site), 'new', 'demo', '--example', 'tiny']) == 0
-    monkeypatch.chdir(tmp_path / 'demo')
-    for name in runtime.BUILT_IN:
-        make_runtime(tmp_path / 'demo/runtimes' / name, name)
-    site.write_text(site.read_text().replace('study/runtimes/', 'demo/runtimes/'))
+        signoff, tmp_path, monkeypatch, capsys):
+    root = simple.stage(signoff, tmp_path / 'staged')
+    site = root / 'site.toml'
+    monkeypatch.chdir(root)
+    cfg = root / 'project.toml'
+    cfg.write_text(cfg.read_text().replace('model = "solver"', 'model = "<做题模型名>"', 1))
     capsys.readouterr()
     assert cli.main(['tasks', 'check']) == 0
     assert '2 tasks, 0 with problems' in capsys.readouterr().out
@@ -885,38 +932,21 @@ def test_setup_refuses_placeholder_models_while_load_project_allows_offline_chec
     assert 'replace the <...> placeholder' in capsys.readouterr().err
 
 
-def test_doctor_harbor_version_project_placeholders_and_unused_products(
-        configured, tmp_path, monkeypatch, capsys):
-    root, site = configured
-    tools = tmp_path / 'tools'
-    tools.mkdir()
-    (tools / 'docker').write_text('#!/bin/sh\n')
-    (tools / 'docker').chmod(0o755)
-    harbor = tools / 'harbor'
-    harbor.write_text('#!/bin/sh\necho "harbor 0.24.0"\n')
-    harbor.chmod(0o755)
-    monkeypatch.setenv('PATH', f'{tools}:{os.environ["PATH"]}')
+def test_doctor_project_placeholders_and_unused_products(
+        legacy_project, capsys, monkeypatch):
+    root, site = legacy_project
     monkeypatch.setenv('HB_UPSTREAM_KEY', 'k')
-    site.write_text(site.read_text().replace('/usr/bin/true', 'harbor')
+    site.write_text(site.read_text()
                     + '\n[products.extra]\npath = "<unused product dir>"\nadapter = "adapters/none"\n')
 
-    # Valid project + Harbor 0.24.0 + unused product placeholder in site.toml -> ok!
+    # Valid project + unused product placeholder in site.toml -> ok!
     assert call(site, 'doctor') == 0
     out = capsys.readouterr().out
-    assert 'ok  harbor (harbor, 0.24.0)' in out
+    assert 'trusted-native (no isolation)' in out
     assert 'ok  project.toml' in out
     assert 'extra' not in out
 
-    # Wrong Harbor version and non-zero harbor --version -> PROBLEM.
-    harbor.write_text('#!/bin/sh\necho "0.23.5"\n')
-    assert call(site, 'doctor') == 1
-    assert 'found Harbor 0.23.5, expected 0.24.x' in capsys.readouterr().out
-    harbor.write_text('#!/bin/sh\necho boom >&2\nexit 2\n')
-    assert call(site, 'doctor') == 1
-    assert '--version exited with 2: boom' in capsys.readouterr().out
-
     # Unfilled <...> placeholder in project.toml is flagged while unused product stays ignored.
-    harbor.write_text('#!/bin/sh\necho "0.24.0"\n')
     cfg = root / 'project.toml'
     cfg.write_text(cfg.read_text().replace('solver-model', '<做题模型名>'))
     assert call(site, 'doctor') == 1
@@ -924,16 +954,8 @@ def test_doctor_harbor_version_project_placeholders_and_unused_products(
     assert 'PROBLEM  project.toml:' in out and '<做题模型名>' in out
     assert 'extra' not in out
 
-
-def test_doctor_model_probe_and_secret_redaction(configured, tmp_path, monkeypatch, capsys):
-    root, site = configured
-    tools = tmp_path / 'tools'
-    tools.mkdir()
-    (tools / 'docker').write_text('#!/bin/sh\n')
-    (tools / 'docker').chmod(0o755)
-    (tools / 'harbor').write_text('#!/bin/sh\necho 0.24.0\n')
-    (tools / 'harbor').chmod(0o755)
-    monkeypatch.setenv('PATH', f'{tools}:{os.environ["PATH"]}')
+def test_doctor_model_probe_and_secret_redaction(legacy_project, tmp_path, monkeypatch, capsys):
+    root, site = legacy_project
     secret = 'top-secret-doctor-key-12345'
     monkeypatch.setenv('HB_UPSTREAM_KEY', secret)
 
@@ -957,7 +979,6 @@ def test_doctor_model_probe_and_secret_redaction(configured, tmp_path, monkeypat
         srv.handler = lambda req: (200, {'id': 'm1', 'content': [{'type': 'text', 'text': 'ok'}]})
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         site.write_text(site.read_text()
-                        .replace('/usr/bin/true', 'harbor')
                         .replace('https://example.invalid', f'http://127.0.0.1:{srv.server_port}'))
 
         # Bare --model inside project dir probes both solver and developer models.
@@ -1008,8 +1029,10 @@ def test_doctor_model_probe_and_secret_redaction(configured, tmp_path, monkeypat
 
 
 def test_solver_harness_override_setup_doctor_permissions_and_staleness(
-        configured, tmp_path, monkeypatch, capsys):
-    root, site = configured
+        signoff, tmp_path, monkeypatch, capsys):
+    root = simple.stage(signoff, tmp_path / 'staged')
+    site = root / 'site.toml'
+    monkeypatch.chdir(root)
     custom = tmp_path / 'custom-harness'
     (custom / 'sub').mkdir(parents=True)
     (custom / 'start').write_text('#!/bin/sh\necho custom-v2\n', encoding='utf-8')
@@ -1022,8 +1045,6 @@ def test_solver_harness_override_setup_doctor_permissions_and_staleness(
     (custom / '.git').mkdir()
     (custom / '.git' / 'HEAD').write_text('ref: refs/heads/main\n')
     (custom / 'stale.pyc').write_bytes(b'pyc')
-    expected_hash = tree_hash(custom / 'sub').replace(tree_hash(custom / 'sub'), '')
-    del expected_hash
     # Compute expected hash before making custom read-only.
     from harness_builder.harness_repo import tree_hash_filtered
     expected_hash = tree_hash_filtered(custom, ignore_names={'__pycache__', '.git'},
@@ -1034,18 +1055,8 @@ def test_solver_harness_override_setup_doctor_permissions_and_staleness(
 
     cfg = root / 'project.toml'
     cfg.write_text(cfg.read_text().replace(
-        'settings = { reasoning_effort = "high" }',
-        'settings = { reasoning_effort = "high" }\nharness = "../custom-harness"',
-    ))
-    tools = tmp_path / 'tools'
-    tools.mkdir()
-    (tools / 'docker').write_text('#!/bin/sh\n')
-    (tools / 'docker').chmod(0o755)
-    (tools / 'harbor').write_text('#!/bin/sh\necho 0.24.0\n')
-    (tools / 'harbor').chmod(0o755)
-    monkeypatch.setenv('PATH', f'{tools}:{os.environ["PATH"]}')
+        '[solver]\n', '[solver]\nharness = "../custom-harness"\n'))
     monkeypatch.setenv('HB_UPSTREAM_KEY', 'k')
-    site.write_text(site.read_text().replace('/usr/bin/true', 'harbor'))
 
     capsys.readouterr()
     assert call(site, 'doctor') == 0
@@ -1092,22 +1103,21 @@ def test_solver_harness_override_setup_doctor_permissions_and_staleness(
     with pytest.raises(project.ConfigError, match='run hb-host setup again'):
         setup.require_current(loaded_proj, loaded_site)
 
-
-def test_solver_harness_validation_errors(configured, tmp_path, monkeypatch, capsys):
-    root, site = configured
+def test_solver_harness_validation_errors(signoff, tmp_path, monkeypatch, capsys):
+    root = simple.stage(signoff, tmp_path / 'staged')
+    site = root / 'site.toml'
+    monkeypatch.chdir(root)
     cfg = root / 'project.toml'
     orig = cfg.read_text()
 
     def with_harness(val: str):
         cfg.write_text(orig.replace(
-            'settings = { reasoning_effort = "high" }',
-            f'settings = {{ reasoning_effort = "high" }}\nharness = {json.dumps(val)}',
-        ))
+            '[solver]\n', f'[solver]\nharness = {json.dumps(val)}\n'))
 
     # 1. Missing directory: load_project succeeds (tasks check runs), setup & doctor refuse.
     with_harness('missing-harness')
-    cli.main(['tasks', 'check'])
-    assert capsys.readouterr().out.splitlines()[-1] == '2 tasks, 2 with problems'
+    assert cli.main(['tasks', 'check']) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == '2 tasks, 0 with problems'
     assert call(site, 'setup') == 1
     assert 'not found' in capsys.readouterr().err
     assert call(site, 'doctor') == 1
@@ -1154,7 +1164,6 @@ def test_solver_harness_validation_errors(configured, tmp_path, monkeypatch, cap
     with pytest.raises(project.ConfigError, match='harness'):
         project.load_project(cfg, site_path=site)
 
-
 def test_runtime_descriptor_optional_developer_validation(tmp_path):
     adapter = make_adapter(tmp_path / 'dev-agent', {**MY_AGENT, 'developer': 'dev.py'})
     (adapter / 'dev.py').write_text('# dev\n')
@@ -1180,16 +1189,18 @@ def test_runtime_descriptor_optional_developer_validation(tmp_path):
             runtime.descriptor(adapter)
 
 
-def test_dsh_as_developer_product_and_custom_developer_adapter_e2e(configured, tmp_path, monkeypatch, capsys):
-    root, site = configured
-    # 1. Built-in dsh as developer product (setup + LocalSandbox command check).
-    cfg = root / 'project.toml'
+def test_dsh_as_developer_product_and_custom_developer_adapter_e2e(
+        signoff, tmp_path, monkeypatch, capsys):
+    # 1. Built-in dsh as developer product.
+    make_runtime(signoff / 'study/runtimes/dsh', 'dsh')
+    cfg = signoff / 'project.toml'
     orig_cfg = cfg.read_text()
-    cfg.write_text(orig_cfg.replace(
-        '# 开发 agent 产品：claude-code、dsh、codex，或站点文件 [products.<名称>] 里带 developer 的产品\nproduct = "claude-code"',
-        'product = "dsh"'))
+    cfg.write_text(orig_cfg.replace('product = "claude-code"', 'product = "dsh"'))
+    site = signoff / 'site.toml'
     site.write_text(site.read_text().replace('args = []', 'args = ["--effort", "max"]'))
-    assert call(site, 'setup') == 0, capsys.readouterr().err
+    root = simple.stage(signoff, tmp_path / 'staged-dsh')
+    monkeypatch.chdir(root)
+    assert call(root / 'site.toml', 'setup') == 0, capsys.readouterr().err
     scene = scenario.load(root / 'scenario')
     assert scene.developer['product'] == 'dsh'
     assert scene.developer['adapter'] == 'developer'
@@ -1214,7 +1225,7 @@ def test_dsh_as_developer_product_and_custom_developer_adapter_e2e(configured, t
         'version_command': ['/opt/hb/product/bin/custom-dev', '--version'],
         'settings': {},
     }
-    adapter = make_adapter(site.parent / 'adapters/custom-dev', custom_desc)
+    adapter = make_adapter(signoff / 'adapters/custom-dev', custom_desc)
     (adapter / 'helper.py').write_text('TAG = "from-helper"\n', encoding='utf-8')
     (adapter / 'custom_dev.py').write_text(
         f'import json, os, sys\nfrom pathlib import Path\nfrom helper import TAG\n'
@@ -1227,15 +1238,19 @@ def test_dsh_as_developer_product_and_custom_developer_adapter_e2e(configured, t
         f'}}))\n',
         encoding='utf-8',
     )
-    rt = root / 'runtimes/custom-dev/bin/custom-dev'
+    rt = signoff / 'custom-dev-runtime/bin/custom-dev'
     rt.parent.mkdir(parents=True)
     rt.write_text('#!/bin/sh\n')
     rt.chmod(0o755)
     site.write_text(
-        SITE.replace('args = []', 'args = ["--mode", "auto"]')
-        + '\n[products.custom-dev]\npath = "study/runtimes/custom-dev"\nadapter = "adapters/custom-dev"\n'
+        site.read_text().replace('args = ["--effort", "max"]', 'args = ["--mode", "auto"]')
+        + '\n[products.custom-dev]\npath = "custom-dev-runtime"\nadapter = "adapters/custom-dev"\n'
     )
     cfg.write_text(orig_cfg.replace('product = "claude-code"', 'product = "custom-dev"'))
+    root = simple.stage(signoff, tmp_path / 'staged-custom')
+    monkeypatch.chdir(root)
+    site = root / 'site.toml'
+    cfg = root / 'project.toml'
     assert call(site, 'setup') == 0, capsys.readouterr().err
     scene = scenario.load(root / 'scenario')
     assert scene.developer['product'] == 'custom-dev'
@@ -1283,21 +1298,13 @@ def test_dsh_as_developer_product_and_custom_developer_adapter_e2e(configured, t
         'url': 'http://127.0.0.1:9999',
         'model': 'dev-m',
         'key': 'sandbox-key',
-        'runtime': str(root / 'runtimes/custom-dev'),
+        'runtime': str(signoff / 'custom-dev-runtime'),
         'home': str(lay.workspace / '.home/.custom'),
         'secret': None,
     }
 
-
-def test_site_separate_developer_upstream_and_doctor_probe(configured, tmp_path, monkeypatch, capsys):
-    root, site = configured
-    tools = tmp_path / 'tools'
-    tools.mkdir()
-    (tools / 'docker').write_text('#!/bin/sh\n')
-    (tools / 'docker').chmod(0o755)
-    (tools / 'harbor').write_text('#!/bin/sh\necho 0.24.0\n')
-    (tools / 'harbor').chmod(0o755)
-    monkeypatch.setenv('PATH', f'{tools}:{os.environ["PATH"]}')
+def test_site_separate_developer_upstream_and_doctor_probe(legacy_project, tmp_path, monkeypatch, capsys):
+    root, site = legacy_project
 
     # 1. load_site translation & validation for developer_auth / developer_upstream_*.
     site.write_text(SITE.replace(
@@ -1370,8 +1377,7 @@ def test_site_separate_developer_upstream_and_doctor_probe(configured, tmp_path,
     ))
     try:
         site.write_text(
-            SITE.replace('/usr/bin/true', 'harbor')
-            .replace('https://example.invalid', f'http://127.0.0.1:{sol_srv.server_port}')
+            SITE.replace('https://example.invalid', f'http://127.0.0.1:{sol_srv.server_port}')
             .replace('upstream_key_env = "HB_UPSTREAM_KEY"',
                      f'upstream_key_env = "HB_UPSTREAM_KEY"\nauth = "bearer"\n'
                      f'developer_upstream_url = "http://127.0.0.1:{dev_srv.server_port}"\n'
@@ -1445,15 +1451,8 @@ def test_runtime_descriptor_optional_api_and_codex_built_in(tmp_path):
 
 
 def test_doctor_model_probe_uses_product_api_and_skips_dedup_on_mismatch(
-        configured, tmp_path, monkeypatch, capsys):
-    root, site = configured
-    tools = tmp_path / 'tools'
-    tools.mkdir()
-    (tools / 'docker').write_text('#!/bin/sh\n')
-    (tools / 'docker').chmod(0o755)
-    (tools / 'harbor').write_text('#!/bin/sh\necho 0.24.0\n')
-    (tools / 'harbor').chmod(0o755)
-    monkeypatch.setenv('PATH', f'{tools}:{os.environ["PATH"]}')
+        legacy_project, tmp_path, monkeypatch, capsys):
+    root, site = legacy_project
     monkeypatch.setenv('HB_UPSTREAM_KEY', 'probe-secret')
 
     class Handler(BaseHTTPRequestHandler):
@@ -1475,7 +1474,6 @@ def test_doctor_model_probe_uses_product_api_and_skips_dedup_on_mismatch(
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         site.write_text(
             site.read_text()
-            .replace('/usr/bin/true', 'harbor')
             .replace('https://example.invalid', f'http://127.0.0.1:{srv.server_port}')
             + '\n[products.codex]\npath = "study/runtimes/codex"\n'
         )
@@ -1512,11 +1510,7 @@ def test_doctor_model_probe_uses_product_api_and_skips_dedup_on_mismatch(
         assert srv.calls[0][0] == '/v1/responses'
         srv.shutdown()
 
-    # Setup with codex for both solver and developer succeeds and stages codex files.
-    assert call(site, 'setup') == 0
-    scene = root / 'scenario'
-    s = scenario.load(scene)
-    assert s.solver_settings == {'reasoning_effort': 'xhigh'}
-    assert s.developer['product'] == 'codex'
-    assert (scene / 'developer/developer.py').is_file()
-    assert json.loads((scene / 'product.json').read_bytes())['api'] == 'responses'
+    # An old-format codex project is refused by trusted-native setup.
+    assert call(site, 'setup') == 1
+    assert 'trusted-native requires generated file-program tasks' in capsys.readouterr().err
+    assert not (root / 'scenario').exists()

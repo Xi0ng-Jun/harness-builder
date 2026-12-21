@@ -67,11 +67,13 @@ def discover(root, site, table=None, **options):
     machine = project.find_site(site, root, required=False)
     if not machine:
         issues.append(planning.issue('SITE_REQUIRED', 'site.toml',
-                      'Preview the developer runtime with hb-host prepare --product claude-code.'))
+                      'Preview the developer runtime with hb-host prepare.'))
     data = intake.empty_project(root, tasks='cases', program=True)
     data['agent']['model'] = ''
     data['evaluation'].update(rule='', command=[], artifact='', checks={})
     data['developer'].update(product='claude-code', model='')
+    if machine and project.load_site(machine).native:
+        data['developer']['product'] = 'portable'
     action = 'confirm_inputs'
     if issues:
         action = 'request_scoring_rule' if issues[0]['code'] == 'SCORING_RULE_REQUIRED' else 'complete_inputs'

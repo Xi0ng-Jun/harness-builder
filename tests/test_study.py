@@ -30,10 +30,10 @@ def group(stub_dir, edit_config, tmp_path, capsys, monkeypatch, make_harness, de
     winners = []
     def develop(state, gateway, *, target, **kwargs):
         assert target == 'deliver'
-        from harness_builder.sandbox import ContainerSandbox
+        from harness_builder.sandbox import LocalSandbox
         from harness_builder.gateway import Gateway
         dev = go.DevSession(state, Gateway(upstream_url='http://localhost', upstream_key='unused'),
-                            ContainerSandbox('unused'))
+                            LocalSandbox())
         assert ('hb run-many' in dev.prepare().brief.read_text()) == (state.scenario.developer['method'] != 'default')
         seen.append(state.scenario.developer['method'])
         if len(seen) in winners:
@@ -228,8 +228,8 @@ subprocess.run(['hb', 'deliver'], check=True, timeout=10)
 
     args = ['--compare-tool', 'replay', '--pairs', '2']
     invoke('plan', '--compare-tool', 'missing', code=1)
-    assert cli.main([*base, 'study', 'plan', *args]) == 1
-    capsys.readouterr()
+    assert cli.main([*base, 'study', 'plan', *args]) == 0
+    assert json.loads(capsys.readouterr().out)['inputs']['scope']['sandbox'] == 'local'
     plan = invoke('plan', *args)
     assert [r['arm'] for r in plan['rounds']] == ['without', 'with', 'with', 'without']
     assert plan['compare_tool'] == 'replay' and len({r['method_id'] for r in plan['rounds']}) == 1
@@ -604,7 +604,7 @@ def test_researcher_study_never_imports_code_locally(group, revision, stub_dir, 
     (draft / 'start').write_text('#!/bin/sh\nexit 42\n')
     (draft / 'start').chmod(0o755)
     args = ['--researcher', str(repo.path(repo.save(draft)['version']))]
-    assert invoke('plan', *args)['researcher']['files'][1]['executable']
+    assert 'GUIDE.md' in str(invoke('plan', *args, code=1))
     invoke('plan', *args, '--sandbox', 'local', code=1)
     invoke('seal', *args, code=1)
     assert not root.exists() and not seen
@@ -687,7 +687,7 @@ subprocess.run(['hb', 'deliver'], check=True, timeout=10)
         '--researcher', str(source / 'researcher/versions/r1')]
     plan = invoke('plan', *args)
     assert plan['inputs']['scope']['sandbox'] == 'local'
-    assert cli.main([*base, 'study', 'run', *args, '--accept-plan', plan['plan_id']]) == 1
+    assert cli.main([*base, 'study', 'run', *args, '--accept-plan', 'wrong']) == 1
     capsys.readouterr()
     assert not root.exists()
     invoke('run', *args, '--accept-plan', plan['plan_id'])

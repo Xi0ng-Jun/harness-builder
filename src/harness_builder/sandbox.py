@@ -1,20 +1,4 @@
-"""Where the developer agent runs (rule 1).
-
-Two interchangeable implementations:
-
-- ``ContainerSandbox`` (real use): a Docker container with no network at all
-  (``--network none``). Model calls reach the model exit through its Unix socket,
-  mounted into the container and exposed on 127.0.0.1 by a small forwarder.
-  Mounts: materials, practice-task files, run records and harness versions
-  read-only; the workspace and the request directory writable; replies read-only.
-  The container runs as the calling user, so files it writes stay ours.
-- ``LocalSandbox`` (tests that do not concern isolation): the same command as a
-  plain process on the host, with the same environment variables.
-
-Inside, the agent finds these variables: HB_BRIEF, HB_WORKSPACE, HB_MATERIALS,
-HB_TASKS, HB_RECORDS, HB_VERSIONS, HB_OPS, HB_MODEL_URL, HB_MODEL_KEY, HB_MODEL,
-HB_PYTHON, HB_SANDBOX; and ``hb`` on its PATH.
-"""
+"""Native developer workspace layout and process launcher. No OS isolation."""
 from __future__ import annotations
 
 import os
@@ -105,8 +89,7 @@ class LocalSandbox:
     def run(self, lay: Layout, command: list[str], env: dict, model_url: str,
             logs: Path, timeout: float | None, hidden_env: tuple[str, ...] = ()) -> dict:
         v = self.view(lay)
-        full = {k: val for k, val in os.environ.items()
-                if not k.startswith("HB_") and k not in hidden_env}
+        full = self.environment(hidden_env)
         full.update(env)
         full.update({"HB_" + k.upper(): val for k, val in v.items()})
         full.update(HB_MODEL_URL=model_url, HB_PYTHON=self.python, HB_SANDBOX=self.kind)
@@ -118,75 +101,14 @@ class LocalSandbox:
                  logs=logs, name="agent", timeout=timeout)
         return {"result": r, "detail": {"kind": self.kind}}
 
+    def environment(self, hidden_env):
+        return {k: val for k, val in os.environ.items()
+                if not k.startswith('HB_') and k not in hidden_env}
 
-class ContainerSandbox:
-    kind = "container"
-    needs_socket = True
 
-    def __init__(self, image: str, *, python: str | None = None, memory: str | None = None,
-                 cpus: float | None = None, pids_limit: int | None = None,
-                 docker: str = "docker", product_runtime: Path | None = None):
-        self.image, self.python, self.docker = image, python, docker
-        self.memory, self.cpus, self.pids_limit = memory, cpus, pids_limit
-        self.product_runtime = product_runtime
+class NativeWorkspace(LocalSandbox):
+    kind = 'trusted-native'
 
-    @staticmethod
-    def view(lay: Layout) -> dict:
-        return {"brief": "/hb/BRIEF.md", "workspace": "/workspace", "materials": "/materials",
-                "tasks": "/tasks", "records": "/records", "versions": "/versions",
-                "ops": "/hb-ops", "bin": "/hb/bin"}
-
-    def docker_argv(self, lay: Layout, command: list[str], env_names: list[str],
-                    name: str) -> list[str]:
-        argv = [self.docker, "run", "--rm", "--init", "--name", name, "--network", "none",
-                "--user", f"{os.getuid()}:{os.getgid()}"]
-        if self.memory:
-            argv += ["--memory", str(self.memory)]
-        if self.cpus:
-            argv += ["--cpus", str(self.cpus)]
-        if self.pids_limit:
-            argv += ["--pids-limit", str(self.pids_limit)]
-        mounts = [(lay.bin, "/hb/bin", "ro"), (lay.brief, "/hb/BRIEF.md", "ro"),
-                  (lay.requests, "/hb-ops/requests", "rw"),
-                  (lay.responses, "/hb-ops/responses", "ro"),
-                  (lay.materials, "/materials", "ro"), (lay.tasks, "/tasks", "ro"),
-                  (lay.records, "/records", "ro"), (lay.versions, "/versions", "ro"),
-                  (lay.workspace, "/workspace", "rw")]
-        if lay.socket_dir is not None:
-            mounts.append((lay.socket_dir, "/hb-sock", "rw"))
-        if lay.researchers is not None:
-            mounts.append((lay.researchers, '/researchers', 'ro'))
-        if self.product_runtime is not None:
-            mounts.append((self.product_runtime, PRODUCT_MOUNT, "ro"))
-        for host, inside, mode in mounts:
-            argv += ["-v", f"{Path(host).resolve()}:{inside}:{mode}"]
-        argv += ["-w", "/workspace"]
-        for k in env_names:  # values travel in the docker client's environment, not in argv
-            argv += ["-e", k]
-        argv += ["--entrypoint", "sh", self.image, "/hb/bin/hb-start", *command]
-        return argv
-
-    def run(self, lay: Layout, command: list[str], env: dict, model_url: str,
-            logs: Path, timeout: float | None, hidden_env: tuple[str, ...] = ()) -> dict:
-        inside = {"HB_" + k.upper(): val for k, val in self.view(lay).items()}
-        inside.update(env)
-        inside.update(HB_MODEL_URL=f"http://127.0.0.1:{FORWARD_PORT}",
-                      HB_MODEL_SOCKET="/hb-sock/model.sock",
-                      HB_FORWARD_PORT=str(FORWARD_PORT), HB_SANDBOX=self.kind,
-                      HOME="/workspace/.home")
-        if self.python:
-            inside["HB_PYTHON"] = self.python
-        client_env = {k: v for k, v in os.environ.items()
-                      if not k.startswith("HB_") and k not in hidden_env}
-        client_env.update(inside)
-        name = f"hb-dev-{uuid.uuid4().hex[:12]}"
-        argv = self.docker_argv(lay, command, sorted(inside), name)
-        (lay.workspace / ".home").mkdir(exist_ok=True)
-        try:
-            r = call(argv, cwd=lay.workspace, env=client_env, logs=logs, name="agent",
-                     timeout=timeout)
-        finally:
-            subprocess.run([self.docker, "rm", "-f", name], stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL)
-        return {"result": r, "detail": {"kind": self.kind, "image": self.image,
-                                        "container": name, "network": "none"}}
+    def environment(self, hidden_env):
+        from .portable import environment
+        return environment()

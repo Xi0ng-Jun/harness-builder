@@ -11,7 +11,7 @@ import pytest
 from harness_builder import cli, go, scenario, simple
 from harness_builder.harness_repo import tree_hash
 from harness_builder.ledger import Ledger
-from test_simple import signoff, install_harbor_stub
+from test_simple import signoff
 
 
 def _install_products(signoff, monkeypatch):
@@ -48,7 +48,6 @@ def _install_products(signoff, monkeypatch):
 
 @pytest.mark.parametrize('detach', [False, True])
 def test_four_commands_and_exported_program(signoff, tmp_path, monkeypatch, capsys, detach):
-    install_harbor_stub(signoff, tmp_path)
     monkeypatch.chdir(signoff)
     def sources():
         return [tree_hash(signoff / d) for d in ('runtime', 'grading', 'private', 'cases')] + [

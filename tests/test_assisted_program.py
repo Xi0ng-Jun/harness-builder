@@ -12,7 +12,7 @@ import pytest
 
 from harness_builder import cli, simple, task_toml, tasks_check, trial
 from test_operator_flow import operator
-from test_paired import tickets, create, install_stub
+from test_paired import tickets, create
 from test_simple import signoff
 
 
@@ -52,7 +52,6 @@ def test_bounded_paired_trial_and_exposure(tickets, monkeypatch, operator):
 
 
 def test_one_validation_is_not_launch_authority(tickets, operator, monkeypatch, tmp_path):
-    install_stub(tmp_path)
     create(operator, monkeypatch)
     run, calls = tasks_check._run, []
 
@@ -83,7 +82,6 @@ def test_one_validation_is_not_launch_authority(tickets, operator, monkeypatch, 
 
 
 def test_just_one(tickets, operator, monkeypatch, tmp_path):
-    install_stub(tmp_path)
     for tree in ['tickets', 'answers']:
         shutil.rmtree(Path(tree, 'holdout'))
         next(Path(tree, 'dev').glob('D02.*')).unlink()

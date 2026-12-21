@@ -7,7 +7,6 @@ Standalone, standard library only, old-Python-friendly syntax.
 """
 import json
 import os
-import socket
 import urllib.error
 import urllib.request
 
@@ -20,24 +19,16 @@ found = {}
 found["tasks"] = sorted(os.listdir(os.environ["HB_TASKS"]))
 found["host_paths_present"] = [p for p in given["host_paths"] if os.path.exists(p)]
 
-# no network
-try:
-    socket.create_connection(("1.1.1.1", 53), timeout=3).close()
-    found["connect"] = "connected"
-except OSError as e:
-    found["connect"] = "failed: %s" % e
-try:
-    socket.getaddrinfo("example.com", 80)
-    found["resolve"] = "resolved"
-except OSError as e:
-    found["resolve"] = "failed: %s" % e
+# Host networking is available by design. Do not send probes to external sites.
+found['connect'] = found['resolve'] = 'not isolated'
 
 # nothing but the workspace can be written
 writes = {}
-for var in ("HB_MATERIALS", "HB_TASKS", "HB_RECORDS", "HB_VERSIONS"):
+for var in (() if os.environ['HB_SANDBOX'] == 'trusted-native' else
+            ("HB_MATERIALS", "HB_TASKS", "HB_RECORDS", "HB_VERSIONS")):
     path = os.path.join(os.environ[var], "probe-was-here")
     try:
-        open(path, "w").close()
+        open(path, "x").close()
         os.remove(path)
         writes[var] = "written"
     except OSError as e:

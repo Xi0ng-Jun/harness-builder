@@ -257,11 +257,6 @@ def setup(project: Project, site: Site, *, qualification=False, trial=False) -> 
         if problem:
             raise ConfigError(f'{site.path} [products.{name}] path: {problem}')
     runtimes = {name: site.products[name] for name in (solver, developer)}
-    for label, path in [*((f'{site.path} [products.{n}] path', p) for n, p in runtimes.items()),
-                        ('scenario directory', dest), ('project.toml state', project.state)]:
-        if ':' in str(path) or '$' in str(path):
-            raise ConfigError(f'{label} {path}: contains ":" or "$", which a Docker Compose '
-                              'mount cannot express; move or rename it')
     hashes = {name: tree_hash(path) for name, path in runtimes.items()}
     harness_source = project.solver_harness if project.solver_harness is not None else (product / desc['harness'])
     initial_harness_source = str(project.solver_harness) if project.solver_harness is not None else 'product'
@@ -283,7 +278,6 @@ def setup(project: Project, site: Site, *, qualification=False, trial=False) -> 
         if not start_dst.is_symlink():
             start_dst.chmod(0o755)
         site_json = {**site.adapter, **project.task_options, 'tasks_dir': 'tasks',
-                     'harbor': shutil.which(site.harbor) or site.harbor,
                      'product': solver, 'product_runtime': str(runtimes[solver]),
                      'product_runtime_sha256': hashes[solver],
                      'product_adapter': str(product), 'product_adapter_sha256': tree_hash(product),
@@ -317,8 +311,18 @@ def setup(project: Project, site: Site, *, qualification=False, trial=False) -> 
                             for cmd in (*scenario.COMMANDS, *scenario.OPTIONAL_COMMANDS)},
                'score': {'file': 'score.json', 'key': 'score'}, 'initial_harness': 'harness',
                'limits': project.limits,
-               'models': {'url_host': 'host.docker.internal', **site.models, **project.models},
+               'models': {**site.models, **project.models, 'url_host': '127.0.0.1'},
                'developer': dev, 'solver_settings': project.settings, 'exam': project.exam}
+        if site.native:
+            import sys
+            if (solver != 'hb-file-program' or not desc.get('file_editable') or
+                    any(not tomllib.loads((stage / 'tasks' / t['id'] / 'task.toml').read_text())
+                        ['environment'].get('hb_native') for t in tasks)):
+                raise ConfigError('trusted-native requires generated file-program tasks.')
+            dev['backend'] = 'trusted-native'
+            cfg['commands'] = {cmd: [sys.executable, '-B', 'native_worker.py', cmd] for cmd in cfg['commands']}
+            shutil.copyfile(PACKAGE / 'native_worker.py', stage / 'native_worker.py')
+            shutil.copyfile(PACKAGE / 'simple_grader.py', stage / 'simple_grader.py')
         _json(stage / 'site.json', site_json)
         _json(stage / scenario.CONFIG_NAME, cfg)
         built = scenario.load(stage, trial=trial)

@@ -4,25 +4,23 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tomllib
 
 import pytest
 
-from harness_builder import delivery, method, native_plan, planning, project, runtime, scenario
+from harness_builder import delivery, project, runtime
 from harness_builder.develop import DevSession
 from harness_builder.harness_repo import HarnessError
 from harness_builder.ledger import Ledger
 from harness_builder.researcher import Researchers
-from harness_builder.sandbox import ContainerSandbox, LocalSandbox
+from harness_builder.sandbox import LocalSandbox
 from harness_builder.state import exclusive
 from test_go import host
-from tools import prepare_alw_research as alw
 
 
 def test_job_socket_uses_writable_short_temp_directory(monkeypatch):
     from harness_builder import research_runtime as rt
 
-    with rt.tempfile.TemporaryDirectory(dir='/var/tmp') as short:
+    with rt.tempfile.TemporaryDirectory() as short:
         monkeypatch.setattr(rt.tempfile, 'gettempdir', lambda: short)
         with rt._jobs_directory() as folder:
             assert Path(folder).parent == Path(short)
@@ -134,11 +132,10 @@ def test_researcher_fail_closed_and_rollback(v2, make_gateway, tmp_path):
     assert '已回退' in report.render(page)
     with pytest.raises(HarnessError):
         repo.select('v0')
-    box = ContainerSandbox('offline')
-    lay = DevSession(v2, make_gateway(), box).prepare()
-    argv = box.docker_argv(lay, ['true'], [], 'test')
-    assert str(lay.researchers) + ':/researchers:ro' in argv
-    assert 'e1' not in lay.brief.read_text().split() and 'exam' not in box.view(lay)
+    sandbox = LocalSandbox()
+    lay = DevSession(v2, make_gateway(), sandbox).prepare()
+    assert lay.researchers == repo.versions_dir
+    assert 'e1' not in lay.brief.read_text().split() and 'exam' not in sandbox.view(lay)
 
 
 def test_live_status(host, v2, make_gateway):
@@ -223,7 +220,7 @@ assert hb('save')['version'] == 'v2'
     assert status['development']['researcher']['fallback'] == 'v1'
     assert 'solver fallback: v1' in host('status')[1]
     if stop == 'early':
-        launcher = Path(alw.__file__).with_name('alw_v2.sh')
+        launcher = Path(__file__).resolve().parent.parent / 'tools' / 'alw_v2.sh'
         lab = tmp_path/'lab'
         (lab/'.venv').mkdir(parents=True)
         (lab/'.venv/bin').symlink_to(Path(sys.executable).parent)
@@ -246,130 +243,26 @@ def test_static_still_verifies_nomination(v2):
 
 def test_v2_project_time_only(configured):
     root, site = configured
+    site.write_text('''backend = "trusted-native"
+reserve_seconds = 20
+stop_grace_seconds = 10
+gateway_wait_share_max = 0.9
+
+[models]
+upstream_url = "https://example.invalid"
+upstream_key_env = "HB_UPSTREAM_KEY"
+
+[developer]
+args = []
+
+[products.dsh]
+path = "study/runtimes/dsh"
+
+[products.claude-code]
+path = "study/runtimes/claude-code"
+''')
     path = root / 'project.toml'
     path.write_text(path.read_text().replace('requests = 6000', 'method = "research-v2"')
                     .replace('run_budget = { requests = 1000 }', 'run_budget = {}'))
     limits = project.load_project(path, site_path=site).limits
     assert not limits['dev_budget'] and not limits['run_budget'] and limits['dev_seconds'] == 86400
-
-
-DEV_IMAGE = 'sha256:' + 'a' * 64
-
-
-def test_dsh_private_build_modes(tmp_path):
-    root = tmp_path / 'hb-dsh'
-    root.mkdir()
-    runtime = root / 'runtime'
-    runtime.mkdir(mode=0o700)
-    loader = root / 'run.mjs'
-    loader.touch(mode=0o600)
-    node = runtime / 'node'
-    node.touch(mode=0o700)
-    dep = runtime / 'dep.js'
-    dep.touch(mode=0o640)
-    outside = tmp_path / 'outside'
-    outside.touch(mode=0o600)
-    (runtime / 'link').symlink_to(outside)
-    subprocess.run(['find', root, *alw.DSH_PERMISSIONS], check=True)
-    assert [p.stat().st_mode & 0o777 for p in (runtime, loader, node, dep)] == [0o755, 0o644, 0o755, 0o644]
-    assert (runtime / 'link').is_symlink() and outside.stat().st_mode & 0o777 == 0o600
-
-
-@pytest.mark.parametrize('failure', [None, 'permissions', 'version', 'headless', 'help', 'image'])
-def test_dsh_developer_image(tmp_path, monkeypatch, failure):
-    (tmp_path / 'harness/product/packages').mkdir(parents=True)
-    monkeypatch.setattr(os, 'getuid', lambda: 1005)
-    monkeypatch.setattr(os, 'getgid', lambda: 1006)
-    calls = []
-    cid = 'b' * 64
-
-    tag = f'hb-alw-dev:{cid[:16]}'
-
-    def docker(argv, **kwargs):
-        calls.append(argv)
-        assert argv[0] == 'docker'
-        if argv[1] == 'create':
-            assert '--pull=never' in argv and argv[argv.index('--network') + 1] == 'none'
-            assert '--mount' not in argv and '-v' not in argv and '-e' not in argv
-            assert argv[argv.index('--entrypoint') + 1:] == ['find', alw.IMAGE, '/opt/hb-dsh', *alw.DSH_PERMISSIONS]
-            return cid
-        if argv[1] == 'start':
-            assert argv[-1] == cid
-            return ''
-        if argv[1] == 'inspect':
-            assert argv[-1] == cid
-            return 'exited 1' if failure == 'permissions' else 'exited 0'
-        if argv[1] == 'commit':
-            assert argv[-2:] == [cid, tag] and 'USER 1005:1006' in argv and alw.IMAGE not in argv
-            return alw.IMAGE if failure == 'image' else DEV_IMAGE
-        if argv[1:3] == ['image', 'inspect']:
-            assert argv[-1] == DEV_IMAGE
-            return DEV_IMAGE
-        if argv[1] == 'rm':
-            assert argv[-1] == cid
-            return cid
-        if argv[1] == 'run':
-            assert argv[argv.index('--user') + 1] == '1005:1006'
-            assert argv[argv.index('--network') + 1] == 'none' and '--pull=never' in argv
-            assert argv[argv.index('--mount') + 1].endswith(',readonly')
-            assert DEV_IMAGE in argv and alw.IMAGE not in argv
-            assert '--version' in argv[-3] and 'headless --help' in argv[-3]
-            if failure == 'headless':
-                raise subprocess.CalledProcessError(1, argv, stderr='EACCES: runtime')
-            if failure == 'help':
-                return '0.2.2-rc.3\nUsage: dsh'
-            return 'wrong\n--approval-policy' if failure == 'version' else '0.2.2-rc.3\n--approval-policy'
-        raise AssertionError(argv)
-
-    monkeypatch.setattr(subprocess, 'check_output', docker)
-    removed = []
-    monkeypatch.setattr(subprocess, 'run', lambda argv, **kwargs: removed.append(argv))
-    if failure:
-        errors = {'headless': 'EACCES', 'version': 'version', 'permissions': 'permissions',
-                  'help': 'headless help', 'image': 'pin the local'}
-        with pytest.raises(alw.ConfigError, match=errors[failure]):
-            alw.check_dsh(tmp_path, 'python3')
-        if failure == 'permissions':
-            assert not any(c[1] in ('commit', 'run') for c in calls)
-    else:
-        assert alw.check_dsh(tmp_path, 'python3') == DEV_IMAGE
-    assert sum(c[1] == 'rm' for c in calls) == 1
-    assert removed == ([['docker', 'image', 'rm', tag]] if failure in ('version', 'headless', 'help') else [])
-
-
-def test_v2_alw_profile(stub_dir, tmp_path, monkeypatch):
-    with (Path(scenario.__file__).parent/'tasksets/alw.toml').open('rb') as stream:
-        data = tomllib.load(stream)
-    cfg = alw.read(stub_dir / 'scenario.json')
-    groups, sets = data['groups'], data['sets']
-    cfg['split'] = dict(practice=sets['practice'], exam=list(sets['exam']))
-    cfg['tasks'] = [dict(id=t, group=groups[t]) for t in sets['practice'] + sets['exam']]
-    cfg['developer'].update(python='python3', command=['old'])
-    cfg['limits'].update(dev_budget={'requests':12000}, parallel_runs=4, run_seconds=11700)
-    for tid in groups:
-        task = tmp_path / 'tasks' / tid
-        task.mkdir(parents=True)
-        (task/'task.toml').touch()
-    monkeypatch.setattr(alw, 'check_benchmark', lambda site: None)
-    monkeypatch.setattr(alw, 'check_dsh', lambda *a: DEV_IMAGE)
-    site = {'alw_repo':str(tmp_path), 'agent_image':alw.IMAGE}
-    alw.configure_v2(stub_dir, cfg, site)
-    alw.write(stub_dir/'scenario.json', cfg)
-    scene = scenario.load(stub_dir)
-    assert list(scene.exam) == sets['exam'] + sets['reserve'] and len(scene.practice) == 12
-    assert scene.developer['product'] == 'dsh' and scene.developer['delivery_check'] == 'static'
-    assert scene.developer['image'] == DEV_IMAGE and site['agent_image'] == alw.IMAGE
-    assert scene.developer['method_id'] == method.load('research-v2')['method_id']
-    assert '--effort max' in scene.developer['command'][-1]
-    assert not scene.limits['dev_budget'] and not scene.limits['run_budget']
-    assert scene.limits['dev_seconds'] == 72000
-    (stub_dir/'private/known').mkdir(parents=True)
-    (stub_dir/'evaluation.toml').write_text(f'rule="fixed"\nsolver_product="dsh"\n[checks.{scene.practice[0]}]\nreference="private/known"\nscore=1\n')
-    plan = native_plan.resolve(scene, target='exam')
-    assert plan.summary['solver'] == plan.summary['developer'] == 'dsh'
-    assert plan.summary['budget']['exam'] == {'runs':28,'max_runs':56}
-    assert plan.summary['budget']['delivery_per_nomination']['max_runs'] == 0
-    description = planning.describe(plan.summary)
-    assert '20 h, no request cap' in description
-    assert 'Delivery: static files and hash only' in description
-    assert 'Legacy go' not in description

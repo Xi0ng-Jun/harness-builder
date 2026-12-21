@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from harness_builder import cli
-from test_simple import signoff, install_harbor_stub
+from test_simple import signoff
 
 
 @pytest.fixture
@@ -30,7 +30,6 @@ def test_no_rule_no_execution(operator, tmp_path):
 
 
 def test_delegate_can_follow_json(operator, signoff, tmp_path, monkeypatch):
-    install_harbor_stub(signoff, tmp_path)
     monkeypatch.chdir(signoff)
     assert operator('init')['next_action'] == 'plan'
     assert operator('status')['stage'] == operator('results')['stage'] == 'not_started'

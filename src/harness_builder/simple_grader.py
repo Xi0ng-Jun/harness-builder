@@ -20,7 +20,7 @@ def _unique(pairs):
     return dict(pairs)
 
 
-def grade(tests: Path, work: Path):
+def grade(tests: Path, work: Path, *, python=None):
     settings = json.loads((tests / 'grading.json').read_bytes())
     artifact = settings['artifact']
     source = work / artifact
@@ -43,6 +43,11 @@ def grade(tests: Path, work: Path):
             if 'field' in settings or command == ['python3', 'score.py', '{label}', '{submission}']:
                 paths = {'{label}': str(case / 'label'), '{submission}': str(submitted / artifact)}
                 command = [paths.get(a, a) for a in command]
+            if python:
+                if command[0] != 'python3':
+                    raise ValueError('native verification requires a Python scorer')
+                command = [python, '-B', *command[1:]]
+                env.update(PATH=str(Path(python).parent) + ':' + os.defpath, PYTHONNOUSERSITE='1', PYTHONUTF8='1')
             proc = subprocess.run(command, cwd=tests / 'grading', env=env,
                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
         finally:

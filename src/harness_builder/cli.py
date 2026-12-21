@@ -1,77 +1,4 @@
-"""The researcher's command line for the outside program, on the host.
-
-    python -m harness_builder --scenario DIR --state DIR COMMAND ...
-    hb-host --scenario DIR --state DIR COMMAND ...      (when the package is installed)
-
-The name ``hb`` is the developer agent's command inside the sandbox (client.py);
-the host side is called ``hb-host`` so the two cannot be confused.
-
-  prepare [--local] [--apply | --install]
-                      preview a site, register existing runtimes or explicitly install missing ones
-  start               guided file-project setup (--json: read-only inventory; --interactive: host agent)
-  optimize            validate and launch a separate experiment (--resume ID to continue)
-  guide               show the host operator instructions
-  connect [--agent PRODUCT] [--apply]    discover cases and a program or reuse an installed agent
-                      --apply asks for decisions (JSON: draft on stdin); --handoff exports a restricted draft
-  init [--example tiny --model NAME | --rule FILE | --agent PRODUCT --tasks DIR]
-                      create a project draft without executing discovered files
-  plan [--test | --test-one TASK] [--exam | --until STAGE]
-                      preview effective inputs and budgets; --test also validates scoring
-                      privately. Confirm the exact plan with --accept-plan ID on formal commands.
-  new NAME [--example tiny|tickets]
-                      create a project template, two tiny tasks, or raw ticket files for connect
-  doctor [--model [NAME]]
-                      check the site file and this machine; --model sends one tiny request
-  setup               build (or rebuild) the current project's scenario directory
-  product install NAME DEST
-                      install a built-in product runtime folder (claude-code, dsh, or codex)
-  tasks list          the shared exam groups of the site's task bank and how often each was used
-  tasks new TASK_ID [--tasks DIR]
-                      create a Harbor task skeleton under tasks/ (or DIR)
-  tasks check [TASK]... [--run [--out DIR] [--reference DIR --score N] [--wrong DIR]]
-                      read each task (default: all of both sides) and say whether it can
-                      be used; --run also runs it in Harbor without a model: reference,
-                      nop, the reference scored again, optionally a wrong-answer sample,
-                      and the product started in the image
-  check [--task TASK] [--seconds N] [--sandbox container|none] [--enter-command ARG...]
-                      try the scenario's commands and the developer sandbox once and
-                      say which steps went through
-  add-material PATH [--note TEXT]
-                      add a file or folder to the materials; only before the first
-                      development session
-  baseline [--task TASK]... [--repeats N]
-                      run the initial harness on the practice tasks, into the records
-                      the developer agent will see; only before the first development
-                      session
-  develop [--sandbox container|local] [--materials DIR]...
-                      start a development session, or continue with another one
-  limits [KEY=JSON]...
-                      show the limits, or change them in scenario.json (recorded;
-                      a running session keeps the limits it started with)
-  stop                stop the running go or development session; runs under way finish first
-  status              what is on record so far
-  study status        read paired rounds and common exam progress (only --state is needed)
-  deliver [--task TASK]
-                      check the nominated version (static or one practice trial per scenario)
-  exam [--close]      hold the final exam or continue an interrupted one;
-                      --close ends an interrupted one as it stands
-  go [--until STAGE | --exam] [--sandbox container|local] [--materials DIR]... [--detach]
-                      run check, baseline, develop, deliver (and optionally exam) unattended
-  view [--out FILE]   write a read-only HTML snapshot (only --state is needed)
-  export DIR          export the delivery-accepted harness and README.md (only --state is needed)
-  report              write and print the report
-  verify              check the ledger, the materials and the harness versions
-
-Exit status: 0 done, 1 refused or failed, 2 usage error. While a session runs,
-``limits``, ``status`` and ``stop`` are used from another terminal. Materials are
-given before development and must not come from anyone who has seen exam tasks,
-their answers or exam results (rule 5); once the first development session has
-started they are no longer accepted.
-
-The site file (site.toml, one per machine) is found in this order: --site, the
-environment variable HB_SITE, site.toml in the project folder,
-~/.config/harness-builder/site.toml.
-"""
+"""Harness Builder: native host execution for trusted projects. No filesystem or network isolation."""
 from __future__ import annotations
 
 import argparse
@@ -83,7 +10,7 @@ import signal
 import sys
 from pathlib import Path
 
-from . import baseline, check, delivery, display, exam, go, product_install, project, report, runtime, setup
+from . import baseline, check, delivery, display, exam, go, project, report, runtime, setup
 from . import scenario as sc, window
 from .develop import DevSession, SessionRefused, add_materials, make_sandbox
 from .gateway import Gateway, GatewayError
@@ -516,24 +443,6 @@ def _new(ns) -> int:
                        next_command=[PROG, 'connect']),
               lambda: f'Created example business files. Next: cd {ns.name} && hb-host connect')
         return 0
-    root, site, template = project.new(ns.name, example=ns.example, site=ns.site)
-    if ns.json:
-        prefix = [PROG, *(['--site', str(site)] if ns.site else [])]
-        _emit(ns, dict(created=True, project=str(root), site=str(site), site_template=template,
-                       ready=False, next_action='complete_project', next_command=[*prefix, 'plan'],
-                       cwd=str(root)), None)
-        return 0
-    print(f"project: {root}")
-    if template:
-        print(f"site:    {site} (a template: fill it in; or put one site file for this machine "
-              f"at {project.HOME_SITE} and delete this one)")
-    else:
-        print(f"site:    {site} (found; the project uses it)")
-    files = "project.toml and site.toml" if template else "project.toml"
-    tasks = "" if ns.example else "put each task in tasks/<task id>/, "
-    print(f"next:    cd {ns.name}; fill in {files}, {tasks}then run hb-host plan")
-    return 0
-
 
 def _doctor(ns) -> int:
     path = project.find_site(ns.site, Path.cwd())
@@ -608,7 +517,7 @@ def _connect(ns) -> int:
 def _init(ns) -> int:
     from . import intake, planning
     result = intake.initialize(Path.cwd(), rule=ns.rule, agent=ns.agent, tasks=ns.tasks, site=ns.site,
-        example=ns.example, model=ns.model, developer=ns.developer, developer_model=ns.developer_model,
+        model=ns.model, developer=ns.developer, developer_model=ns.developer_model,
         method=ns.method, hours=ns.hours, requests=ns.requests, practice=ns.practice, exam=ns.exam, taskset=ns.taskset)
     result['project'] = str(Path.cwd())
     if result['next_action'] != 'request_scoring_rule':
@@ -679,7 +588,7 @@ def _show_plan(ns) -> int:
             if value := getattr(ns, flag):
                 prefix.extend(['--' + flag, str(value)])
         scope = ['--exam'] if ns.exam else (['--until', ns.until] if ns.until else [])
-        if ns.sandbox != 'container':
+        if ns.sandbox != 'local':
             scope.extend(['--sandbox', ns.sandbox])
         for folder in ns.materials:
             scope.extend(['--materials', folder])
@@ -742,27 +651,6 @@ def _tasks_list(ns) -> int:
     return 0
 
 
-def _product_install(ns) -> int:
-    result = product_install.install(ns.name, ns.dest)
-
-    def render() -> str:
-        lines = [
-            f"installed {result['product']} ({result['version']}) to {result['dest']}",
-            "",
-            "Add to site.toml:",
-            result["site_toml"],
-        ]
-        if "source_dir" in result:
-            lines.append(
-                f'Optional (to let the developer agent edit DSH source): add "{result["source_dir"]}" '
-                "to [materials] paths in project.toml."
-            )
-        return "\n".join(lines)
-
-    _emit(ns, result, render)
-    return 0
-
-
 def _study(ns):
     from . import study
     try:
@@ -793,14 +681,13 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument('version', nargs='?', metavar='eN')
     c = command('study', _study, 'compare methods in isolated rounds and one shared exam')
     c.add_argument('action', choices=('plan', 'run', 'status', 'seal', 'exam', 'results'))
-    c.add_argument('--sandbox', choices=('container', 'local'), default='container',
-                   help='local: trusted native scenarios only, no container isolation; repeat for seal and exam')
+    c.add_argument('--sandbox', choices=('local',), default='local', help=argparse.SUPPRESS)
     transfer = c.add_mutually_exclusive_group()
     transfer.add_argument('--experience', type=Path, metavar='DIR',
                           help='plan/run: give one arm reviewed research materials')
     transfer.add_argument('--researcher', type=Path, metavar='DIR',
                           help='plan/run: start one arm with a reviewed researcher/versions/rN snapshot; '
-                               'may run code in the container; local accepts a plain GUIDE.md only')
+                               'accepts a plain GUIDE.md only')
     transfer.add_argument('--compare-tool', metavar='NAME',
                           help='plan/run: compare a declared developer adapter tool off vs on (native local only)')
     c.add_argument('--pairs', type=int, default=1)
@@ -833,19 +720,14 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument('--accept-plan', metavar='ID', help='authorize only this exact optimization')
     command('guide', _guide, 'read the instructions for a delegated operator')
     c = command('prepare', _prepare, 'preview machine setup; no writes or downloads by default')
-    g = c.add_mutually_exclusive_group()
-    g.add_argument('--apply', action='store_true', help='create site.toml using existing runtimes only')
-    g.add_argument('--install', action='store_true', help='install missing runtimes with Docker/npm and create site.toml')
+    c.add_argument('--apply', action='store_true', help='create site.toml using the bundled runtime')
     c.add_argument('--local', action='store_true', help='use ./site.toml instead of the shared home site')
-    c.add_argument('--pull-image', action='store_true', help='with --install, fetch the pinned sandbox image if missing')
-    c.add_argument('--runtime-dir', metavar='DIR', help='parent of runtime directories, one per product')
-    c.add_argument('--product', action='append', choices=tuple(runtime.BUILT_IN), help='repeatable; defaults to dsh and claude-code')
     c.add_argument('--url-env', help='service URL variable name (default: ANTHROPIC_BASE_URL)')
     c.add_argument('--model', help='default model name on a new site (no credentials)')
     c.add_argument('--key-env', help='key variable name (default: ANTHROPIC_AUTH_TOKEN)')
     c.add_argument('--auth', choices=('x-api-key', 'bearer'))
     c = command('connect', _connect, 'inspect an existing single-output program without executing it')
-    c.add_argument('--agent', choices=('claude-code', 'dsh'), help='use this installed product instead of a Python program')
+    c.add_argument('--agent', choices=('portable',), help='use the bundled Messages client instead of a Python program')
     c.add_argument('--inputs', help='explicit paired input directory; set --labels and split names too')
     c.add_argument('--labels', help='paired reference directory (host only)')
     c.add_argument('--time-limit', help='total window from connect --apply, including validation and approval (e.g. 30m)')
@@ -862,10 +744,9 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument('--practice-value', default='dev')
     c.add_argument('--exam-value', default='test')
     c = command('init', _init, 'start a scoring-first draft without running project code')
-    c.add_argument('--example', choices=('tiny',), help='create two scored tutorial tasks in the current directory')
     c.add_argument('--model', help='solver model and default developer model')
     c.add_argument('--developer-model', help='override developer model')
-    c.add_argument('--developer', help='developer product (default with --model: claude-code)')
+    c.add_argument('--developer', help='developer product (default with --model: portable)')
     from .method import TEMPLATES
     c.add_argument('--method', choices=tuple(TEMPLATES))
     c.add_argument('--practice', action='append', metavar='ID', help='confirmed practice task (repeatable)')
@@ -878,7 +759,7 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument('--taskset', metavar='NAME', help='use the established packaged split and verifier (e.g. alw)')
     c = command("new", _new, "create a local project with example configuration")
     c.add_argument("name")
-    c.add_argument("--example", choices=('tiny', 'tickets'), help='tiny Harbor tasks or raw Python support tickets')
+    c.add_argument("--example", choices=('tickets',), default='tickets', help='raw Python support tickets')
     c = command("doctor", _doctor, "check the site file and this machine")
     c.add_argument("--model", nargs="?", const="", default=None, metavar="NAME",
                    help="send one tiny request to test the model (default: project.toml models)")
@@ -887,25 +768,18 @@ def _parser() -> argparse.ArgumentParser:
     g = c.add_mutually_exclusive_group()
     g.add_argument('--exam', action='store_true', help='include the final exam in the proposed scope')
     g.add_argument('--until', choices=('baseline', 'develop', 'deliver'))
-    c.add_argument('--sandbox', choices=('container', 'local'), default='container')
+    c.add_argument('--sandbox', choices=('local',), default='local', help=argparse.SUPPRESS)
     c.add_argument('--materials', action='append', default=[], metavar='DIR')
     c.add_argument('--task', action='append', metavar='TASK')
     c.add_argument('--repeats', type=int, default=1)
     test = c.add_mutually_exclusive_group()
     test.add_argument('--test', action='store_true', help='validate grading privately without model calls')
     test.add_argument('--test-one', metavar='TASK', help='check one public file-program case without model calls')
-    c = sub.add_parser("product", help="manage built-in product runtime folders")
-    product_sub = c.add_subparsers(dest="product_cmd", required=True)
-    c = product_sub.add_parser("install", help="install a built-in product runtime folder")
-    c.add_argument("name", choices=tuple(runtime.BUILT_IN),
-                   help=f"built-in product name ({', '.join(runtime.BUILT_IN)})")
-    c.add_argument("dest", help="destination folder for the installed runtime")
-    c.set_defaults(func=_product_install)
     c = sub.add_parser("tasks", help="manage or inspect the current project's tasks")
     tasks_sub = c.add_subparsers(dest="tasks_cmd", required=True)
     tasks_sub.add_parser("list", help="the shared exam groups and how often each was used"
                          ).set_defaults(func=_tasks_list)
-    c = tasks_sub.add_parser("new", help="create a Harbor task skeleton")
+    c = tasks_sub.add_parser("new", help="create a file program case")
     c.add_argument("task", metavar="TASK_ID", help="new task id (folder name)")
     c.add_argument("--tasks", metavar="DIR",
                    help="tasks folder (default: [tasks] path in ./project.toml)")
@@ -913,7 +787,7 @@ def _parser() -> argparse.ArgumentParser:
     c = tasks_sub.add_parser("check", help="say for each task whether it can be used")
     c.add_argument("task", nargs="*", metavar="TASK", help="a task id (default: all tasks of both sides)")
     c.add_argument("--run", action="store_true",
-                   help="also run each task in Harbor, without a model (needs hb-host setup)")
+                   help="check a staged file program without a model")
     c.add_argument("--out", metavar="DIR",
                    help="where the results go (default: task-check/<UTC time> in the project)")
     c.add_argument("--reference", metavar="DIR",
@@ -921,12 +795,10 @@ def _parser() -> argparse.ArgumentParser:
                         "for a task set without reference solutions; one TASK")
     c.add_argument("--score", type=float, metavar="N", help="the known score of --reference")
     c.add_argument("--wrong", metavar="DIR",
-                   help="a saved wrong-answer product folder (outputs under artifacts/) to score in "
-                        "Harbor and require strictly below reference; requires --run and one TASK")
+                   help="a saved wrong answer to score strictly below reference; requires --run and one TASK")
     c.set_defaults(func=_tasks_check)
     c = command("develop", _develop, "start or continue development")
-    c.add_argument("--sandbox", choices=("container", "local"), default="container",
-                   help="'local' gives no isolation and is for tests only")
+    c.add_argument('--sandbox', choices=('local',), default='local', help=argparse.SUPPRESS)
     c.add_argument("--materials", action="append", default=[], metavar="DIR",
                    help="a folder to add to the materials first (skipped if already added; "
                         "refused once a session has been started)")
@@ -934,8 +806,7 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("--task", help="the practice task to use (default: the first one)")
     c.add_argument("--seconds", type=float,
                    help="a shorter time limit for the run of the initial harness")
-    c.add_argument("--sandbox", choices=("container", "none"), default="container",
-                   help="'none' leaves out the probe of the developer sandbox")
+    c.add_argument('--sandbox', choices=('none',), default='none', help=argparse.SUPPRESS)
     c.add_argument("--fail-fast", action="store_true", help="stop after the first failed step")
     c.add_argument("--enter-command", nargs="+", metavar="ARG",
                    help="the command for the environment step (default: true); give it last")
@@ -968,8 +839,7 @@ def _parser() -> argparse.ArgumentParser:
                    help="stop after this stage (default: deliver)")
     g.add_argument("--exam", action="store_true",
                    help="also run the final exam after delivery passes (once only)")
-    c.add_argument("--sandbox", choices=("container", "local"), default="container",
-                   help="'local' gives no isolation and is for tests only")
+    c.add_argument('--sandbox', choices=('local',), default='local', help=argparse.SUPPRESS)
     c.add_argument("--materials", action="append", default=[], metavar="DIR",
                    help="a folder to add to the materials before development")
     c.add_argument("--detach", action="store_true",

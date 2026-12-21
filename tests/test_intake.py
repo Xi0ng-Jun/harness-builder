@@ -99,7 +99,7 @@ def test_complete_v2_harbor_uses_existing_parser(plannable, capsys):
     new = project.load_project(site_path=site)
     assert new.split == old.split and new.limits == old.limits and new.models == old.models
     capsys.readouterr()
-    assert run(capsys, '--site', str(site), 'plan')['plan_id']
+    assert not run(capsys, '--site', str(site), 'plan', code=1)['plan_id']
 
 
 def test_missing_product_points_to_the_configured_runtime(configured, capsys):

@@ -109,14 +109,14 @@ def assess(root: Path, data: dict, site=None) -> dict:
                                next_action='complete_project' if issues else 'plan')
 
 
-def initialize(root: Path, *, rule=None, agent=None, tasks=None, site=None, example=None,
+def initialize(root: Path, *, rule=None, agent=None, tasks=None, site=None,
                model=None, developer=None, developer_model=None, practice=None, exam=None,
                hours=None, requests=None, method=None, taskset=None) -> dict:
     info = inspect(root)
     data = info['data']
     if taskset:
         from .task_catalog import expand
-        if any((example, rule, practice, exam)) or not tasks or not agent:
+        if any((rule, practice, exam)) or not tasks or not agent:
             raise ConfigError('Supply --tasks DIR and --agent PRODUCT with --taskset; keep its original rule and split.')
         expanded, _, _, status = expand(dict(taskset=taskset, path=tasks, practice='practice', exam='exam'))
         if status != 'established':
@@ -127,16 +127,11 @@ def initialize(root: Path, *, rule=None, agent=None, tasks=None, site=None, exam
             missing = [tid for tid in practice + exam if not (base / tid / 'task.toml').is_file()]
             if missing:
                 raise ConfigError(f'TASKS_REQUIRED: {len(missing)} selected tasks missing under {base}; first: {missing[0]}')
-    if example and any((rule, tasks, practice, exam)):
-        raise ConfigError('The tiny example already has a fixed rule and split. Omit --example for your own tasks.')
     requested = {'agent.product': agent, 'tasks.path': tasks, 'evaluation.rule': rule,
                  'agent.model': model, 'developer.model': developer_model or model,
                  'developer.product': developer, 'developer.method': method,
                  'developer.hours': hours, 'developer.requests': requests,
                  'tasks.practice': practice, 'tasks.exam': exam, 'tasks.taskset': taskset}
-    if example:
-        requested.update({'tasks.path': 'tasks', 'tasks.practice': ['example-practice'],
-                          'tasks.exam': ['example-exam']})
     if info['existing']:
         _sections(data)
         if not isinstance(data.get('solver', {}), dict):
@@ -154,32 +149,16 @@ def initialize(root: Path, *, rule=None, agent=None, tasks=None, site=None, exam
         raise ConfigError('Use positive finite --hours.')
     if requests is not None and requests <= 0:
         raise ConfigError('Use a positive --requests limit.')
-    if agent or example:
+    if agent:
         data['agent'] = {}
-    if model or example:
-        data['developer']['product'] = 'claude-code'
-    if example:
-        if not model:
-            raise ConfigError('MODEL_REQUIRED: use hb-host init --example tiny --model NAME.')
-        for name in ('tasks', 'README.md', 'state', 'scenario', 'output', '.hb'):
-            if (root / name).exists() or (root / name).is_symlink():
-                raise ConfigError(f'{name} already exists; use a fresh directory for the example.')
-        data['agent'].update(product='dsh', hours_per_task=0.05)
-        if not agent or agent == 'dsh':
-            data['agent']['settings'] = {'reasoning_effort': 'high'}
-        data['developer'].update(hours=5 / 60, requests=40)
-        data['limits'] = {'run_budget': {'requests': 10}, 'score_seconds': 120, 'enter_seconds': 120}
+    if model:
+        data['developer']['product'] = 'portable'
     for field, value in requested.items():
         if value is not None:
             section, key = field.split('.')
             data[section][key] = value
     if data['tasks']['practice'] and data['tasks']['exam']:
         project._split(data['tasks'], '[tasks]')
-    if example:
-        found = project.find_site(site, root, required=False)
-        if found:
-            project.load_site(found)
-        project.copy_tiny(root)
     result = assess(root, data, site)
     if taskset:
         result.update(taskset=taskset, split=dict(practice=practice, exam=exam))

@@ -164,6 +164,8 @@ def _outcome(state: State, runner: Runner, record: dict) -> tuple[str, float | N
 
 
 def run(state: State, gateway, *, common=None) -> dict:
+    if state.scenario.developer.get('backend') == 'trusted-native':
+        raise ExamRefused('Blind exams require an isolated backend.')
     """Hold the exam, or continue the one that was interrupted; return its closing record."""
     with exclusive(state.root, "exam"):
         if state.revalidate:

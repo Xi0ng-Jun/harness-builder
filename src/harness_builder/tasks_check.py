@@ -18,7 +18,7 @@ import tomllib
 
 from . import project, scenario, setup, task_toml
 from .harbor.files.artifacts import declared
-from .harbor.files.job import HOST_ENV, outputs
+from .harbor.files.job import outputs
 from .project_paths import ConfigError, check_materials, overlap
 from .task_catalog import proposal
 
@@ -69,7 +69,10 @@ def read_task(config, side, tid) -> list[str]:
             declared(entries)
         except ValueError as e:
             problems.append(f'task.toml artifacts: {e}')
-    if not ((folder / 'environment/Dockerfile').is_file()
+    if env.get('hb_native') is True and config.solver_product == 'hb-file-program':
+        if not (folder / 'tests/grading.json').is_file():
+            problems.append('missing native file-program grader')
+    elif not ((folder / 'environment/Dockerfile').is_file()
             or (folder / 'environment/docker-compose.yaml').is_file() or env.get('docker_image')):
         problems.append('no environment/Dockerfile, environment/docker-compose.yaml or '
                         'task.toml [environment] docker_image; the task needs an image to run in')
@@ -201,23 +204,27 @@ def _prepare(config, site, rows, out, reference, score, wrong=None):
 
 
 def _run(config, out, row, reference, score, wrong=None):
+    from .portable import environment, require_consent
+    require_consent()
+    if setup.site_data(config.scenario).get('backend') != 'trusted-native':
+        raise ConfigError('Refusing legacy qualification commands on the host.')
     folder = out / row['id']
     folder.mkdir()
-    env = {k: os.environ[k] for k in HOST_ENV if k in os.environ}
+    env = environment()
     env.update(HB_TASK=row['id'], HB_OUT=str(folder), PYTHONDONTWRITEBYTECODE='1')
     if reference is not None:
         env.update(HB_REFERENCE_PRODUCT=str(reference), HB_REFERENCE_SCORE=repr(score))
     if wrong is not None:
         env['HB_WRONG_PRODUCT'] = str(wrong)
-    # Each Harbor step inside has the scenario's own time limit.
-    result = scenario.call([sys.executable, '-B', 'qualify.py'], cwd=config.scenario, env=env,
-                           logs=folder, name='qualify', timeout=None)
+    args, timeout = ['native_worker.py', 'qualify'], 4 * config.limits['score_seconds'] + 65
+    result = scenario.call([sys.executable, '-B', *args], cwd=config.scenario, env=env,
+                           logs=folder, name='qualify', timeout=timeout)
     try:
         row.update(json.loads((folder / 'result.json').read_bytes()))
     except (OSError, ValueError):
         row.update(passed=False, step='start', log=str(result.stderr),
                    traceback=str(result.stderr),
-                   error=f'qualify.py exited with status {result.exit_code} without a result'
+                   error=f'native verification exited with status {result.exit_code} without a result'
                          + (f': {result.error}' if result.error else ''))
 
 

@@ -65,7 +65,7 @@ def _transfer_input(ns, plan, prior):
         files = snapshot['files']
         _require(ns.sandbox != 'local' or (len(files) == 1 and files[0]['path'] == 'GUIDE.md'
                                            and not files[0]['executable'] and not (path / 'start').exists()),
-                 'Local researcher studies accept only a non-executable GUIDE.md; use a container for code')
+                 'Local researcher studies accept only a non-executable GUIDE.md')
         info = {k: snapshot[k] for k in ('version', 'record', 'hash')}
         info['files'] = files
     else:

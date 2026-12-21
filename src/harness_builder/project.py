@@ -26,7 +26,6 @@ SITE_NAME = 'site.toml'
 SITE_ENV = 'HB_SITE'
 HOME_SITE = Path('~/.config/harness-builder') / SITE_NAME
 # Python 3.12 Bookworm, shared by the bundled tasks and the default developer sandbox.
-PYTHON_IMAGE = 'python@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7'
 NUMBER = (int, float)
 IDENTIFIER = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
 ENV_VAR = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
@@ -229,7 +228,6 @@ def check_solver_harness(project: Project) -> None:
 @dataclass(frozen=True)
 class Site:
     path: Path
-    harbor: str
     products: dict[str, Path]  # product name -> its runtime folder
     descriptions: dict[str, Path]  # product name -> its description folder (adapter or built in)
     models: dict
@@ -238,6 +236,10 @@ class Site:
     task_bank: Path | None = None
     sha256: str = ''
     default_model: str | None = None
+
+    @property
+    def native(self) -> bool:
+        return self.adapter.get('backend') == 'trusted-native'
 
 
 def _split(tasks, label):
@@ -429,7 +431,10 @@ def parse_project(path, data, digest, *, site_path=None, generated=False, trial_
 def load_site(path) -> Site:
     path, data, digest = _read(path)
     label = str(path)
-    _table(data, label, {'harbor': str, 'reserve_seconds': NUMBER, 'stop_grace_seconds': NUMBER,
+    native = data.get('backend') == 'trusted-native'
+    if not native:
+        raise ConfigError('Legacy site: host execution is never implicit. Use prepare --local --apply in a fresh directory.')
+    _table(data, label, {'backend': str, 'reserve_seconds': NUMBER, 'stop_grace_seconds': NUMBER,
                          'models': dict, 'developer': dict, 'products': dict},
                          {'task_bank': str, 'gateway_wait_share_max': NUMBER, 'default_model': str})
     models = dict(_table(data['models'], f'{label} [models]',
@@ -458,10 +463,10 @@ def load_site(path) -> Site:
             raise ConfigError(f'{label} [models] {key_field}: '
                               'write the name of the environment variable that holds the key, '
                               'not the key itself')
-    dev = _table(data['developer'], f'{label} [developer]', {'image': str},
-                 {'args': list, 'python': str, 'memory': str, 'cpus': NUMBER, 'pids_limit': int})
+    dev = _table(data['developer'], f'{label} [developer]', {}, {'args': list})
     _strings(dev.get('args', []), f'{label} [developer] args')
     adapter = {k: data[k] for k in ('reserve_seconds', 'stop_grace_seconds')}
+    adapter['backend'] = data['backend']
     _positive(adapter['reserve_seconds'], f'{label} reserve_seconds')
     _positive(adapter['stop_grace_seconds'], f'{label} stop_grace_seconds')
     if 'gateway_wait_share_max' in data:
@@ -482,11 +487,8 @@ def load_site(path) -> Site:
             raise ConfigError(f'{label} [products.{name}]: {name} is not a built-in product '
                               f'({", ".join(runtime.BUILT_IN)}); add adapter = '
                               '"<product description folder>"')
-    harbor = data['harbor']
-    if '/' in harbor:
-        harbor = os.path.normpath(path.parent / Path(harbor).expanduser())
     bank = resolve(path.parent, data['task_bank']) if 'task_bank' in data else None
-    return Site(path, harbor, products, descriptions, models, dev, adapter, bank, digest, data.get('default_model'))
+    return Site(path, products, descriptions, models, dev, adapter, bank, digest, data.get('default_model'))
 
 
 def _url_problem(value, env, *, name='upstream_url') -> str | None:
@@ -519,32 +521,6 @@ def _find_placeholders(value, prefix: str = '') -> list[tuple[str, str]]:
                 key = f'{prefix} {k}'
             found.extend(_find_placeholders(v, key))
     return found
-
-
-def _harbor_version(harbor_bin: str, env: dict) -> tuple[str | None, str | None]:
-    try:
-        proc = subprocess.run(
-            [harbor_bin, '--version'],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=15,
-            env=env,
-        )
-    except (OSError, subprocess.SubprocessError) as e:
-        return None, f'could not run {harbor_bin} --version ({e})'
-    output = (proc.stdout or '') + '\n' + (proc.stderr or '')
-    if proc.returncode != 0:
-        msg = ' '.join(output.split())[:120]
-        detail = f': {msg}' if msg else ''
-        return None, f'--version exited with {proc.returncode}{detail}'
-    m = re.search(r'\b(\d+\.\d+(?:\.\d+)?)\b', output)
-    if not m:
-        return None, 'could not read version from harbor --version; expected Harbor 0.24.x'
-    ver = m.group(1)
-    if ver.split('.')[:2] != ['0', '24']:
-        return ver, f'found Harbor {ver}, expected 0.24.x'
-    return ver, None
 
 
 def _probe_model(gw: Gateway, model: str, key_env: str, site_path: Path,
@@ -580,38 +556,8 @@ def doctor(site: Site, env=None, *, project_dir: Path | None = None,
     separate = dev != sol
     key = sol['key_env']
     url = _url_problem(sol['url'], env)
-    docker_bin = shutil.which('docker', path=search)
-    rows = [('docker', None if docker_bin else
-             'not found on PATH; install Docker and put docker on PATH')]
-    if docker_bin and not env.get('DOCKER_CONTEXT'):
-        docker_host = env.get('DOCKER_HOST')
-        if not docker_host:
-            sock = Path('/var/run/docker.sock')
-        elif docker_host.startswith('unix:///'):
-            sock = Path(docker_host.removeprefix('unix://'))
-        else:
-            sock = None
-        if sock is not None and sock.exists():
-            user = env.get('USER')
-            if not user:
-                try:
-                    user = getpass.getuser()
-                except (OSError, KeyError):
-                    user = '<user>'
-            sock_problem = None if os.access(sock, os.W_OK) else (
-                'not writable; if already in the docker group, run "newgrp docker" or log in again; '
-                f'otherwise ask an admin to run "sudo usermod -aG docker {user}"'
-            )
-            rows.append((f'docker socket ({sock})', sock_problem))
-    harbor_bin = shutil.which(site.harbor, path=search)
-    if not harbor_bin:
-        rows.append((f'harbor ({site.harbor})',
-                     f'not found or not executable; correct harbor in {site.path}'))
-    else:
-        ver, ver_problem = _harbor_version(harbor_bin, env)
-        harbor_what = f'harbor ({site.harbor}, {ver})' if ver else f'harbor ({site.harbor})'
-        rows.append((harbor_what,
-                     ver_problem and f'{ver_problem}; check harbor in {site.path}'))
+    from .portable import capabilities
+    rows = [(f'trusted-native (no isolation): {capabilities()}', None)]
     key_ok = bool(env.get(key))
     url_ok = url is None
     rows += [
@@ -803,8 +749,8 @@ SITE_EXAMPLE = '''# 站点配置：描述这台服务器，每台机器写一次
 # hb-host 依次找：--site 选项、环境变量 HB_SITE、项目文件夹里的 site.toml、
 # ~/.config/harness-builder/site.toml。相对路径从本文件所在的文件夹算起。
 
-# Harbor 命令：命令名或路径，例如 "harbor" 或 "/opt/harbor/bin/harbor"
-harbor = "harbor"
+# 仅限可信项目；程序和评分脚本以当前用户身份运行，不隔离文件或网络。
+backend = "trusted-native"
 # 每次做题的时限里留给准备环境和收卷的秒数
 reserve_seconds = 20
 # 做题时间用完后再等几秒才强行停止
@@ -826,16 +772,10 @@ upstream_key_env = "HB_UPSTREAM_KEY"
 # developer_auth = "x-api-key"  # 或 "bearer"
 
 [developer]
-# 开发沙盒用的 Docker 镜像，镜像里要有 python3
-image = "{image}"
 # 传给开发 agent 产品的额外参数，例如 ["--effort", "max"]；不需要就写 []
 args = []
-# 可选：python = "/usr/bin/python3"、memory = "16g"、cpus = 4、pids_limit = 1024
 
-# agent 产品的运行包文件夹，只读挂进容器。可用以下命令准备内置运行包：
-#   hb-host product install dsh <目录>
-#   hb-host product install claude-code <目录>
-#   hb-host product install codex <目录>
+# 自备的本机运行包必须兼容目标服务器。
 # 文件夹里要有产品的程序：dsh 是 {dsh}，claude-code 是 {claude}，codex 是 {codex}
 [products.dsh]
 path = "<DSH 运行包文件夹>"
@@ -854,17 +794,7 @@ path = "<Claude Code 运行包文件夹>"
 '''
 
 
-def copy_tiny(root: Path):
-    source = Path(__file__).parent / 'examples' / 'tiny'
-    shutil.copytree(source / 'tasks', root / 'tasks')
-    for task in (root / 'tasks').iterdir():
-        for script in ('solution/solve.sh', 'tests/test.sh'):
-            (task / script).chmod(0o755)
-    with (root / 'README.md').open('xb') as out:
-        out.write((source / 'README.md').read_bytes())
-
-
-def new(name: str, *, example: str | None = None, site=None) -> tuple[Path, Path, bool]:
+def new(name: str, *, site=None) -> tuple[Path, Path, bool]:
     """Create the project folder; (folder, the site file it will use, whether a template was written)."""
     if not IDENTIFIER.fullmatch(name):
         raise ConfigError(f'project name {show(name)}: use one name of letters, digits, ., _, -')
@@ -876,16 +806,12 @@ def new(name: str, *, example: str | None = None, site=None) -> tuple[Path, Path
         root.mkdir()
     except FileExistsError:
         raise ConfigError(f'{root} already exists; choose another name') from None
-    ids = (['example-practice'], ['example-exam']) if example == 'tiny' else ([], [])
     (root / PROJECT_NAME).write_text(PROJECT_EXAMPLE.format(
-        name=name, practice=show(ids[0]), exam=show(ids[1])), encoding='utf-8')
+        name=name, practice=show([]), exam=show([])), encoding='utf-8')
     if found is None:
         (root / SITE_NAME).write_text(SITE_EXAMPLE.format(
-            image=PYTHON_IMAGE,
             dsh=runtime.executable(runtime.built_in('dsh')),
             claude=runtime.executable(runtime.built_in('claude-code')),
             codex=runtime.executable(runtime.built_in('codex'))), encoding='utf-8')
     (root / 'materials').mkdir()
-    if example == 'tiny':
-        copy_tiny(root)
     return root, found or root / SITE_NAME, found is None

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from harness_builder import cli, runtime, scenario as sc
+from harness_builder import cli, project, runtime, scenario as sc
 from harness_builder.state import open_state
 from project_support import SITE, fill, make_runtime, make_task
 
@@ -14,13 +14,12 @@ STUB = Path(__file__).parent / "stub_scenario"
 @pytest.fixture
 def configured(tmp_path, monkeypatch, capsys):
     """A project 'study' with two tasks and a site file outside it (given with --site)."""
-    monkeypatch.setenv('DOCKER_HOST', f'unix://{tmp_path / "no-docker.sock"}')
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
     monkeypatch.delenv('HB_SITE', raising=False)
     monkeypatch.chdir(tmp_path)
     site = tmp_path / 'standalone.toml'
     site.write_text(SITE)
-    assert cli.main(['--site', str(site), 'new', 'study']) == 0
+    project.new('study', site=site)
     capsys.readouterr()
     root = tmp_path / 'study'
     monkeypatch.chdir(root)

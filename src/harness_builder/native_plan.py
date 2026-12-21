@@ -66,6 +66,7 @@ def _run(scene, raw, dest):
 
 
 def resolve(scene: scenario.Scenario, *, target: str, test=False) -> planning.Plan:
+    scene.check_host_execution()
     root = scene.root
     rules = root / 'evaluation.toml'
     if setup.is_generated(root):

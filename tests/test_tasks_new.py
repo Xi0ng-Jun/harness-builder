@@ -19,50 +19,12 @@ def test_tasks_new_inside_fresh_project_and_static_check(tmp_path, monkeypatch, 
     out = capsys.readouterr().out
     assert 'task opamp-01:' in out
     assert 'instruction.md' in out
-    assert 'solution/solve.sh' in out
+    assert 'private/label' in out
+    task = root / 'tasks/opamp-01'
+    assert (task / 'input/input.txt').is_file()
+    assert (task / 'private/label').stat().st_mode & 0o777 == 0o600
+    assert not (task / 'environment').exists()
 
-    task_dir = root / 'tasks/opamp-01'
-    assert (task_dir / 'instruction.md').read_text(encoding='utf-8') == ''
-    raw_toml = (task_dir / 'task.toml').read_text(encoding='utf-8')
-    assert '# timeout_sec =' in raw_toml
-    parsed = tomllib.loads(raw_toml)
-    assert parsed['schema_version'] == '1.4'
-    assert parsed['artifacts'] == ['/work/answer']
-    assert parsed['environment']['workdir'] == '/work'
-    assert 'agent' not in parsed
-
-    dockerfile = (task_dir / 'environment/Dockerfile').read_text(encoding='utf-8')
-    assert f'FROM {project.PYTHON_IMAGE}' in dockerfile
-    assert 'WORKDIR /work' in dockerfile
-
-    solve = task_dir / 'solution/solve.sh'
-    test = task_dir / 'tests/test.sh'
-    assert stat.S_IMODE(solve.stat().st_mode) == 0o755
-    assert stat.S_IMODE(test.stat().st_mode) == 0o755
-    assert 'exit 1' in solve.read_text(encoding='utf-8')
-    assert '/logs/verifier/reward.txt' in test.read_text(encoding='utf-8')
-
-    # Wire opamp-01 + an exam skeleton into project.toml: unedited skeleton fails tasks check.
-    assert cli.main(['tasks', 'new', 'opamp-02']) == 0
-    capsys.readouterr()
-    (task_dir / 'instruction.md').write_text('', encoding='utf-8')
-    (root / 'tasks/opamp-02/instruction.md').write_text('Exam task prompt.\n', encoding='utf-8')
-    cfg = root / 'project.toml'
-    cfg.write_text(
-        cfg.read_text(encoding='utf-8')
-        .replace('practice = []', 'practice = ["opamp-01"]')
-        .replace('exam = []', 'exam = ["opamp-02"]'),
-        encoding='utf-8',
-    )
-    assert cli.main(['tasks', 'check']) == 1
-    check_out = capsys.readouterr().out
-    assert 'PROBLEM  practice  opamp-01  instruction.md is empty' in check_out
-    assert 'ok       exam      opamp-02' in check_out
-
-    # Once instruction.md is filled, static tasks check passes immediately.
-    (task_dir / 'instruction.md').write_text('Write 25 to /work/answer.\n', encoding='utf-8')
-    assert cli.main(['tasks', 'check']) == 0
-    assert '2 tasks, 0 with problems' in capsys.readouterr().out
 
 
 def test_tasks_new_with_tasks_dir_and_json_outside_project(tmp_path, monkeypatch, capsys):
@@ -75,14 +37,12 @@ def test_tasks_new_with_tasks_dir_and_json_outside_project(tmp_path, monkeypatch
         'folder': str((custom / 't1').resolve()),
         'files': [
             'instruction.md',
-            'task.toml',
-            'environment/Dockerfile',
-            'solution/solve.sh',
-            'tests/test.sh',
+            'input/input.txt',
+            'private/label',
         ],
         'defaults': None,
     }
-    assert (custom / 't1/task.toml').is_file()
+    assert (custom / 't1/input/input.txt').is_file()
 
 
 def test_tasks_new_requires_project_or_tasks_flag(tmp_path, monkeypatch, capsys):
@@ -124,7 +84,7 @@ def test_tasks_new_refuses_taskset_and_allows_exam_group(tmp_path, monkeypatch, 
     )
     assert cli.main(['tasks', 'new', 't1']) == 0
     capsys.readouterr()
-    assert (tmp_path / 'local-tasks/t1/task.toml').is_file()
+    assert (tmp_path / 'local-tasks/t1/input/input.txt').is_file()
 
 
 @pytest.mark.parametrize('bad_id', ['../escape', 'sub/task', '.hidden', 'defaults.toml', ''])

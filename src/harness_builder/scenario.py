@@ -31,7 +31,7 @@ TOP_LEVEL_KEYS = {"tasks", "split", "commands", "score", "initial_harness", "lim
 OPTIONAL_TOP_LEVEL_KEYS = {"solver_settings"}
 LIMIT_KEYS = ("run_seconds", "score_seconds", "enter_seconds", "run_budget", "dev_budget",
               "dev_seconds", "parallel_runs")
-DEVELOPER_OPTIONAL = {"image": str, "python": str, "memory": str, "cpus": (int, float),
+DEVELOPER_OPTIONAL = {"backend": str, "image": str, "python": str, "memory": str, "cpus": (int, float),
                       "pids_limit": int, "product": str, "adapter": str,
                       "method": str, "method_id": str, "delivery_check": str,
                       "product_runtime": str, "product_runtime_sha256": str}
@@ -192,12 +192,21 @@ class Scenario:
 
     def _call(self, name: str, extra_argv: list[str], logs: Path, timeout: float | None,
               hb_env: dict[str, str]) -> CommandResult:
+        self.check_host_execution()
         secrets = set(secret_envs(self.models))
         env = {k: v for k, v in os.environ.items() if not k.startswith("HB_") and k not in secrets}
+        if self.developer.get('backend') == 'trusted-native':
+            from .portable import environment, require_consent
+            require_consent()
+            env = environment()
         env.update(hb_env)
         env["HB_SCENARIO"] = str(self.root)
         argv = (*self.commands[name], *extra_argv)
         return call(argv, cwd=self.root, env=env, logs=logs, name=name, timeout=timeout)
+
+    def check_host_execution(self):
+        if 'image' in self.developer or self.developer.get('backend') not in (None, 'trusted-native'):
+            raise ScenarioError('Legacy execution configuration: refusing to run these commands on the host.')
 
 
 def call(argv: tuple[str, ...] | list[str], *, cwd: Path, env: dict[str, str], logs: Path,

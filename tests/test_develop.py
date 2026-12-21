@@ -1,41 +1,17 @@
 """Step 4: the stand-in developer goes through change, run, score, enter, materials,
-deliver — once as a local process and once in a network-less container.
-
-The container test needs Docker and an image with python3; it uses $HB_TEST_IMAGE
-(default python:3.12-bookworm) and is skipped,
-with the reason shown by ``pytest -rs``, when either is missing.
+deliver — once as a local process and once in the trusted native workspace.
 """
 import json
 import os
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
 
 from harness_builder.develop import DevSession, SessionRefused
-from harness_builder.sandbox import ContainerSandbox, LocalSandbox
+from harness_builder.sandbox import LocalSandbox, NativeWorkspace
 
 HERE = Path(__file__).parent
-IMAGE = os.environ.get("HB_TEST_IMAGE", "python:3.12-bookworm")
-PYTHON_CANDIDATES = ["python3", "/usr/local/bin/python3", "/usr/bin/python3"]
-
-
-def container_python():
-    """Path of a python3 inside IMAGE, or a reason why the container test cannot run."""
-    if shutil.which("docker") is None:
-        return None, "docker not found"
-    p = subprocess.run(["docker", "image", "inspect", IMAGE], stdout=subprocess.DEVNULL,
-                       stderr=subprocess.PIPE, text=True)
-    if p.returncode != 0:  # absent image, or no access to the docker daemon at all
-        return None, f"docker image inspect {IMAGE} failed: {p.stderr.strip()[:300]}"
-    probe = " ".join(f'command -v {c} >/dev/null 2>&1 && {{ command -v {c}; exit 0; }};'
-                     for c in PYTHON_CANDIDATES) + " exit 1"
-    p = subprocess.run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "sh",
-                        IMAGE, "-c", probe], stdout=subprocess.PIPE, text=True)
-    if p.returncode != 0 or not p.stdout.strip():
-        return None, f"no python3 in {IMAGE}"
-    return p.stdout.strip().splitlines()[-1], None
 
 
 def run_stub_developer(state, gateway, sandbox, tmp_path):
@@ -90,16 +66,12 @@ def test_session_in_local_sandbox(open_stub_state, make_gateway, tmp_path):
     assert record["kind"] == "local"
 
 
-def test_session_in_container(open_stub_state, make_gateway, tmp_path):
-    python, reason = container_python()
-    if python is None:
-        pytest.skip(reason)
+def test_session_in_trusted_native_workspace(open_stub_state, make_gateway, tmp_path):
     state = open_stub_state()
-    sandbox = ContainerSandbox(IMAGE, python=python, memory="2g", cpus=2)
-    session, record, log, err = run_stub_developer(state, make_gateway(), sandbox, tmp_path)
+    session, record, log, err = run_stub_developer(state, make_gateway(), NativeWorkspace(),
+                                                   tmp_path)
     check_session(state, session, record, log, err)
-    assert record["kind"] == "container" and record["network"] == "none"
-    assert any(s["step"] == "no network" and s["ok"] for s in log)
+    assert record["kind"] == "trusted-native"
 
 
 def test_session_refused_when_time_is_used_up(open_stub_state, edit_config, make_gateway):

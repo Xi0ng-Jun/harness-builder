@@ -205,6 +205,9 @@ def start(ns) -> State:
         ledger.check()
         _reject_legacy(ledger)
     plan = _resolve(ns)
+    if plan.site and plan.site.native:
+        from .portable import require_consent
+        require_consent()
     accepted = _confirm(ns, plan)
     if ns.cmd == 'go' and plan.summary.get('launch_issues'):
         raise ConfigError('MODEL_ENV_REQUIRED: ' + ' '.join(i['message'] for i in plan.summary['launch_issues']))

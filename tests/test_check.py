@@ -3,11 +3,10 @@ which steps went through; it leaves development untouched."""
 import json
 
 import pytest
-from test_develop import IMAGE, container_python
 
 from harness_builder import check, cli, report
 from harness_builder.materials import Materials
-from harness_builder.sandbox import ContainerSandbox, LocalSandbox
+from harness_builder.sandbox import LocalSandbox, NativeWorkspace
 
 SETTINGS = {"thinking": "high", "max_output_tokens": "4096"}
 
@@ -124,16 +123,17 @@ def test_probe_reports_what_the_sandbox_shows(general_calls_model, open_stub_sta
     assert state.ledger.last("dev_session_started") is None
 
 
-def test_probe_goes_through_in_a_container(general_calls_model, open_stub_state, make_gateway):
-    python, reason = container_python()
-    if python is None:
-        pytest.skip(reason)
+def test_workspace_step_reports_trusted_native_backend(general_calls_model, open_stub_state,
+                                                       make_gateway):
     state, gw = open_stub_state(), make_gateway()
-    r = check.run(state, gw, sandbox=ContainerSandbox(IMAGE, python=python, memory="2g", cpus=2))
-    probe = by_step(r)["sandbox"]
-    assert probe["ok"] is True, json.dumps(probe, indent=1)
-    assert probe["host_paths_present"] == [] and probe["connect"].startswith("failed")
-    assert all(v.startswith("refused") for v in probe["writes"].values())
+    r = check.run(state, gw, sandbox=NativeWorkspace())
+    steps = by_step(r)
+    assert "sandbox" not in steps
+    workspace = steps["workspace"]
+    assert workspace["ok"] is True
+    assert workspace["backend"] == "trusted-native"
+    assert workspace["isolation"] is False and workspace["network"] == "host"
+    assert workspace['other_model']['status'] == 403 and workspace['model_requests_forwarded'] == 0
     assert r["ok"] is True
 
 

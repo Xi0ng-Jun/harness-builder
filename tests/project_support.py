@@ -3,7 +3,7 @@ from pathlib import Path
 
 from harness_builder import cli, runtime
 
-SITE = '''harbor = "/usr/bin/true"
+SITE = '''backend = "trusted-native"
 reserve_seconds = 20
 stop_grace_seconds = 10
 gateway_wait_share_max = 0.9
@@ -13,7 +13,6 @@ upstream_url = "https://example.invalid"
 upstream_key_env = "HB_UPSTREAM_KEY"
 
 [developer]
-image = "example-developer-image"
 args = []
 
 [products.dsh]

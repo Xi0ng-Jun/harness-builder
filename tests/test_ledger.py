@@ -39,6 +39,16 @@ def test_reopened_ledger_continues_the_chain(ledger, tmp_path):
     assert len(again.entries()) == 5
 
 
+def test_last_reads_across_utf8_and_block_boundaries(ledger):
+    large = ledger.append('big', text='工单' * 50000)
+    ledger.append('tail', n=1)
+    assert ledger.last('thing')['seq'] == 3
+    assert ledger.last('big') == large
+    assert ledger.last('absent') is None
+    assert ledger.last('tail')['data'] == {'n': 1}
+    assert not ledger.verify()
+
+
 def test_edited_entry_is_found(ledger):
     ls = lines(ledger)
     e = json.loads(ls[1])

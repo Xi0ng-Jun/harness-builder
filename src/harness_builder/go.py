@@ -69,14 +69,14 @@ def run(
     gateway,
     *,
     target: str = "deliver",
-    sandbox: str = "container",
+    sandbox: str = "local",
     materials: tuple[Path | str, ...] | list[Path | str] = (),
     progress=None,
 ) -> tuple[int, dict]:
     """Execute the unattended pipeline up to ``target``; return ``(exit_code, result)``."""
     if target not in TARGETS:
         raise ValueError(f"unknown target {target!r}; expected one of {TARGETS}")
-    if sandbox not in ("container", "local"):
+    if sandbox not in ('trusted-native', 'local'):
         raise ValueError(f"unknown sandbox {sandbox!r}")
 
     try:
@@ -149,7 +149,7 @@ def run(
             else:
                 _note(progress, "hb-host go: running access check...")
                 check_box = (
-                    make_sandbox(state.scenario, "container") if sandbox == "container" else None
+                    make_sandbox(state.scenario, sandbox) if state.scenario.developer.get('backend') else None
                 )
                 chk_res = check.run(state, gateway, sandbox=check_box, fail_fast=False)
                 steps.append({"step": "check", "skipped": False, "result": chk_res})

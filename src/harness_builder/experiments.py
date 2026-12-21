@@ -97,7 +97,7 @@ def _configure(ns):
         raise ConfigError('PROJECT_REQUIRED: use hb-host start or connect --apply first.')
     _, data, _ = project._read(project.PROJECT_NAME)
     if data.get('format') != 2 or not isinstance(data.get('agent'), dict) or 'runtime' not in data['agent']:
-        raise ConfigError('Use hb-host plan and go for an existing Harbor project.')
+        raise ConfigError('Native optimization requires a file project. Use hb-host connect.')
     if not isinstance(data.get('tasks'), dict) or not data['tasks'].get('exam'):
         raise ConfigError('SPLIT_REQUIRED: independent reserved cases are required. For one case use plan --test-one.')
     if ns.resume:
@@ -132,6 +132,8 @@ def _configure(ns):
 def _confirm(plan, saved):
     s = plan.summary
     exp = s['experiment']
+    if s.get('warning'):
+        print(s['warning'])
     program, budget = s['program'], s['budget']
     print(f"{s['name']} / {exp['id']} | {program['entry']} | editable: {', '.join(program['editable'])}")
     for key, label in [('practice', 'Practice'), ('exam', 'Reserved (no exam)')]:
@@ -161,14 +163,14 @@ def run(ns, *, validate=False, prepare_only=False):
     from . import cli
     saved = _configure(ns)
     number = ns.experiment['id']
-    ns.sandbox, ns.materials, ns.exam, ns.until = 'container', [], False, None
+    ns.sandbox, ns.materials, ns.exam, ns.until = 'local', [], False, None
     ns.on_task = None if ns.json else lambda dest, checks, n, tid: print(
         f'Validating {n}/{len(checks)} {tid} (no model calls)', flush=True)
     plan = simple.resolve_plan(Path.cwd(), ns.site, exam=False, test=False, options=ns)
     interactive = not ns.json and sys.stdin.isatty() and not ns.accept_plan
     if (not saved and not ns.accept_plan and plan.inputs and not plan.summary['ready'] and
             (validate or ns.test or (interactive and input(
-                'Validate the fixed scorer in containers first (no model calls)? [y/N] ').strip().lower() in ('y', 'yes')))):
+            'Validate the fixed scorer first (no model calls)? [y/N] ').strip().lower() in ('y', 'yes')))):
         plan = simple.resolve_plan(Path.cwd(), ns.site, exam=False, test=True, options=ns)
     s = plan.summary
     if saved and saved['plan_id'] != s.get('plan_id'):
@@ -197,6 +199,8 @@ def run(ns, *, validate=False, prepare_only=False):
     if interactive and not _confirm(plan, saved):
         print('Not started. When ready:', shlex.join(s['next_command']))
         return 0
+    from .portable import require_consent
+    require_consent()
     ns.accept_plan = s['plan_id']
     if saved:
         deadline = saved['deadline']

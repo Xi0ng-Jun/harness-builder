@@ -61,48 +61,6 @@ def script(path, content):
     path.chmod(0o755)
 
 
-def build(out, kind, repo):
-    # Only public dependencies enter the image. Neither the reference nor the tests do.
-    ctx = out/'build'
-    ctx.mkdir()
-    base = 'python:3.12-bookworm'
-    sp.run(['docker', 'image', 'inspect', base], stdout=sp.DEVNULL, check=True, timeout=30)
-    dockerfile = f'FROM {base}\nWORKDIR /work\n'
-    if kind == 'rtl':
-        for server in ('deb.debian.org','ftp.debian.org','mirrors.tuna.tsinghua.edu.cn'):
-            try:
-                fetch('https://'+server+'/debian/pool/main/i/iverilog/iverilog_11.0-1.1+b1_amd64.deb',
-                      ctx/'iv.deb', '14d9d14dc8256fd89667fb68c3bd93f1c57310b9c95b33fb0d4b7719c887ae2f')
-                break
-            except (OSError, sp.SubprocessError, ValueError):
-                if server.startswith('mirrors.'):
-                    raise
-        dockerfile += 'COPY iv.deb /tmp/\nRUN dpkg-deb -x /tmp/iv.deb / && iverilog -V && vvp -V\n'
-    else:
-        packages = ['networkx==3.4.2','pyyaml==6.0.2','pydantic==2.11.7']
-        cmd = ['uv','pip','install','--target',ctx/'deps','--python-version','3.12',
-               '--python-platform','x86_64-manylinux_2_17','--only-binary',':all:', *packages]
-        try:
-            sp.run(cmd, check=True, timeout=300)
-        except (OSError, sp.SubprocessError):
-            import sys
-            sp.run([sys.executable,'-m','pip','install','--target',ctx/'deps','--python-version','3.12',
-                    '--platform','manylinux2014_x86_64','--only-binary=:all:', *packages], check=True, timeout=300)
-        dockerfile += 'COPY deps/ /opt/deps/\nENV PYTHONPATH=/opt/deps\nRUN python3 -c "import yaml, networkx, pydantic"\n'
-    (ctx/'Dockerfile').write_text(dockerfile)
-    sp.run(['docker','build','--network=none','--pull=false','--iidfile',out/'image.id',ctx],check=True,timeout=480)
-    image = (out/'image.id').read_text().strip()
-    prompts = {}
-    if kind == 'analog':
-        code = '''import json, yaml
-from pathlib import Path
-print(json.dumps({p.parent.name: item['text'] for p in Path('/fixtures').glob('*/prompts.yaml')
-                  for item in yaml.safe_load(p.read_text())['prompts'] if item['id']=='verbose'}))'''
-        prompts = json.loads(sp.check_output(['docker','run','--rm','--network=none','-v',
-            str(repo/'fixtures')+':/fixtures:ro',image,'python3','-c',code], timeout=60))
-    return repo,image,prompts
-
-
 def prepare_task(task, repo, kind, number, image, prompts):
     for part in ('environment', 'tests', 'solution'):
         (task/part).mkdir(parents=True)

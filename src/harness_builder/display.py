@@ -602,10 +602,8 @@ def export_text(result: dict) -> str:
 
 _TASK_NEW_NOTES = {
     "instruction.md": "task prompt (empty: fill before tasks check)",
-    "task.toml": "schema_version, artifacts, workdir",
-    "environment/Dockerfile": "container image & public inputs",
-    "solution/solve.sh": "reference solution (mode 0755)",
-    "tests/test.sh": "verifier writing /logs/verifier/reward.txt (mode 0755)",
+    "input/input.txt": "public input",
+    "private/label": "expected output for the grader",
 }
 
 
@@ -620,8 +618,7 @@ def tasks_new_text(result: dict) -> str:
         note = _TASK_NEW_NOTES.get(rel, "")
         lines.append(f"  {rel:<24}{note}".rstrip())
     lines.extend(_wrap(
-        f'add "{tid}" to project.toml [tasks], fill the files, then run hb-host tasks check, '
-        f"hb-host setup, and hb-host tasks check --run {tid} --wrong DIR",
+        f'fill the case files, confirm the split for "{tid}" and run hb-host plan --test',
         indent="next:    ",
         subsequent="         ",
     ))
