@@ -62,6 +62,9 @@ func load() (task, error) {
 		return t, err
 	}
 	t.path = filepath.Join(here, t.Tasks, id)
+	if t.Runtime == "runtime" {
+		t.Runtime = filepath.Join(here, t.Runtime)
+	}
 	if p, err := filepath.EvalSymlinks(t.path); err != nil || p != t.path {
 		return t, errors.New("unexpected task directory")
 	}
@@ -102,6 +105,9 @@ func (t task) productVersion(tmp string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, filepath.Join(t.Runtime, rel), desc.Version[1:]...)
+	if len(t.Command) != 0 {
+		env = append(env, "PATH=/bin:/usr/bin")
+	}
 	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = tmp, env, os.Stdout, os.Stderr
 	return cmd.Run()
 }
@@ -227,6 +233,8 @@ func (t task) execute(solve bool, argv []string) (int, error) {
 			if err != nil {
 				return 1, err
 			}
+		} else if len(t.Command) > 0 {
+			env = append(env, "PATH=/bin:/usr/bin", "HB_PRODUCT_RUNTIME="+t.Runtime)
 		} else {
 			env = append(env, "HB_PYTHON="+t.python, "HB_LAUNCHER="+filepath.Join(filepath.Dir(filepath.Dir(t.path)), "launch.py"), "HB_PRODUCT_RUNTIME="+t.Runtime)
 		}

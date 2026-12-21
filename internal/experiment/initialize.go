@@ -14,7 +14,7 @@ import (
 func (s *Session) split() Object {
 	tasks := s.Plan.Project.Tasks
 	groups := map[string]string{}
-	for _, id := range s.Plan.Session.Order {
+	for _, id := range s.Plan.Session.Tasks {
 		groups[id] = s.Plan.Evaluation["groups"].(Object)[id].(string)
 	}
 	return identity.SplitLock(tasks.Practice, tasks.Exam, groups)

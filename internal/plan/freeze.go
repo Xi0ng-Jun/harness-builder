@@ -114,17 +114,21 @@ func (p *Plan) scenario(ctx context.Context, scene string) error {
 		return err
 	}
 	rows := []any{}
-	for _, id := range p.Session.Order {
+	for _, id := range p.Session.Tasks {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		row := Object{"id": id, "group": p.Evaluation["groups"].(Object)[id]}
 		if p.Session.Sides[id] == "practice" {
 			row["files"] = "practice/" + id
-			for _, name := range []string{"instruction.md", "task.toml", "environment/input.txt"} {
+			for _, name := range []string{"instruction.md", "task.toml"} {
 				if err := copyFile(filepath.Join(scene, "tasks", id, name), filepath.Join(scene, "practice", id, name)); err != nil {
 					return err
 				}
+			}
+			public := os.DirFS(filepath.Join(scene, "tasks", id, "environment"))
+			if err := os.CopyFS(filepath.Join(scene, "practice", id, "environment"), public); err != nil {
+				return err
 			}
 		}
 		rows = append(rows, row)

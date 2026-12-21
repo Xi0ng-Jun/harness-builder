@@ -476,6 +476,107 @@ print(json.dumps({'exact': value, 'detail': 'private detail'}))
         stub.stop()
 
 
+def file_program(cli, env, work, reference, binary):
+    for folder in ('runtime/bin', 'grading', 'plugins', 'private/good', 'private/bad'):
+        (work / folder).mkdir(parents=True)
+    for tid in ('a', 'b'):
+        case = work / 'cases' / tid
+        (case / 'input/nested/empty').mkdir(parents=True)
+        (case / 'input/input.txt').write_text('public-' + tid)
+        (case / 'instruction.md').write_text('Check ' + tid)
+        (case / 'private').mkdir()
+        (case / 'private/limit').write_text('private-limit')
+    (work / 'config.json').write_text('{}')
+    (work / 'private/good/result').write_text('yes')
+    (work / 'private/bad/result').write_text('no')
+    (work / 'grading/rules.md').write_text('Accept yes')
+    judge = work / 'grading/judge'
+    judge.write_text('''#!/bin/sh
+set -eu
+test -f "$HB_CASE_DIR/limit"
+test -z "${HB_MODEL_KEY-}${ANTHROPIC_AUTH_TOKEN-}"
+score=0
+if [ -f "$HB_SUBMISSION_DIR/result" ] && [ "$(/bin/cat "$HB_SUBMISSION_DIR/result")" = yes ]; then score=1; fi
+printf '{"score":%s}' "$score"
+''')
+    judge.chmod(0o700)
+    shutil.copy2(binary, work / 'runtime/engine')
+    bot = work / 'runtime/bin/agent'
+    bot.write_text('''#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then exit 0; fi
+test "$1" = "--config=$HB_HARNESS"
+test -d nested/empty
+test ! -e private
+test -z "${ANTHROPIC_AUTH_TOKEN-}"
+exec "$HB_PRODUCT_RUNTIME/engine" _solver config.json
+''')
+    bot.chmod(0o700)
+    row = cli('connect')
+    assert row['cases'] == ['a', 'b'] and row['candidates']['artifacts'] == ['result'], row
+    if reference:
+        old = cli('connect', exe=reference)
+        for key in ('draft', 'cases', 'issues', 'candidates', 'sample_fields', 'requires_confirmation'):
+            assert row[key] == old[key], (key, row[key], old[key])
+    draft = row['draft']
+    draft['agent'].update(model='offline', command=['bin/agent', '--config={harness}'], editable=['config.json', 'plugins/'])
+    draft['developer'].update(model='offline', product='portable')
+    draft['tasks'].update(practice=['a'], exam=['b'])
+    sample = dict(reference='private/good', wrong='private/bad', score=1, wrong_score=0, empty_score=0)
+    draft['evaluation'].update(rule='grading/rules.md', command=['./judge'], artifact='result', checks={'a': sample})
+    checked = cli('connect', '--check', data=draft)
+    assert not (work / 'project.toml').exists()
+    if reference:
+        old = cli('connect', '--check', data=draft, exe=reference)
+        for key in ('program', 'scoring', 'split', 'budget'):
+            assert checked[key] == old[key], (key, checked[key], old[key])
+    assert cli('connect', '--apply', data=draft)['created']
+    stub = StubModel(key='private-canary').start()
+    env['ANTHROPIC_BASE_URL'] = stub.url
+
+    def reply(body):
+        assert 'private-limit' not in str(body) and 'public-b' not in str(body)
+        if 'This is the portable file editor.' in body.get('system', ''):
+            return json.dumps(dict(files={'config.json': '{"new":true}'}, reason='nominate'))
+        assert 'Check a' in body['system'] and 'public-a' in str(body)
+        return 'yes'
+
+    stub.reply_text = reply
+    try:
+        preview = cli('plan')
+        assert preview['checks'] == ['a'] and preview['not_selected'] == ['b']
+        if reference:
+            old = cli('plan', exe=reference)
+            for key in ('budget', 'program', 'split', 'checks', 'not_selected', 'check_samples'):
+                assert preview[key] == old[key], (key, preview[key], old[key])
+        limit = work / 'cases/b/private/limit'
+        limit.write_text('different')
+        assert 'VALIDATION_COVERAGE' in str(cli('plan', '--test', code=1))
+        limit.write_text('private-limit')
+        proposal = cli('optimize', '--test')
+        assert proposal['launch_ready'] and not stub.received
+        launch = ('optimize', '--accept-plan', proposal['plan_id'], '--foreground')
+        (work / 'runtime/extra').mkdir()
+        assert 'PLAN_CHANGED' in str(cli(*launch, code=1))
+        (work / 'runtime/extra').rmdir()
+        trial = cli('try', 'a', code=1)
+        assert cli('try', 'a', '--accept-plan', trial['plan_id'])['score'] == 1
+        done = cli(*launch)
+        assert done['reached'], done
+        scene = work / '.hb/experiments/000001/state/frozen/scenario'
+        assert (scene / 'practice/a/environment/nested/empty').is_dir()
+        assert not (scene / 'practice/a/tests').exists() and not (scene / 'practice/b').exists()
+        assert (scene / 'tasks/b/tests/case/limit').is_file() and not (scene / 'private').exists()
+        assert not any(cli('verify').values())
+        exported = work / 'exported'
+        assert cli('export', str(exported))['version'] == 'v1'
+        assert 'runtime/bin/agent' in (exported / 'README.md').read_text()
+        assert json.loads((exported / 'harness/config.json').read_text()) == {'new': True}
+        print('PASS: file program discovery, sparse checks, qualification, trial, delivery and export')
+    finally:
+        stub.stop()
+
+
 def project_program(cli, env, work, reference, custom):
     env['HB_PROJECT_PYTHON'] = sys.executable
     stub = StubModel(key='private-canary').start()
@@ -843,6 +944,13 @@ def verify(binary, root, reference=None):
     assert pending['next_command'][-1] == '--test' and pending['plan_id'] != initial['plan_id']
     assert 'HB_TRUSTED_NATIVE' in str(cli('optimize', '--test', code=1))
     env['HB_TRUSTED_NATIVE'] = '1'
+    env['ANTHROPIC_AUTH_TOKEN'] = 'private-canary'
+    work = root / 'signoff'
+    work.mkdir()
+    cli('prepare', '--local', '--apply', '--model', 'offline')
+    file_program(cli, env, work, reference, binary)
+    work = root / 'tickets'
+    del env['ANTHROPIC_AUTH_TOKEN'], env['ANTHROPIC_BASE_URL']
     assert cli('plan', '--test-one', 'H01', code=1)['issues']
     assert not (work / 'task-check').exists()
     one = cli('plan', '--test-one', 'D02')

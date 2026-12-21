@@ -33,6 +33,13 @@ func (p *Project) SelectTrial(id string) (Object, int, error) {
 		group = item.Group
 	}
 	candidate := Object{"source": item.Source, "group": group, "digest": item.Digest, "mode": "paired"}
+	if p.FileProgram() {
+		delete(candidate, "mode")
+		if p.Evaluation.Checks[id] == nil {
+			return nil, 0, errors.New("Supply a reference and wrong sample for the selected trial case.")
+		}
+		p.Evaluation.Checks = Object{id: p.Evaluation.Checks[id]}
+	}
 	p.Tasks.Practice, p.Tasks.Exam = []string{id}, []string{}
 	p.Tasks.Groups = map[string]string{id: item.Group}
 	p.Cases = []Case{item}
@@ -115,6 +122,28 @@ func (p *Project) checkTrialLock(state string, item Case, legacy bool) error {
 	if split.Exam == nil || split.Practice == nil || split.Groups == nil || identity.SplitLock(split.Practice, split.Exam, split.Groups)["hash"] != lock.Hash {
 		return invalid
 	}
+	var evaluation struct {
+		Tasks map[string]struct {
+			SourceDigest string `json:"source_digest"`
+		}
+	}
+	if !legacy {
+		manifest := filepath.Join(state, "frozen/evaluation.json")
+		if _, err := os.Lstat(manifest); err == nil {
+			if real, err := filepath.EvalSymlinks(manifest); err != nil || real != manifest {
+				return invalid
+			}
+			if _, err := identity.File(manifest); err != nil {
+				return invalid
+			}
+			data, err := os.ReadFile(manifest)
+			if err != nil || json.Unmarshal(data, &evaluation) != nil || evaluation.Tasks == nil {
+				return invalid
+			}
+		} else if p.FileProgram() || !errors.Is(err, os.ErrNotExist) {
+			return invalid
+		}
+	}
 	for _, id := range split.Exam {
 		group := split.Groups[id]
 		if !identifier.MatchString(id) || group == "" {
@@ -134,11 +163,29 @@ func (p *Project) checkTrialLock(state string, item Case, legacy bool) error {
 			}
 			continue
 		}
-		source := filepath.Join(state, "frozen/scenario/tasks", id, "environment/input.txt")
+		dir := filepath.Join(state, "frozen/scenario/tasks", id)
+		if evaluation.Tasks != nil {
+			entry, ok := evaluation.Tasks[id]
+			if !ok || (entry.SourceDigest != "") != p.FileProgram() {
+				return invalid
+			}
+			if entry.SourceDigest == item.Digest {
+				return reserved
+			}
+		}
+		source := filepath.Join(dir, "environment/input.txt")
+		if p.FileProgram() {
+			source = filepath.Join(dir, "environment")
+		}
 		if real, err := filepath.EvalSymlinks(source); err != nil || real != source {
 			return invalid
 		}
-		hash, err := identity.File(source)
+		var hash string
+		if p.FileProgram() {
+			hash, err = packageDigest(filepath.Join(dir, "instruction.md"), source)
+		} else {
+			hash, err = identity.File(source)
+		}
 		if err != nil {
 			return invalid
 		}

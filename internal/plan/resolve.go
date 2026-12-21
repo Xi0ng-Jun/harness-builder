@@ -1,4 +1,4 @@
-// Package plan builds static-engine approval inputs from an explicit paired
+// Package plan builds static-engine approval inputs from an explicit file
 // project. It does not invoke a product, initialize an experiment or use a key.
 package plan
 
@@ -169,7 +169,7 @@ func resolveProject(p *project.Project, method Object) (*Plan, error) {
 		}
 	}
 	groups := Object{}
-	order := []string{}
+	all, order, skipped := []string{}, []string{}, []string{}
 	sides, verifiers := map[string]string{}, map[string]string{}
 	samples := Object{}
 	for _, item := range p.Cases {
@@ -179,10 +179,15 @@ func resolveProject(p *project.Project, method Object) (*Plan, error) {
 			group = id
 		}
 		groups[id] = group
-		order = append(order, id)
+		all = append(all, id)
 		sides[id] = item.Side
 		verifiers[id] = layout.Tasks[id].(Object)["verifier"].(string)
-		check := layout.Checks[id].(Object)
+		check, ok := layout.Checks[id].(Object)
+		if !ok {
+			skipped = append(skipped, id)
+			continue
+		}
+		order = append(order, id)
 		digest, err := identity.Digest(check)
 		if err != nil {
 			return nil, err
@@ -204,14 +209,19 @@ func resolveProject(p *project.Project, method Object) (*Plan, error) {
 	}
 	solver := Object{"product": "hb-file-program", "runtime": binary, "adapter": initial, "model": p.Agent.Model}
 	var runtime *projection
-	if p.Agent.Runtime != "@portable" {
+	if p.FileProgram() || p.Agent.Runtime != "@portable" {
 		runtime, err = projectFiles(p, true)
 		if err != nil {
 			return nil, err
 		}
-		py := p.Interpreter
-		solver["runtime"], solver["entry"], solver["args"], solver["env"], solver["files"] = runtime.hash, p.Agent.Runtime, p.ProgramArgs(), p.Agent.Env, p.Agent.Files
-		solver["python"] = Object{"path": py.Path, "target": py.Target, "sha256": py.SHA256}
+		solver["runtime"], solver["entry"] = runtime.hash, p.Agent.Runtime
+		if p.FileProgram() {
+			solver["command"] = p.Agent.Command
+		} else {
+			py := p.Interpreter
+			solver["args"], solver["env"], solver["files"] = p.ProgramArgs(), p.Agent.Env, p.Agent.Files
+			solver["python"] = Object{"path": py.Path, "target": py.Target, "sha256": py.SHA256}
+		}
 	}
 	developer := Object{"product": "portable", "runtime": binary, "adapter": binary, "model": p.Developer.Model}
 	budget := Object{}
@@ -230,9 +240,10 @@ func resolveProject(p *project.Project, method Object) (*Plan, error) {
 		return nil, err
 	}
 	binding := Object{"evaluation": eid, "checks": layout.Checks, "new_verifier": true, "solver": solver, "harness": initial, "run_seconds": limits["run_seconds"]}
-	session := qualification.Session{Resume: true, Request: qualification.Request{Root: filepath.Join(root, "task-check"), Binding: binding, Order: order, Tasks: order, Verifiers: verifiers, Sides: sides}}
+	session := qualification.Session{Resume: true, Request: qualification.Request{Root: filepath.Join(root, "task-check"), Binding: binding, Order: order, Tasks: all, Verifiers: verifiers, Sides: sides}}
 	scoring := p.Scoring()
 	scoring["field"] = "score.json:score"
 	summary := Object{"schema_version": 1, "stage": "evaluation", "name": p.Name, "target": target, "method": "default", "site": p.Station.Path, "launch_issues": p.Station.LaunchIssues(), "method_id": method["method_id"], "tasks": Object{"practice": len(p.Tasks.Practice), "exam": len(p.Tasks.Exam)}, "models": Object{"solver": p.Agent.Model, "developer": p.Developer.Model}, "solver": "hb-file-program", "developer": "portable", "isolation": false, "warning": site.Warning, "host": host, "budget": p.Budget(), "plan_id": id, "evaluation_id": eid, "scoring": scoring, "initial_harness": initial, "checks": order, "scope": scope, "materials": files, "check_samples": samples, "not_selected": []string{}, "program": p.Program(), "split": split}
+	summary["not_selected"] = skipped
 	return &Plan{Project: p, Layout: layout, Session: session, Method: method, Evaluation: evaluation, Inputs: inputs, Summary: summary, ID: id, Executable: exe, editable: editable, runtime: runtime}, nil
 }

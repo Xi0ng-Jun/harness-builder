@@ -361,11 +361,16 @@ func copyAccepted(state, dir string, report, program Object) (int, error) {
 	}
 	editable, _ := program["editable"].([]any)
 	entry, _ := program["entry"].(string)
-	if program["mode"] != "paired" || len(editable) == 0 || !(entry == "@portable" && len(editable) == 1 || filepath.Ext(entry) == ".py" && filepath.IsLocal(entry)) {
+	positions, _ := program["harness_args"].([]any)
+	fileProgram := program["mode"] == nil && filepath.IsLocal(entry) && entry != "." && len(positions) > 0
+	paired := program["mode"] == "paired" && (entry == "@portable" && len(editable) == 1 || filepath.Ext(entry) == ".py" && filepath.IsLocal(entry))
+	if len(editable) == 0 || !paired && !fileProgram {
 		return 0, errors.New("export this program using its original engine")
 	}
 	usage := fmt.Sprintf("Use harness/%s as the solver prompt. Restore the original prompt to roll back.", editable[0])
-	if entry != "@portable" {
+	if fileProgram {
+		usage = fmt.Sprintf("Run the original %s with {harness} replaced by the absolute path to harness/ in argument positions %v. Restore the original arguments to roll back.", entry, positions)
+	} else if entry != "@portable" {
 		target := "harness/" + fmt.Sprint(editable[0])
 		args, _ := program["args"].([]any)
 		for _, arg := range args {

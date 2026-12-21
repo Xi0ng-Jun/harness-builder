@@ -115,7 +115,7 @@ func (p *Project) checkExposures() error {
 		if err != nil || source == "" || digest == "" || !hasGroup || row["time"] == nil || row["plan_id"] == nil {
 			return errors.New("Exposure log is incomplete; restore it before continuing")
 		}
-		if row["mode"] != "paired" {
+		if (row["mode"] == "paired") == p.FileProgram() {
 			return errors.New("EXAM_EXPOSED: cannot establish independent cases across different input layouts.")
 		}
 		p.prior++
@@ -192,6 +192,18 @@ func (p *Project) validateFiles() error {
 	if err != nil {
 		return err
 	}
+	if p.FileProgram() {
+		if _, err = add(p.Agent.Runtime, true, true); err != nil {
+			return err
+		}
+		if _, err = add("grading", true, false); err != nil {
+			return err
+		}
+		if err = p.validatePublic(add, &fixed); err != nil {
+			return err
+		}
+		return p.packageCases(inputs)
+	}
 	var answers string
 	var table *projection
 	if tasks.Table != nil {
@@ -260,8 +272,16 @@ func (p *Project) validateFiles() error {
 			return err
 		}
 	}
+	if err = p.validatePublic(add, &fixed); err != nil {
+		return err
+	}
+	return p.pairedCases(inputs, answers, table, weights, wrong, wrongDir, byID)
+}
+
+func (p *Project) validatePublic(add func(string, bool, bool) (string, error), fixed *[]string) error {
+	root := p.Root
 	for _, name := range p.Agent.Editable {
-		if name == "@task" && p.Agent.Runtime == "@portable" {
+		if !p.FileProgram() && name == "@task" && p.Agent.Runtime == "@portable" {
 			continue
 		}
 		if first := strings.Split(filepath.Clean(name), "/")[0]; first == "start" || first == "MANIFEST.md" {
@@ -280,10 +300,16 @@ func (p *Project) validateFiles() error {
 		if err != nil {
 			return err
 		}
-		if err = separate(path, fixed); err != nil {
+		if err = separate(path, *fixed); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+func (p *Project) pairedCases(inputs, answers string, table *projection, weights worker.Weights, wrong string, wrongDir bool, byID map[string]string) error {
+	root, tasks := p.Root, p.Tasks
+	var err error
 	seen := map[string]bool{}
 	ids := map[string]bool{}
 	groups := map[string]string{}
@@ -369,7 +395,11 @@ func (p *Project) validateFiles() error {
 			p.Cases = append(p.Cases, item)
 		}
 	}
-	for id, group := range tasks.Groups {
+	return p.validateGroups(ids)
+}
+
+func (p *Project) validateGroups(ids map[string]bool) error {
+	for id, group := range p.Tasks.Groups {
 		if !ids[id] || strings.TrimSpace(group) == "" {
 			return errors.New("invalid task group")
 		}

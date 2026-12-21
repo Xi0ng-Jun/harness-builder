@@ -62,19 +62,25 @@ func (v *verifier) Prepare(ctx context.Context, dest string) error {
 		return err
 	}
 	artifacts := Object{}
-	for _, id := range v.Session.Order {
+	for _, id := range v.Session.Tasks {
 		artifacts[id] = v.Project.Evaluation.Artifact
 	}
 	settings := Object{"backend": "trusted-native", "tasks_dir": "tasks", "native_artifacts": artifacts, "product_runtime": filepath.Dir(v.Executable)}
+	entry := filepath.Base(v.Executable)
 	if v.runtime != nil {
 		if err = v.runtime.stage(filepath.Join(v.scene, "runtime")); err != nil {
 			return err
 		}
-		settings["paired_program"] = v.pairedProgram()
+		if v.Project.FileProgram() {
+			entry = filepath.Clean(v.Project.Agent.Command[0])
+			settings["file_command"], settings["product_runtime"] = v.Project.Agent.Command, "runtime"
+		} else {
+			settings["paired_program"] = v.pairedProgram()
+		}
 	} else {
 		settings["native_solver"] = []string{v.Executable, "_solver", filepath.Clean(v.Project.Program()["editable"].([]string)[0])}
 	}
-	product := Object{"version_command": []string{"/opt/hb/product/" + filepath.Base(v.Executable), "--version"}}
+	product := Object{"version_command": []string{"/opt/hb/product/" + entry, "--version"}}
 	for name, data := range map[string]Object{"site.json": settings, "product.json": product} {
 		raw, err := json.Marshal(data)
 		if err != nil {
@@ -142,13 +148,18 @@ func (v *verifier) checkStaged(ctx context.Context) error {
 			return err
 		}
 	}
-	for _, id := range v.Session.Order {
+	for _, id := range v.Session.Tasks {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		task := v.Layout.Tasks[id].(Object)
-		sample := v.Layout.Checks[id].(Object)
-		for path, want := range map[string]any{filepath.Join("tasks", id): task["tree"], filepath.Join("private", id, "reference"): sample["reference"], filepath.Join("private", id, "wrong"): sample["wrong"]} {
+		paths := Object{filepath.Join("tasks", id): task["tree"]}
+		if sample, ok := v.Layout.Checks[id].(Object); ok {
+			for _, key := range []string{"reference", "wrong"} {
+				paths[filepath.Join("private", id, key)] = sample[key]
+			}
+		}
+		for path, want := range paths {
 			got, err := identity.Tree(filepath.Join(v.scene, path))
 			if err != nil || got != want {
 				return errors.New("staged inputs changed during qualification")

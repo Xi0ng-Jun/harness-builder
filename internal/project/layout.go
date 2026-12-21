@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,7 @@ import (
 
 type stagedFile struct {
 	source, content, digest string
+	executable              bool
 }
 
 // Retain file references or selected table cells, never whole table records.
@@ -26,19 +28,57 @@ type TaskLayout struct {
 	Tasks  Object `json:"tasks"`
 	Checks Object `json:"checks"`
 	files  map[string]stagedFile
+	dirs   []string
 }
 
 func literal(content string) stagedFile {
 	return stagedFile{content: content, digest: fmt.Sprintf("%x", sha256.Sum256([]byte(content)))}
 }
 
-func (l *TaskLayout) addTree(root string, files map[string]stagedFile) (string, error) {
+func (l *TaskLayout) addTree(root string, files map[string]stagedFile, dirs ...string) (string, error) {
 	projected := map[string]identity.FileEntry{}
+	for _, dir := range dirs {
+		l.dirs = append(l.dirs, filepath.Join(root, dir))
+	}
 	for target, f := range files {
 		l.files[filepath.Join(root, target)] = f
-		projected[target] = identity.FileEntry{Digest: f.digest}
+		projected[target] = identity.FileEntry{Digest: f.digest, Executable: f.executable}
 	}
-	return identity.ProjectedTree(projected)
+	return identity.ProjectedLayout(projected, dirs)
+}
+
+func projectDir(src, target string, files map[string]stagedFile, dirs *[]string) error {
+	return filepath.WalkDir(src, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		name := entry.Name()
+		if path != src && (name == ".git" || name == "__pycache__" || strings.HasSuffix(name, ".pyc") || strings.HasSuffix(name, ".pyo")) {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		dst := filepath.Join(target, rel)
+		if entry.IsDir() {
+			*dirs = append(*dirs, dst)
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 {
+			return errors.New("expected unlinked regular task file")
+		}
+		digest, err := identity.File(path)
+		if err != nil {
+			return err
+		}
+		files[dst] = stagedFile{source: path, digest: digest, executable: info.Mode()&0111 != 0}
+		return nil
+	})
 }
 
 func (p *Project) Layout() (*TaskLayout, error) {
@@ -54,10 +94,6 @@ func (p *Project) Layout() (*TaskLayout, error) {
 		}
 		return stagedFile{source: path, digest: hashes[path]}, nil
 	}
-	rule, err := from(filepath.Join(p.Root, p.Evaluation.Rule))
-	if err != nil {
-		return nil, err
-	}
 	artifact := p.Evaluation.Artifact
 	env := Object{"workdir": "/work", "hb_native": true}
 	artifacts := []any{"/work/" + artifact}
@@ -68,30 +104,68 @@ func (p *Project) Layout() (*TaskLayout, error) {
 	// Match the generated schema's exact bytes as well as its parsed meaning.
 	// Both interpolated identifiers were restricted to ASCII file names at intake.
 	spec := literal(fmt.Sprintf("schema_version = \"1.4\"\nartifacts = [\"/work/%s\"]\n\n[environment]\nworkdir = \"/work\"\nhb_native = true\n", artifact))
-	settings := literal(fmt.Sprintf(`{"command": ["@weighted-strings-v1"], "artifact": "%s", "field": ""}`, artifact))
-	rulePath := "grading/rule.json"
-	if p.pythonScorer() {
-		python, err := worker.ProjectPython()
+	common := map[string]stagedFile{}
+	var commonDirs []string
+	var settings Object
+	if p.FileProgram() {
+		if err = projectDir(filepath.Join(p.Root, "grading"), "grading", common, &commonDirs); err != nil {
+			return nil, err
+		}
+		settings = Object{"command": p.Evaluation.Command, "artifact": artifact}
+		if p.Evaluation.Command[0] == "python3" {
+			settings["python"] = p.Interpreter
+		}
+	} else {
+		rule, err := from(filepath.Join(p.Root, p.Evaluation.Rule))
 		if err != nil {
 			return nil, err
 		}
-		rulePath = "grading/score.py"
-		command := append([]string{"python3", "score.py"}, p.Evaluation.Args...)
-		data, err := json.Marshal(Object{"command": command, "artifact": artifact, "field": p.Evaluation.Field, "python": python})
+		if p.pythonScorer() {
+			python, err := worker.ProjectPython()
+			if err != nil {
+				return nil, err
+			}
+			common["grading/score.py"] = rule
+			command := append([]string{"python3", "score.py"}, p.Evaluation.Args...)
+			settings = Object{"command": command, "artifact": artifact, "field": p.Evaluation.Field, "python": python}
+		} else {
+			common["grading/rule.json"] = rule
+			common["grading.json"] = literal(fmt.Sprintf(`{"command": ["@weighted-strings-v1"], "artifact": "%s", "field": ""}`, artifact))
+		}
+	}
+	if settings != nil {
+		data, err := json.Marshal(settings)
 		if err != nil {
 			return nil, err
 		}
-		settings = literal(string(data))
+		common["grading.json"] = literal(string(data))
 	}
 	for _, item := range p.Cases {
-		truth := item.truth
-		wrong, err := from(item.Wrong)
-		if err != nil {
-			return nil, err
+		tests := maps.Clone(common)
+		testDirs := append([]string{}, commonDirs...)
+		files := map[string]stagedFile{"task.toml": spec}
+		var dirs []string
+		if p.FileProgram() {
+			base := filepath.Join(p.Root, item.Source)
+			files["instruction.md"] = item.input
+			if err = projectDir(filepath.Join(base, "input"), "environment", files, &dirs); err != nil {
+				return nil, err
+			}
+			private := filepath.Join(base, "private")
+			if _, err = os.Lstat(private); errors.Is(err, os.ErrNotExist) {
+				testDirs = append(testDirs, "case")
+			} else if err != nil {
+				return nil, err
+			} else if err = projectDir(private, "case", tests, &testDirs); err != nil {
+				return nil, err
+			}
+		} else {
+			files["instruction.md"] = literal(fmt.Sprintf("Process input.txt for %s and write %s.", item.ID, artifact))
+			files["environment/input.txt"] = item.input
+			tests["case/label"] = item.truth
 		}
-		tests := map[string]stagedFile{rulePath: rule, "case/label": truth, "grading.json": settings}
 		task := filepath.Join("tasks", item.ID)
-		testHash, err := l.addTree(filepath.Join(task, "tests"), tests)
+		testHash, err := l.addTree(filepath.Join(task, "tests"), tests, testDirs...)
 		if err != nil {
 			return nil, err
 		}
@@ -99,21 +173,47 @@ func (p *Project) Layout() (*TaskLayout, error) {
 		if err != nil {
 			return nil, err
 		}
-		files := map[string]stagedFile{
-			"instruction.md": literal(fmt.Sprintf("Process input.txt for %s and write %s.", item.ID, artifact)),
-			"task.toml":      spec, "environment/input.txt": item.input,
+		for _, dir := range testDirs {
+			dirs = append(dirs, "tests/"+dir)
 		}
 		for name, f := range tests {
 			files["tests/"+name] = f
 		}
-		tree, err := l.addTree(task, files)
+		tree, err := l.addTree(task, files, dirs...)
 		if err != nil {
 			return nil, err
 		}
-		l.Tasks[item.ID] = Object{"tree": tree, "effective": effective, "verifier": verifier}
-		scores := p.Evaluation.Scores
-		check := Object{"score": scores[0], "wrong_score": scores[1], "empty_score": scores[2]}
-		for key, f := range map[string]stagedFile{"reference": truth, "wrong": wrong} {
+		manifest := Object{"tree": tree, "effective": effective, "verifier": verifier}
+		if p.FileProgram() {
+			// The staged prompt normalizes newlines and the input omits caches.
+			// Preserve the original identity for renamed cases in later trials.
+			manifest["source_digest"] = item.Digest
+		}
+		l.Tasks[item.ID] = manifest
+		var check Object
+		samples := map[string]stagedFile{}
+		if p.FileProgram() {
+			sample, ok := p.Evaluation.Checks[item.ID].(Object)
+			if !ok {
+				continue
+			}
+			check = maps.Clone(sample)
+			for _, key := range []string{"reference", "wrong"} {
+				samples[key], err = from(filepath.Join(p.Root, sample[key].(string), artifact))
+				if err != nil {
+					return nil, err
+				}
+			}
+		} else {
+			scores := p.Evaluation.Scores
+			check = Object{"score": scores[0], "wrong_score": scores[1], "empty_score": scores[2]}
+			samples["reference"] = item.truth
+			samples["wrong"], err = from(item.Wrong)
+			if err != nil {
+				return nil, err
+			}
+		}
+		for key, f := range samples {
 			check[key], err = l.addTree(filepath.Join("private", item.ID, key), map[string]stagedFile{"artifacts/work/" + artifact: f})
 			if err != nil {
 				return nil, err
@@ -145,7 +245,11 @@ func (f stagedFile) copy(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
-	out, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	mode := os.FileMode(0600)
+	if f.executable {
+		mode = 0700
+	}
+	out, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return err
 	}
@@ -166,6 +270,11 @@ func (l *TaskLayout) Stage(parent string) (string, error) {
 	dest, err := os.MkdirTemp(parent, "hb-tasks-")
 	if err != nil {
 		return "", err
+	}
+	for _, dir := range l.dirs {
+		if err = os.MkdirAll(filepath.Join(dest, dir), 0700); err != nil {
+			return "", errors.Join(err, os.RemoveAll(dest))
+		}
 	}
 	for name, f := range l.files {
 		if err = f.copy(filepath.Join(dest, name)); err != nil {

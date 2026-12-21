@@ -42,6 +42,7 @@ type Project struct {
 		Groups      map[string]string `json:"groups"`
 	} `json:"tasks"`
 	Agent struct {
+		Command      []string `json:"command"`
 		Runtime      string   `json:"runtime"`
 		Model        string   `json:"model"`
 		Editable     []string `json:"editable"`
@@ -51,6 +52,8 @@ type Project struct {
 		HoursPerTask float64  `json:"hours_per_task"`
 	} `json:"agent"`
 	Evaluation struct {
+		Command  []string `json:"command"`
+		Checks   Object   `json:"checks"`
 		Rule     string   `json:"rule"`
 		Artifact string   `json:"artifact"`
 		Wrong    string   `json:"wrong"`
@@ -158,14 +161,23 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 	// existing adapters. Never reinterpret a user-supplied program as built in.
 	python := standalone && filepath.Ext(rule) == ".py"
 	entry, _ := agent["runtime"].(string)
-	if data["mode"] != "paired" || (entry != "@portable" && !(standalone && filepath.Ext(entry) == ".py")) || dev["product"] != "portable" || (!strings.HasSuffix(rule, ".score.json") && !python) || !standalone && tasks["table"] != nil || dev["method"] != nil && dev["method"] != "default" {
+	_, hasMode := data["mode"]
+	fileProgram := standalone && !hasMode && entry != "" && agent["command"] != nil
+	paired := data["mode"] == "paired" && (entry == "@portable" || standalone && filepath.Ext(entry) == ".py") && (strings.HasSuffix(rule, ".score.json") || python) && (standalone || tasks["table"] == nil)
+	if (!fileProgram && !paired) || dev["product"] != "portable" || dev["method"] != nil && dev["method"] != "default" {
 		return nil, nil, nil
 	}
 	if _, ok := data["deadline"]; ok {
 		return nil, nil, errors.New("Do not set deadline in the draft. Use --time-limit on connect --apply.")
 	}
-	taskFields := "path labels practice_dir exam_dir practice exam"
-	if tasks["table"] != nil {
+	topFields, taskFields := "format name mode tasks agent evaluation developer", "path labels practice_dir exam_dir practice exam"
+	programFields, programOptions := "runtime model editable env", "hours_per_task files args"
+	gradeFields, gradeOptions := "rule artifact wrong scores", "args field"
+	if fileProgram {
+		topFields, taskFields = "format name tasks agent evaluation developer", "path practice exam"
+		programFields, programOptions = "runtime model editable command", "hours_per_task"
+		gradeFields, gradeOptions = "rule command artifact checks", ""
+	} else if tasks["table"] != nil {
 		taskFields = "path table practice exam"
 		if err = fields(tasks, "table", "input label id split practice exam per_case", "reserved"); err != nil {
 			return nil, nil, err
@@ -175,10 +187,10 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 		}
 	}
 	for _, s := range []struct{ name, required, optional string }{
-		{"", "format name mode tasks agent evaluation developer", "materials limits"},
+		{"", topFields, "materials limits"},
 		{"tasks", taskFields, "groups"},
-		{"agent", "runtime model editable env", "hours_per_task files args"},
-		{"evaluation", "rule artifact wrong scores", "args field"},
+		{"agent", programFields, programOptions},
+		{"evaluation", gradeFields, gradeOptions},
 		{"developer", "product model hours requests", "method"},
 		{"materials", "paths", ""}, {"limits", "", "score_seconds enter_seconds parallel_runs run_budget"},
 	} {
@@ -199,13 +211,18 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 	if err = json.Unmarshal(raw, p); err != nil {
 		return nil, nil, fmt.Errorf("invalid draft field: %w", err)
 	}
-	if err = p.scorerOptions(); err != nil {
+	if fileProgram {
+		p.Evaluation.Checks, _ = grade["checks"].(Object)
+		if err = p.packageOptions(); err != nil {
+			return nil, nil, err
+		}
+	} else if err = p.scorerOptions(); err != nil {
 		return nil, nil, err
 	}
 	if _, ok := grade["field"]; ok && strings.TrimSpace(p.Evaluation.Field) == "" {
 		return nil, nil, errors.New("expected a nonempty score field")
 	}
-	p.Evaluation.Scores = grade["scores"].([]any)
+	p.Evaluation.Scores, _ = grade["scores"].([]any)
 	if p.Limits.RunBudget == nil {
 		p.Limits.RunBudget = map[string]int64{"requests": 1000}
 	}
@@ -258,10 +275,24 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 
 func (p *Project) trial() bool { return len(p.Tasks.Practice) == 1 && len(p.Tasks.Exam) == 0 }
 
+func (p *Project) FileProgram() bool { return p.Agent.Command != nil }
+
 func (p *Project) validate() error {
-	if p.Format != 2 || !identifier.MatchString(p.Name) || len(p.Agent.Editable) == 0 || !artifactName.MatchString(p.Evaluation.Artifact) || p.Evaluation.Artifact == "input.txt" {
+	if p.Format != 2 || !identifier.MatchString(p.Name) || len(p.Agent.Editable) == 0 || !artifactName.MatchString(p.Evaluation.Artifact) || !p.FileProgram() && p.Evaluation.Artifact == "input.txt" {
 		return errors.New("Use format 2, editable paths and a single output filename.")
 	}
+	if !p.FileProgram() {
+		if err := p.validatePairedOptions(); err != nil {
+			return err
+		}
+	}
+	if err := p.validateLimits(); err != nil {
+		return err
+	}
+	return p.validateFiles()
+}
+
+func (p *Project) validatePairedOptions() error {
 	if err := p.programOptions(); err != nil {
 		return err
 	}
@@ -284,6 +315,10 @@ func (p *Project) validate() error {
 	if len(scores) != 3 || !higher(scores[0], scores[1]) || !higher(scores[0], scores[2]) {
 		return errors.New("SAMPLE_SCORES_INVALID: require higher-is-better reference, wrong and empty scores. Do not change the metric.")
 	}
+	return nil
+}
+
+func (p *Project) validateLimits() error {
 	for _, model := range []string{p.Agent.Model, p.Developer.Model} {
 		if strings.TrimSpace(model) == "" || placeholder.MatchString(model) {
 			return errors.New("MODEL_REQUIRED: Set the solver and developer model names.")
@@ -306,7 +341,7 @@ func (p *Project) validate() error {
 			return errors.New("LIMIT_INVALID: expected positive integer run budget caps")
 		}
 	}
-	return p.validateFiles()
+	return nil
 }
 
 func higher(a, b any) bool {

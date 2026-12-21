@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"harness-builder/internal/configfile"
 	"harness-builder/internal/window"
@@ -122,6 +123,15 @@ func readDraft(ctx context.Context, in io.Reader) ([]byte, error) {
 
 func (p *Project) Program() Object {
 	editable := p.Agent.Editable
+	if p.FileProgram() {
+		positions := []any{}
+		for i, arg := range p.Agent.Command {
+			if i > 0 && strings.Contains(arg, "{harness}") {
+				positions = append(positions, i)
+			}
+		}
+		return Object{"entry": filepath.Join(p.Agent.Runtime, p.Agent.Command[0]), "editable": editable, "artifact": p.Evaluation.Artifact, "harness_args": positions}
+	}
 	if editable[0] == "@task" && p.Agent.Runtime == "@portable" {
 		editable = []string{"task.md"}
 	}
@@ -148,5 +158,13 @@ func (p *Project) Program() Object {
 }
 
 func (p *Project) Scoring() Object {
-	return Object{"aggregate": "mean", "failure_score": 0, "invalid_reruns": 1, "direction": "higher", "rule": p.Evaluation.Rule, "grader": p.Evaluation.Rule}
+	grader := p.Evaluation.Rule
+	if p.FileProgram() {
+		grader = p.Evaluation.Command[0]
+		if grader == "python3" {
+			grader = p.Evaluation.Command[1]
+		}
+		grader = filepath.Join("grading", grader)
+	}
+	return Object{"aggregate": "mean", "failure_score": 0, "invalid_reruns": 1, "direction": "higher", "rule": p.Evaluation.Rule, "grader": grader}
 }

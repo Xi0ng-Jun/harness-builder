@@ -31,7 +31,7 @@ func projectFiles(p *project.Project, runtime bool) (*projection, error) {
 	} else {
 		names := p.Program()["editable"].([]string)
 		x.generated["MANIFEST.md"] = Manifest(strings.Join(names, ", "))
-		if p.Agent.Runtime == "@portable" && paths[0] == "@task" {
+		if !p.FileProgram() && p.Agent.Runtime == "@portable" && paths[0] == "@task" {
 			x.generated["task.md"] = TaskPrompt
 			paths = nil
 		}
@@ -42,7 +42,9 @@ func projectFiles(p *project.Project, runtime bool) (*projection, error) {
 	for _, name := range paths {
 		target := filepath.Clean(name)
 		if runtime {
-			if name == p.Agent.Runtime {
+			if p.FileProgram() {
+				target = "."
+			} else if name == p.Agent.Runtime {
 				target = "program.py"
 			} else {
 				var err error
@@ -74,7 +76,9 @@ func projectFiles(p *project.Project, runtime bool) (*projection, error) {
 				return nil
 			}
 			if e.IsDir() {
-				x.dirs = append(x.dirs, dst)
+				if dst != "." {
+					x.dirs = append(x.dirs, dst)
+				}
 				return nil
 			}
 			info, err := e.Info()

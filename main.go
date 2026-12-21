@@ -368,6 +368,9 @@ func connectCLI(args []string) (int, bool) {
 		options, err = discoveryOptions(args[1:])
 		if err == nil {
 			result, err = project.Discover(root, given, options)
+			if err == nil && result == nil && single && len(args) == 1 {
+				result, err = project.DiscoverPackage(root, given)
+			}
 		}
 	} else if err == nil {
 		if terminalInput() {
