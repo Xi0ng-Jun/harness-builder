@@ -1006,6 +1006,90 @@ def drafts(cli, work, reference):
     print('PASS: scoring-first draft, task creation, named splits, reopen, legacy and plan diagnostics')
 
 
+def researcher_cycle(cli, env, work, draft):
+    from harness_builder import evidence
+    from harness_builder.ledger import Ledger
+    stub = StubModel(key='private-canary').start()
+    env['ANTHROPIC_BASE_URL'] = stub.url
+    dev = dict(draft['developer'], method='research-v2')
+    cli('connect', '--apply', data=dict(draft, developer=dev, limits={'parallel_runs': 2}))
+    requests, solvers, workers = [], [], []
+    pair = threading.Barrier(2, timeout=4)
+    guide = 'private selected guide {practice}'
+    draft_only = 'private later draft'
+    actions = [dict(action='save', guide=guide), dict(action='save'), dict(action='list'),
+               dict(action='diff', left='r0', right='r1'),
+               dict(action='restore', version='r1', to='candidates/notes'),
+               dict(action='save', guide=draft_only), dict(action='use', version='r1')]
+
+    def reply(body):
+        if body.get('system', '').startswith('You are a delegated developer.'):
+            workers.append(body)
+            pair.wait()
+            return 'private worker: ' + ('saved' if guide in body['system'] else 'draft')
+        if 'This is the portable file editor.' not in body.get('system', ''):
+            solvers.append(body)
+            return '{}'
+        requests.append((body['system'], json.loads(body['messages'][0]['content'])))
+        if len(requests) == 7:
+            return json.dumps(dict(op='worker', args={'jobs': [dict(brief='first', researcher='r1', timeout=10),
+                                                               dict(brief='second', researcher='draft')]}))
+        if len(requests) == 8:
+            return json.dumps(dict(op='researcher', args=actions[-1]))
+        if len(requests) <= len(actions):
+            return json.dumps(dict(op='researcher', args=actions[len(requests)-1]))
+        if len(requests) == 9:
+            return 'invalid response'
+        return json.dumps(dict(files={'prompt.txt': 'After rollback'}, reason='final'))
+
+    stub.reply_text = reply
+    try:
+        plan = cli('optimize', '--test')
+        result = cli('optimize', '--accept-plan', plan['plan_id'], '--foreground')
+        assert result['reached'] and len(requests) == 10, result
+        state = work / '.hb/experiments/000001/state'
+        ledger = Ledger(state / 'ledger')
+        versions = state / 'researcher/versions'
+        observed = [row['observation']['result'] for _, row in requests[1:7]]
+        assert observed[0] == observed[1] and observed[0]['version'] == 'r1'
+        assert observed[2]['selected'] == 'r0' and len(observed[2]['versions']) == 2
+        assert observed[3] == evidence.diff(versions / 'r0', versions / 'r1')
+        assert observed[4] == ledger.last('researcher_restored')['data'] and observed[5]['version'] == 'r2'
+        assert (state / 'workspace/candidates/notes/GUIDE.md').read_text() == guide
+        assert (state / 'workspace/researcher/GUIDE.md').read_text() == draft_only
+        assert len(workers) == 2 and all((guide in w['system']) != (draft_only in w['system']) for w in workers)
+        jobs = requests[7][1]['observation']['result']['jobs']
+        assert [j['result'] for j in jobs] == ['private worker: saved', 'private worker: draft'], jobs
+        assert jobs[0]['directory'] != jobs[1]['directory']
+        assert len(ledger.entries('research_worker_finished')) == 2
+        for job in jobs:
+            folder = Path(job['directory'])
+            assert job['ok'] and (folder / 'home').is_dir() and (folder / 'result.md').read_text() == job['result']
+            assert json.loads((folder / 'receipt.json').read_text()) == {k: v for k, v in job.items() if k != 'result'}
+        assert guide in requests[8][0] and draft_only not in requests[8][0]
+        assert guide not in requests[9][0] and draft_only not in requests[9][0]
+        statuses = [requests[i][1]['status'] for i in (0, 8, 9)]
+        assert [s['researcher'] for s in statuses] == ['r0', 'r1', 'r0']
+        assert [s['budget']['used']['requests'] for s in statuses] == [0, 10, 11]
+        assert statuses[2]['dev_time']['remaining_seconds'] < statuses[1]['dev_time']['remaining_seconds']
+        report = json.loads(Path(result['report']['json']).read_text())
+        research = report['development']['researcher']
+        assert research['selected'] == 'r0' and research['versions']['count'] == 3
+        assert [s['rolled_back'] for s in research['sessions']] == [False, True, False]
+        assert research['selections']['count'] == 2 and 'rolled back' in Path(result['report']['text']).read_text()
+        assert cli('status')['development']['researcher'] == research
+        compare_history(state, cli('results'), report)
+        assert not any(cli('verify').values())
+        for private in (guide, draft_only, 'private worker:'):
+            assert private not in str(report) and private not in str(solvers)
+        assert not list((state.parent / 'output').rglob('GUIDE.md'))
+        (versions / 'r0.json').unlink()
+        assert cli('verify', code=1)['researcher_versions'][0].startswith('r0:')
+        print('PASS: researcher revisions, parallel workers, next-session switch, rollback, shared budget and private guides')
+    finally:
+        stub.stop()
+
+
 def batch_cycle(cli, env, work, draft):
     from harness_builder.ledger import Ledger
     stub = StubModel(key='private-canary').start()
@@ -1490,6 +1574,11 @@ def verify(binary, root, reference=None):
     work = root / 'research'
     cli('prepare', '--local', '--apply', '--model', 'offline')
     research_methods(cli, env, work, draft)
+    work = root
+    cli('new', 'researcher', '--example', 'tickets-native')
+    work = root / 'researcher'
+    cli('prepare', '--local', '--apply', '--model', 'offline')
+    researcher_cycle(cli, env, work, draft)
     work = root
     cli('new', 'transfer', '--example', 'tickets-native')
     work = root / 'transfer'

@@ -66,16 +66,24 @@ func (d *developer) prepare() error {
 	}
 	devBudget, _ := limits["dev_budget"].(Object)
 	rendered := strings.NewReplacer("{{", "{", "}}", "}", "{bin}", d.dir, "{snapshot}", snapshot,
-		"{researcher}", "r0", "{guide}", "", "{delivery_check}", "trial",
+		"{researcher}", d.researcher, "{delivery_check}", "trial",
 		"{tasks}", filepath.Join(d.scene, "practice"), "{materials}", d.materials,
 		"{practice}", strings.Join(d.Plan.Project.Tasks.Practice, ", "), "{records}", filepath.Join(d.State, "dev"),
 		"{versions}", d.versionPath(""), "{workspace}", d.workspace, "{solver_settings}", "none",
 		"{run_seconds}", fmt.Sprint(limits["run_seconds"]), "{dev_seconds}", fmt.Sprint(limits["dev_seconds"]),
 		"{run_budget}", caps(limits["run_budget"].(Object)), "{dev_budget}", caps(devBudget)).Replace(templates["brief.md"].(string))
+	if d.researcher != "" {
+		if err := configfile.Create(filepath.Join(d.dir, "rules.md"), []byte(strings.ReplaceAll(rendered, "{guide}", ""))); err != nil {
+			return err
+		}
+		rendered = strings.ReplaceAll(rendered, "{guide}", d.guide)
+	}
 	return configfile.Create(d.brief, []byte(rendered))
 }
 
 func (d *developer) launch(key string) (int, error) {
+	d.workerKey = key
+	defer func() { d.workerKey = "" }()
 	stderr, err := os.OpenFile(filepath.Join(d.dir, "developer.stderr"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return -1, err
@@ -170,6 +178,9 @@ func (r *Runtime) develop() (workflow.Response, error) {
 	d.ctx, cancel = context.WithTimeout(r.ctx, time.Duration(min(d.remaining, time.Until(r.Deadline).Seconds())*float64(time.Second)))
 	defer cancel()
 	started := Object{"session": d.id, "sandbox": "trusted-native", "brief_sha256": hash, "command": []string{r.Plan.Executable, "_developer"}, "model": model, "remaining_seconds": d.remaining}
+	if d.researcher != "" {
+		started["researcher"] = d.researcher
+	}
 	if err = r.begin(event{"dev_session_started", started}); err != nil {
 		r.proxy.CloseKey(key, 0)
 		return reply, err
@@ -190,11 +201,24 @@ func (r *Runtime) develop() (workflow.Response, error) {
 		result["error"] = launchErr.Error()
 	}
 	record := Object{"session": d.id, "backend": "trusted-native", "isolation": false, "network": "host", "agent_result": result, "seconds": elapsed, "usage": usage}
+	if d.researcher != "" {
+		record["researcher"] = d.researcher
+	}
+	requests := receipt["requests"].(int64)
+	rollback, rollbackErr := d.rollback(code, timedOut, requests)
+	var events []event
+	if rollback != nil {
+		record["rolled_back"] = true
+		events = append(events, event{"researcher_selected", rollback})
+	}
 	if err = store(filepath.Join(d.dir, "record.json"), record); err != nil {
 		return reply, err
 	}
-	if err = r.append(event{"dev_session_finished", record}); err != nil {
+	if err = r.append(append(events, event{"dev_session_finished", record})...); err != nil {
 		return reply, err
+	}
+	if rollbackErr != nil {
+		return reply, rollbackErr
 	}
 	if err = r.ctx.Err(); err != nil {
 		return reply, err
@@ -205,5 +229,5 @@ func (r *Runtime) develop() (workflow.Response, error) {
 	if launchErr != nil && !timedOut {
 		return reply, launchErr
 	}
-	return workflow.Response{Session: d.id, TimedOut: timedOut, Requests: int(receipt["requests"].(int64))}, nil
+	return workflow.Response{Session: d.id, TimedOut: timedOut, Requests: int(requests), RolledBack: rollback != nil}, nil
 }

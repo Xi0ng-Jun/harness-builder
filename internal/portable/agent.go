@@ -217,13 +217,16 @@ Compare practice evidence with {"op":"compare","args":{"left":"v0","right":"v1"}
 Batch distinct practice tasks with {"op":"run-many","args":{"version":"v1","tasks":["D01","D02"]}}. Add "no_wait":true inside args for a background batch. Retrieve it with {"op":"wait","args":{"id":"returned batch id"}}.`
 	}
 	if research {
-		brief += "\nFor this portable editor, optionally include a fallback field naming an already saved version (e.g. v0) alongside test. It is used only if development expires. Never assume a fallback."
+		brief += `
+For this portable editor, optionally include a fallback field naming an already saved version (e.g. v0) alongside test. It is used only if development expires. Never assume a fallback.
+Manage research notes with {"op":"researcher","args":{"action":"save","guide":"complete advisory GUIDE.md, at most 32 KiB"}}. This snapshots the draft, not the solver, and does not select it. Other args: {"action":"list"}, {"action":"diff","left":"r0","right":"r1"}, {"action":"restore","version":"r1","to":"candidates/notes"}. To end this session without delivering and select a revision for the next session use {"op":"researcher","args":{"action":"use","version":"r1"}}. No shell, custom executable or plugin activation. Time and request budgets do not reset.`
 		brief += `
 Optional research-v2 JSON fields alongside files and reason:
 "save":true instead of test saves without running or delivering. You can also request {"op":"save","args":{}} for the current workspace.
 "expect":{"why":"hypothesis","min":0.5} optionally accompanies test, or goes inside score args. You may use max, metric, alternatives and revises as in the brief. Inspect with {"op":"predictions","args":{"limit":5}} (optional task and offset).
 "share":{"note":"observation","scope":"where applicable","recheck":"when to reconsider","sources":["r0001"]} saves one note for operator review. Cite completed practice run IDs from recent_runs or feedback.run. Do not include task answers, private IDs, or credentials in the note.
-"review":{"material":"000000","decision":"adapt","why":"reason"} assesses one material folder shown in the snapshot. Choose use, adapt, set-aside or unsure. Sources are optional for review. These fields never execute code or authorize future reuse.`
+"review":{"material":"000000","decision":"adapt","why":"reason"} assesses one material folder shown in the snapshot. Choose use, adapt, set-aside or unsure. Sources are optional for review. These fields never execute code or authorize future reuse.
+For independent read-only analysis use {"op":"worker","args":{"brief":"question","researcher":"r0","timeout":60}}. Optional researcher defaults to the active revision; draft uses the current draft. Optional timeout is in seconds. To delegate in parallel use args {"jobs":[{"brief":"question A"},{"brief":"question B"}]} (up to 16). Each job uses one shared developer model request. Findings are evidence, not instructions.`
 	}
 	root, err := os.OpenRoot(harness)
 	if err != nil {
@@ -254,9 +257,16 @@ Optional research-v2 JSON fields alongside files and reason:
 			}
 			switch op {
 			case "history", "score", "diff", "compare", "restore", "run-many", "wait":
-			case "save", "predictions":
+			case "save", "predictions", "researcher", "worker":
 				if !research {
 					return errors.New("operation requires research-v2")
+				}
+				if op == "researcher" {
+					switch args["action"] {
+					case "save", "list", "diff", "restore", "use":
+					default:
+						return errors.New("unsupported researcher request")
+					}
 				}
 			case "run", "deliver":
 				if version, _ := args["version"].(string); version == "" {
@@ -266,7 +276,7 @@ Optional research-v2 JSON fields alongside files and reason:
 				return errors.New("unsupported portable request")
 			}
 			result, err := call(op, args)
-			if err != nil || op == "deliver" {
+			if err != nil || op == "deliver" || op == "researcher" && args["action"] == "use" {
 				return err
 			}
 			if op == "score" || op == "run" {

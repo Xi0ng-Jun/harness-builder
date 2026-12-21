@@ -26,7 +26,7 @@ import (
 
 // A qualification worker and its version probe re-enter the real CLI.
 func TestMain(m *testing.M) {
-	if len(os.Args) > 1 && (os.Args[1] == "_worker" || os.Args[1] == "--version" || os.Args[1] == "_solver" || os.Args[1] == "_developer") {
+	if len(os.Args) > 1 && (os.Args[1] == "_worker" || os.Args[1] == "--version" || os.Args[1] == "_solver" || os.Args[1] == "_developer" || os.Args[1] == "_research-worker") {
 		main()
 		return
 	}

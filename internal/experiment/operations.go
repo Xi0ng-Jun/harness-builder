@@ -15,6 +15,8 @@ type developer struct {
 	*Runtime
 	ctx                                  context.Context
 	id, dir, workspace, materials, brief string
+	researcher, guide                    string
+	workerKey                            string
 	start                                time.Time
 	used, remaining                      float64
 	slots                                chan struct{}
@@ -64,7 +66,7 @@ func (d *developer) status() (Object, error) {
 		status["method"] = d.Plan.Method["name"]
 	}
 	if d.Plan.Method["name"] == "research-v2" {
-		status["researcher"], status["fallback"] = "r0", fallback
+		status["researcher"], status["fallback"] = d.researcher, fallback
 	}
 	return status, nil
 }
@@ -97,6 +99,9 @@ func (d *developer) request(id, op string, args Object) (Object, error) {
 	}
 	if op == "researcher" && d.Plan.Method["name"] == "research-v2" {
 		return d.researchAction(args)
+	}
+	if op == "worker" && d.Plan.Method["name"] == "research-v2" {
+		return d.delegate(args)
 	}
 	v2 := d.Plan.Method["name"] == "research-v2"
 	research := v2 || d.Plan.Method["name"] == "research-v1"

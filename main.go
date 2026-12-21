@@ -179,6 +179,9 @@ func run(args []string) error {
 	if len(args) == 1 && args[0] == "_developer" {
 		return portable.Develop()
 	}
+	if len(args) == 1 && args[0] == "_research-worker" {
+		return portable.ResearchWorker()
+	}
 	if len(args) == 2 && args[0] == "_solver" {
 		return portable.Solve(args[1], os.Stdin)
 	}

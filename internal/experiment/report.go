@@ -18,6 +18,7 @@ import (
 
 // Collect references in the same ledger pass as costs and comparison data.
 type reportFacts struct {
+	researchers                      researcherLog
 	predictions                      predictionLog
 	sides                            map[string]string
 	program, scenario, split, inputs Object
@@ -108,6 +109,7 @@ func (f *reportFacts) observe(e ledger.Record, d Object) {
 		f.refused = append(f.refused, Object{"record": e.Seq, "time": e.Time, "reason": d["reason"]})
 	}
 	f.predictions.observe(e.Kind, e.Seq, d, f.sides)
+	f.researchers.observe(e.Kind, e.Seq, d)
 }
 
 func (f *reportFacts) materials(state string) []string {
@@ -149,6 +151,7 @@ func (f *reportFacts) build(state string, result Object) Object {
 	}
 	dev["sessions"].(Object)["seconds"] = f.seconds
 	f.predictions.report(dev)
+	f.researchers.report(dev)
 	if len(f.experiences) > 0 {
 		dev["experience"] = Object{"count": len(f.experiences), "records": f.refs["experience"]}
 	}
@@ -212,6 +215,15 @@ func Verify(state string) (Object, error) {
 		broken = append(broken, v+": does not match its recorded hash")
 	}
 	problems := Object{"ledger": []string{}, "materials": materials, "harness_versions": broken}
+	if len(f.researchers.saved) > 0 {
+		issues := []string{}
+		for _, meta := range f.researchers.saved {
+			if _, err := verifyResearcher(state, meta); err != nil {
+				issues = append(issues, fmt.Sprintf("%v: %v", meta["version"], err))
+			}
+		}
+		problems["researcher_versions"] = issues
+	}
 	if len(f.experiences) > 0 {
 		issues := []string{}
 		for _, entry := range f.experiences {
@@ -279,6 +291,17 @@ func WriteReport(state string) (Object, error) {
 		fmt.Fprintf(&b, "| %s | %v | %v | %v |\n", name, row["requests"], row["total_tokens"], row["records"])
 	}
 	fmt.Fprintf(&b, "\nDevelopment: %.3f seconds, records %v.\n", f.seconds, f.refs["sessions"])
+	if research, ok := report["development"].(Object)["researcher"].(Object); ok {
+		fmt.Fprintf(&b, "\nSelected researcher: %v.\n", research["selected"])
+		for _, launch := range research["sessions"].([]any) {
+			row := launch.(Object)
+			fmt.Fprintf(&b, "\nSession %v: %v (records %v)", row["session"], row["researcher"], row["records"])
+			if row["rolled_back"] == true {
+				b.WriteString(", rolled back to r0")
+			}
+			b.WriteString(".\n")
+		}
+	}
 	for _, entry := range f.predictions.ordered() {
 		row := entry.row
 		obs := row["prediction"].(Object)

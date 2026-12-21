@@ -30,7 +30,7 @@ func (d *developer) researchWorkspace(templates Object, current string) (string,
 		return "", errors.New("expected unlinked research notes")
 	}
 	if d.Plan.Method["name"] == "research-v2" {
-		if _, err := ensure(d.workspace, "researcher"); err != nil {
+		if err := d.prepareResearcher(); err != nil {
 			return "", err
 		}
 		for _, file := range []string{"engineering.md", "researcher.md"} {

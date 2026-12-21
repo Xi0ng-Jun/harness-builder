@@ -133,7 +133,7 @@ func (r *Runtime) Optimize() (Object, error) {
 			outcome, err := r.delivery(action.Version)
 			accepted = err == nil && outcome == "passed"
 			return workflow.Response{Outcome: outcome}, err
-		case "skip_check", "skip_baseline", "skip_development", "summarize":
+		case "skip_check", "skip_baseline", "skip_development", "summarize", "rollback":
 			return reply, nil
 		case "finish":
 			result = Object{"target": "deliver", "reached": action.Stopped == "", "stopped_at": nil, "reason": nil}

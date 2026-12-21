@@ -17,7 +17,8 @@
 | 入口、示例创建、实验列表和事件 | 已接入 Go | `go test ./...`、`tools/verify_native.py` 脱离运行目录查询、`tools/bench_history.py` 对比旧结果 |
 | 模型转发与计量 | Go 实现，发行包由 Python 调度器经管道调用 | 原网关测试、`tests/test_gateway_migration.py` 双向恢复、流式与非流式计量、并发和断连；尚需移除调度桥接 |
 | 内置开发与做题 Agent、工具调用 | 单文件版由 Go 宿主通过标准输入输出提供 `status`、`run`、`deliver` 以及 `research-v2` 的显式 `fallback`，独立进程运行内置开发与做题 Agent | `internal/portable` 和发行包测试覆盖可编辑文件范围、练习反馈、提名、交付、外部 Python 程序和内置做题两条路径 |
-| 研究方法 | 内嵌三套原始方法资源，计划绑定方法标识。两种研究方法生成练习快照并保留交接笔记；`research-v2` 支持只限时、逐版本练习摘要和显式到期备用版本。内置编辑器不提供 shell，尚未接入全部研究工具或研究者切换 | `internal/plan/method_test.go` 验证方法标识与错误资源，`internal/experiment/practice_review_test.go` 验证配对、冲突与缺口。`tools/verify_static.py` 对照原版冻结资源，验证会话间交接、练习范围、限时预算、指定和未指定备用版本时的交付行为 |
+| 研究方法 | 内嵌三套原始方法资源，计划绑定方法标识。两种研究方法生成练习快照并保留交接笔记；`research-v2` 支持只限时、逐版本练习摘要和显式到期备用版本。内置编辑器不提供 shell | `internal/plan/method_test.go` 验证方法标识与错误资源，`internal/experiment/practice_review_test.go` 验证配对、冲突与缺口。`tools/verify_static.py` 对照原版冻结资源，验证会话间交接、练习范围、限时预算、指定和未指定备用版本时的交付行为 |
+| 研究者版本与委派 | 内置 `research-v2` 可保存、列举、比较、恢复研究者快照，切换下一次会话的指南，失败时按原条件退回 `r0`。支持单项和并行只读分析。未迁移自定义研究者入口、插件或具备完整编辑能力的外部开发产品 | `tools/verify_static.py` 在模拟模型服务上验证两个任务同时运行、独立指南和回执、开发预算、三次会话切换及回退、报告对照和篡改拒绝。`internal/experiment/researcher_test.go` 检查零请求、超时与显式改选 |
 | 预测和练习历史 | 研究方法支持 `history` 和独立文本产物 `score`，`research-v2` 支持 `expect`、替代区间、修订和 `predictions` 分页。交接简报不包含预测理由，提名时记录仍未复测的任务 | `tools/verify_static.py` 串联试评分、修订和真实练习，使用同一账本对照原版结果和报告。`internal/experiment/predictions_test.go` 验证并发重叠、无效测量、未完成预测、跨任务和方法权限 |
 | 保存版本和批量练习 | 内置研究编辑器可试跑和提名已保存版本、缩短单次试跑、比较任意两版、查看差异、恢复到新路径，以及同步或异步批量练习。`research-v2` 另可单独保存。恢复中断批次只补回执，不自动重跑状态不明的题目 | `tools/verify_static.py` 对照原版差异、练习证据和报告，验证重复等待和指定旧版交付。`internal/experiment` 测试路径拒绝、并发停止、回执恢复与重放 |
 | 文件任务执行、验题与评分 | 五个工作进程入口已接入 Go；配对项目可使用显式加权规则或原 Python 评分器 | `internal/worker` 覆盖非正常提交、分数格式、回执、私有日志、直接执行程序及评分器；发行包测试检查参考、缺交、重放和错误样例。独立二进制在无工具 PATH 下验题，七组结果与原示例对照 |

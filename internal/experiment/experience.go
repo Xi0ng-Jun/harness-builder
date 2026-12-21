@@ -37,7 +37,7 @@ func (d *developer) researchAction(args Object) (Object, error) {
 	case "review":
 		keys = []string{"action", "material", "decision", "why", "sources"}
 	default:
-		return nil, errors.New("unsupported researcher action")
+		return d.researcherAction(action, args)
 	}
 	for key := range args {
 		if !slices.Contains(keys, key) {
