@@ -281,6 +281,8 @@ def layout_for(root: Path, site=None, *, extra=(), trial_id=None, draft=None, ex
     if PRODUCT in machine.products:
         raise ConfigError(f'{PRODUCT} is reserved for generated adapters')
     for name, item in site_data['products'].items():
+        if item.get('builtin') is True:
+            continue
         item['path'] = str(machine.products[name])
         if 'adapter' in item:
             item['adapter'] = str(machine.descriptions[name])

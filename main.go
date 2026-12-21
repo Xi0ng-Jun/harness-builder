@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -179,6 +180,9 @@ func run(args []string) error {
 }
 
 func main() {
+	if opts, args, ok := prepareArgs(os.Args[1:]); ok {
+		os.Exit(prepareCLI(opts, args, slices.Contains(os.Args[1:], "--json")))
+	}
 	if len(os.Args) >= 3 && os.Args[1] == "_worker" {
 		code, err := worker.Run(os.Args[2:])
 		if err != nil {

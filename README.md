@@ -57,9 +57,10 @@ hb-host --json events 000001 --from 0 --limit 100
 
 普通文件项目的 `[evaluation]` 可设置 `command = ["./judge"]`，在 `grading/` 下直接执行自备评分器，无需 Python 包装。评分器从 `HB_CASE_DIR` 和 `HB_SUBMISSION_DIR` 读取副本，缺交时提交目录为空，标准输出只能是 `{"score": 数值}`，非零退出表示评分失败。原有 `command = ["python3", "grade.py"]` 继续可用。配对目录模式仍使用用户指定的 Python 评分脚本。
 
-Go 标准库实现静态命令入口、环境信息、`--help`、版本、示例创建和普通会话的 `results --list`、`events`。受限接入会话禁止 `events`，列表沿用原引擎的截止时间检查。其余命令通过 `exec` 进入随包 CPython 引擎，保留进程信号与退出码。构建机需要 Go 1.24+、Python 3.12+、GNU tar、readelf 和干净的 python-build-standalone 3.13 x86_64 GNU 安装目录（本版使用 uv 管理的 3.13.15）。不要用个人虚拟环境做发行前缀。
+静态程序独立支持环境信息、`--help`、版本、示例创建、`prepare` 和普通会话的 `results --list`、`events`。新站点以 `builtin = true` 标记内置产品，兼容读取原有的路径配置。受限接入会话禁止 `prepare`、`events`，列表沿用原引擎的截止时间检查。其余命令通过 `exec` 进入随包 CPython 引擎，保留进程信号与退出码。构建机需要 Go 1.24+、Python 3.12+、GNU tar、readelf 和干净的 python-build-standalone 3.13 x86_64 GNU 安装目录（本版使用 uv 管理的 3.13.15）。不要用个人虚拟环境做发行前缀。仅构建机需预先缓存 `go.sum` 锁定的 TOML 解析库，目标服务器无需安装。
 
 ```sh
+go mod download
 CGO_ENABLED=0 go test ./...
 CGO_ENABLED=0 GOAMD64=v1 go build -o /tmp/hb-host .
 python3 -B tools/test_native_gateway.py /tmp/hb-host -q tests/test_gateway.py tests/test_gateway_migration.py tests/test_develop.py

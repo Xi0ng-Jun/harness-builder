@@ -477,6 +477,11 @@ def load_site(path) -> Site:
         adapter['gateway_wait_share_max'] = share
     products, descriptions = {}, {}
     for name, item in data['products'].items():
+        if name == 'portable' and isinstance(item, dict) and item.get('builtin') is True:
+            _table(item, f'{label} [products.{name}]', {'builtin': bool})
+            descriptions[name] = runtime.built_in(name)
+            products[name] = descriptions[name] / 'harness'
+            continue
         _table(item, f'{label} [products.{name}]', {'path': str}, {'adapter': str})
         products[name] = resolve(path.parent, item['path'])
         if 'adapter' in item:  # read when it is used

@@ -54,6 +54,9 @@ def build(prefix, dest):
                                 GOTOOLCHAIN='local', GOPROXY='off'))
         shutil.copyfile(Path(subprocess.check_output(['go', 'env', 'GOROOT'], text=True).strip()) / 'LICENSE',
                         root / 'GO-LICENSE')
+        toml_source = subprocess.check_output(['go', 'list', '-m', '-f', '{{.Dir}}',
+            'github.com/pelletier/go-toml/v2'], text=True, cwd=ROOT, env=dict(os.environ, GOPROXY='off')).strip()
+        shutil.copyfile(Path(toml_source) / 'LICENSE', root / 'GO-TOML-LICENSE')
         python = runtime / 'bin/python3.13'
         shutil.copy2(prefix / 'bin/python3.13', python)
         for alias in ('python3', 'python'):

@@ -12,6 +12,45 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
 from stub_model import StubModel
 
 
+def compare_prepare(binary, root):
+    python = binary.parent / 'runtime/bin/python3'
+    reference = [python, '-I', '-B', '-m', 'harness_builder']
+    env = dict(HOME=str(root), PATH='/no-tools', TEST_SERVICE='https://private-canary.invalid',
+               TEST_KEY='private-canary')
+    flags = ['--local', '--auth', 'bearer', '--url-env', 'TEST_SERVICE', '--key-env', 'TEST_KEY',
+             '--model', 'offline model']
+
+    def call(prefix, *args, code=0, extra=None):
+        proc = subprocess.run([*prefix, '--json', 'prepare', *args], cwd=here, env={**env, **(extra or {})},
+                              capture_output=True, text=True, timeout=10)
+        assert 'private-canary' not in proc.stdout + proc.stderr
+        assert proc.returncode == code, (proc.returncode, proc.stdout, proc.stderr)
+        row = json.loads(proc.stdout)
+        if 'host' in row:
+            for k in ('executable', 'libc', 'python'):
+                del row['host'][k]
+            # The same embedded product has a filesystem path in the reference engine.
+            assert row['products'][0]['name'] == 'portable' and row['products'][0]['action'] == 'reuse'
+            del row['products'][0]['path']
+        return row
+
+    for name, writer in [('old site', reference), ('native site', [binary])]:
+        here = root / name
+        here.mkdir()
+        assert call(reference, *flags, code=1) == call([binary], *flags, code=1)
+        denied = call([binary], '--apply', '--local', code=1, extra={'HB_INTAKE_DEADLINE': '1900000000'})
+        assert denied['issues'][0]['code'] == 'INTAKE_ONLY'
+        assert call([binary], '--invalid', 'private-canary', code=2)['issues'][0]['code'] == 'USAGE_ERROR'
+        assert not list(here.iterdir())
+        assert call(writer, *flags, '--apply')['created']
+        raw = (here / 'site.toml').read_bytes()
+        assert b'private-canary' not in raw
+        assert call(reference, *flags, '--apply') == call([binary], *flags, '--apply')
+        assert call(reference, '--auth', 'x-api-key', code=1) == call([binary], '--auth', 'x-api-key', code=1)
+        assert (here / 'site.toml').read_bytes() == raw
+    print('PASS: cross-engine site creation, replay, conflicts, no credentials or intake writes')
+
+
 def compare_workers(binary, root):
     """Exercise the two command adapters against identical private inputs."""
     package = Path(__file__).resolve().parents[1] / 'src/harness_builder'
@@ -118,11 +157,15 @@ def verify(archive, root, model, *, builtin=False):
     cli('new', 'demo', '--example', 'tickets')
     cwd = root / 'demo'
     site = cli('prepare', '--local', '--apply', '--model', 'offline')
-    assert Path(site['host']['executable']).is_relative_to(binary.parent)
-    print('Interpreter libc:', site['host']['libc'], flush=True)
+    assert Path(site['host']['executable']) == binary and site['host']['libc'] == 'static'
+    assert site['products'][0]['path'] == '@portable'
+    libc_version = subprocess.check_output([binary.parent / 'runtime/bin/python3', '-I', '-B', '-c',
+        'import os; print(os.confstr("CS_GNU_LIBC_VERSION"))'], text=True, cwd=cwd, env=env).strip()
+    print('Interpreter libc:', libc_version, flush=True)
     if len(sys.argv) > 2:
-        assert site['host']['libc'] == 'glibc 2.17'
+        assert libc_version == 'glibc 2.17'
     if not builtin:
+        compare_prepare(binary, root)
         compare_workers(binary, root)
     agent = ['--agent', 'portable'] if builtin else []
     draft = cli('connect', *agent)['draft']
@@ -175,6 +218,16 @@ def verify(archive, root, model, *, builtin=False):
                                         'harness_builder', '--json', 'results', '--list'], cwd=cwd, env=env)
     binary = Path(shutil.copy2(binary, root / 'standalone'))
     assert not cli('system')['runtime_present']
+    assert not cli('prepare', '--local', '--apply', '--model', 'offline')['created']
+    assert cli('prepare', '--local', '--model', 'other', code=1)['issues'][0]['code'] == 'SITE_CONFLICT'
+    project = cwd
+    cwd = root / 'fresh'
+    cwd.mkdir()
+    assert cli('prepare', '--local', code=1)['next_action'] == 'confirm_site'
+    assert not (cwd / 'site.toml').exists()
+    assert cli('prepare', '--local', '--apply')['created']
+    assert model.key not in (cwd / 'site.toml').read_text()
+    cwd = project
     listing = cli('results', '--list')
     assert listing == json.loads(original), listing
     number = listing['experiments'][0]['id']
