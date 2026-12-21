@@ -18,6 +18,7 @@ type attempt struct {
 	area, pool, task, version, harness, hash string
 	seconds                                  float64
 	noModel                                  bool
+	expect                                   Object
 	completion                               func(Object) event
 }
 
@@ -155,6 +156,9 @@ func (r *Runtime) run(ctx context.Context, a attempt) (Object, error) {
 		}
 		base["condition_id"], base["shortened"], base["failure_score"] = condition, a.seconds != limit, inputs["exam"].(Object)["failure_score"]
 	}
+	if a.expect != nil {
+		base["prediction"] = Object{"expect": a.expect}
+	}
 	if err = r.begin(event{"run_started", base}); err != nil {
 		return nil, err
 	}
@@ -177,6 +181,9 @@ func (r *Runtime) run(ctx context.Context, a attempt) (Object, error) {
 		if succeeded(score) {
 			record["score"] = scoreValue(dir)
 		}
+	}
+	if a.expect != nil {
+		record["prediction"] = observePrediction(dir, record, a.expect)
 	}
 	if err = store(filepath.Join(dir, "record.json"), record); err != nil {
 		return nil, err

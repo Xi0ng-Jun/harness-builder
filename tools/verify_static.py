@@ -1006,6 +1006,62 @@ def drafts(cli, work, reference):
     print('PASS: scoring-first draft, task creation, named splits, reopen, legacy and plan diagnostics')
 
 
+def prediction_cycle(cli, env, work, draft):
+    from harness_builder.ledger import Ledger
+    stub = StubModel(key='private-canary').start()
+    env['ANTHROPIC_BASE_URL'] = stub.url
+    dev = dict(draft['developer'], method='research-v2')
+    cli('connect', '--apply', data=dict(draft, developer=dev))
+    requests = []
+    expect = dict(why='private primary', min=1, alternatives=[dict(why='private alternative', max=0)])
+    revision = dict(why='private revision', min=0, max=0, revises='s0001')
+    replies = [dict(op='score', args=dict(task='D01', submission='{}', expect=expect)),
+               dict(files={'prompt.txt': 'Test'}, reason='test', test='D01', expect=revision),
+               dict(op='history', args=dict(task='D01', offset=1, limit=1)),
+               dict(op='predictions', args=dict(task='D01', limit=1)),
+               dict(op='predictions', args=dict(offset=1)),
+               dict(files={}, reason='test')]
+
+    def reply(body):
+        if 'This is the portable file editor.' not in body.get('system', ''):
+            return '{}'
+        requests.append(json.loads(body['messages'][0]['content']))
+        return json.dumps(replies[len(requests) - 1]) if len(requests) <= len(replies) else json.dumps(replies[-1])
+
+    stub.reply_text = reply
+    try:
+        plan = cli('optimize', '--test')
+        result = cli('optimize', '--accept-plan', plan['plan_id'], '--foreground')
+        assert result['reached'] and len(requests) == len(replies)
+        probe = requests[1]['observation']['result']
+        assert probe['id'] == 's0001' and probe['prediction'] == dict(expect=expect, actual=0, outcome='missed', matches=[1])
+        tested = requests[2]['feedback']
+        assert tested['prediction'] == dict(expect=revision, actual=0, outcome='met')
+        assert tested['practice_review']['common'] == 1 and 'misses_without_rerun' not in tested['practice_review']
+        run = tested['run']
+        history = requests[3]['observation']['result']
+        assert history['rows'][0]['run'] == run and history['next_offset'] is None
+        page = requests[4]['observation']['result']
+        assert page['rows'][0]['id'] == run and page['next_offset'] == 1
+        assert requests[5]['observation']['result']['rows'][0]['prediction'] == probe['prediction']
+        state = work / '.hb/experiments/000001/state'
+        ledger = Ledger(state / 'ledger')
+        assert ledger.last('score_started')['data']['prediction'] == {'expect': expect}
+        assert ledger.last('run_started')['data']['pool'] == 'delivery'
+        assert [e['data']['prediction'] for e in ledger.entries('run_started') if 'prediction' in e['data']] == [{'expect': revision}]
+        report = json.loads(Path(result['report']['json']).read_text())
+        assert 'private primary' not in str(report) and 'private alternative' not in str(report) and 'private revision' not in str(report)
+        assert report['development']['last_nomination']['misses_without_rerun'] == []
+        assert report['development']['predictions'][1]['matches'] == [1]
+        stats = cli('results')
+        assert stats['development_runs'] == stats['scorings'] == 1
+        compare_history(state, stats, report)
+        assert not any(cli('verify').values())
+        print('PASS: prospective probe, revised prediction, practice history, pagination and redacted report parity')
+    finally:
+        stub.stop()
+
+
 def experience_transfer(cli, env, work, draft):
     from harness_builder.experience import inspect
     from harness_builder.ledger import Ledger
@@ -1340,6 +1396,11 @@ def verify(binary, root, reference=None):
     work = root / 'transfer'
     cli('prepare', '--local', '--apply', '--model', 'offline')
     experience_transfer(cli, env, work, draft)
+    work = root
+    cli('new', 'predictions', '--example', 'tickets-native')
+    work = root / 'predictions'
+    cli('prepare', '--local', '--apply', '--model', 'offline')
+    prediction_cycle(cli, env, work, draft)
     work = root
     cli('new', 'timed', '--example', 'tickets-native')
     work = root / 'timed'

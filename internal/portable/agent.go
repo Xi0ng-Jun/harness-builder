@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"harness-builder/internal/identity"
 )
 
 type object = map[string]any
@@ -207,10 +209,16 @@ func develop(model func(string, string) (string, error), call func(string, objec
 	}
 	context := object{"files": editable, "practice": practice, "materials": materials, "status": status}
 	_, research := status["fallback"]
+	canInspect := research || status["method"] == "research-v1"
+	if canInspect {
+		brief += `
+Instead of a file edit you may request one operation with no other fields: {"op":"history","args":{"task":"D01","offset":0,"limit":20}} or {"op":"score","args":{"task":"D01","submission":"exact artifact text"}}. Use the actual practice ID. Results appear under observation. These requests count toward the eight-turn limit; they never deliver or edit files.`
+	}
 	if research {
 		brief += "\nFor this portable editor, optionally include a fallback field naming an already saved version (e.g. v0) alongside test. It is used only if development expires. Never assume a fallback."
 		brief += `
 Optional research-v2 JSON fields alongside files and reason:
+"expect":{"why":"hypothesis","min":0.5} optionally accompanies test, or goes inside score args. You may use max, metric, alternatives and revises as in the brief. Inspect with {"op":"predictions","args":{"limit":5}} (optional task and offset).
 "share":{"note":"observation","scope":"where applicable","recheck":"when to reconsider","sources":["r0001"]} saves one note for operator review. Cite completed practice run IDs from recent_runs or feedback.run. Do not include task answers, private IDs, or credentials in the note.
 "review":{"material":"000000","decision":"adapt","why":"reason"} assesses one material folder shown in the snapshot. Choose use, adapt, set-aside or unsure. Sources are optional for review. These fields never execute code or authorize future reuse.`
 	}
@@ -230,6 +238,31 @@ Optional research-v2 JSON fields alongside files and reason:
 		if err != nil {
 			return err
 		}
+		decoded, err := identity.Decode([]byte(reply))
+		fields, ok := decoded.(object)
+		if err != nil || !ok {
+			return errors.New("invalid portable response")
+		}
+		if _, query := fields["op"]; query {
+			op, _ := fields["op"].(string)
+			args, ok := fields["args"].(object)
+			if len(fields) != 2 || !ok || !canInspect || !(op == "history" || op == "score" || research && op == "predictions") {
+				return errors.New("unsupported portable request")
+			}
+			result, err := call(op, args)
+			if err != nil {
+				return err
+			}
+			if op == "score" {
+				record, ok := result["record"].(object)
+				if !ok {
+					return errors.New("missing score record")
+				}
+				result = object{"id": record["score"], "task": record["task"], "score": result["score_output"], "prediction": record["prediction"]}
+			}
+			context["observation"] = object{"op": op, "result": result}
+			continue
+		}
 		var edit struct {
 			Files    map[string]*string
 			Reason   string
@@ -243,6 +276,9 @@ Optional research-v2 JSON fields alongside files and reason:
 		}
 		if edit.Test != "" && !tasks[edit.Test] {
 			return errors.New("unknown practice task")
+		}
+		if _, ok := fields["expect"]; ok && (!research || edit.Test == "") {
+			return errors.New("prediction requires a research-v2 test")
 		}
 		for name, value := range edit.Files {
 			if _, ok := editable[name]; !ok || value == nil {
@@ -292,7 +328,11 @@ Optional research-v2 JSON fields alongside files and reason:
 			_, err = call("deliver", object{"harness": "harness"})
 			return err
 		}
-		result, err := call("run", object{"task": edit.Test, "harness": "harness"})
+		args := object{"task": edit.Test, "harness": "harness"}
+		if expect, ok := fields["expect"]; ok {
+			args["expect"] = expect
+		}
+		result, err := call("run", args)
 		if err != nil {
 			return err
 		}
@@ -302,7 +342,14 @@ Optional research-v2 JSON fields alongside files and reason:
 		}
 		context["feedback"] = object{"task": edit.Test, "score": result["score_output"], "invalid": record["invalid"]}
 		if research {
-			context["feedback"].(object)["run"] = record["run"]
+			feedback := context["feedback"].(object)
+			feedback["run"] = record["run"]
+			if prediction, ok := record["prediction"]; ok {
+				feedback["prediction"] = prediction
+			}
+			if review, ok := result["practice_review"]; ok {
+				feedback["practice_review"] = review
+			}
 		}
 	}
 	return errors.New("portable edit limit reached without a nomination")

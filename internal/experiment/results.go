@@ -92,7 +92,7 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 	var frozen, candidate, number string
 	var passed, program, last Object
 	checks, names, invalid := []any{}, []any{}, []any{}
-	runs := 0
+	runs, scorings := 0, 0
 	var stop, code any
 	var stoppedAt string
 	var timedOut, interrupted, checkFailed bool
@@ -166,6 +166,10 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 			}
 			seconds += session.Seconds
 			return addCost(agent, data, e.Seq)
+		case "score_finished":
+			if data["area"] == "dev" {
+				scorings++
+			}
 		case "run_finished", "run_aborted":
 			var row observation
 			if err = json.Unmarshal(e.Data, &row); err != nil {
@@ -309,7 +313,7 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 	}
 	result := Object{"schema_version": 1, "stage": stage, "experiment": frozen, "candidate": version, "baseline_import": nil, "baseline": baseline, "practice": pair, "output": output,
 		"next_action": action, "delivery": Object{"designations": names, "checks": checks, "delivered": done}, "costs": costs, "outcome": outcome, "exams": []any{}, "invalid": invalid,
-		"remaining_after_settled_usage": budget, "development_runs": runs, "scorings": 0, "last_activity": last, "ledger": Object{"entries": head.Count, "last_hash": head.Hash, "problems": []any{}}}
+		"remaining_after_settled_usage": budget, "development_runs": runs, "scorings": scorings, "last_activity": last, "ledger": Object{"entries": head.Count, "last_hash": head.Hash, "problems": []any{}}}
 	if pair == nil {
 		result["practice"] = nil
 	}

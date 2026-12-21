@@ -44,12 +44,14 @@ func (d *developer) researchWorkspace(templates Object, current string) (string,
 
 // Preserve first-seen order, but show the final disposition of each run.
 type practiceLog struct {
-	rows   []Object
-	index  map[string]int
-	hashes map[string]string
+	predictions predictionLog
+	rows        []Object
+	index       map[string]int
+	hashes      map[string]string
 }
 
-func (p *practiceLog) observe(kind string, data Object, sides map[string]string) {
+func (p *practiceLog) observe(kind string, seq int, data Object, sides map[string]string) {
+	p.predictions.observe(kind, seq, data, sides)
 	version, _ := data["version"].(string)
 	if kind == "harness_saved" {
 		p.hashes[version], _ = data["hash"].(string)
@@ -72,6 +74,17 @@ func (p *practiceLog) observe(kind string, data Object, sides map[string]string)
 	}
 }
 
+func (p *practiceLog) review(tasks []string, version string) Object {
+	result := practiceReview(tasks, p.rows, p.hashes, version)
+	if gaps := p.predictions.misses(version); len(gaps) > 0 {
+		result["misses_without_rerun"] = gaps[:min(len(gaps), 5)]
+		if len(gaps) > 5 {
+			result["misses_without_rerun_total"] = len(gaps)
+		}
+	}
+	return result
+}
+
 func (d *developer) researchSnapshot(current string) (string, error) {
 	practice := d.Plan.Project.Tasks.Practice
 	p := practiceLog{index: map[string]int{}, hashes: map[string]string{}}
@@ -83,8 +96,8 @@ func (d *developer) researchSnapshot(current string) (string, error) {
 	checks, recent := []any{}, []any{}
 	shared := []any{}
 	prior := 0
-	err := d.history(func(kind string, _ int, data Object) error {
-		p.observe(kind, data, d.Plan.Session.Sides)
+	err := d.history(func(kind string, seq int, data Object) error {
+		p.observe(kind, seq, data, d.Plan.Session.Sides)
 		id, _ := data["id"].(string)
 		switch kind {
 		case "dev_session_started":
@@ -132,7 +145,7 @@ func (d *developer) researchSnapshot(current string) (string, error) {
 		reviews := Object{}
 		for _, id := range []any{saved, named, fallback} {
 			if v, ok := id.(string); ok && v != "v0" && reviews[v] == nil {
-				reviews[v] = practiceReview(practice, p.rows, p.hashes, v)
+				reviews[v] = p.review(practice, v)
 			}
 		}
 		view["fallback"], view["practice_reviews"] = fallback, reviews
@@ -140,7 +153,7 @@ func (d *developer) researchSnapshot(current string) (string, error) {
 		for i := range d.Plan.Inputs["materials"].([]any) {
 			folders = append(folders, fmt.Sprintf("%06d", i))
 		}
-		view["recent_predictions"], view["shared_experience"], view["material_folders"] = []any{}, shared, folders
+		view["recent_predictions"], view["shared_experience"], view["material_folders"] = p.predictions.recent(), shared, folders
 	}
 	raw, err := identity.Canonical(view)
 	return string(raw), err

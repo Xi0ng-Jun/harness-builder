@@ -18,6 +18,8 @@ import (
 
 // Collect references in the same ledger pass as costs and comparison data.
 type reportFacts struct {
+	predictions                      predictionLog
+	sides                            map[string]string
 	program, scenario, split, inputs Object
 	planID, snapshot                 string
 	splitSeq                         int
@@ -38,6 +40,14 @@ func (f *reportFacts) observe(e ledger.Record, d Object) {
 	switch e.Kind {
 	case "split_locked":
 		f.split, f.splitSeq = d, e.Seq
+		f.sides = map[string]string{}
+		locked, _ := d["split"].(Object)
+		practice, _ := locked["practice"].([]any)
+		for _, id := range practice {
+			if task, ok := id.(string); ok {
+				f.sides[task] = "practice"
+			}
+		}
 	case "scenario":
 		cfg, _ := d["config"].(Object)
 		models, _ := cfg["models"].(Object)
@@ -97,6 +107,7 @@ func (f *reportFacts) observe(e ledger.Record, d Object) {
 	case "exam_refused":
 		f.refused = append(f.refused, Object{"record": e.Seq, "time": e.Time, "reason": d["reason"]})
 	}
+	f.predictions.observe(e.Kind, e.Seq, d, f.sides)
 }
 
 func (f *reportFacts) materials(state string) []string {
@@ -137,6 +148,7 @@ func (f *reportFacts) build(state string, result Object) Object {
 		dev[name] = Object{"count": len(refs), "records": refs}
 	}
 	dev["sessions"].(Object)["seconds"] = f.seconds
+	f.predictions.report(dev)
 	if len(f.experiences) > 0 {
 		dev["experience"] = Object{"count": len(f.experiences), "records": f.refs["experience"]}
 	}
@@ -267,6 +279,16 @@ func WriteReport(state string) (Object, error) {
 		fmt.Fprintf(&b, "| %s | %v | %v | %v |\n", name, row["requests"], row["total_tokens"], row["records"])
 	}
 	fmt.Fprintf(&b, "\nDevelopment: %.3f seconds, records %v.\n", f.seconds, f.refs["sessions"])
+	for _, entry := range f.predictions.ordered() {
+		row := entry.row
+		obs := row["prediction"].(Object)
+		fmt.Fprintf(&b, "\nPrediction %v on %v: %v (measurement: %v, records %v).\n", row["id"], row["task"], obs["outcome"], obs["actual"], entry.records)
+	}
+	if named := f.predictions.nomination; named != nil {
+		if gaps := named["misses_without_rerun"].([]any); len(gaps) > 0 {
+			fmt.Fprintf(&b, "\nMisses without a full rerun at nomination %v: %v.\n", named["version"], gaps)
+		}
+	}
 	if len(f.experiences) > 0 {
 		fmt.Fprintf(&b, "\nExperience snapshots for review: %d, records %v.\n", len(f.experiences), f.refs["experience"])
 	}

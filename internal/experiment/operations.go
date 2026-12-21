@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"slices"
 	"time"
@@ -59,6 +58,9 @@ func (d *developer) status() (Object, error) {
 		"slots": Object{"total": p.Limits.Parallel, "free": p.Limits.Parallel}, "solver_settings": d.Plan.Inputs["settings"], "run_seconds": limits["run_seconds"],
 		"per_run": d.Plan.Summary["budget"].(Object)["per_run"], "budget": Object{"caps": limits["dev_budget"], "used": used, "in_flight": inflight, "remaining": remaining},
 		"dev_time": Object{"limit_seconds": limits["dev_seconds"], "used_seconds": d.used + elapsed, "remaining_seconds": max(0, d.remaining-elapsed)}, "now": time.Now().UTC().Format(time.RFC3339)}
+	if d.Plan.Method["name"] == "research-v2" || d.Plan.Method["name"] == "research-v1" {
+		status["method"] = d.Plan.Method["name"]
+	}
 	if d.Plan.Method["name"] == "research-v2" {
 		status["researcher"], status["fallback"] = "r0", fallback
 	}
@@ -74,6 +76,12 @@ func (d *developer) operate(op string, args Object) (Object, error) {
 	}
 	if op == "status" && len(args) == 0 {
 		return d.status()
+	}
+	if op == "history" || op == "predictions" {
+		return d.historyPage(op, args)
+	}
+	if op == "score" {
+		return d.probe(args)
 	}
 	if op == "researcher" && d.Plan.Method["name"] == "research-v2" {
 		return d.researchAction(args)
@@ -94,15 +102,28 @@ func (d *developer) operate(op string, args Object) (Object, error) {
 			return nil, err
 		}
 		choice := Object{"version": version, "hash": hash}
-		return choice, d.begin(event{"delivery_fallback", choice})
+		if err = d.begin(event{"delivery_fallback", choice}); err != nil {
+			return nil, err
+		}
+		return d.feedback(choice, version)
 	}
 	if args["harness"] != "harness" {
 		return nil, errors.New("unexpected workspace path")
 	}
 	task, _ := args["task"].(string)
+	var expect Object
 	switch op {
 	case "run":
-		if len(args) != 2 || d.Plan.Session.Sides[task] != "practice" {
+		var err error
+		expect, err = d.expectation(args)
+		if err != nil {
+			return nil, err
+		}
+		n := 2
+		if expect != nil {
+			n++
+		}
+		if len(args) != n || d.Plan.Session.Sides[task] != "practice" {
 			return nil, errors.New("expected a practice task")
 		}
 	case "deliver":
@@ -126,27 +147,28 @@ func (d *developer) operate(op string, args Object) (Object, error) {
 			}
 		}
 		named := Object{"version": version, "hash": hash}
-		return named, d.begin(event{"delivery_designated", named})
+		if err = d.begin(event{"delivery_designated", named}); err != nil {
+			return nil, err
+		}
+		return d.feedback(named, version)
 	}
-	record, err := d.run(d.ctx, attempt{area: "dev", pool: "dev", task: task, version: version, harness: d.versionPath(version), hash: hash})
+	record, err := d.run(d.ctx, attempt{area: "dev", pool: "dev", task: task, version: version, harness: d.versionPath(version), hash: hash, expect: expect})
 	if err != nil {
 		return nil, err
 	}
 	dir := filepath.Join(d.State, "dev/runs", record["run"].(string))
-	scores := Object{}
-	raw, err := os.ReadFile(filepath.Join(dir, "score/score.json"))
-	if err == nil {
-		scores["score.json"] = string(raw)
-	} else if !errors.Is(err, os.ErrNotExist) {
+	row, err := practiceResponse(record, dir, "run_dir")
+	if err != nil {
 		return nil, err
 	}
-	return Object{"record": record, "run_dir": dir, "score_output": scores}, nil
+	return d.feedback(row, version)
 }
 
 // The portable agent sends one synchronous request at a time. Its editable
 // workspace never controls the path or identity of the tools being executed.
 func (d *developer) serve(in io.Reader, out io.Writer) error {
 	dec, enc := json.NewDecoder(in), json.NewEncoder(out)
+	dec.UseNumber()
 	dec.DisallowUnknownFields()
 	for n := 1; ; n++ {
 		var req struct {

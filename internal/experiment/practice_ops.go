@@ -1,0 +1,188 @@
+package experiment
+
+import (
+	"encoding/json"
+	"errors"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+
+	"harness-builder/internal/configfile"
+	"harness-builder/internal/identity"
+)
+
+func (d *developer) practiceHistory() (*practiceLog, error) {
+	p := &practiceLog{index: map[string]int{}, hashes: map[string]string{}}
+	err := d.history(func(kind string, seq int, data Object) error {
+		p.observe(kind, seq, data, d.Plan.Session.Sides)
+		return nil
+	})
+	return p, err
+}
+
+func (d *developer) feedback(row Object, version string) (Object, error) {
+	if d.Plan.Method["name"] == "research-v2" && version != "v0" {
+		p, err := d.practiceHistory()
+		if err != nil {
+			return nil, err
+		}
+		row["practice_review"] = p.review(d.Plan.Project.Tasks.Practice, version)
+	}
+	return row, nil
+}
+
+func pageNumber(value any) int {
+	switch v := value.(type) {
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return int(n)
+		}
+	case int:
+		return v
+	}
+	return -1
+}
+
+func (d *developer) historyPage(op string, args Object) (Object, error) {
+	method := d.Plan.Method["name"]
+	if method != "research-v2" && !(op == "history" && method == "research-v1") {
+		return nil, errors.New("operation unavailable for this method")
+	}
+	offset, limit := 0, 20
+	for key, value := range args {
+		switch key {
+		case "offset":
+			offset = pageNumber(value)
+		case "limit":
+			limit = pageNumber(value)
+		case "task":
+		case "version":
+			if op != "history" {
+				return nil, errors.New("unsupported prediction filter")
+			}
+		default:
+			return nil, errors.New("unknown history filter")
+		}
+	}
+	if offset < 0 || limit < 1 || limit > 100 {
+		return nil, errors.New("Use offset >= 0 and limit 1..100")
+	}
+	task := practiceText(args, "task")
+	if (op == "history" || args["task"] != nil) && d.Plan.Session.Sides[task] != "practice" {
+		return nil, errors.New("unknown practice task")
+	}
+	p, err := d.practiceHistory()
+	if err != nil {
+		return nil, err
+	}
+	rows := []any{}
+	if op == "predictions" {
+		for _, entry := range p.predictions.ordered() {
+			if task == "" || entry.row["task"] == task {
+				rows = append(rows, entry.row)
+			}
+		}
+	} else {
+		version := practiceText(args, "version")
+		if args["version"] != nil {
+			if !versionName.MatchString(version) || p.hashes[version] == "" {
+				return nil, errors.New("expected a saved version")
+			}
+			if hash, err := d.candidate(d.versionPath(version)); err != nil || hash != p.hashes[version] {
+				return nil, errors.New("saved version changed")
+			}
+		}
+		for _, row := range p.rows {
+			if row["task"] != task || version != "" && row["version"] != version {
+				continue
+			}
+			invalid, _ := row["invalid"].(Object)
+			item := Object{"path": filepath.Join(d.State, "dev/runs", practiceText(row, "run")), "verdict": invalid["verdict"]}
+			for _, key := range []string{"run", "version", "task", "pool", "status", "score", "condition_id", "run_seconds", "shortened", "imported"} {
+				item[key] = row[key]
+			}
+			rows = append(rows, item)
+		}
+	}
+	start := min(offset, len(rows))
+	end := min(start+limit, len(rows))
+	var next any
+	if end < len(rows) {
+		next = end
+	}
+	return Object{"rows": rows[start:end], "next_offset": next}, nil
+}
+
+// A product probe uses the exact same grading contract, but never executes a
+// solver or contributes a run to version comparisons.
+func (d *developer) probe(args Object) (Object, error) {
+	for key := range args {
+		if !slices.Contains([]string{"task", "submission", "expect"}, key) {
+			return nil, errors.New("unexpected scoring option")
+		}
+	}
+	task := practiceText(args, "task")
+	text, ok := args["submission"].(string)
+	if !ok || d.Plan.Session.Sides[task] != "practice" {
+		return nil, errors.New("expected a practice task and submission text")
+	}
+	expect, err := d.expectation(args)
+	if err != nil {
+		return nil, err
+	}
+	dir, err := allocate(d.State, "dev/scores", "s")
+	if err != nil {
+		return nil, err
+	}
+	product := filepath.Join(dir, "product")
+	work, err := ensure(dir, "product/artifacts/work")
+	if err != nil {
+		return nil, err
+	}
+	if err = configfile.Create(filepath.Join(work, d.Plan.Project.Evaluation.Artifact), []byte(text)); err != nil {
+		return nil, err
+	}
+	hash, err := identity.Tree(product)
+	if err != nil {
+		return nil, err
+	}
+	base := Object{"area": "dev", "task": task, "score": filepath.Base(dir), "source": product, "product_hash": hash}
+	if expect != nil {
+		base["prediction"] = Object{"expect": expect}
+	}
+	if err = d.begin(event{"score_started", base}); err != nil {
+		return nil, err
+	}
+	result, err := d.score(d.ctx, dir, task, product)
+	if err != nil {
+		base["error"] = err.Error()
+		return nil, errors.Join(err, seal(dir), d.append(event{"score_aborted", base}))
+	}
+	record := maps.Clone(base)
+	record["score_result"] = result
+	if expect != nil {
+		record["prediction"] = observePrediction(dir, record, expect)
+	}
+	if err = store(filepath.Join(dir, "record.json"), record); err != nil {
+		return nil, err
+	}
+	if err = seal(dir); err != nil {
+		return nil, err
+	}
+	if err = d.append(event{"score_finished", record}); err != nil {
+		return nil, err
+	}
+	return practiceResponse(record, dir, "score_dir")
+}
+
+func practiceResponse(record Object, dir, key string) (Object, error) {
+	scores := Object{}
+	raw, err := os.ReadFile(filepath.Join(dir, "score/score.json"))
+	if err == nil {
+		scores["score.json"] = string(raw)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	return Object{"record": record, key: dir, "score_output": scores}, nil
+}
