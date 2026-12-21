@@ -1,6 +1,7 @@
 """Private, content-bound preflight evidence; never open a formal experiment here."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import replace
 import json
 import math
@@ -12,7 +13,7 @@ from uuid import uuid4
 
 from . import evaluation, project, setup, tasks_check
 from .project_paths import ConfigError, disjoint, resolve
-from .state import exclusive
+from .state import Busy, exclusive
 from .portable import NATIVE_BINARY as EVIDENCE_BINARY
 
 
@@ -123,12 +124,85 @@ def _resume(marker, key, rows, inputs):
         return {}
 
 
+def _request(config, root, grading, inputs):
+    tasks = grading['tasks']
+    return dict(root=str(root.absolute()), binding=_binding(inputs), order=list(inputs['checks']),
+                tasks=list(tasks), verifiers={k: v['verifier'] for k, v in tasks.items()},
+                sides={tid: side for side, ids in config.split.items() for tid in ids})
+
+
+def _recheck(config, site, inputs, trial_id):
+    current = project.load_project(config.path, site_path=site.path, trial_id=trial_id)
+    current_site = project.load_site(site.path)
+    grading = evaluation.manifest(current, current_site)
+    if (current.sha256 != config.sha256 or current_site.sha256 != site.sha256
+            or evaluation.digest(grading) != inputs['evaluation_id']
+            or evaluation.checks(current, grading) != inputs['checks']):
+        raise ConfigError('Inputs changed during qualification; preview and test again.')
+
+
+def _native_run(config, site, inputs, root, resume, on_task, only, trial_id):
+    from .portable import require_consent
+    require_consent()
+    grading = evaluation.manifest(config, site)
+    if evaluation.digest(grading) != inputs['evaluation_id']:
+        raise ConfigError('Inputs changed before qualification; preview and test again.')
+    request = _request(config, root, grading, inputs)
+    request.update(only=only or '', resume=resume)
+    rows = tasks_check.read(config, inputs['checks'])
+    if any(r['problems'] for r in rows):
+        raise ConfigError('Task changed during qualification')
+    with ExitStack() as stack, subprocess.Popen([EVIDENCE_BINARY, '_qualify-session'], env={},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as proc:
+        reply = json.dumps(request, allow_nan=False)
+        dest = private = None
+        while True:
+            proc.stdin.write(reply.encode() + b'\n')
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            if not line:
+                raise ConfigError(proc.stderr.read().decode(errors='replace').strip() or 'Qualification stopped')
+            message = json.loads(line)
+            reply = message['op']
+            if reply == 'busy':
+                raise Busy('the state directory is in use: plan --test')
+            if reply == 'done':
+                if proc.wait() or bool(message['sample']) != bool(only):
+                    raise ConfigError('Invalid qualification result')
+                return message['sample']
+            if reply == 'prepare' and dest is None:
+                dest = Path(message['directory'])
+                if dest.parent != root.absolute() or not dest.name.startswith('validation-'):
+                    raise ConfigError('Unexpected qualification directory')
+                scratch = Path(stack.enter_context(TemporaryDirectory(dir=dest)))
+                private = replace(config, path=scratch / project.PROJECT_NAME, state=scratch / 'unused-state')
+                setup.setup(private, site, qualification=True, trial=trial_id is not None)
+            elif reply == 'execute' and private:
+                index, tid = message['index'], message['id']
+                if not 1 <= index <= len(rows) or rows[index-1]['id'] != tid or (only and only != tid):
+                    raise ConfigError('Unexpected qualification task')
+                sample = config.evaluation.get('checks', {}).get(tid, {})
+                reference = resolve(config.root, sample['reference']) if 'reference' in sample else None
+                wrong = resolve(config.root, sample['wrong']) if 'wrong' in sample else None
+                if on_task:
+                    on_task(dest, inputs['checks'], index, tid)
+                tasks_check._run(private, dest, rows[index-1], reference, sample.get('score'), wrong)
+            elif reply == 'recheck' and private:
+                stack.close()
+                _recheck(config, site, inputs, trial_id)
+                private = None
+            else:
+                raise ConfigError('Unexpected qualification operation')
+
+
 def run(config: project.Project, site: project.Site, inputs: dict, *, evidence_for=None, on_task=None,
         only=None) -> dict | None:
     if only is not None and (not evidence_for or only not in config.split['practice'] or only not in inputs['checks']):
         raise ConfigError('Select a public practice case with validation samples.')
     trial_id = only if not config.split['exam'] else None
     root = _folder(evidence_for or config)
+    if EVIDENCE_BINARY and 'HB_INTAKE_DEADLINE' not in os.environ:
+        return _native_run(config, site, inputs, root, bool(evidence_for), on_task, only, trial_id)
     root.mkdir(mode=0o700, exist_ok=True)
     key = identity(inputs)
     with exclusive(root, 'plan --test', 'qualification.lock'):
@@ -176,13 +250,7 @@ def run(config: project.Project, site: project.Site, inputs: dict, *, evidence_f
                 if evidence_for and row.get('passed') is True:
                     checkpoint['passed'][tid] = evaluation.digest(row)
                     _write(marker, checkpoint)
-        current = project.load_project(config.path, site_path=site.path, trial_id=trial_id)
-        current_site = project.load_site(site.path)
-        grading = evaluation.manifest(current, current_site)
-        if (current.sha256 != config.sha256 or current_site.sha256 != site.sha256
-                or evaluation.digest(grading) != inputs['evaluation_id']
-                or evaluation.checks(current, grading) != inputs['checks']):
-            raise ConfigError('Inputs changed during qualification; preview and test again.')
+        _recheck(config, site, inputs, trial_id)
         if only is not None:
             # Keep the verified checkpoint, never publish a complete validation for a sample.
             return next(r for r in rows if r['id'] == only)
@@ -197,10 +265,7 @@ def read(config: project.Project, grading: dict, inputs: dict) -> tuple[dict | N
     """Read back both the host summary and each original result, including failed steps."""
     root = _folder(config)
     if EVIDENCE_BINARY and 'HB_INTAKE_DEADLINE' not in os.environ:
-        tasks = grading['tasks']
-        request = dict(root=str(root.absolute()), binding=_binding(inputs), order=list(inputs['checks']),
-                       tasks=list(tasks), verifiers={k: v['verifier'] for k, v in tasks.items()},
-                       sides={tid: side for side, ids in config.split.items() for tid in ids})
+        request = _request(config, root, grading, inputs)
         result = subprocess.run([EVIDENCE_BINARY, '_read-qualification'], env={}, capture_output=True,
                                 input=json.dumps(request, allow_nan=False).encode())
         if result.returncode:

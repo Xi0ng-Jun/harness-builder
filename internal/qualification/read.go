@@ -1,5 +1,4 @@
-// Package qualification verifies recorded preflight evidence without starting
-// a worker, changing state or opening private grader logs.
+// Package qualification runs preflight checks and verifies their persisted evidence.
 package qualification
 
 import (
@@ -7,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -168,43 +168,59 @@ func checked(folder, id, side string, sample object) (object, error) {
 	if err != nil {
 		return nil, err
 	}
+	return evaluate(row, folder, id, side, sample)
+}
+
+func evaluate(raw object, folder, id, side string, sample object) (object, error) {
+	row := maps.Clone(raw)
 	for _, k := range []string{"id", "side", "problems"} {
 		if _, ok := row[k]; ok {
 			return nil, errors.New("reserved result field")
 		}
 	}
 	row["id"], row["side"], row["problems"] = id, side, []any{}
-	assess(row, sample, file)
+	assess(row, sample, filepath.Join(folder, "result.json"))
 	return row, nil
 }
 
-func (r Request) Read() Result {
-	damaged := Result{Reason: "VALIDATION_DAMAGED"}
+func (r Request) validate() (string, map[string]bool, error) {
+	invalid := errors.New("invalid qualification input")
 	evaluation, ok := r.Binding["evaluation"].(string)
 	if !ok || evaluation == "" {
-		return damaged
+		return "", nil, invalid
 	}
 	key, err := identity.Digest(r.Binding)
-	if err != nil || !filepath.IsAbs(r.Root) {
-		return damaged
+	if err != nil || !filepath.IsAbs(r.Root) || filepath.Clean(r.Root) != r.Root {
+		return "", nil, invalid
 	}
 	checks, _ := r.Binding["checks"].(object)
 	if len(r.Order) == 0 || len(checks) != len(r.Order) || len(r.Tasks) != len(r.Verifiers) {
-		return damaged
+		return "", nil, invalid
 	}
 	selected, all := map[string]bool{}, map[string]bool{}
 	for _, id := range r.Tasks {
 		if !taskName.MatchString(id) || all[id] || r.Verifiers[id] == "" || (r.Sides[id] != "practice" && r.Sides[id] != "exam") {
-			return damaged
+			return "", nil, invalid
 		}
 		all[id] = true
 	}
 	for _, id := range r.Order {
 		if _, ok := checks[id].(object); !ok || !all[id] || selected[id] {
-			return damaged
+			return "", nil, invalid
 		}
 		selected[id] = true
 	}
+	return key, selected, nil
+}
+
+func (r Request) Read() Result {
+	damaged := Result{Reason: "VALIDATION_DAMAGED"}
+	key, selected, err := r.validate()
+	if err != nil {
+		return damaged
+	}
+	evaluation := r.Binding["evaluation"].(string)
+	checks := r.Binding["checks"].(object)
 	info, err := os.Lstat(r.Root)
 	if errors.Is(err, os.ErrNotExist) {
 		return Result{Reason: "VALIDATION_REQUIRED"}
@@ -281,19 +297,9 @@ func Control(in io.Reader, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	value, err := identity.Decode(raw)
-	if err != nil {
+	var r Session
+	if err = decode(raw, &r); err != nil {
 		return err
 	}
-	data, _ := value.(object)
-	binding, _ := data["binding"].(object)
-	if _, ok := binding["evaluation"].(string); !ok {
-		return errors.New("expected evaluation identity")
-	}
-	var r Request
-	if err = json.Unmarshal(raw, &r); err != nil {
-		return err
-	}
-	r.Binding = binding
 	return json.NewEncoder(out).Encode(r.Read())
 }

@@ -70,6 +70,7 @@ go mod download
 CGO_ENABLED=0 go test ./...
 CGO_ENABLED=0 GOAMD64=v1 go build -o /tmp/hb-host .
 python3 -B tools/test_native_gateway.py /tmp/hb-host -q tests/test_gateway.py tests/test_gateway_migration.py tests/test_develop.py
+python3 -B tools/test_native_qualification.py /tmp/hb-host -q tests/test_evaluation.py tests/test_assisted_program.py tests/test_paired.py
 PYTHONPATH=src python3 -B -m pytest -q
 python3 tools/build_native.py /path/to/standalone-prefix
 python3 tools/verify_native.py dist-release/hb-0.6.0a4-linux-amd64.tar.gz

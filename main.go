@@ -128,9 +128,12 @@ func progress(args []string) (map[string]any, string, error) {
 }
 
 func run(args []string) error {
-	if len(args) == 1 && args[0] == "_read-qualification" {
+	if len(args) == 1 && (args[0] == "_read-qualification" || args[0] == "_qualify-session") {
 		if _, intake := os.LookupEnv("HB_INTAKE_DEADLINE"); intake {
 			return fmt.Errorf("qualification unavailable during intake")
+		}
+		if args[0] == "_qualify-session" {
+			return qualification.RunControl(os.Stdin, os.Stdout)
 		}
 		return qualification.Control(os.Stdin, os.Stdout)
 	}

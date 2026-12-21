@@ -9,6 +9,15 @@ import (
 
 // Create never replaces an existing path, even if another process won a race.
 func Create(path string, raw []byte) error {
+	return publish(path, raw, os.Link)
+}
+
+// Replace atomically advances a checkpoint after its dependencies are synced.
+func Replace(path string, raw []byte) error {
+	return publish(path, raw, os.Rename)
+}
+
+func publish(path string, raw []byte, commit func(string, string) error) error {
 	dir, err := os.Open(filepath.Dir(path))
 	if err != nil {
 		return err
@@ -25,7 +34,7 @@ func Create(path string, raw []byte) error {
 	if err = errors.Join(err, tmp.Close()); err != nil {
 		return err
 	}
-	if err = os.Link(tmp.Name(), path); err != nil {
+	if err = commit(tmp.Name(), path); err != nil {
 		return err
 	}
 	return dir.Sync()

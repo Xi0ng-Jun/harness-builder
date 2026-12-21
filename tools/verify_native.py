@@ -350,9 +350,16 @@ def verify(archive, root, model, *, builtin=False):
     refusal = cli('optimize', '--test', code=1)
     assert 'HB_TRUSTED_NATIVE' in str(refusal) and not model.received
     env['HB_TRUSTED_NATIVE'] = '1'
+    if builtin:
+        one = cli('plan', '--test-one', 'D02')
+        assert one['sample']['passed'] and not one['ready'] and not one['launch_ready']
+        assert cli('plan', code=1)['validation_progress']['reported'] == 1
+        assert not model.received
     plan = cli('optimize', '--test')
     assert len(plan['validation']['covered']) == 4 and not model.received
     if builtin:
+        assert plan['validation']['resumed'] == ['D02'], plan['validation']
+        print('PASS: single check did not authorize launch; full qualification reused only D02')
         rule = cwd / 'weights.score.json'
         source = rule.read_bytes()
         rule.write_bytes(source.replace(b'"queue":7', b'"queue":6'))

@@ -15,15 +15,16 @@ calls = 0
 
 def compare(*args, **kwargs):
     global calls
-    reference = original(*args, **kwargs)
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(qualification, 'EVIDENCE_BINARY', binary)
-        actual = original(*args, **kwargs)
+        patch.setattr(qualification, 'EVIDENCE_BINARY', None)
+        reference = original(*args, **kwargs)
+    actual = original(*args, **kwargs)
     assert actual == reference, (actual, reference)
     calls += 1
     return actual
 
 
+qualification.EVIDENCE_BINARY = binary
 qualification.read = compare
 status = pytest.main(sys.argv[2:] or ['-q', 'tests/test_evaluation.py'])
 print(f'{calls} qualification comparisons')

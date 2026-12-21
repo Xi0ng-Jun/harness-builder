@@ -20,7 +20,7 @@
 | 文件任务执行、验题与评分 | 五个工作进程入口已接入 Go；配对项目可使用显式加权规则或原 Python 评分器 | `internal/worker` 覆盖非正常提交、分数格式、回执、私有日志、直接执行程序及评分器；发行包测试检查参考、缺交、重放和错误样例。独立二进制在无工具 PATH 下验题，七组结果与原示例对照 |
 | 站点配置 | `prepare` 已接入 Go，新站点以 `builtin = true` 引用内置产品；旧路径仍可读 | `internal/site` 验证优先级、严格解析、冲突及并发发布；`tools/verify_native.py` 在新旧站点间交叉读取并检查受限会话、脱离解释器创建 |
 | 计划和快照校验 | 发行包在启动、恢复及阶段切换时由 Go 重算批准的计划、评分规则、开发方法及目录摘要 | `internal/identity` 和发行包对照验证数值和 Unicode 编码、目录摘要及修改后的拒绝行为；预览、授权决策及快照构建仍由 Python 完成 |
-| 验题记录复核 | 发行包中的 Go 校验器核对验题身份、指针、汇总摘要、逐题结果、预期值、重放和评分器覆盖范围 | `tools/test_native_qualification.py` 对照同一份历史，`internal/qualification` 检查损坏记录、进度及数值精度；写入及恢复执行仍由 Python 管理 |
+| 验题会话及记录 | 发行包中的 Go 会话管理互斥锁、逐题检查、断点复用、原子发布和只读复核；Python 仍负责暂存、启动工作进程和发布前的输入复查 | `tools/test_native_qualification.py` 对照同一份历史，`internal/qualification` 检查争锁、断连、损坏记录、进度及数值精度。发行包验证单题检查不授权启动，完整验题只复用已核实的题目 |
 | 项目接入、冻结、计划和审批 | Go 支持配对目录的 `--json connect --agent portable` 只读发现，内置双 Agent 和加权规则的 `--check` 与 `--apply` | `internal/project` 检查分组、曝光记录、样例和并发独占创建；发行包对照预算、分组、评分、单题试跑限制和 TOML。表格、外部资料、限时接入、冻结、试跑执行、计划与审批仍待迁移 |
 | 历史写入与恢复 | 发行包由 Go 批量追加兼容 JSONL，Python 调度器经私有管道调用；查询不修复磁盘 | `internal/ledger` 覆盖并发、部分写入、索引更新、拒绝损坏记录；`HB_TEST_BINARY=/绝对路径/hb-host pytest tests/test_ledger_migration.py` 对照旧历史、断连和基线请求数 |
 | 工作流调度和报告 | 发行包由 Go 读取历史，选择阶段、重试、回退、续考及停止条件；阶段执行、锁、超时和报告仍由 Python 管理 | `internal/workflow`、`tools/test_native_workflow.py` 对照原流程，包括已导入基线、重试耗尽、研究回退及考试续跑；发行包验证后台调度和交付 |
