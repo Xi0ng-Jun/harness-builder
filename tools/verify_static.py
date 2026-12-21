@@ -305,6 +305,92 @@ def stop_and_resume(cli, env, work, draft):
         stub.stop()
 
 
+def project_scorer(cli, env, work, reference):
+    # This scorer is supplied by the project. The host and both agents are
+    # still the static executable, with no interpreter available on PATH.
+    (work / 'weights.score.json').unlink()
+    rule = work / 'score.py'
+    code = '''import json, os, sys
+from pathlib import Path
+assert not {'HB_MODEL_KEY', 'ANTHROPIC_AUTH_TOKEN', 'HB_MODEL_URL'} & os.environ.keys()
+assert sys.argv[1] == '--compare'
+submission, label = map(Path, sys.argv[2:])
+assert label == Path(os.environ['HB_CASE_DIR']) / 'label'
+assert submission == Path(os.environ['HB_SUBMISSION_DIR']) / 'result.json'
+if not submission.exists():
+    value = -3
+else:
+    value = 7 if json.loads(submission.read_text()) == json.loads(label.read_text()) else 2
+print(json.dumps({'exact': value, 'detail': 'private detail'}))
+'''
+    rule.write_text(code)
+    draft = cli('connect', '--agent', 'portable')['draft']
+    assert draft['evaluation']['rule'] == 'score.py'
+    draft['evaluation'].update(scores=[7, 2, -3], field='exact', args=['--compare', '{submission}', '{label}'])
+    checked = cli('connect', '--check', data=draft)
+    assert checked['program']['score_field'] == 'exact'
+    if reference:
+        old = cli('connect', '--check', data=draft, exe=reference)
+        for key in ('budget', 'scoring', 'program', 'split'):
+            assert checked[key] == old[key], (key, checked[key], old[key])
+    assert cli('connect', '--apply', data=draft)['created']
+    assert cli('plan', code=1)['issues'][0]['code'] == 'PYTHON_REQUIRED'
+    env['HB_PROJECT_PYTHON'] = sys.executable
+    stub = StubModel(key='private-canary').start()
+    env['ANTHROPIC_BASE_URL'] = stub.url
+    answer = (work / 'answers/dev/D01.json').read_text()
+
+    def reply(body):
+        if 'This is the portable file editor.' in body.get('system', ''):
+            return json.dumps(dict(files={'prompt.txt': 'custom scoring'}, reason='nominate'))
+        return answer
+
+    stub.reply_text = reply
+    try:
+        initial = cli('plan')
+        assert not initial['ready'] and not (work / 'task-check').exists()
+        if reference:
+            original = cli('plan', '--test', exe=reference)
+            assert original['ready'] and not cli('plan')['ready']
+        proposal = cli('optimize', '--test')
+        assert proposal['launch_ready'] and not stub.received
+        if reference:
+            def measured(plan):
+                return {r['id']: [r[k] for k in ('reference', 'wrong', 'nop', 'replay', 'passed')]
+                        for r in plan['validation']['tasks']}
+            assert measured(proposal) == measured(original)
+        for row in proposal['validation']['tasks']:
+            assert [row[k] for k in ('reference', 'wrong', 'nop', 'replay')] == [7, 2, -3, 7], row
+        launch = ('optimize', '--accept-plan', proposal['plan_id'], '--foreground')
+        rule.write_text(code + '\n# new scoring policy\n')
+        assert cli(*launch, code=1)['issues'][0]['code'] == 'PLAN_CHANGED'
+        assert not cli('plan')['ready'] and not stub.received
+        rule.write_text(code)
+        alternate = work.parent / 'another-python'
+        alternate.symlink_to(sys.executable)
+        env['HB_PROJECT_PYTHON'] = str(alternate)
+        assert cli('plan')['evaluation_id'] != initial['evaluation_id']
+        assert cli(*launch, code=1)['issues'][0]['code'] == 'PLAN_CHANGED'
+        env['HB_PROJECT_PYTHON'] = sys.executable
+        assert not stub.received and not (work / '.hb/experiments').exists()
+        trial = cli('try', 'D01', code=1)
+        assert cli('try', 'D01', '--accept-plan', trial['plan_id'])['score'] == 7
+        done = cli(*launch)
+        assert done['reached'] and len(stub.received) == 6
+        state = work / '.hb/experiments/000001/state'
+        scene = state / 'frozen/scenario'
+        assert (scene / 'tasks/D01/tests/grading/score.py').read_text() == code
+        assert not list((scene / 'practice').rglob('*.py')) and not list(scene.rglob('verify.py'))
+        scores = [json.loads(p.read_bytes())['score'] for p in sorted((state / 'dev/runs').glob('*/score/score.json'))]
+        assert sorted(scores) == [2, 7], scores
+        assert not any(cli('verify').values())
+        compare_history(state, cli('results'), json.loads(Path(done['report']['json']).read_bytes()))
+        print('PASS: project Python scorer, arguments, score field, interpreter identity, trial and delivery')
+    finally:
+        del env['HB_PROJECT_PYTHON']
+        stub.stop()
+
+
 def compare_history(state, result, actual):
     # The reference reader is used only by this test, never by the CLI.
     from harness_builder import report, results
@@ -593,6 +679,11 @@ def verify(binary, root, reference=None):
     work = root / 'stopping'
     cli('prepare', '--local', '--apply', '--model', 'offline')
     stop_and_resume(cli, env, work, draft)
+    work = root
+    cli('new', 'scorer', '--example', 'tickets-native')
+    work = root / 'scorer'
+    cli('prepare', '--local', '--apply', '--model', 'offline')
+    project_scorer(cli, env, work, reference)
 
 
 if __name__ == '__main__':

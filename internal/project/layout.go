@@ -3,6 +3,7 @@ package project
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"syscall"
 
 	"harness-builder/internal/identity"
+	"harness-builder/internal/worker"
 )
 
 type stagedFile struct {
@@ -67,6 +69,20 @@ func (p *Project) Layout() (*TaskLayout, error) {
 	// Both interpolated identifiers were restricted to ASCII file names at intake.
 	spec := literal(fmt.Sprintf("schema_version = \"1.4\"\nartifacts = [\"/work/%s\"]\n\n[environment]\nworkdir = \"/work\"\nhb_native = true\n", artifact))
 	settings := literal(fmt.Sprintf(`{"command": ["@weighted-strings-v1"], "artifact": "%s", "field": ""}`, artifact))
+	rulePath := "grading/rule.json"
+	if p.pythonScorer() {
+		python, err := worker.ProjectPython()
+		if err != nil {
+			return nil, err
+		}
+		rulePath = "grading/score.py"
+		command := append([]string{"python3", "score.py"}, p.Evaluation.Args...)
+		data, err := json.Marshal(Object{"command": command, "artifact": artifact, "field": p.Evaluation.Field, "python": python})
+		if err != nil {
+			return nil, err
+		}
+		settings = literal(string(data))
+	}
 	for _, item := range p.Cases {
 		truth, err := from(item.Label)
 		if err != nil {
@@ -76,7 +92,7 @@ func (p *Project) Layout() (*TaskLayout, error) {
 		if err != nil {
 			return nil, err
 		}
-		tests := map[string]stagedFile{"grading/rule.json": rule, "case/label": truth, "grading.json": settings}
+		tests := map[string]stagedFile{rulePath: rule, "case/label": truth, "grading.json": settings}
 		task := filepath.Join("tasks", item.ID)
 		testHash, err := l.addTree(filepath.Join(task, "tests"), tests)
 		if err != nil {
@@ -195,7 +211,7 @@ func LayoutControl(in io.Reader, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	p, err := Load(root, given)
+	p, err := load(root, given, false)
 	if err != nil {
 		return err
 	}

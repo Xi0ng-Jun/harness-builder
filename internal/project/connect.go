@@ -28,10 +28,14 @@ var existsError = errors.New("PROJECT_EXISTS: connect never overwrites project.t
 // Connect returns the original stdin bytes only when a different adapter is
 // required. A refused native draft must never be retried with looser checks.
 func Connect(root, given string, in io.Reader, apply bool) (Object, []byte, error) {
-	return ConnectUntil(context.Background(), root, given, in, apply, 0)
+	return connect(context.Background(), root, given, in, apply, 0, false)
 }
 
 func ConnectUntil(ctx context.Context, root, given string, in io.Reader, apply bool, end int64) (Object, []byte, error) {
+	return connect(ctx, root, given, in, apply, end, true)
+}
+
+func connect(ctx context.Context, root, given string, in io.Reader, apply bool, end int64, standalone bool) (Object, []byte, error) {
 	if end != 0 && !window.Valid(end) {
 		return nil, nil, errors.New("invalid project deadline")
 	}
@@ -53,7 +57,7 @@ func ConnectUntil(ctx context.Context, root, given string, in io.Reader, apply b
 	if err = ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	p, text, err := parseProject(root, given, raw, end)
+	p, text, err := parseProject(root, given, raw, end, standalone)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -121,7 +125,11 @@ func (p *Project) Program() Object {
 	if editable[0] == "@task" {
 		editable = []string{"task.md"}
 	}
-	return Object{"entry": p.Agent.Runtime, "editable": editable, "artifact": p.Evaluation.Artifact, "harness_args": []any{}, "mode": p.Mode, "product": "portable", "dependencies": []string{}, "score_field": "score"}
+	field := p.Evaluation.Field
+	if field == "" {
+		field = "score"
+	}
+	return Object{"entry": p.Agent.Runtime, "editable": editable, "artifact": p.Evaluation.Artifact, "harness_args": []any{}, "mode": p.Mode, "product": "portable", "dependencies": []string{}, "score_field": field}
 }
 
 func (p *Project) Scoring() Object {

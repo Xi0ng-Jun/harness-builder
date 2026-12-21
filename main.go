@@ -362,7 +362,11 @@ func connectCLI(args []string) (int, bool) {
 			var fallback []byte
 			ctx, cancel := window.Bound(context.Background(), end)
 			defer cancel()
-			result, fallback, err = project.ConnectUntil(ctx, root, given, os.Stdin, apply, end)
+			if single {
+				result, fallback, err = project.ConnectUntil(ctx, root, given, os.Stdin, apply, end)
+			} else {
+				result, fallback, err = project.Connect(root, given, os.Stdin, apply)
+			}
 			if err == nil && result == nil {
 				if single {
 					err = errors.New("This draft requires the complete distribution.")

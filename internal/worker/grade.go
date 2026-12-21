@@ -101,6 +101,7 @@ func permissions(root string, readonly bool) error {
 }
 
 type grading struct {
+	Python   *Python  `json:"python"`
 	Artifact string   `json:"artifact"`
 	Command  []string `json:"command"`
 	Field    *string  `json:"field"`
@@ -162,6 +163,12 @@ func (t task) score(product string, log io.Writer) (json.Number, error) {
 	}
 	env := []string{"HB_CASE_DIR=" + caseDir, "HB_SUBMISSION_DIR=" + submitted, "PYTHONDONTWRITEBYTECODE=1"}
 	if python {
+		if g.Python != nil {
+			if err := g.Python.Check(); err != nil {
+				return "", err
+			}
+			t.python = g.Python.Path
+		}
 		program, args = t.python, append([]string{"-B"}, args...)
 		env = append(env, "PATH="+filepath.Dir(t.python)+":/bin:/usr/bin", "PYTHONNOUSERSITE=1", "PYTHONUTF8=1")
 	} else {

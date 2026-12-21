@@ -143,11 +143,14 @@ func samples(weights worker.Weights, label, wrong string) error {
 	if err != nil {
 		return err
 	}
-	if _, err = weights.Score(reference, nil); err != nil {
-		return err
-	}
 	raw, err := os.ReadFile(wrong)
 	if err != nil {
+		return err
+	}
+	if weights == nil {
+		return checkWrong(reference, raw)
+	}
+	if _, err = weights.Score(reference, nil); err != nil {
 		return err
 	}
 	v, err := identity.Decode(raw)
@@ -205,9 +208,16 @@ func (p *Project) validateFiles() error {
 	if err != nil {
 		return err
 	}
-	weights, err := worker.ParseWeights(raw)
-	if err != nil {
-		return err
+	var weights worker.Weights
+	if p.pythonScorer() {
+		if len(bytes.TrimSpace(raw)) == 0 {
+			return errors.New("Provide a nonempty fixed Python scorer.")
+		}
+	} else {
+		weights, err = worker.ParseWeights(raw)
+		if err != nil {
+			return err
+		}
 	}
 	wrongDir := strings.HasSuffix(grade.Wrong, "/")
 	wrong, err := add(grade.Wrong, wrongDir, false)

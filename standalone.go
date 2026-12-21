@@ -486,7 +486,7 @@ func errorCode(err error) string {
 	}
 	tag, _, _ := strings.Cut(err.Error(), ":")
 	switch tag {
-	case "EXAM_EXPOSED", "SPLIT_REQUIRED", "PLAN_CHANGED", "ALREADY_RUNNING", "ALREADY_DELIVERED", "TIME_LIMIT", "MODEL_ENV_REQUIRED", "BUDGET_EXHAUSTED":
+	case "PYTHON_REQUIRED", "EXAM_EXPOSED", "SPLIT_REQUIRED", "PLAN_CHANGED", "ALREADY_RUNNING", "ALREADY_DELIVERED", "TIME_LIMIT", "MODEL_ENV_REQUIRED", "BUDGET_EXHAUSTED":
 		return tag
 	default:
 		return "CONFIG_INVALID"

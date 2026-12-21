@@ -46,10 +46,12 @@ type Project struct {
 		HoursPerTask float64  `json:"hours_per_task"`
 	} `json:"agent"`
 	Evaluation struct {
-		Rule     string `json:"rule"`
-		Artifact string `json:"artifact"`
-		Wrong    string `json:"wrong"`
-		Scores   []any  `json:"scores"`
+		Rule     string   `json:"rule"`
+		Artifact string   `json:"artifact"`
+		Wrong    string   `json:"wrong"`
+		Scores   []any    `json:"scores"`
+		Args     []string `json:"args"`
+		Field    string   `json:"field"`
 	} `json:"evaluation"`
 	Developer struct {
 		Product  string  `json:"product"`
@@ -133,10 +135,10 @@ func tomlValue(v any) (any, error) {
 }
 
 func parseDraft(root, given string, raw []byte) (*Project, []byte, error) {
-	return parseProject(root, given, raw, 0)
+	return parseProject(root, given, raw, 0, false)
 }
 
-func parseProject(root, given string, raw []byte, deadline int64) (*Project, []byte, error) {
+func parseProject(root, given string, raw []byte, deadline int64, standalone bool) (*Project, []byte, error) {
 	value, err := identity.Decode(raw)
 	if err != nil {
 		return nil, nil, err
@@ -149,7 +151,8 @@ func parseProject(root, given string, raw []byte, deadline int64) (*Project, []b
 	rule, _ := grade["rule"].(string)
 	// Leave other project modes, research methods and external materials to their
 	// existing adapters. Never reinterpret a user-supplied program as built in.
-	if data["mode"] != "paired" || agent["runtime"] != "@portable" || dev["product"] != "portable" || !strings.HasSuffix(rule, ".score.json") || tasks["table"] != nil || dev["method"] != nil && dev["method"] != "default" {
+	python := standalone && filepath.Ext(rule) == ".py"
+	if data["mode"] != "paired" || agent["runtime"] != "@portable" || dev["product"] != "portable" || (!strings.HasSuffix(rule, ".score.json") && !python) || tasks["table"] != nil || dev["method"] != nil && dev["method"] != "default" {
 		return nil, nil, nil
 	}
 	if _, ok := data["deadline"]; ok {
@@ -159,7 +162,7 @@ func parseProject(root, given string, raw []byte, deadline int64) (*Project, []b
 		{"", "format name mode tasks agent evaluation developer", "materials limits"},
 		{"tasks", "path labels practice_dir exam_dir practice exam", "groups"},
 		{"agent", "runtime model editable env", "hours_per_task files"},
-		{"evaluation", "rule artifact wrong scores", "args"},
+		{"evaluation", "rule artifact wrong scores", "args field"},
 		{"developer", "product model hours requests", "method"},
 		{"materials", "paths", ""}, {"limits", "", "score_seconds enter_seconds parallel_runs run_budget"},
 	} {
@@ -170,11 +173,9 @@ func parseProject(root, given string, raw []byte, deadline int64) (*Project, []b
 			return nil, nil, err
 		}
 	}
-	for _, v := range []any{agent["files"], grade["args"]} {
-		if v != nil {
-			if list, ok := v.([]any); !ok || len(list) != 0 {
-				return nil, nil, errors.New("portable products and weighted rules take no additional files or arguments")
-			}
+	if v, ok := agent["files"]; ok {
+		if list, ok := v.([]any); !ok || len(list) != 0 {
+			return nil, nil, errors.New("portable products take no additional files")
 		}
 	}
 	if _, err = tomlValue(data); err != nil {
@@ -186,6 +187,12 @@ func parseProject(root, given string, raw []byte, deadline int64) (*Project, []b
 	p.Developer.Method = "default"
 	if err = json.Unmarshal(raw, p); err != nil {
 		return nil, nil, fmt.Errorf("invalid draft field: %w", err)
+	}
+	if err = p.scorerOptions(); err != nil {
+		return nil, nil, err
+	}
+	if _, ok := grade["field"]; ok && strings.TrimSpace(p.Evaluation.Field) == "" {
+		return nil, nil, errors.New("expected a nonempty score field")
 	}
 	p.Evaluation.Scores = grade["scores"].([]any)
 	if p.Limits.RunBudget == nil {
@@ -301,6 +308,10 @@ func higher(a, b any) bool {
 // Load reads the same format accepted by Connect. Unsupported project types
 // return nil so their existing adapters can handle them without reinterpretation.
 func Load(root, given string) (*Project, error) {
+	return load(root, given, true)
+}
+
+func load(root, given string, standalone bool) (*Project, error) {
 	path := filepath.Join(root, "project.toml")
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -330,7 +341,7 @@ func Load(root, given string) (*Project, error) {
 	if err != nil {
 		return nil, err
 	}
-	p, _, err := parseProject(root, given, encoded, deadline)
+	p, _, err := parseProject(root, given, encoded, deadline, standalone)
 	if p != nil {
 		p.SourceDigest = literal(string(raw)).digest
 	}
