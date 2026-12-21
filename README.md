@@ -127,7 +127,19 @@ hb-host --json events 000001 --from 0 --limit 100
 
 `research-v2` 内置编辑器另有独立的研究者版本。`researcher save` 保存草稿及可选的 `GUIDE.md`，`list`、`diff`、`restore` 用于核对内容。`use` 结束本次会话，下次才启用指定版本，不重置预算、不覆盖草稿。非原始版本在未超时、没有改选其他版本的情况下，退出失败或没有模型请求时会回退到 `r0`。`worker` 支持并行委派只读分析，使用同一模型和开发预算，每个任务有独立目录、回执和可选超时。研究者文件不随做题版本交付。单文件版不执行研究者自定义 `start` 或插件；只读操作范围不等于操作系统隔离。
 
-内置编辑器仍只能替换已有可编辑文件，不能运行任意命令。完整研究工具、研究者切换和 `study` 成组对照仍需兼容版。两种本机方式都不提供权限隔离，交付试跑和练习成绩均不是盲考结果。
+单文件版可在 `plan --test` 通过后运行成组对照。默认比较 `default` 和 `research-v1`；加 `--experience DIR` 或 `--researcher DIR` 则比较 `research-v2` 的全新组和继承组。只使用审阅过的经验目录，或已登记且只含不可执行 `GUIDE.md` 的非 `r0` 研究者版本。多对实验会交替安排全新组和继承组的先后顺序。
+
+```sh
+hb-host --json study plan --pairs 2
+HB_TRUSTED_NATIVE=1 hb-host --json study run --pairs 2 --accept-plan ID
+hb-host study status
+hb-host --json study seal
+hb-host --json study results
+```
+
+默认目录是 `.hb/studies/default`。另起对照时，在 `study` 前加 `--state .hb/studies/NAME`，每条命令使用同一路径。首次 `run` 要带上预览时的参数；中断后用原授权继续，可省略已经冻结的迁移材料路径。每轮有自己的预算和截止时间，不能超过项目期限。封存会复核各轮记录、交付和清单，封存后不可追加开发。
+
+内置编辑器仍只能替换已有可编辑文件，不能运行任意命令。不支持外部适配器的 `--compare-tool`。当前用户有权读取留出题和答案，因此本机单文件版拒绝 `study exam`。封存只确定待考版本和预计运行次数；没有独立考试时，结果只统计交付情况，分差为空。
 
 默认 `go build` 只构建单文件版，构建这个二进制只需 Go 1.24+ 和 `go.sum` 锁定的 TOML 解析库。下方打包和验证工具另用 Python 3.12+、GNU tar、readelf。只有兼容版打包会指定 `hb_compat` 构建标签，并通过 `exec` 进入随包 CPython 引擎，保留进程信号与退出码。兼容版需干净的 python-build-standalone 3.13 x86_64 GNU 安装目录（本版使用 uv 管理的 3.13.15），不要用个人虚拟环境做发行前缀。
 

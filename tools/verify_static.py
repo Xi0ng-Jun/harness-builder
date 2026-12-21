@@ -1006,6 +1006,71 @@ def drafts(cli, work, reference):
     print('PASS: scoring-first draft, task creation, named splits, reopen, legacy and plan diagnostics')
 
 
+def study_cycle(cli, env, work, draft):
+    from harness_builder import study
+    from harness_builder.ledger import Ledger
+    stub = StubModel(key='private-canary').start()
+    env['ANTHROPIC_BASE_URL'] = stub.url
+    calls = []
+
+    def reply(body):
+        if 'This is the portable file editor.' in body.get('system', ''):
+            calls.append(body['system'])
+            return json.dumps(dict(files={'prompt.txt': 'Study edit'}, reason='study'))
+        return '{}'
+
+    stub.reply_text = reply
+    try:
+        cli('connect', '--apply', data=draft)
+        cli('study', 'plan', code=1)
+        cli('plan', '--test')
+        notes = work / 'study-notes'
+        notes.mkdir()
+        (notes / 'idea.md').write_text('reviewed material')
+        guide = work.parent / 'researcher/.hb/experiments/000001/state/researcher/versions/r1'
+        for name, flags in [('methods', ()), ('guides', ('--researcher', str(guide))),
+                            ('notes', ('--experience', str(notes)))]:
+            root = work / '.hb/studies' / name
+            prefix = ('--state', str(root), 'study')
+            proposal = cli(*prefix, 'plan', *flags)
+            assert 'exam' not in proposal['budget_per_round']
+            assert not root.exists()
+            assert cli(*prefix, 'run', *flags, '--accept-plan', 'wrong', code=1)['issues'][0]['code'] == 'PLAN_CHANGED'
+            assert not root.exists()
+            accepted = (*prefix, 'run', '--accept-plan', proposal['plan_id'])
+            assert cli(*accepted, *flags)['next_action'] == 'seal'
+            assert cli(*prefix, 'status') == study.status(root)
+            before = len(stub.received)
+            if name == 'notes':
+                (notes / 'idea.md').unlink()
+                for n in (1, 2):
+                    materials = root / f'rounds/r00{n}/frozen/materials'
+                    assert bool(list(materials.rglob('idea.md'))) == (n == 2)
+            if name == 'guides':
+                assert ['private selected guide' in text for text in calls[-2:]] == [False, True]
+            cli(*accepted)
+            assert len(stub.received) == before
+            sealed = cli(*prefix, 'seal')
+            assert sealed == cli(*prefix, 'seal')
+            assert len(sealed['start']['objects']) == 3, sealed
+            assert cli(*prefix, 'status') == study.status(root)
+            result = cli(*prefix, 'results')
+            assert result['delivered'] == 2 and result['exam'] is None
+            assert all(row['delta'] is None for row in result['rounds'])
+            if flags:
+                assert result['transfer']['complete_pairs'] == 0
+            cli(*accepted, code=1)
+            assert cli(*prefix, 'exam', '--accept-plan', sealed['plan_id'], code=1)['issues'][0]['code'] == 'EXAM_REFUSED'
+            assert not Ledger(root / 'ledger').last('exam_started') and len(stub.received) == before
+            manifest = root / 'rounds/r001/harness/versions/v1/MANIFEST.md'
+            manifest.chmod(0o600)
+            manifest.write_text('tampered')
+            cli(*prefix, 'seal', code=1)
+        print('PASS: paired study approvals, frozen transfers, resume, status parity, seal and tamper refusal')
+    finally:
+        stub.stop()
+
+
 def researcher_cycle(cli, env, work, draft):
     from harness_builder import evidence
     from harness_builder.ledger import Ledger
@@ -1403,7 +1468,7 @@ def research_methods(cli, env, work, draft):
         stub.stop()
 
 
-def verify(binary, root, reference=None):
+def verify(binary, root, reference=None, *, study_only=False):
     binary = Path(shutil.copy2(binary, root / 'hb-host'))
     env = dict(PATH='/no-tools', HOME=str(root))
     work = root
@@ -1416,6 +1481,17 @@ def verify(binary, root, reference=None):
         return json.loads(run.stdout)
 
     assert not cli('system')['runtime_present']
+    if study_only:
+        env.update(HB_TRUSTED_NATIVE='1', ANTHROPIC_AUTH_TOKEN='private-canary')
+        for name, check in [('researcher', researcher_cycle), ('study-case', study_cycle)]:
+            work = root
+            cli('new', name, '--example', 'tickets-native')
+            work = root / name
+            cli('prepare', '--local', '--apply', '--model', 'offline')
+            draft = cli('connect', '--agent', 'portable')['draft']
+            draft['evaluation']['scores'] = [1.0, 0, 0.0]
+            check(cli, env, work, draft)
+        return
     work = root / 'draft'
     work.mkdir()
     drafts(cli, work, reference)
@@ -1580,6 +1656,11 @@ def verify(binary, root, reference=None):
     cli('prepare', '--local', '--apply', '--model', 'offline')
     researcher_cycle(cli, env, work, draft)
     work = root
+    cli('new', 'study-case', '--example', 'tickets-native')
+    work = root / 'study-case'
+    cli('prepare', '--local', '--apply', '--model', 'offline')
+    study_cycle(cli, env, work, draft)
+    work = root
     cli('new', 'transfer', '--example', 'tickets-native')
     work = root / 'transfer'
     cli('prepare', '--local', '--apply', '--model', 'offline')
@@ -1630,4 +1711,4 @@ def verify(binary, root, reference=None):
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='hb static ') as folder:
-        verify(Path(sys.argv[1]).resolve(), Path(folder))
+        verify(Path(sys.argv[1]).resolve(), Path(folder), study_only='--study-only' in sys.argv[2:])

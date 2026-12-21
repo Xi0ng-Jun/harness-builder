@@ -121,8 +121,11 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 					Dev int64 `json:"development_seconds"`
 				}
 			}
-			if e.Seq != 0 || json.Unmarshal(e.Data, &start) != nil || start.Experiment.ID != filepath.Base(filepath.Dir(state)) || start.Deadline <= 0 || start.Deadline >= 253402300799 || start.Experiment.Dev <= 0 {
+			if e.Seq != 0 || json.Unmarshal(e.Data, &start) != nil || start.Deadline <= 0 || start.Deadline >= 253402300799 || start.Experiment.Dev <= 0 {
 				return errors.New("invalid experiment approval")
+			}
+			if start.Experiment.ID != filepath.Base(filepath.Dir(state)) && !(filepath.Base(filepath.Dir(state)) == "rounds" && start.Experiment.ID == filepath.Base(state) && studyStatusRoundName.MatchString(start.Experiment.ID)) {
+				return errors.New("experiment location differs from approval")
 			}
 			number, deadline, limit = start.Experiment.ID, start.Deadline, start.Experiment.Dev
 		case "split_locked":

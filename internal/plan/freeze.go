@@ -166,7 +166,14 @@ func readOnly(root string) error {
 // Freeze is called under the exclusive experiment lock. A private sibling
 // staging directory keeps failed copies out of the published experiment.
 func (p *Plan) Freeze(ctx context.Context, state, accepted string) (string, error) {
-	if p.Experiment == nil || p.ID != accepted || p.Inputs["target"] != "deliver" {
+	if p.Experiment == nil {
+		return "", errors.New("PLAN_CHANGED: expected an approved optimization")
+	}
+	return p.freeze(ctx, state, accepted)
+}
+
+func (p *Plan) freeze(ctx context.Context, state, accepted string) (string, error) {
+	if p.ID != accepted || p.Inputs["target"] != "deliver" {
 		return "", errors.New("PLAN_CHANGED: expected an approved optimization")
 	}
 	if os.Getenv("HB_TRUSTED_NATIVE") != "1" {

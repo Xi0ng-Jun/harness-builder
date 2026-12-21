@@ -59,6 +59,9 @@ const help = `hb-host [--json] COMMAND [OPTIONS]
   stop [NUMBER]              Stop scheduling work and finish active runs
   report | verify            Write a report or verify saved evidence
   experience [eN] [--experiment NUMBER]  List saved experience or verify a snapshot
+  [--state DIR] study plan | run | status | seal | results  Compare development rounds
+  study plan [--pairs N] [--experience DIR | --researcher DIR]
+  study run --accept-plan ID  Run or resume approved rounds; no blind exam
   export DIR [--experiment NUMBER]  Export an accepted version
   results --list             List verified local experiments
   events ID [--from N] [--limit N]  Read verified event metadata

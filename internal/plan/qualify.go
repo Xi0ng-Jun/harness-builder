@@ -174,6 +174,15 @@ func (v *Plan) Recheck(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if v.studyBase != nil {
+		if err := v.studyBase.Recheck(ctx); err != nil {
+			return err
+		}
+		if digest, err := identity.Digest(v.Inputs); err != nil || digest != v.ID {
+			return errors.New("PLAN_CHANGED: study round inputs changed")
+		}
+		return nil
+	}
 	current, err := Resolve(v.Project.Root, v.Project.Station.Path, v.Method)
 	if err != nil {
 		return err

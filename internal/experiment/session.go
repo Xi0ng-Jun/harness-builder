@@ -77,12 +77,16 @@ func (s *Session) Close() {
 }
 
 func (s *Session) lock(write bool) error {
+	return s.lockFiles(write, "go.lock", "busy.lock")
+}
+
+func (s *Session) lockFiles(write bool, names ...string) error {
 	flags, mode := os.O_RDONLY, syscall.LOCK_SH
 	if write {
 		flags = os.O_CREATE | os.O_RDWR
 		mode = syscall.LOCK_EX
 	}
-	for _, name := range []string{"go.lock", "busy.lock"} {
+	for _, name := range names {
 		f, err := os.OpenFile(filepath.Join(s.State, name), flags|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0600)
 		if !write && errors.Is(err, os.ErrNotExist) {
 			continue
@@ -113,6 +117,8 @@ func (s *Session) lock(write bool) error {
 		what := "preparing"
 		if name == "go.lock" {
 			what = "go"
+		} else if name == "study.lock" {
+			what = "study"
 		}
 		if err = json.NewEncoder(f).Encode(Object{"pid": os.Getpid(), "what": what}); err != nil {
 			return err

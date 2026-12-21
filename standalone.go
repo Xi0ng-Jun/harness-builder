@@ -213,6 +213,11 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 		given = args[1]
 		args = args[2:]
 	}
+	if !background && !prepareOnly && standalone() {
+		if code, handled := studyCLI(args, given, jsonMode); handled {
+			return code, true
+		}
+	}
 	if len(args) == 0 || !slices.Contains([]string{"init", "tasks", "start", "guide", "plan", "try", "optimize", "results", "status", "stop", "report", "verify", "export"}, args[0]) {
 		return 0, false
 	}

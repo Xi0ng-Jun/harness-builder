@@ -44,6 +44,10 @@ func (s *Session) verifyInitial() error {
 }
 
 func (s *Session) initialize(version string) error {
+	return s.initializeAt(version, s.State)
+}
+
+func (s *Session) initializeAt(version, published string) error {
 	p := s.Plan
 	scene := filepath.Join(s.State, "frozen/scenario")
 	config, err := os.ReadFile(filepath.Join(scene, "scenario.json"))
@@ -103,7 +107,7 @@ func (s *Session) initialize(version string) error {
 		"method_id": p.Inputs["method_id"], "snapshot_hash": s.snapshot, "protocol": p.Method["protocol"],
 		"developer_command": []string{p.Executable, "_developer"}, "source": p.Project.Root,
 	}
-	return s.append(event{"split_locked", split}, event{"scenario", Object{"hash": digest, "config": cfg, "path": scene}},
+	return s.append(event{"split_locked", split}, event{"scenario", Object{"hash": digest, "config": cfg, "path": filepath.Join(published, "frozen/scenario")}},
 		event{"harness_saved", meta}, event{"evaluation_frozen", frozen},
 		event{"plan_accepted", Object{"plan_id": p.ID, "inputs": p.Inputs, "target": "deliver", "budget_change": Object{}}})
 }

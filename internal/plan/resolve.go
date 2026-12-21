@@ -28,6 +28,7 @@ type Plan struct {
 	ID, Executable                      string
 	editable, runtime                   *projection
 	Experiment                          Object
+	studyBase                           *Plan
 }
 
 const TaskPrompt = "Follow the task described in input.txt.\n"
