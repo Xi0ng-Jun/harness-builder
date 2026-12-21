@@ -208,6 +208,15 @@ func (p *Plan) freeze(ctx context.Context, state, accepted string) (string, erro
 	if err = p.copyMaterials(ctx, stage); err != nil {
 		return "", err
 	}
+	if info, ok := p.Inputs["baseline_import"].(Object); ok {
+		archive := filepath.Join(stage, "baseline")
+		if err = os.CopyFS(archive, os.DirFS(filepath.Join(p.Project.Root, "private/baseline"))); err != nil {
+			return "", err
+		}
+		if hash, err := identity.ArchiveTree(archive); err != nil || hash != info["sha256"] {
+			return "", errors.New("baseline changed while freezing")
+		}
+	}
 	for name, data := range map[string]Object{"method": p.Method, "evaluation": p.Evaluation, "validation": report.Report} {
 		if err = writeRecord(filepath.Join(stage, name+".json"), data); err != nil {
 			return "", err

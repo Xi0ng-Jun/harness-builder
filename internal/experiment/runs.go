@@ -154,8 +154,7 @@ func (r *Runtime) run(ctx context.Context, a attempt) (Object, error) {
 		"run_seconds": a.seconds, "solver_settings": r.Plan.Inputs["settings"], "model_allowed": !a.noModel}
 	if a.area == "dev" && (a.pool == "dev" || a.pool == "baseline") {
 		inputs := r.Plan.Inputs
-		condition, err := identity.Digest(Object{"evaluation": inputs["evaluation_id"], "solver": inputs["products"].(Object)["solver"],
-			"model": r.Plan.Project.Agent.Model, "settings": inputs["settings"], "seconds": a.seconds, "budget": inputs["limits"].(Object)["run_budget"]})
+		condition, err := conditionID(inputs, a.seconds)
 		if err != nil {
 			return nil, err
 		}
@@ -185,6 +184,9 @@ func (r *Runtime) run(ctx context.Context, a attempt) (Object, error) {
 		record["score"] = nil
 		if succeeded(score) {
 			record["score"] = scoreValue(dir)
+		}
+		if imported, ok := r.Plan.Inputs["baseline_import"].(Object); ok && !sameStudy(usage["response_models"], imported["response_models"]) {
+			record["condition_id"], record["comparison_excluded"] = nil, "solver_response_model_changed"
 		}
 	}
 	if a.expect != nil {

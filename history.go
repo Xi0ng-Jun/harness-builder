@@ -30,6 +30,7 @@ type history struct {
 	Count     int
 	deadline  int64
 	delivered bool
+	examStage string
 }
 
 func directories(paths ...string) error {
@@ -105,6 +106,10 @@ func readHistory(id string, from, limit int) (history, error) {
 				return errors.New("invalid experiment approval")
 			}
 			result.deadline = approval.Deadline
+		case "exam_started", "exam_closed":
+			result.examStage = "exam_incomplete"
+		case "exam_finished":
+			result.examStage = "examined"
 		case "workflow_finished":
 			var end struct{ Reached *bool }
 			if json.Unmarshal(r.Data, &end) != nil || end.Reached == nil {
@@ -160,6 +165,8 @@ func listExperiments() ([]experimentRow, error) {
 		}
 		stage := "stopped"
 		switch {
+		case h.examStage != "":
+			stage = h.examStage
 		case busy:
 			stage = "running"
 		case h.delivered:

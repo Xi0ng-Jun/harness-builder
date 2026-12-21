@@ -81,6 +81,9 @@ func (s *Session) Start(ctx context.Context) (*Runtime, error) {
 	if err := s.verifySnapshot(); err != nil {
 		return nil, err
 	}
+	if err := s.importBaseline(s.Plan.Inputs, s.Plan.Project.Tasks.Practice, true); err != nil {
+		return nil, err
+	}
 	return s.startGateway(ctx, filepath.Join(s.State, "frozen/scenario"))
 }
 

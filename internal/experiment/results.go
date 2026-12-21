@@ -91,6 +91,8 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 	var limit, cap int64
 	var frozen, candidate, number string
 	var passed, program, last Object
+	var baselineImport, approvedImport Object
+	var history examHistory
 	checks, names, invalid := []any{}, []any{}, []any{}
 	runs, scorings := 0, 0
 	var stop, code any
@@ -111,8 +113,16 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 		stop = nil
 		last = Object{"seq": e.Seq, "kind": e.Kind, "time": e.Time}
 		switch e.Kind {
-		case "exam_started", "exam_run", "exam_finished", "exam_closed", "baseline_imported":
-			return errors.New("use the original engine to inspect this experiment")
+		case "baseline_imported":
+			if baselineImport != nil || !sameStudy(approvedImport, data) {
+				return errors.New("unapproved baseline receipt")
+			}
+			baselineImport = data
+		case "exam_started", "exam_run", "exam_finished", "exam_closed":
+			if passed == nil {
+				return errors.New("exam without accepted delivery")
+			}
+			return history.observe(e, data)
 		case "experiment_started":
 			var start struct {
 				Deadline   int64
@@ -149,6 +159,7 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 				return err
 			}
 			inputs, _ := data["inputs"].(Object)
+			approvedImport, _ = inputs["baseline_import"].(Object)
 			limits, _ := inputs["limits"].(Object)
 			if _, ok := limits["dev_budget"]; !ok {
 				return errors.New("invalid development budget")
@@ -174,11 +185,22 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 				scorings++
 			}
 		case "run_finished", "run_aborted":
+			if data["pool"] == "exam" {
+				if e.Kind == "run_aborted" {
+					return nil
+				}
+				return history.observe(e, data)
+			}
 			var row observation
 			if err = json.Unmarshal(e.Data, &row); err != nil {
 				return err
 			}
-			if target := pools[row.Pool]; target == nil {
+			if origin, ok := data["imported"].(Object); ok {
+				ids, _ := approvedImport["runs"].(Object)
+				if row.Area != "dev" || row.Pool != "baseline" || e.Kind != "run_finished" || approvedImport == nil || origin["archive"] != approvedImport["sha256"] || origin["run"] != row.Run || ids[row.Task] != row.Run {
+					return errors.New("invalid imported run")
+				}
+			} else if target := pools[row.Pool]; target == nil {
 				return errors.New("unsupported model usage pool")
 			} else if e.Kind == "run_finished" || row.Pool == "dev" || row.Pool == "baseline" {
 				if err = addCost(target, data, e.Seq); err != nil {
@@ -285,7 +307,17 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 			output, action = path, "review_delivery"
 		}
 	}
-	exhausted := left == 0 || stage != "delivered" && stage != "nominated" && (budget["requests"] == int64(0) || budget["seconds"] == float64(0))
+	exams, err := history.verified()
+	if err != nil {
+		return nil, err
+	}
+	if len(exams) > 0 {
+		stage, action = "exam_incomplete", "review_exam"
+		if exams[len(exams)-1].(Object)["status"] == "finished" {
+			stage = "examined"
+		}
+	}
+	exhausted := left == 0 || stage != "delivered" && stage != "examined" && stage != "nominated" && (budget["requests"] == int64(0) || budget["seconds"] == float64(0))
 	if !running && passed == nil && exhausted {
 		action = "review_budget"
 	}
@@ -314,8 +346,8 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 	if running {
 		outcome["activity"] = "optimize"
 	}
-	result := Object{"schema_version": 1, "stage": stage, "experiment": frozen, "candidate": version, "baseline_import": nil, "baseline": baseline, "practice": pair, "output": output,
-		"next_action": action, "delivery": Object{"designations": names, "checks": checks, "delivered": done}, "costs": costs, "outcome": outcome, "exams": []any{}, "invalid": invalid,
+	result := Object{"schema_version": 1, "stage": stage, "experiment": frozen, "candidate": version, "baseline_import": baselineImport, "baseline": baseline, "practice": pair, "output": output,
+		"next_action": action, "delivery": Object{"designations": names, "checks": checks, "delivered": done}, "costs": costs, "outcome": outcome, "exams": exams, "invalid": invalid,
 		"remaining_after_settled_usage": budget, "development_runs": runs, "scorings": scorings, "last_activity": last, "ledger": Object{"entries": head.Count, "last_hash": head.Hash, "problems": []any{}}}
 	if pair == nil {
 		result["practice"] = nil
@@ -397,7 +429,7 @@ func copyAccepted(state, dir string, report, program Object) (int, error) {
 		}
 		usage = fmt.Sprintf("Run the original %s with %s at harness argument positions %v. Restore the original arguments to roll back.", entry, target, program["harness_args"])
 	}
-	note := fmt.Sprintf("# Delivery %s\n\n%s\n\nPractice results only; no blind exam was performed.\n\nHarness SHA-256: %s\n", version, usage, digest)
+	note := fmt.Sprintf("# Delivery %s\n\n%s\n\nThis export documents delivery only. Refer to the experiment report for evaluation results.\n\nHarness SHA-256: %s\n", version, usage, digest)
 	if err = configfile.Create(filepath.Join(dir, "README.md"), []byte(note)); err != nil {
 		return 0, err
 	}
@@ -411,7 +443,7 @@ func Export(state, dest string) (Object, error) {
 	if err != nil {
 		return nil, err
 	}
-	if report["stage"] != "delivered" {
+	if report["delivery"] == nil || report["delivery"].(Object)["delivered"] == nil {
 		return nil, errors.New("no accepted delivery")
 	}
 	if strings.HasPrefix(dest, "~/") {

@@ -102,7 +102,7 @@ func (o StudyOptions) proposal(p *plan.Plan, prior Object) (Object, error) {
 			rounds = append(rounds, spec)
 		}
 	}
-	budget := p.Project.Budget()
+	budget := maps.Clone(p.Summary["budget"].(Object))
 	delete(budget, "exam")
 	first, err := p.StudyRound(methods[names[0]], rounds[0].(Object), "", "")
 	if err != nil {
@@ -236,15 +236,24 @@ func Study(ctx context.Context, p *plan.Plan, o StudyOptions) (Object, error) {
 			if !sameStudy(h.last["exam_started"], sealed["start"]) {
 				return nil, changed
 			}
-			for _, kind := range []string{"exam_finished", "exam_closed"} {
-				if end := h.last[kind]; end != nil {
-					sitting = maps.Clone(end)
-					sitting["status"] = strings.TrimPrefix(kind, "exam_")
+			var history examHistory
+			for seq, r := range h.records {
+				if r.kind == "run_finished" && r.data["pool"] != "exam" {
+					continue
+				}
+				e := ledger.Record{Event: ledger.Event{Seq: seq, Kind: r.kind, Time: r.time}}
+				if err := history.observe(e, r.data); err != nil {
+					return nil, err
 				}
 			}
-			if sitting == nil {
-				return nil, errors.New("common exam still in progress")
+			exams, err := history.verified()
+			if err != nil {
+				return nil, err
 			}
+			if len(exams) != 1 || !sameStudy(h.last["study_exam_approved"]["start"], sealed["start"]) {
+				return nil, changed
+			}
+			sitting = exams[0].(Object)
 		}
 		return studyResults(reg, sealed, sitting)
 	case "plan", "run", "seal":

@@ -234,5 +234,9 @@ func resolveProject(p *project.Project, method Object) (*Plan, error) {
 	scoring["field"] = "score.json:score"
 	summary := Object{"schema_version": 1, "stage": "evaluation", "name": p.Name, "target": target, "method": p.Developer.Method, "site": p.Station.Path, "launch_issues": p.Station.LaunchIssues(), "method_id": method["method_id"], "tasks": Object{"practice": len(p.Tasks.Practice), "exam": len(p.Tasks.Exam)}, "models": Object{"solver": p.Agent.Model, "developer": p.Developer.Model}, "solver": "hb-file-program", "developer": "portable", "isolation": false, "warning": site.Warning, "host": host, "budget": p.Budget(), "plan_id": id, "evaluation_id": eid, "scoring": scoring, "initial_harness": initial, "checks": order, "scope": scope, "materials": files, "check_samples": samples, "not_selected": []string{}, "program": p.Program(), "split": split}
 	summary["not_selected"] = skipped
-	return &Plan{Project: p, Layout: layout, Session: session, Method: method, Evaluation: evaluation, Inputs: inputs, Summary: summary, ID: id, Executable: exe, editable: editable, runtime: runtime}, nil
+	resolved := &Plan{Project: p, Layout: layout, Session: session, Method: method, Evaluation: evaluation, Inputs: inputs, Summary: summary, ID: id, Executable: exe, editable: editable, runtime: runtime}
+	if err = resolved.bindBaseline(); err != nil {
+		return nil, err
+	}
+	return resolved, nil
 }

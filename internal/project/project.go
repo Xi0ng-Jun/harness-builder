@@ -53,6 +53,7 @@ type Project struct {
 		HoursPerTask float64  `json:"hours_per_task"`
 	} `json:"agent"`
 	Evaluation struct {
+		Baseline string   `json:"baseline_sha256"`
 		Command  []string `json:"command"`
 		Checks   Object   `json:"checks"`
 		Rule     string   `json:"rule"`
@@ -185,6 +186,15 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 		}
 		if value, ok := tasks["table"].(Object)["reserved"]; ok && value == "" {
 			return nil, nil, errors.New("expected reserved table path")
+		}
+	}
+	if standalone {
+		gradeOptions += " baseline_sha256"
+		if value, ok := grade["baseline_sha256"]; ok {
+			digest, _ := value.(string)
+			if matched, _ := regexp.MatchString(`^[0-9a-f]{64}$`, digest); !matched {
+				return nil, nil, errors.New("invalid baseline_sha256")
+			}
 		}
 	}
 	for _, s := range []struct{ name, required, optional string }{

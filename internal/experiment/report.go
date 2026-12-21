@@ -79,7 +79,9 @@ func (f *reportFacts) observe(e ledger.Record, d Object) {
 			count("invalid_checks_failed")
 		}
 		if d["area"] == "dev" {
-			if d["pool"] == "baseline" {
+			if d["pool"] == "baseline" && d["imported"] != nil {
+				count("reused_baseline")
+			} else if d["pool"] == "baseline" {
 				count("baseline_runs")
 			} else {
 				count("runs")
@@ -215,6 +217,18 @@ func Verify(state string) (Object, error) {
 		broken = append(broken, v+": does not match its recorded hash")
 	}
 	problems := Object{"ledger": []string{}, "materials": materials, "harness_versions": broken}
+	if f.inputs["baseline_import"] != nil {
+		tasks := []string{}
+		for task, side := range f.sides {
+			if side == "practice" {
+				tasks = append(tasks, task)
+			}
+		}
+		s := &Session{State: state, Log: filepath.Join(state, "ledger")}
+		if err := s.importBaseline(f.inputs, tasks, false); err != nil {
+			problems["baseline_import"] = []string{err.Error()}
+		}
+	}
 	if len(f.researchers.saved) > 0 {
 		issues := []string{}
 		for _, meta := range f.researchers.saved {
@@ -276,7 +290,20 @@ func WriteReport(state string) (Object, error) {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Experiment %s\n\nGenerated: %s\n\nLedger: %v entries, head `%v`\n\n", filepath.Base(filepath.Dir(state)), report["generated"], report["ledger"].(Object)["entries"], report["ledger"].(Object)["last_hash"])
-	fmt.Fprintf(&b, "Solver: %v. Developer: %v. Scenario record: %v. Split record: %v.\n\nPractice: %v. No blind exam was performed.\n\n", f.scenario["solver_model"], f.scenario["developer_model"], f.scenario["record"], f.splitSeq, f.scenario["practice_tasks"])
+	fmt.Fprintf(&b, "Solver: %v. Developer: %v. Scenario record: %v. Split record: %v.\n\nPractice: %v.\n\n", f.scenario["solver_model"], f.scenario["developer_model"], f.scenario["record"], f.splitSeq, f.scenario["practice_tasks"])
+	exams := report["exams"].([]any)
+	if len(exams) == 0 {
+		b.WriteString("No blind exam was performed.\n\n")
+	}
+	for _, raw := range exams {
+		x := raw.(Object)
+		fmt.Fprintf(&b, "## Exam %v (%v)\n\n", x["exam"], x["status"])
+		for _, item := range x["comparison"].(Object)["rows"].([]any) {
+			r := item.(Object)
+			fmt.Fprintf(&b, "- %v: %v (delta %v, requests %v)\n", r["object"], r["aggregate"], r["delta_text"], r["requests"])
+		}
+		b.WriteString("\n")
+	}
 	if p := report["materials_problems"].([]string); len(p) > 0 {
 		fmt.Fprintf(&b, "Material verification: %v\n\n", p)
 	}

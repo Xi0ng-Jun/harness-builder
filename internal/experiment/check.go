@@ -174,6 +174,9 @@ func (r *Runtime) Check() (string, bool, error) {
 	passed = succeeded(run) && succeeded(score) && invalid["verdict"] == "valid" && usage["requests"] != json.Number("0")
 	facts = Object{"run": record["run"], "run_seconds": record["run_seconds"], "run_command": brief(run), "score_command": brief(score),
 		"invalid": invalid, "score": first, "solver_settings": record["solver_settings"], "model": usage}
+	if imported, ok := r.Plan.Inputs["baseline_import"].(Object); ok && !sameStudy(usage["response_models"], imported["response_models"]) {
+		passed, facts["error"] = false, "Solver response model differs from imported baseline"
+	}
 	if err = step("run_initial", passed, facts); err != nil {
 		return id, false, err
 	}

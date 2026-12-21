@@ -193,6 +193,9 @@ func (o StudyOptions) round(ctx context.Context, parent *Session, reg, spec Obje
 }
 
 func (s *Session) roundSource(spec Object, h *studyStatusLog, researcher bool) (Object, error) {
+	if err := s.importBaseline(s.Plan.Inputs, s.Plan.Project.Tasks.Practice, false); err != nil {
+		return nil, err
+	}
 	var f reportFacts
 	result, err := readResults(s.State, false, &f)
 	if err != nil {

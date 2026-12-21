@@ -905,6 +905,8 @@ def deliveries(cli, env, work, flags):
         assert cli('results')['stage'] == 'delivered'
         assert cli('results', '--list')['experiments'] and cli('status')['ready']
         assert cli('report', code=1)['issues'][0]['code'] == 'INTAKE_ONLY'
+        for cmd in [('view',), ('archive-baseline', '000001'), ('doctor', '--model', 'offline')]:
+            assert cli(*cmd, code=1)['issues'][0]['code'] == 'INTAKE_ONLY'
         del env['HB_INTAKE_DEADLINE']
         print('PASS: standalone foreground and detached delivery, accounting, access failure and tamper detection')
     finally:
@@ -1004,6 +1006,102 @@ def drafts(cli, work, reference):
     assert compare('init', '--agent', 'portable')['differences'] == ['agent.product']
     assert project.read_text() == '[solver]\nproduct = "legacy"\n'
     print('PASS: scoring-first draft, task creation, named splits, reopen, legacy and plan diagnostics')
+
+
+def exam_history_cycle(cli, state):
+    # Construct historical records only. Never pass a private task to a solver.
+    from harness_builder import exam
+    from harness_builder.ledger import Ledger
+    log = Ledger(state / 'ledger')
+    scenario = log.last('scenario')['data']
+    cfg = scenario['config']
+    delivery = log.last('delivery_checked')['data']
+    objects = [dict(name='baseline', version='v0', hash=log.entries('harness_saved')[0]['data']['hash']),
+               dict(name='delivered', version=delivery['version'], hash=delivery['hash'])]
+    start = dict(exam='x0001', objects=objects, tasks=log.last('split_locked')['data']['split']['exam'],
+                 settings=cfg['exam'], limits=cfg['limits'], solver_model=cfg['models']['solver'],
+                 solver_settings=cfg.get('solver_settings', {}), scenario_hash=scenario['hash'])
+    log.append('exam_started', **start)
+    assert cli('results')['stage'] == 'exam_incomplete'
+    runs = []
+    original = log.entries('run_finished')[0]['data']
+    for i, (repeat, task, name) in enumerate(exam.slots(start)):
+        area, run = 'exam/x0001', f'r{i+1:04d}'
+        obj = next(o for o in objects if o['name'] == name)
+        score = 0.25 if name == 'baseline' else 0.75
+        row = dict(exam='x0001', repeat=repeat, task=task, object=name, version=obj['version'],
+                   attempt=1, area=area, run=run, outcome='scored', score=score)
+        record = dict(original, pool='exam', area=area, run=run, task=task, version=obj['version'],
+                      hash=obj['hash'], score=score)
+        log.append_batch([('run_finished', record), ('exam_run', row)])
+        runs.append(row)
+    log.append('exam_finished', exam='x0001', changed_since_start=[], results=exam.results(start, runs))
+    result = cli('results')
+    assert result['stage'] == 'examined' and result['next_action'] == 'review_exam'
+    assert cli('results', '--list')['experiments'][0]['stage'] == 'examined'
+    report = cli('report')
+    assert 'No blind exam' not in Path(report['text']).read_text()
+    compare_history(state, result, json.loads(Path(report['json']).read_text()))
+    log.append('exam_closed', exam='x0001', changed_since_start=[], results={})
+    assert cli('results', code=1)['issues'][0]['code'] == 'HISTORY_INVALID'
+    print('PASS: historical exam progress, accounting, aggregate and report parity; duplicate close refused')
+
+
+def baseline_cycle(cli, env, work, draft):
+    from harness_builder import baseline_import
+    from harness_builder.ledger import Ledger
+    stub = StubModel(key='private-canary').start()
+    env['ANTHROPIC_BASE_URL'] = stub.url
+    stub.reply_text = lambda body: (json.dumps(dict(files={'prompt.txt': 'Change'}, reason='test'))
+                                   if 'This is the portable file editor.' in body.get('system', '') else '{}')
+    try:
+        cli('connect', '--apply', data=draft)
+        assert cli('doctor')['ready'] and not stub.received
+        plan = cli('optimize', '--test')
+        first = cli('optimize', '--foreground', '--accept-plan', plan['plan_id'])
+        assert first['reached']
+        page = Path(cli('view', '--experiment', '000001'))
+        assert page.stat().st_mode & 0o777 == 0o600 and 'private-canary' not in page.read_text()
+        assert '只读快照' in page.read_text() and 'v0' in page.read_text()
+        archived = cli('archive-baseline', '000001')
+        exam_history_cycle(cli, work / '.hb/experiments/000001/state')
+        digest = archived['baseline_sha256']
+        directory = Path(archived['directory'])
+        assert baseline_import.archive_hash(directory) == digest
+        cli('archive-baseline', '000001', code=1)
+        cli('plan', code=1)
+        config = work / 'project.toml'
+        config.write_text(config.read_text().replace('[evaluation]', f'[evaluation]\nbaseline_sha256 = "{digest}"'))
+        approved = cli('optimize')
+        count = len(draft['tasks']['practice'])
+        assert approved['budget']['baseline'] == dict(runs=0, max_runs=0, reused=count)
+        assert approved['baseline_import'] == archived['baseline_import']
+        before = len(stub.received)
+        run = cli('optimize', '--foreground', '--accept-plan', approved['plan_id'])
+        assert run['reached'] and len(stub.received) - before == 3, run
+        assert run['steps'][1] == dict(step='baseline', skipped=True, result=dict(reused=count))
+        state = work / '.hb/experiments/000002/state'
+        ledger = Ledger(state / 'ledger')
+        assert len(ledger.entries('baseline_run')) == count and len(ledger.entries('baseline_imported')) == 1
+        assert not any(e['data']['pool'] == 'baseline' for e in ledger.entries('run_started'))
+        result = cli('results')
+        assert result['baseline']['covered'] == count and result['costs']['baseline']['requests'] == 0
+        report = json.loads(Path(run['report']['json']).read_text())
+        assert report['development']['reused_baseline']['count'] == count
+        compare_history(state, result, report)
+        assert not any(cli('verify').values())
+        (state / 'dev/runs/r0001').chmod(0o700)
+        (state / 'dev/runs/r0001/extra').touch()
+        assert cli('verify', code=1)['baseline_import']
+        stub.reply_model = 'unexpected-model'
+        approved = cli('optimize')
+        bad = cli('optimize', '--foreground', '--accept-plan', approved['plan_id'], code=1)
+        assert bad['stopped_at'] == 'check' and 'response model differs' in str(bad)
+        (directory / '__pycache__').mkdir()
+        cli('plan', code=1)
+        print('PASS: approved native baseline archive, zero replay or recharge, model drift and tamper refusal')
+    finally:
+        stub.stop()
 
 
 def study_cycle(cli, env, work, draft):
@@ -1468,7 +1566,7 @@ def research_methods(cli, env, work, draft):
         stub.stop()
 
 
-def verify(binary, root, reference=None, *, study_only=False):
+def verify(binary, root, reference=None, *, study_only=False, baseline_only=False):
     binary = Path(shutil.copy2(binary, root / 'hb-host'))
     env = dict(PATH='/no-tools', HOME=str(root))
     work = root
@@ -1478,12 +1576,15 @@ def verify(binary, root, reference=None, *, study_only=False):
                              input=json.dumps(data).encode() if data else b'', timeout=15)
         assert b'private-canary' not in run.stdout + run.stderr
         assert run.returncode == code, (args, run.returncode, run.stdout[:2200], run.stderr[:500])
+        if args[0] == 'view' and not code:
+            return run.stdout.decode().strip()
         return json.loads(run.stdout)
 
     assert not cli('system')['runtime_present']
-    if study_only:
+    if study_only or baseline_only:
         env.update(HB_TRUSTED_NATIVE='1', ANTHROPIC_AUTH_TOKEN='private-canary')
-        for name, check in [('researcher', researcher_cycle), ('study-case', study_cycle)]:
+        checks = [('baseline-case', baseline_cycle)] if baseline_only else [('researcher', researcher_cycle), ('study-case', study_cycle)]
+        for name, check in checks:
             work = root
             cli('new', name, '--example', 'tickets-native')
             work = root / name
@@ -1661,6 +1762,11 @@ def verify(binary, root, reference=None, *, study_only=False):
     cli('prepare', '--local', '--apply', '--model', 'offline')
     study_cycle(cli, env, work, draft)
     work = root
+    cli('new', 'baseline-case', '--example', 'tickets-native')
+    work = root / 'baseline-case'
+    cli('prepare', '--local', '--apply', '--model', 'offline')
+    baseline_cycle(cli, env, work, draft)
+    work = root
     cli('new', 'transfer', '--example', 'tickets-native')
     work = root / 'transfer'
     cli('prepare', '--local', '--apply', '--model', 'offline')
@@ -1711,4 +1817,5 @@ def verify(binary, root, reference=None, *, study_only=False):
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='hb static ') as folder:
-        verify(Path(sys.argv[1]).resolve(), Path(folder), study_only='--study-only' in sys.argv[2:])
+        verify(Path(sys.argv[1]).resolve(), Path(folder), study_only='--study-only' in sys.argv[2:],
+               baseline_only='--baseline-only' in sys.argv[2:])

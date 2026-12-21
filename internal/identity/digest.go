@@ -280,6 +280,18 @@ func ProjectedLayout(files map[string]FileEntry, dirs []string) (string, error) 
 }
 
 func Tree(root string) (string, error) {
+	return hashTree(root, false)
+}
+
+// Archive receipts cover every byte, including normally ignored caches.
+func ArchiveTree(root string) (string, error) {
+	if real, err := filepath.EvalSymlinks(root); err != nil || real != root {
+		return "", errors.New("missing or linked archive directory")
+	}
+	return hashTree(root, true)
+}
+
+func hashTree(root string, archive bool) (string, error) {
 	h := sha256.New()
 	buf := make([]byte, 128*1024)
 	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
@@ -292,7 +304,7 @@ func Tree(root string) (string, error) {
 			}
 			return nil
 		}
-		if entry.Name() == "__pycache__" {
+		if !archive && entry.Name() == "__pycache__" {
 			if entry.IsDir() {
 				return filepath.SkipDir
 			}
@@ -314,6 +326,9 @@ func Tree(root string) (string, error) {
 		case info.IsDir():
 			fmt.Fprintf(h, "[\"d\", %s]\n", name)
 		case info.Mode()&os.ModeSymlink != 0:
+			if archive {
+				return errors.New("link in baseline archive")
+			}
 			target, err := os.Readlink(path)
 			if err != nil {
 				return err
@@ -323,6 +338,9 @@ func Tree(root string) (string, error) {
 			}
 			fmt.Fprintf(h, "[\"l\", %s, %s]\n", name, quote(nil, target, true))
 		case info.Mode().IsRegular():
+			if archive && info.Sys().(*syscall.Stat_t).Nlink != 1 {
+				return errors.New("linked baseline file")
+			}
 			sum, err := fileDigest(path, info, buf)
 			if err != nil {
 				return err

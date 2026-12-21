@@ -17,7 +17,7 @@ export PATH="$PWD/hb-0.6.0a4-linux-amd64-static:$PATH"
 hb-host system
 ```
 
-单文件版应显示 `Standalone Go host`，不会调用同目录下的 `runtime/`。内置示例请使用 `tickets-native` 和下文 JSON 接入流程。项目自带的 Python 代码仍需项目解释器。普通文件项目、研究流程或外部代理会话请继续使用兼容版：
+默认发行的单文件版应显示 `Standalone Go host`，不会调用同目录下的 `runtime/`。内置示例请使用 `tickets-native` 和下文 JSON 接入流程。普通文件项目、内置研究方法和成组对照也可用单文件版，项目自带的 Python 代码仍需项目解释器。旧场景和外部代理会话暂用单独的兼容包：
 
 ```sh
 sha256sum -c hb-0.6.0a4-linux-amd64.tar.gz.sha256
@@ -26,7 +26,11 @@ export PATH="$PWD/hb-0.6.0a4-linux-amd64:$PATH"
 hb-host system
 ```
 
-也可以执行 `sh install.sh --archive hb-0.6.0a4-linux-amd64.tar.gz`，将命令安装到 `~/.local/bin`。安装程序不会替换已有安装。卸载使用 `sh install.sh --uninstall`。运行完整工作流需要同目录的 `runtime/`，登记站点后不要移动运行目录。新版将原生程序摘要纳入验题身份；已授权的旧实验仍用原版本和原目录恢复，新版在新目录重新预览和授权。
+也可以执行 `sh install.sh --archive hb-0.6.0a4-linux-amd64-static.tar.gz`，将命令安装到 `~/.local/bin`。安装程序不会替换已有安装。卸载使用 `sh install.sh --uninstall`。只有兼容包需要同目录的 `runtime/`，登记站点后不要移动运行目录。新版将原生程序摘要纳入验题身份；已授权的旧实验仍用原版本和原目录恢复，新版在新目录重新预览和授权。
+
+`hb-host doctor` 检查本机、站点和项目配置，不发模型请求。只有显式指定 `--model MODEL` 才探测模型服务。`hb-host view --experiment 000001 --out review.html` 在状态目录外生成只读离线快照，可能包含公开练习、版本差异及成本，分享前请审阅。核对证据请用 `hb-host verify`。
+
+要复用基线，先用 `hb-host archive-baseline 000001` 导出原始练习运行到 `private/baseline`。审阅后在 `project.toml` 的 `[evaluation]` 中设置命令返回的 `baseline_sha256`，再用 `hb-host --json optimize` 核对 `budget.baseline.reused`。目录存在但未批准、摘要或运行条件不符时拒绝启动；不打算复用时将归档移出项目并移除该配置。复用不再请求模型或计入本次基线用量。
 
 ## 试用工单示例
 

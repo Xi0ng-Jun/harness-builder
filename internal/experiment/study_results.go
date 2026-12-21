@@ -7,6 +7,8 @@ import (
 	"math"
 	"reflect"
 	"strconv"
+
+	"harness-builder/internal/exam"
 )
 
 type studyResultArm struct {
@@ -225,32 +227,6 @@ func studyResultPairKey(value any) (string, error) {
 	return "", errors.New("invalid pair identifier")
 }
 
-func studyResultFsum(values []float64) float64 {
-	partials := make([]float64, 0, len(values))
-	for _, x := range values {
-		i := 0
-		for j := 0; j < len(partials); j++ {
-			y := partials[j]
-			if math.Abs(x) < math.Abs(y) {
-				x, y = y, x
-			}
-			hi := x + y
-			lo := y - (hi - x)
-			if lo != 0 {
-				partials[i] = lo
-				i++
-			}
-			x = hi
-		}
-		partials = append(partials[:i], x)
-	}
-	total := 0.0
-	for _, part := range partials {
-		total += part
-	}
-	return total
-}
-
 func studyPaired(rows []any, sitting Object) (Object, error) {
 	if len(rows) == 0 {
 		return nil, errors.New("study pairs require rows")
@@ -439,7 +415,7 @@ func studyPaired(rows []any, sitting Object) (Object, error) {
 		"contrast":       treatment + " - " + control,
 	}
 	if len(deltas) != 0 {
-		mean := studyResultFsum(deltas) / float64(len(deltas))
+		mean := exam.Sum(deltas) / float64(len(deltas))
 		if math.IsNaN(mean) || math.IsInf(mean, 0) {
 			return nil, errors.New("invalid mean delta")
 		}

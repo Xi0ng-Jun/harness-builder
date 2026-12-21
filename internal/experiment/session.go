@@ -175,6 +175,8 @@ func (s *Session) inspect(id string) error {
 	accepted, delivered := false, false
 	head, err := ledger.Read(s.Log, func(r ledger.Record) error {
 		switch r.Kind {
+		case "exam_started", "exam_run", "exam_finished", "exam_closed":
+			return errors.New("development is closed after an exam starts")
 		case "experiment_started":
 			if r.Seq != 0 || json.Unmarshal(r.Data, &saved) != nil || saved.Experiment.ID != id || saved.Deadline <= 0 || saved.Deadline >= 253402300799 {
 				return errors.New("invalid experiment approval")

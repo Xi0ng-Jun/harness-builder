@@ -51,8 +51,11 @@ func (r *Runtime) steps(first int, actions map[string]bool) ([]any, error) {
 		return nil, err
 	}
 	steps := []any{Object{"step": "check", "skipped": actions["skip_check"], "result": check}}
-	if actions["skip_baseline"] || actions["baseline"] {
+	if actions["skip_baseline"] || actions["baseline"] || actions["reuse"] {
 		var result any
+		if actions["reuse"] {
+			result = Object{"reused": len(r.Plan.Project.Tasks.Practice)}
+		}
 		if actions["baseline"] {
 			runs, missing := []any{}, []any{}
 			for _, id := range r.Plan.Project.Tasks.Practice {
@@ -66,7 +69,7 @@ func (r *Runtime) steps(first int, actions map[string]bool) ([]any, error) {
 			}
 			result = Object{"runs": runs, "without_valid_run": missing}
 		}
-		steps = append(steps, Object{"step": "baseline", "skipped": actions["skip_baseline"], "result": result})
+		steps = append(steps, Object{"step": "baseline", "skipped": actions["skip_baseline"] || actions["reuse"], "result": result})
 	}
 	if actions["summarize"] || actions["skip_development"] {
 		var dev any
@@ -133,7 +136,7 @@ func (r *Runtime) Optimize() (Object, error) {
 			outcome, err := r.delivery(action.Version)
 			accepted = err == nil && outcome == "passed"
 			return workflow.Response{Outcome: outcome}, err
-		case "skip_check", "skip_baseline", "skip_development", "summarize", "rollback":
+		case "reuse", "skip_check", "skip_baseline", "skip_development", "summarize", "rollback":
 			return reply, nil
 		case "finish":
 			result = Object{"target": "deliver", "reached": action.Stopped == "", "stopped_at": nil, "reason": nil}

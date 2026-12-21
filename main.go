@@ -45,6 +45,7 @@ const help = `hb-host [--json] COMMAND [OPTIONS]
   new NAME --example tickets Create a sample project without overwriting files
   new NAME --example tickets-native  Use the built-in solver and weighted JSON rule
   prepare --local --apply    Register this installation for the project
+  doctor [--model MODEL]     Check local settings; probe only with --model
   init [--rule FILE]         Create a draft or review differences without overwriting
   tasks new ID [--tasks DIR] Create a case with separate public input and private label
   connect                    Preview project inputs and grading rules
@@ -58,6 +59,8 @@ const help = `hb-host [--json] COMMAND [OPTIONS]
   status | results           Inspect progress or delivery
   stop [NUMBER]              Stop scheduling work and finish active runs
   report | verify            Write a report or verify saved evidence
+  archive-baseline NUMBER    Export verified practice runs to private/baseline
+  view [--experiment NUMBER] [--out FILE]  Write an offline HTML snapshot
   experience [eN] [--experiment NUMBER]  List saved experience or verify a snapshot
   [--state DIR] study plan | run | status | seal | results  Compare development rounds
   study plan [--pairs N] [--experience DIR | --researcher DIR]

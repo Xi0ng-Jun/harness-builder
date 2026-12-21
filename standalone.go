@@ -214,6 +214,36 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 		args = args[2:]
 	}
 	if !background && !prepareOnly && standalone() {
+		if len(args) > 0 && args[0] == "doctor" {
+			return doctorCLI(args, given, jsonMode)
+		}
+		if code, handled := viewCLI(args, jsonMode); handled {
+			return code, true
+		}
+		if len(args) > 0 && args[0] == "archive-baseline" {
+			if len(args) != 2 || !experimentID.MatchString(args[1]) {
+				return studyUsage(jsonMode, "Use archive-baseline NUMBER."), true
+			}
+			root, err := os.Getwd()
+			var result plan.Object
+			if err == nil {
+				result, err = experiment.ArchiveBaseline(root, args[1])
+			}
+			if err != nil {
+				if jsonMode {
+					json.NewEncoder(os.Stdout).Encode(plan.Object{"stage": "archive-baseline", "ready": false, "issues": []plan.Object{plan.Issue("BASELINE_INVALID", "baseline", err.Error())}})
+				} else {
+					fmt.Fprintln(os.Stderr, "hb-host:", err)
+				}
+				return 1, true
+			}
+			if jsonMode {
+				json.NewEncoder(os.Stdout).Encode(result)
+			} else {
+				fmt.Printf("%s\nReview the archive, then set [evaluation] baseline_sha256 = %q\n", result["directory"], result["baseline_sha256"])
+			}
+			return 0, true
+		}
 		if code, handled := studyCLI(args, given, jsonMode); handled {
 			return code, true
 		}

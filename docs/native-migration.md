@@ -14,6 +14,9 @@
 
 | 模块 | 当前状态 | 验收证据或待办 |
 | --- | --- | --- |
+| 静态发行 | 默认发布单文件版，兼容包仅作独立构建产物。`doctor` 默认只检查配置，`view` 可在不锁定运行的情况下生成离线页面 | `doctor_test.go`、`view_test.go`、`tools/verify_static.py` 覆盖受限接入、凭证遮蔽、写入边界、运行中的半行、版本差异与大目录回退 |
+| 练习基线复用 | 文件项目可导出并显式批准基线，按冻结条件验证后复用，费用与历史来源分开记录 | `tools/verify_static.py BINARY --baseline-only` 对照旧版目录摘要、报告与成本。`internal/experiment/import_test.go` 覆盖中断恢复、重复记录和篡改拒绝 |
+| 考试历史 | 单文件版读取已有考试记录，按逐次尝试复算分数、统计费用和差值，考试开始后禁止继续开发。此能力不授予本机盲考权限 | `internal/exam`、`internal/experiment/exam_report_test.go` 及基线专项中的合成账本对照，不代表独立判卷已实现 |
 | 入口、示例创建、实验列表和事件 | 已接入 Go | `go test ./...`、`tools/verify_native.py` 脱离运行目录查询、`tools/bench_history.py` 对比旧结果 |
 | 模型转发与计量 | Go 实现，发行包由 Python 调度器经管道调用 | 原网关测试、`tests/test_gateway_migration.py` 双向恢复、流式与非流式计量、并发和断连；尚需移除调度桥接 |
 | 内置开发与做题 Agent、工具调用 | 单文件版由 Go 宿主通过标准输入输出提供 `status`、`run`、`deliver` 以及 `research-v2` 的显式 `fallback`，独立进程运行内置开发与做题 Agent | `internal/portable` 和发行包测试覆盖可编辑文件范围、练习反馈、提名、交付、外部 Python 程序和内置做题两条路径 |

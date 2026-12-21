@@ -17,17 +17,27 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: uv python install 3.13.15
       - run: CGO_ENABLED=0 go test ./...
-      - run: go test -race ./...
+      - run: GORACE=atexit_sleep_ms=0 go test -race ./...
       - run: CGO_ENABLED=0 GOAMD64=v1 go build -o "$RUNNER_TEMP/hb-host" .
       - run: uv run --no-project --python 3.13.15 --with pytest python -B tools/test_native_gateway.py "$RUNNER_TEMP/hb-host" -q tests/test_gateway.py tests/test_gateway_migration.py tests/test_batches.py tests/test_report.py tests/test_exam.py tests/test_develop.py tests/test_delivery.py
       - run: uv run --no-project --python 3.13.15 --with pytest python -B -m pytest -q
         env:
           PYTHONPATH: src
-      - name: Build and test extracted native bundle
+      - name: Build and test standalone release
         run: |
-          python3 tools/build_native.py "$(dirname "$(dirname "$(uv python find --managed-python 3.13.15)")")"
-          python3 tools/verify_native.py dist-release/hb-*.tar.gz
+          python3 tools/build_native.py --static
+          (cd dist-release && sha256sum -c hb-*-static.tar.gz.sha256)
+          tar -xzf dist-release/hb-*-static.tar.gz -C "$RUNNER_TEMP" --strip-components=1
+          uv run --no-project --python 3.13.15 python -B tools/verify_static.py "$RUNNER_TEMP/hb-host"
           cp install.sh dist-release/
+      - name: Verify compatibility engine separately
+        run: |
+          python3 tools/build_native.py "$(dirname "$(dirname "$(uv python find --managed-python 3.13.15)")")" --output compat-release
+          uv run --no-project --python 3.13.15 python -B tools/verify_native.py compat-release/hb-*.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harness-builder-linux-amd64-compat
+          path: compat-release/
       - uses: actions/upload-artifact@v4
         with:
           name: harness-builder-linux-amd64
