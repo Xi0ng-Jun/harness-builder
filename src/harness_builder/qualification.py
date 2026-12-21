@@ -5,6 +5,7 @@ from dataclasses import replace
 import json
 import math
 import os
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -12,13 +13,17 @@ from uuid import uuid4
 from . import evaluation, project, setup, tasks_check
 from .project_paths import ConfigError, disjoint, resolve
 from .state import exclusive
+from .portable import NATIVE_BINARY as EVIDENCE_BINARY
+
+
+def _binding(inputs: dict) -> dict:
+    return {'evaluation': inputs['evaluation_id'], 'checks': inputs['checks'],
+            'new_verifier': inputs['new_verifier'], 'solver': inputs['products']['solver'],
+            'harness': inputs['harness'], 'run_seconds': inputs['limits']['run_seconds']}
 
 
 def identity(inputs: dict) -> str:
-    return evaluation.digest({'evaluation': inputs['evaluation_id'], 'checks': inputs['checks'],
-                              'new_verifier': inputs['new_verifier'],
-                              'solver': inputs['products']['solver'], 'harness': inputs['harness'],
-                              'run_seconds': inputs['limits']['run_seconds']})
+    return evaluation.digest(_binding(inputs))
 
 
 def _write(path: Path, data: dict) -> None:
@@ -191,6 +196,27 @@ def run(config: project.Project, site: project.Site, inputs: dict, *, evidence_f
 def read(config: project.Project, grading: dict, inputs: dict) -> tuple[dict | None, str | None]:
     """Read back both the host summary and each original result, including failed steps."""
     root = _folder(config)
+    if EVIDENCE_BINARY and 'HB_INTAKE_DEADLINE' not in os.environ:
+        tasks = grading['tasks']
+        request = dict(root=str(root.absolute()), binding=_binding(inputs), order=list(inputs['checks']),
+                       tasks=list(tasks), verifiers={k: v['verifier'] for k, v in tasks.items()},
+                       sides={tid: side for side, ids in config.split.items() for tid in ids})
+        result = subprocess.run([EVIDENCE_BINARY, '_read-qualification'], env={}, capture_output=True,
+                                input=json.dumps(request, allow_nan=False).encode())
+        if result.returncode:
+            raise ConfigError('Cannot verify qualification evidence')
+        try:
+            reply = json.loads(result.stdout)
+            report, reason = reply['report'], reply['reason']
+            if reason not in ('', 'VALIDATION_REQUIRED', 'VALIDATION_INCOMPLETE', 'VALIDATION_DAMAGED',
+                              'VALIDATION_FAILED', 'VALIDATION_COVERAGE'):
+                raise ValueError
+            if not reason and (not isinstance(report, dict) or report.get('identity') != identity(inputs)
+                               or report.get('covered') != list(inputs['checks'])):
+                raise ValueError
+            return report, reason or None
+        except (ValueError, KeyError, TypeError):
+            raise ConfigError('Invalid qualification response') from None
     key = identity(inputs)
     marker = root / f'{key}.json'
     if not marker.exists():
