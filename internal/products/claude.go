@@ -1,0 +1,124 @@
+package products
+
+import (
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// claudeOurs are the arguments the launcher sets; the harness's are dropped.
+var claudeOurs = []string{"--model", "--effort", "--permission-mode", "--output-format", "--input-format",
+	"--fallback-model"}
+
+// claudeModelSlots is every place Claude Code takes a model name from, so that
+// background and sub-agent calls use the one model the run is allowed.
+var claudeModelSlots = []string{"ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+	"ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+	"CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_AUTO_MODE_MODEL",
+	"CLAUDE_CODE_BG_CLASSIFIER_MODEL"}
+
+var claudeFixedEnv = map[string]string{"DISABLE_NON_ESSENTIAL_MODEL_CALLS": "1",
+	"CLAUDE_CODE_TWO_STAGE_CLASSIFIER": "false", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+	"API_TIMEOUT_MS": "3000000", "IS_SANDBOX": "1"} // IS_SANDBOX: lets root run without permission prompts
+
+var claudeEfforts = []string{"low", "medium", "high", "max"}
+
+// claudeArguments is the harness's arguments without the ones that are ours, then ours.
+func claudeArguments(argv []string, model, effort string) []string {
+	kept, skip := []string{}, false
+	for _, arg := range argv {
+		switch {
+		case skip:
+			skip = false
+		case slices.Contains(claudeOurs, arg):
+			skip = true
+		case !hasOursPrefix(arg):
+			kept = append(kept, arg)
+		}
+	}
+	kept = append(kept, "--print", "--verbose", "--output-format", "stream-json", "--model", model,
+		"--permission-mode", "bypassPermissions")
+	if effort != "" {
+		kept = append(kept, "--effort", effort)
+	}
+	return kept
+}
+
+func hasOursPrefix(arg string) bool {
+	for _, name := range claudeOurs {
+		if strings.HasPrefix(arg, name+"=") {
+			return true
+		}
+	}
+	return false
+}
+
+// claudeEnvironment points Claude Code at the gateway with the one model.
+func claudeEnvironment(e environ, model, sessions string) (environ, error) {
+	if err := e.require("HB_MODEL_URL", "HB_MODEL_KEY"); err != nil {
+		return nil, err
+	}
+	out := e.clone()
+	delete(out, "ANTHROPIC_AUTH_TOKEN")
+	for _, slot := range claudeModelSlots {
+		out[slot] = model
+	}
+	for k, v := range claudeFixedEnv {
+		out[k] = v
+	}
+	out["ANTHROPIC_BASE_URL"] = e["HB_MODEL_URL"]
+	out["ANTHROPIC_API_KEY"] = e["HB_MODEL_KEY"]
+	out["CLAUDE_CONFIG_DIR"] = sessions
+	return out, nil
+}
+
+func claudeSolver(f Fixed, runtime string, args []string, e environ) (Plan, error) {
+	if err := f.checkKeys("Claude Code", "reasoning_effort", "max_output_tokens"); err != nil {
+		return Plan{}, err
+	}
+	effort, err := f.effort("Claude Code", claudeEfforts...)
+	if err != nil {
+		return Plan{}, err
+	}
+	limit, err := f.maxOutputTokens()
+	if err != nil {
+		return Plan{}, err
+	}
+	logs, err := logsDir(e)
+	if err != nil {
+		return Plan{}, err
+	}
+	sessions := filepath.Join(logs, "claude-config")
+	env, err := claudeEnvironment(e, f.Model, sessions)
+	if err != nil {
+		return Plan{}, err
+	}
+	if effort != "" {
+		env["CLAUDE_CODE_EFFORT_LEVEL"] = effort
+	}
+	if limit != "" {
+		env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = limit
+	}
+	binary := program(runtime, "claude")
+	return Plan{Argv: append([]string{binary}, claudeArguments(args, f.Model, effort)...), Env: env.list(),
+		Dirs: []string{sessions}}, nil
+}
+
+func claudeDeveloper(args []string, e environ) (Plan, error) {
+	if err := e.require("HB_MODEL", "HOME", "HB_BRIEF"); err != nil {
+		return Plan{}, err
+	}
+	runtime, err := absEnv(e, "HB_DEVELOPER_RUNTIME")
+	if err != nil {
+		return Plan{}, err
+	}
+	model := e["HB_MODEL"]
+	sessions := filepath.Join(e["HOME"], ".claude")
+	env, err := claudeEnvironment(e, model, sessions)
+	if err != nil {
+		return Plan{}, err
+	}
+	binary := program(runtime, "claude")
+	return Plan{Argv: append([]string{binary}, claudeArguments(args, model, "")...), Env: env.list(),
+		Stdin: e["HB_BRIEF"], Dirs: []string{sessions}}, nil
+}

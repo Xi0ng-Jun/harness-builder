@@ -1,0 +1,13 @@
+{
+  "name": "codex",
+  "harness": "harness",
+  "developer": true,
+  "api": "responses",
+  "version_command": ["bin/codex", "--version"],
+  "settings": {
+    "reasoning_effort": {
+      "values": ["low", "medium", "high", "xhigh"],
+      "request_path": "reasoning.effort"
+    }
+  }
+}

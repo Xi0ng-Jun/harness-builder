@@ -1,0 +1,11 @@
+{
+  "name": "claude-code",
+  "harness": "harness",
+  "developer": true,
+  "api": "messages",
+  "version_command": ["bin/claude", "--version"],
+  "settings": {
+    "reasoning_effort": {"values": ["low", "medium", "high", "max"], "request_path": "output_config.effort"},
+    "max_output_tokens": {"type": "positive_integer", "request_path": "max_tokens"}
+  }
+}
