@@ -177,6 +177,8 @@ func DiscoverPortable(root, given string) (Object, error) {
 }
 
 type Discovery struct {
+	TablePath                      string
+	Table                          *Table
 	Portable                       bool
 	Inputs, Labels, Practice, Exam string
 	Arguments                      []string
@@ -236,7 +238,19 @@ func Discover(root, given string, options Discovery) (Object, error) {
 	if err != nil {
 		return nil, err
 	}
-	if info, err := os.Stat(filepath.Join(root, "runtime")); len(roots) == 0 && err == nil && info.IsDir() {
+	var table *projection
+	protected := roots
+	if options.Table != nil {
+		table, err = options.Table.read(root, options.TablePath)
+		if err != nil {
+			return nil, err
+		}
+		protected = []string{filepath.Clean(options.TablePath)}
+		if options.Table.Reserved != "" {
+			protected = append(protected, filepath.Clean(options.Table.Reserved))
+		}
+	}
+	if info, err := os.Stat(filepath.Join(root, "runtime")); table == nil && len(roots) == 0 && err == nil && info.IsDir() {
 		return nil, nil
 	}
 	inv := inventory{remaining: 2000, dataRoots: roots}
@@ -249,7 +263,7 @@ func Discover(root, given string, options Discovery) (Object, error) {
 	}
 	if len(roots) > 0 {
 		inv.trees = []tree{{roots[0], options.Practice, options.Exam}, {roots[1], options.Practice, options.Exam}}
-	} else if len(inv.trees) == 0 {
+	} else if table == nil && len(inv.trees) == 0 {
 		for _, item := range files {
 			if item.IsDir() {
 				base := filepath.Join(root, item.Name())
@@ -270,7 +284,7 @@ func Discover(root, given string, options Discovery) (Object, error) {
 			}
 		}
 	}
-	if len(inv.trees) == 0 {
+	if table == nil && len(inv.trees) == 0 {
 		return nil, nil
 	}
 	inputs, answers, graders, programs, editable, notes, wrong := []string{}, []string{}, []string{}, []string{}, []string{}, []string{}, []string{}
@@ -302,10 +316,10 @@ func Discover(root, given string, options Discovery) (Object, error) {
 	}
 	for _, item := range files {
 		name := item.Name()
+		if separate(name, protected) != nil {
+			continue
+		}
 		if item.IsDir() {
-			if separate(name, roots) != nil {
-				continue
-			}
 			switch name {
 			case "materials", "notes":
 				notes = append(notes, name)
@@ -400,7 +414,7 @@ func Discover(root, given string, options Discovery) (Object, error) {
 			issue("SCORING_RULE_REQUIRED", "evaluation.rule", "Identify the fixed scorer. Do not invent a scoring rule.", true)
 		}
 	}
-	if program == "" || prompt == "" || label == "" || source.path == "" {
+	if program == "" || prompt == "" || table == nil && (label == "" || source.path == "") {
 		issue("PROGRAM_INPUT_REQUIRED", "draft", "Confirm program, prompt and input/label trees. Without a program use connect --agent portable.", false)
 	}
 	if program == "" && len(available) > 0 {
@@ -412,24 +426,32 @@ func Discover(root, given string, options Discovery) (Object, error) {
 	if !exists {
 		issue("SITE_REQUIRED", "site.toml", "Run hb-host prepare --local --apply.", false)
 	}
-	practice, err := names(root, source.path, source.practice)
-	if err != nil {
-		return nil, err
-	}
-	exam, err := names(root, source.path, source.exam)
-	if err != nil {
-		return nil, err
-	}
+	var practice, exam []string
+	var tasks Object
 	unused := []string{}
-	for _, folder := range []string{source.path, label} {
-		if folder != "" {
-			items, err := visible(filepath.Join(root, folder))
-			if err != nil {
-				return nil, err
-			}
-			for _, item := range items {
-				if item.IsDir() && item.Name() != source.practice && item.Name() != source.exam {
-					unused = append(unused, filepath.Join(folder, item.Name()))
+	if table != nil {
+		practice, exam = table.practice, table.exam
+		tasks = Object{"path": options.TablePath, "table": options.Table, "practice": practice, "exam": exam}
+	} else {
+		practice, err = names(root, source.path, source.practice)
+		if err != nil {
+			return nil, err
+		}
+		exam, err = names(root, source.path, source.exam)
+		if err != nil {
+			return nil, err
+		}
+		tasks = Object{"path": source.path, "labels": label, "practice_dir": source.practice, "exam_dir": source.exam, "practice": practice, "exam": exam}
+		for _, folder := range []string{source.path, label} {
+			if folder != "" {
+				items, err := visible(filepath.Join(root, folder))
+				if err != nil {
+					return nil, err
+				}
+				for _, item := range items {
+					if item.IsDir() && item.Name() != source.practice && item.Name() != source.exam {
+						unused = append(unused, filepath.Join(folder, item.Name()))
+					}
 				}
 			}
 		}
@@ -439,7 +461,7 @@ func Discover(root, given string, options Discovery) (Object, error) {
 		name = "experiment"
 	}
 	result["draft"] = Object{"format": 2, "name": name, "mode": "paired", "materials": Object{"paths": notes},
-		"tasks":      Object{"path": source.path, "labels": label, "practice_dir": source.practice, "exam_dir": source.exam, "practice": practice, "exam": exam},
+		"tasks":      tasks,
 		"agent":      Object{"runtime": program, "model": model, "editable": agentFiles, "env": env},
 		"evaluation": Object{"rule": grader, "artifact": "result.json", "wrong": unique(wrong), "scores": []int{}},
 		"developer":  Object{"product": developer, "model": model, "hours": 0.5, "requests": 40}}

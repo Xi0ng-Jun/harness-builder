@@ -42,6 +42,7 @@ const help = `hb-host [--json] COMMAND [OPTIONS]
   new NAME --example tickets-native  Use the built-in solver and weighted JSON rule
   prepare --local --apply    Register this installation for the project
   connect                    Preview project inputs and grading rules
+  --json connect --table FILE --per-case [--reserved-table FILE]  Project CSV or JSONL rows
   --json connect --apply [--time-limit 30m]  Create from a confirmed draft on stdin
   plan [--test | --test-one ID]  Review a plan or check its samples offline
   try TASK [--accept-plan ID]  Preview or authorize one public solver attempt

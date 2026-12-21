@@ -33,6 +33,7 @@ type Project struct {
 	Mode         string     `json:"mode"`
 	Tasks        struct {
 		Path        string            `json:"path"`
+		Table       *Table            `json:"table"`
 		Labels      string            `json:"labels"`
 		PracticeDir string            `json:"practice_dir"`
 		ExamDir     string            `json:"exam_dir"`
@@ -157,15 +158,25 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 	// existing adapters. Never reinterpret a user-supplied program as built in.
 	python := standalone && filepath.Ext(rule) == ".py"
 	entry, _ := agent["runtime"].(string)
-	if data["mode"] != "paired" || (entry != "@portable" && !(standalone && filepath.Ext(entry) == ".py")) || dev["product"] != "portable" || (!strings.HasSuffix(rule, ".score.json") && !python) || tasks["table"] != nil || dev["method"] != nil && dev["method"] != "default" {
+	if data["mode"] != "paired" || (entry != "@portable" && !(standalone && filepath.Ext(entry) == ".py")) || dev["product"] != "portable" || (!strings.HasSuffix(rule, ".score.json") && !python) || !standalone && tasks["table"] != nil || dev["method"] != nil && dev["method"] != "default" {
 		return nil, nil, nil
 	}
 	if _, ok := data["deadline"]; ok {
 		return nil, nil, errors.New("Do not set deadline in the draft. Use --time-limit on connect --apply.")
 	}
+	taskFields := "path labels practice_dir exam_dir practice exam"
+	if tasks["table"] != nil {
+		taskFields = "path table practice exam"
+		if err = fields(tasks, "table", "input label id split practice exam per_case", "reserved"); err != nil {
+			return nil, nil, err
+		}
+		if value, ok := tasks["table"].(Object)["reserved"]; ok && value == "" {
+			return nil, nil, errors.New("expected reserved table path")
+		}
+	}
 	for _, s := range []struct{ name, required, optional string }{
 		{"", "format name mode tasks agent evaluation developer", "materials limits"},
-		{"tasks", "path labels practice_dir exam_dir practice exam", "groups"},
+		{"tasks", taskFields, "groups"},
 		{"agent", "runtime model editable env", "hours_per_task files args"},
 		{"evaluation", "rule artifact wrong scores", "args field"},
 		{"developer", "product model hours requests", "method"},
@@ -254,10 +265,14 @@ func (p *Project) validate() error {
 	if err := p.programOptions(); err != nil {
 		return err
 	}
-	if !p.trial() && (len(p.Tasks.Exam) == 0 || strings.TrimSpace(p.Tasks.ExamDir) == "") {
+	if !p.trial() && (len(p.Tasks.Exam) == 0 || p.Tasks.Table == nil && strings.TrimSpace(p.Tasks.ExamDir) == "") {
 		return errors.New("SPLIT_REQUIRED: reserve independent cases or select one public trial")
 	}
-	for _, name := range []string{p.Agent.Editable[0], p.Tasks.Path, p.Tasks.Labels, p.Tasks.PracticeDir} {
+	paths := []string{p.Agent.Editable[0], p.Tasks.Path}
+	if p.Tasks.Table == nil {
+		paths = append(paths, p.Tasks.Labels, p.Tasks.PracticeDir)
+	}
+	for _, name := range paths {
 		if strings.TrimSpace(name) == "" {
 			return errors.New("missing project path")
 		}

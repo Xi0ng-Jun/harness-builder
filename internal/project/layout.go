@@ -20,8 +20,8 @@ type stagedFile struct {
 	source, content, digest string
 }
 
-// TaskLayout keeps source references, not copies of the dataset, during plan
-// preview. Samples are independent private trees, never public task inputs.
+// Retain file references or selected table cells, never whole table records.
+// Samples are independent private trees, never public task inputs.
 type TaskLayout struct {
 	Tasks  Object `json:"tasks"`
 	Checks Object `json:"checks"`
@@ -84,10 +84,7 @@ func (p *Project) Layout() (*TaskLayout, error) {
 		settings = literal(string(data))
 	}
 	for _, item := range p.Cases {
-		truth, err := from(item.Label)
-		if err != nil {
-			return nil, err
-		}
+		truth := item.truth
 		wrong, err := from(item.Wrong)
 		if err != nil {
 			return nil, err
@@ -104,7 +101,7 @@ func (p *Project) Layout() (*TaskLayout, error) {
 		}
 		files := map[string]stagedFile{
 			"instruction.md": literal(fmt.Sprintf("Process input.txt for %s and write %s.", item.ID, artifact)),
-			"task.toml":      spec, "environment/input.txt": {source: filepath.Join(p.Root, item.Source), digest: item.Digest},
+			"task.toml":      spec, "environment/input.txt": item.input,
 		}
 		for name, f := range tests {
 			files["tests/"+name] = f

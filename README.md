@@ -36,6 +36,15 @@ hb-host connect --apply
 
 若目录名称不符合默认约定，发现时可显式指定，例如 `hb-host --json connect --inputs raw --labels expected-files --practice-value tune --exam-value sealed`。输入和标签目录须各含这两个分组。映射已包含在草稿内，`--check` 和 `--apply` 无需重复传入。
 
+对于能逐行独立评分、最后等权平均的数据，单文件版可直接读取 UTF-8 CSV 或 JSONL：
+
+```sh
+hb-host --json connect --agent portable --table cases.csv --per-case
+hb-host --json connect --agent portable --table dev.jsonl --reserved-table eval.jsonl --per-case --input-field question --label-field answer
+```
+
+单表默认列名为 `id`、`input`、`label`、`split`，分组值为 `dev`、`test`。列名可用 `--id-field`、`--input-field`、`--label-field`、`--split-field` 指定，分组值可用 `--practice-value`、`--exam-value` 指定。双表按文件分组，不读分组列。只把选定的输入放进做题目录，标签和错例用于判分，不要把原表加入公开资料。案例 ID 或分组变化时需要重新核对映射。整批评分的项目不能用 `--per-case` 代替原有指标。
+
 审阅程序和评分脚本后再授权执行：
 
 ```sh
@@ -85,7 +94,7 @@ hb-host --json events 000001 --from 0 --limit 100
 
 只想试一道公开题时，用 `hb-host --json try D01` 获取一次性授权 ID（等待确认时退出码为 1），再用 `HB_TRUSTED_NATIVE=1 hb-host --json try D01 --accept-plan ID` 执行。它只跑一次初始做题版本，不创建正式实验。做题时间最多 180 秒，模型请求最多 3 次，用户设置更低时沿用更低的上限。调用前写入 `.hb/exposures.jsonl`；失败或中断仍保留记录，不能把已公开的题目及关联题改作盲考题。仅一道公开题时可试跑，不可正式优化。
 
-单文件版尚未覆盖普通文件项目的 `runtime/` 和 `grading/` 程序包、表格接入、研究和经验复用。保留原发行包处理这些项目。两种本机方式都不提供权限隔离，交付试跑和练习成绩均不是盲考结果。
+单文件版尚未覆盖普通文件项目的 `runtime/` 和 `grading/` 程序包、研究和经验复用。保留原发行包处理这些项目。两种本机方式都不提供权限隔离，交付试跑和练习成绩均不是盲考结果。
 
 发行包的兼容命令通过 `exec` 进入随包 CPython 引擎，保留进程信号与退出码。构建机需要 Go 1.24+、Python 3.12+、GNU tar、readelf 和干净的 python-build-standalone 3.13 x86_64 GNU 安装目录（本版使用 uv 管理的 3.13.15）。不要用个人虚拟环境做发行前缀。仅构建机需预先缓存 `go.sum` 锁定的 TOML 解析库，目标服务器无需安装。
 

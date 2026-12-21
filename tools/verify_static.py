@@ -1,4 +1,5 @@
 """Black-box checks for the single executable, with no interpreter on its PATH."""
+import csv
 import json
 import fcntl
 import os
@@ -499,6 +500,95 @@ print(Path('output').read_text())
         stub.stop()
 
 
+def table_project(cli, env, work, reference, separate):
+    from harness_builder import trial
+    rows = [dict(number='样例 1', question='visible,\r\ninput', answer=dict(queue='PAY', priority='P1'), part='tune'),
+            dict(number=123, question='second public input', answer=dict(queue='SUP', priority='P2'), part='tune'),
+            dict(number='z', question='withheld-canary', answer=dict(queue='gold-canary', priority='P2'), part='sealed')]
+    for row in rows:
+        row['unmapped'] = 'omitted-canary'
+    args = ['connect', '--agent', 'portable', '--input-field', 'question', '--label-field', 'answer', '--id-field', 'number']
+    if separate:
+        rows[0]['question'] = {'z': [1.0, '订单'], 'a': False}
+        for name, selected in [('dev.jsonl', rows[:2]), ('reserved.jsonl', rows[2:])]:
+            (work / name).write_text(''.join(json.dumps(row) + '\n' for row in selected))
+        changed = work / 'reserved.jsonl'
+        args += ['--table', 'dev.jsonl', '--reserved-table', 'reserved.jsonl']
+    else:
+        changed = work / 'data.csv'
+        with changed.open('w', newline='', encoding='utf-8-sig') as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+            writer.writeheader()
+            for row in rows:
+                writer.writerow(dict(row, answer=json.dumps(row['answer'])))
+        args += ['--table', 'data.csv', '--split-field', 'part', '--practice-value', 'tune', '--exam-value', 'sealed']
+    assert cli(*args, code=1)['issues'][0]['code'] == 'METRIC_SCOPE_REQUIRED'
+    args.append('--per-case')
+    preview = cli(*args)
+    assert 'canary' not in json.dumps(preview) and 'visible' not in json.dumps(preview)
+    if reference:
+        old = cli(*args, exe=reference)
+        for k in ('draft', 'cases', 'candidates', 'contract', 'issues', 'unselected'):
+            assert old[k] == preview[k], (k, old[k], preview[k])
+    draft = preview['draft']
+    tasks = draft['tasks']
+    first = tasks['practice'][0]
+    assert first.startswith('case-') and tasks['practice'][1:] == ['123'] and tasks['exam'] == ['z']
+    draft['evaluation']['scores'] = [1, 0, 0]
+    invalid = dict(draft, tasks=dict(tasks, practice=['123', first]))
+    assert cli('connect', '--check', data=invalid, code=1)['issues'][0]['code'] == 'SPLIT_REQUIRED'
+    for name in {tasks['path'], changed.name}:
+        invalid = dict(draft, materials={'paths': [name]})
+        assert cli('connect', '--check', data=invalid, code=1)['issues']
+    assert cli('connect', '--check', data=draft)['split']['exam'] == ['z']
+    assert cli('connect', '--apply', data=draft)['created']
+    assert 'canary' not in (work / 'project.toml').read_text()
+    stub = StubModel(key='private-canary').start()
+    env['ANTHROPIC_BASE_URL'] = stub.url
+    seen = []
+
+    def reply(body):
+        seen.append(json.dumps(body))
+        if 'This is the portable file editor.' in body.get('system', ''):
+            return json.dumps(dict(files={'prompt.txt': 'table candidate'}, reason='nominate'))
+        return json.dumps(rows[0]['answer'])
+
+    stub.reply_text = reply
+    try:
+        initial = cli('plan')
+        if reference:
+            old = cli('plan', exe=reference)
+            for k in ('budget', 'split', 'checks', 'check_samples', 'scoring', 'program', 'tasks'):
+                assert old[k] == initial[k], (k, old[k], initial[k])
+        plan = cli('optimize', '--test')
+        assert plan['launch_ready'] and not seen and 'canary' not in json.dumps(plan)
+        launch = ('optimize', '--accept-plan', plan['plan_id'], '--foreground')
+        saved = changed.read_bytes()
+        changed.write_bytes(saved.replace(b'gold-canary', b'other-canary'))
+        assert cli('plan')['evaluation_id'] != initial['evaluation_id']
+        assert cli(*launch, code=1)['issues'][0]['code'] == 'PLAN_CHANGED' and not seen
+        changed.write_bytes(saved)
+        assert cli('try', 'z', code=1)['issues']
+        proposal = cli('try', first, code=1)
+        assert cli('try', first, '--accept-plan', proposal['plan_id'])['score'] == 1
+        expected = trial._cases(work, tasks)(first)
+        assert expected.items() <= trial.read(work)[0].items()
+        done = cli(*launch)
+        assert done['reached'] and len(seen) == 6 and all('canary' not in body for body in seen)
+        state = work / '.hb/experiments/000001/state'
+        scene = state / 'frozen/scenario'
+        question = rows[0]['question']
+        text = json.dumps(question, ensure_ascii=False) if separate else question
+        assert (scene / 'practice' / first / 'environment/input.txt').read_bytes() == text.encode()
+        assert not (scene / 'practice/z').exists() and not list(scene.rglob(changed.name))
+        assert 'gold-canary' in (scene / 'tasks/z/tests/case/label').read_text()
+        assert not any(cli('verify').values())
+        compare_history(state, cli('results'), json.loads(Path(done['report']['json']).read_bytes()))
+        print('PASS: per-case table mappings, exposure, consent, private labels and delivery:', changed.suffix)
+    finally:
+        stub.stop()
+
+
 def compare_history(state, result, actual):
     # The reference reader is used only by this test, never by the CLI.
     from harness_builder import report, results
@@ -694,6 +784,15 @@ def verify(binary, root, reference=None):
         for field in ('budget', 'experiment', 'models', 'split', 'scoring'):
             assert expected[field] == actual[field], (field, expected[field], actual[field])
     env.update(ANTHROPIC_AUTH_TOKEN='private-canary', ANTHROPIC_BASE_URL='http://127.0.0.1:1')
+    for separate in (False, True):
+        work = root
+        name = 'jsonl' if separate else 'csv'
+        cli('new', name, '--example', 'tickets-native')
+        work = root / name
+        cli('prepare', '--local', '--apply', '--model', 'offline')
+        table_project(cli, env, work, reference, separate)
+    work = root / 'tickets'
+    env['ANTHROPIC_BASE_URL'] = 'http://127.0.0.1:1'
     configured = cli('plan')
     assert configured['launch_ready'] and configured['plan_id'] == result['plan_id']
     preview = cli(*flags)

@@ -80,7 +80,10 @@ func index(dir string) (map[string]string, error) {
 	return out, nil
 }
 
-type Case struct{ ID, Side, Source, Label, Wrong, Digest, Group string }
+type Case struct {
+	ID, Side, Source, Wrong, Digest, Group string
+	input, truth                           stagedFile
+}
 
 func (p *Project) checkExposures() error {
 	dir := filepath.Join(p.Root, ".hb")
@@ -138,11 +141,7 @@ func (p *Project) checkExposures() error {
 	return nil
 }
 
-func samples(weights worker.Weights, label, wrong string) error {
-	reference, err := os.ReadFile(label)
-	if err != nil {
-		return err
-	}
+func samples(weights worker.Weights, reference []byte, wrong string) error {
 	raw, err := os.ReadFile(wrong)
 	if err != nil {
 		return err
@@ -189,16 +188,33 @@ func (p *Project) validateFiles() error {
 		return path, nil
 	}
 	tasks, grade := p.Tasks, p.Evaluation
-	inputs, err := add(tasks.Path, true, false)
+	inputs, err := add(tasks.Path, tasks.Table == nil, false)
 	if err != nil {
 		return err
 	}
-	if slices.Contains(labels, strings.ToLower(filepath.Base(inputs))) || slices.Contains([]string{"label", "answer", "reference", "target"}, strings.ToLower(filepath.Base(inputs))) || slices.Contains(strings.Fields("reserved holdout exam test eval blind"), strings.ToLower(tasks.PracticeDir)) {
-		return errors.New("SPLIT_REQUIRED: keep labels and reserved inputs out of practice.")
-	}
-	answers, err := add(tasks.Labels, true, false)
-	if err != nil {
-		return err
+	var answers string
+	var table *projection
+	if tasks.Table != nil {
+		if tasks.Table.Reserved != "" {
+			if _, err = add(tasks.Table.Reserved, false, false); err != nil {
+				return err
+			}
+		}
+		table, err = tasks.Table.read(root, tasks.Path)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(table.practice, tasks.Practice) || !slices.Equal(table.exam, tasks.Exam) {
+			return errors.New("SPLIT_REQUIRED: table case IDs or assignments changed; review the mapping.")
+		}
+	} else {
+		if answerName(filepath.Base(inputs)) || reservedName(tasks.PracticeDir) {
+			return errors.New("SPLIT_REQUIRED: keep labels and reserved inputs out of practice.")
+		}
+		answers, err = add(tasks.Labels, true, false)
+		if err != nil {
+			return err
+		}
 	}
 	rule, err := add(grade.Rule, false, false)
 	if err != nil {
@@ -278,22 +294,25 @@ func (p *Project) validateFiles() error {
 		if p.trial() && split.side == "exam" {
 			continue
 		}
-		if filepath.Base(split.name) != split.name || !filepath.IsLocal(split.name) || split.name == "." || len(split.ids) == 0 {
-			return errors.New("SPLIT_REQUIRED: use distinct practice and exam folders with at least one case each")
-		}
-		public, err := index(filepath.Join(inputs, split.name))
-		if err != nil {
-			return err
-		}
-		private, err := index(filepath.Join(answers, split.name))
-		if err != nil {
-			return err
-		}
-		if len(public) != len(split.ids) || len(private) != len(split.ids) {
-			return errors.New("input/label ID mismatch")
+		var public, private map[string]string
+		if table == nil {
+			if filepath.Base(split.name) != split.name || !filepath.IsLocal(split.name) || split.name == "." || len(split.ids) == 0 {
+				return errors.New("SPLIT_REQUIRED: use distinct practice and exam folders with at least one case each")
+			}
+			public, err = index(filepath.Join(inputs, split.name))
+			if err != nil {
+				return err
+			}
+			private, err = index(filepath.Join(answers, split.name))
+			if err != nil {
+				return err
+			}
+			if len(public) != len(split.ids) || len(private) != len(split.ids) {
+				return errors.New("input/label ID mismatch")
+			}
 		}
 		for _, id := range split.ids {
-			if !identifier.MatchString(id) || ids[id] || public[id] == "" || private[id] == "" {
+			if !identifier.MatchString(id) || ids[id] || table == nil && (public[id] == "" || private[id] == "") {
 				return errors.New("duplicate, invalid or missing input/label ID")
 			}
 			ids[id] = true
@@ -305,21 +324,37 @@ func (p *Project) validateFiles() error {
 				return errors.New("related tasks must be on one side")
 			}
 			groups[group] = split.side
-			source, err := filepath.Rel(root, public[id])
-			if err != nil {
-				return err
+			item := Case{ID: id, Side: split.side, Group: tasks.Groups[id]}
+			var reference []byte
+			if table != nil {
+				row := table.rows[id]
+				item.Source = tasks.Path + "#" + id
+				item.input, item.truth = literal(row.input), literal(row.label)
+				reference = []byte(row.label)
+			} else {
+				item.Source, err = filepath.Rel(root, public[id])
+				if err != nil {
+					return err
+				}
+				if _, err = safePath(root, item.Source, false, true); err != nil {
+					return err
+				}
+				item.input.source = public[id]
+				item.input.digest, err = identity.File(public[id])
+				if err != nil {
+					return err
+				}
+				reference, err = os.ReadFile(private[id])
+				if err != nil {
+					return err
+				}
+				item.truth = stagedFile{source: private[id], digest: literal(string(reference)).digest}
 			}
-			if _, err = safePath(root, source, false, true); err != nil {
-				return err
-			}
-			digest, err := identity.File(public[id])
-			if err != nil {
-				return err
-			}
-			if seen[digest] {
+			item.Digest = item.input.digest
+			if seen[item.Digest] {
 				return errors.New("Duplicate input in paired data; resolve related cases before connecting.")
 			}
-			seen[digest] = true
+			seen[item.Digest] = true
 			incorrect := wrong
 			if wrongDir {
 				incorrect = byID[id]
@@ -327,10 +362,11 @@ func (p *Project) validateFiles() error {
 					return errors.New("WRONG_SAMPLE_REQUIRED: missing case sample")
 				}
 			}
-			if err = samples(weights, private[id], incorrect); err != nil {
+			if err = samples(weights, reference, incorrect); err != nil {
 				return err
 			}
-			p.Cases = append(p.Cases, Case{id, split.side, source, private[id], incorrect, digest, tasks.Groups[id]})
+			item.Wrong = incorrect
+			p.Cases = append(p.Cases, item)
 		}
 	}
 	for id, group := range tasks.Groups {

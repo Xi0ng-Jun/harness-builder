@@ -87,9 +87,17 @@ func guardIntake(args []string) int {
 
 func discoveryOptions(args []string) (project.Discovery, error) {
 	o := project.Discovery{Practice: "dev", Exam: "test", Arguments: args}
+	table := project.Table{Input: "input", Label: "label", ID: "id", Split: "split"}
 	var agent string
-	fields := map[string]*string{"--inputs": &o.Inputs, "--labels": &o.Labels, "--practice-value": &o.Practice, "--exam-value": &o.Exam, "--agent": &agent}
+	fields := map[string]*string{
+		"--inputs": &o.Inputs, "--labels": &o.Labels, "--practice-value": &o.Practice, "--exam-value": &o.Exam, "--agent": &agent,
+		"--table": &o.TablePath, "--reserved-table": &table.Reserved, "--input-field": &table.Input, "--label-field": &table.Label, "--id-field": &table.ID, "--split-field": &table.Split,
+	}
 	for i := 0; i < len(args); i++ {
+		if args[i] == "--per-case" && !table.PerCase {
+			table.PerCase = true
+			continue
+		}
 		key, value, inline := strings.Cut(args[i], "=")
 		field := fields[key]
 		if field == nil {
@@ -112,7 +120,15 @@ func discoveryOptions(args []string) (project.Discovery, error) {
 		return o, errors.New("expected --agent portable")
 	}
 	o.Portable = agent == "portable"
-	if o.Inputs == "" && (fields["--practice-value"] == nil || fields["--exam-value"] == nil) {
+	if o.TablePath != "" {
+		if o.Inputs != "" || o.Labels != "" {
+			return o, errors.New("Use --inputs and --labels together, without --table.")
+		}
+		table.Practice, table.Exam = o.Practice, o.Exam
+		o.Table = &table
+	} else if table.PerCase || table.Reserved != "" || fields["--input-field"] == nil || fields["--label-field"] == nil || fields["--id-field"] == nil || fields["--split-field"] == nil {
+		return o, errors.New("Supply --table for a row-wise mapping.")
+	} else if o.Inputs == "" && (fields["--practice-value"] == nil || fields["--exam-value"] == nil) {
 		return o, errors.New("Supply --inputs and --labels for a custom split.")
 	}
 	return o, nil
