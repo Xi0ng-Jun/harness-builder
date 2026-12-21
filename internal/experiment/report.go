@@ -1,0 +1,259 @@
+package experiment
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"harness-builder/internal/configfile"
+	"harness-builder/internal/identity"
+	"harness-builder/internal/ledger"
+)
+
+// Collect references in the same ledger pass as costs and comparison data.
+type reportFacts struct {
+	program, scenario, split, inputs Object
+	planID, snapshot                 string
+	splitSeq                         int
+	seconds                          float64
+	refs                             map[string][]any
+	versions                         []Object
+	refused                          []any
+}
+
+func (f *reportFacts) observe(e ledger.Record, d Object) {
+	if f.refs == nil {
+		f.refs = make(map[string][]any)
+		f.refused = []any{}
+	}
+	count := func(name string) { f.refs[name] = append(f.refs[name], e.Seq) }
+	switch e.Kind {
+	case "split_locked":
+		f.split, f.splitSeq = d, e.Seq
+	case "scenario":
+		cfg, _ := d["config"].(Object)
+		models, _ := cfg["models"].(Object)
+		split, _ := f.split["split"].(Object)
+		settings, _ := cfg["solver_settings"].(Object)
+		if settings == nil {
+			settings = Object{}
+		}
+		f.scenario = Object{"record": e.Seq, "path": d["path"], "hash": d["hash"], "split_record": f.splitSeq, "split_hash": f.split["hash"], "practice_tasks": split["practice"], "exam_tasks": split["exam"], "solver_model": models["solver"], "developer_model": models["developer"], "limits": cfg["limits"], "solver_settings": settings, "exam": cfg["exam"]}
+	case "evaluation_frozen":
+		f.program, _ = d["program"].(Object)
+		f.snapshot, _ = d["snapshot_hash"].(string)
+	case "plan_accepted":
+		f.inputs, _ = d["inputs"].(Object)
+		f.planID, _ = d["plan_id"].(string)
+	case "harness_saved":
+		f.versions = append(f.versions, d)
+	case "dev_session_finished":
+		count("sessions")
+	case "run_finished":
+		invalid, _ := d["invalid"].(Object)
+		if invalid["verdict"] == "check_error" {
+			count("invalid_checks_failed")
+		}
+		if d["area"] == "dev" {
+			if d["pool"] == "baseline" {
+				count("baseline_runs")
+			} else {
+				count("runs")
+			}
+		}
+	case "run_aborted":
+		if d["area"] == "dev" && d["pool"] == "dev" {
+			count("runs_aborted")
+		}
+	case "run_refused":
+		if d["area"] == "dev" {
+			count("runs_refused")
+		}
+	case "score_finished":
+		if d["area"] == "dev" {
+			count("scorings")
+		}
+	case "enter_finished":
+		if d["area"] == "dev" {
+			count("environment_commands")
+		}
+	case "stop_requested":
+		count("stops_requested")
+	case "material_added":
+		count("materials_added")
+	case "exam_refused":
+		f.refused = append(f.refused, Object{"record": e.Seq, "time": e.Time, "reason": d["reason"]})
+	}
+}
+
+func (f *reportFacts) materials(state string) []string {
+	problems := []string{}
+	hashes, ok := f.inputs["materials"].([]any)
+	root := filepath.Join(state, "frozen/materials")
+	real, err := filepath.EvalSymlinks(root)
+	if err != nil || real != root || !ok {
+		return []string{"missing or linked frozen materials"}
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) != len(hashes) {
+		return []string{"frozen material count changed"}
+	}
+	for i, want := range hashes {
+		path := filepath.Join(root, fmt.Sprintf("%06d", i))
+		info, err := os.Lstat(path)
+		if err == nil && info.IsDir() {
+			items, err := os.ReadDir(path)
+			if err == nil && len(items) == 1 && items[0].IsDir() {
+				if hash, err := identity.Tree(filepath.Join(path, items[0].Name())); err == nil && hash == want {
+					continue
+				}
+			}
+		}
+		problems = append(problems, fmt.Sprintf("material %d differs from approval", i))
+	}
+	return problems
+}
+
+func (f *reportFacts) build(state string, result Object) Object {
+	dev := Object{"scenario_changes": []any{}, "invalid_runs": result["invalid"]}
+	for _, name := range []string{"sessions", "baseline_runs", "reused_baseline", "runs", "runs_refused", "runs_aborted", "scorings", "environment_commands", "materials_added", "stops_requested", "invalid_checks_failed"} {
+		refs := f.refs[name]
+		if refs == nil {
+			refs = []any{}
+		}
+		dev[name] = Object{"count": len(refs), "records": refs}
+	}
+	dev["sessions"].(Object)["seconds"] = f.seconds
+	return Object{"generated": time.Now().UTC().Format(stamp), "ledger": result["ledger"], "scenario": f.scenario, "materials_problems": f.materials(state), "costs": result["costs"], "delivery": result["delivery"], "development": dev, "exams": result["exams"], "exams_refused": f.refused}
+}
+
+func Status(state string, running bool) (Object, error) {
+	var f reportFacts
+	result, err := readResults(state, running, &f)
+	if err != nil || f.scenario == nil {
+		return result, err
+	}
+	report := f.build(state, result)
+	for _, k := range []string{"development", "materials_problems", "exams_refused"} {
+		result[k] = report[k]
+	}
+	if done, ok := result["delivery"].(Object)["delivered"].(Object); ok {
+		delete(done, "manifest")
+	}
+	return result, nil
+}
+
+func Verify(state string) (Object, error) {
+	var f reportFacts
+	_, err := readResults(state, false, &f)
+	if err != nil {
+		return nil, err
+	}
+	if f.scenario == nil || f.inputs == nil || len(f.snapshot) != 64 {
+		return nil, errors.New("incomplete experiment")
+	}
+	materials := f.materials(state)
+	broken, frozen := []string{}, []string{}
+	if _, err := identity.Check(filepath.Join(state, "frozen"), f.inputs, f.planID, f.snapshot); err != nil {
+		frozen = append(frozen, err.Error())
+	}
+	path := filepath.Join(state, "split.lock.json")
+	want, err := identity.Canonical(f.split)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := identity.File(path); err != nil {
+		frozen = append(frozen, "missing or linked split lock")
+	} else if raw, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, want) {
+		frozen = append(frozen, "split lock changed")
+	}
+	for _, record := range f.versions {
+		v, _ := record["version"].(string)
+		if !versionName.MatchString(v) {
+			return nil, errors.New("invalid recorded version")
+		}
+		path := filepath.Join(state, "harness/versions", v)
+		if real, err := filepath.EvalSymlinks(path); err == nil && real == path {
+			if digest, err := identity.Tree(path); err == nil && digest == record["hash"] && validMeta(path, v, digest) {
+				continue
+			}
+		}
+		broken = append(broken, v+": does not match its recorded hash")
+	}
+	problems := Object{"ledger": []string{}, "materials": materials, "harness_versions": broken}
+	if len(frozen) > 0 {
+		problems["frozen"] = frozen
+	}
+	return problems, nil
+}
+
+func validMeta(path, version, hash string) bool {
+	if _, err := identity.File(path + ".json"); err != nil {
+		return false
+	}
+	raw, err := os.ReadFile(path + ".json")
+	if err != nil {
+		return false
+	}
+	value, err := identity.Decode(raw)
+	meta, _ := value.(Object)
+	return err == nil && meta["version"] == version && meta["hash"] == hash
+}
+
+func WriteReport(state string) (Object, error) {
+	var f reportFacts
+	result, err := readResults(state, false, &f)
+	if err != nil {
+		return nil, err
+	}
+	if f.scenario == nil || f.inputs == nil {
+		return nil, errors.New("incomplete experiment")
+	}
+	report := f.build(state, result)
+	dir, err := ensure(state, "report")
+	if err != nil {
+		return nil, err
+	}
+	raw, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	data, text := filepath.Join(dir, "report.json"), filepath.Join(dir, "report.md")
+	if err = configfile.Replace(data, append(raw, '\n')); err != nil {
+		return nil, err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "# Experiment %s\n\nGenerated: %s\n\nLedger: %v entries, head `%v`\n\n", filepath.Base(filepath.Dir(state)), report["generated"], report["ledger"].(Object)["entries"], report["ledger"].(Object)["last_hash"])
+	fmt.Fprintf(&b, "Solver: %v. Developer: %v. Scenario record: %v. Split record: %v.\n\nPractice: %v. No blind exam was performed.\n\n", f.scenario["solver_model"], f.scenario["developer_model"], f.scenario["record"], f.splitSeq, f.scenario["practice_tasks"])
+	if p := report["materials_problems"].([]string); len(p) > 0 {
+		fmt.Fprintf(&b, "Material verification: %v\n\n", p)
+	}
+	costs := report["costs"].(Object)
+	dev := costs["development"].(Object)
+	b.WriteString("## Model usage\n\n| Stage | Requests | Tokens | Records |\n|---|---:|---:|---|\n")
+	for _, name := range []string{"access_checks", "baseline", "developer_agent", "runs", "delivery_trials"} {
+		row, ok := costs[name].(Object)
+		if !ok {
+			row = dev[name].(Object)
+		}
+		fmt.Fprintf(&b, "| %s | %v | %v | %v |\n", name, row["requests"], row["total_tokens"], row["records"])
+	}
+	fmt.Fprintf(&b, "\nDevelopment: %.3f seconds, records %v.\n\n## Delivery\n\n", f.seconds, f.refs["sessions"])
+	if done, ok := report["delivery"].(Object)["delivered"].(Object); ok {
+		fmt.Fprintf(&b, "%s, record %v, SHA-256 `%s`. Folder verified: %v. Manifest verified: %v.\n", done["version"], done["record"], done["hash"], done["folder_matches_hash"], done["manifest_matches_hash"])
+		if done["manifest_matches_hash"] == true {
+			fmt.Fprintf(&b, "\n    %s\n", strings.ReplaceAll(done["manifest"].(string), "\n", "\n    "))
+		}
+	} else {
+		b.WriteString("No accepted delivery.\n")
+	}
+	if err = configfile.Replace(text, []byte(b.String())); err != nil {
+		return nil, err
+	}
+	return Object{"json": data, "text": text}, nil
+}

@@ -24,7 +24,14 @@ func ensure(root, relative string) (string, error) {
 	if !filepath.IsLocal(relative) {
 		return "", errors.New("invalid relative path")
 	}
-	for _, part := range strings.Split(filepath.Clean(relative), "/") {
+	clean := filepath.Clean(relative)
+	if clean == "." {
+		if st, err := os.Lstat(root); err != nil || !st.IsDir() {
+			return "", errors.New("expected a real directory")
+		}
+		return root, nil
+	}
+	for _, part := range strings.Split(clean, "/") {
 		root = filepath.Join(root, part)
 		if err := os.Mkdir(root, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 			return "", err

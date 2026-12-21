@@ -8,6 +8,145 @@ import tempfile
 import time
 from datetime import datetime, timezone
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+from stub_model import StubModel
+
+
+def compare_history(state, result, actual):
+    # The reference reader is used only by this test, never by the CLI.
+    from harness_builder import report, results
+    from harness_builder.state import read_state
+    old = read_state(state, None)
+    expected = report.build(old)
+    assert expected.keys() == actual.keys()
+    for field in expected.keys() - {'generated'}:
+        assert expected[field] == actual[field], (field, expected[field], actual[field])
+    summary = results.summary(old, expected)
+    for field, value in summary.items():
+        if field == 'outcome':
+            value.pop('remaining_seconds')
+            assert value.items() <= result[field].items(), (value, result[field])
+        else:
+            assert result[field] == value, (field, value, result[field])
+
+
+def deliveries(cli, env, work, flags):
+    stub = StubModel(key='private-canary').start()
+    original = (work / 'prompt.txt').read_bytes()
+    env['ANTHROPIC_BASE_URL'] = stub.url
+    edits = []
+
+    def reply(body):
+        if 'This is the portable file editor.' not in body.get('system', ''):
+            return '{}'
+        context = json.loads(body['messages'][0]['content'])
+        edits.append(context)
+        if 'feedback' not in context:
+            return json.dumps(dict(files={'prompt.txt': 'Candidate'}, test='D01', reason='trial'))
+        return json.dumps(dict(files={'prompt.txt': 'Revised'}, reason='after practice'))
+
+    stub.reply_text = reply
+    try:
+        restored = cli('optimize', '--resume', '000001')
+        recovered = cli('optimize', '--resume', '000001', '--foreground', '--accept-plan', restored['plan_id'])
+        assert recovered['reached'] and recovered['deadline'] == restored['resume_until']
+        assert not (work / '.hb/experiments/000001/state/ledger/pending.jsonl').exists()
+        for background in [True, False]:
+            stub.delay = .08 if background else 0
+            before = len(stub.received)
+            plan = cli(*flags)
+            number = plan['experiment']['id']
+            extra = [] if background else ['--foreground']
+            launch = cli(*flags, '--accept-plan', plan['plan_id'], *extra)
+            assert launch['experiment'] == plan['experiment']
+            if background:
+                assert launch['detached'] and launch['pid'] and Path(launch['log']).exists()
+                assert cli('results')['stage'] == 'running'
+                assert cli('status', number)['go']['pid'] == launch['pid']
+                assert cli('optimize', '--resume', number, code=1)['issues'][0]['code'] == 'ALREADY_RUNNING'
+                for _ in range(150):
+                    if cli('results', '--list')['experiments'][0]['stage'] != 'running':
+                        break
+                    time.sleep(.05)
+                launch = json.loads(Path(launch['log']).read_text())
+                assert launch['reached']
+            else:
+                assert launch['reached'] and launch['output']
+            assert [s['step'] for s in launch['steps']] == ['check', 'baseline', 'develop', 'deliver']
+            assert all(not s['skipped'] for s in launch['steps'])
+            assert len(launch['steps'][1]['result']['runs']) == 2
+            assert launch['steps'][3]['result']['outcome'] == 'passed'
+            result = cli('results', number)
+            assert result['stage'] == 'delivered' and result['candidate'] == 'v2', result
+            assert result['outcome']['deadline'] == launch['deadline'] and not result['exams']
+            assert result['baseline']['covered'] == 2 and result['development_runs'] == 1
+            assert result['practice']['common'] == 0 and result['practice']['delta'] is None
+            assert result['practice']['unverified'] == ['D01', 'D02']
+            costs = result['costs']
+            assert costs['access_checks']['requests'] == 1 and costs['baseline']['requests'] == 2
+            assert costs['development']['total']['requests'] == 3 and costs['delivery_trials']['requests'] == 1
+            assert result['remaining_after_settled_usage']['requests'] == 37
+            output = Path(result['output'])
+            assert (output / 'harness/prompt.txt').read_text() == 'Revised'
+            assert (work / 'prompt.txt').read_bytes() == original
+            state = work / '.hb/experiments' / number / 'state'
+            report = json.loads((output / 'report.json').read_bytes())
+            assert report['costs'] == costs and report['scenario']['practice_tasks'] == ['D01', 'D02']
+            compare_history(state, result, report)
+            assert launch['report'] == cli('report', '--experiment', number)
+            assert 'No blind exam' in Path(launch['report']['text']).read_text()
+            assert cli('status')['development'] == report['development']
+            assert not any(cli('verify', '--experiment', number).values())
+            assert json.loads((output / 'delivery.json').read_bytes())['experiment'] == result['experiment']
+            assert edits[-1]['feedback']['task'] == 'D01' and edits[-1]['files']['prompt.txt'] == 'Candidate'
+            assert all({k.split('/')[0] for k in edit['practice']} == {'D01', 'D02'} for edit in edits)
+            assert cli('optimize', '--resume', number, code=1)['issues'][0]['code'] == 'ALREADY_DELIVERED'
+            assert len(stub.received) - before == 7
+            (output / 'harness/prompt.txt').write_text('changed')
+            assert cli('results')['output'] is None
+            exported = work / f'export-{number}'
+            row = cli('export', str(exported), '--experiment', number)
+            assert row['version'] == 'v2' and (exported / 'harness/prompt.txt').read_text() == 'Revised'
+            assert cli('export', str(exported), '--experiment', number, code=1)['issues'][0]['code'] == 'EXPORT_REFUSED'
+            (exported / 'harness/prompt.txt').write_text('tampered')
+            assert cli('export', str(work / f'export-tampered-{number}'), '--experiment', number)['version'] == 'v2'
+            assert (work / f'export-tampered-{number}/harness/prompt.txt').read_text() == 'Revised'
+            nonempty = work / f'nonempty-{number}'
+            nonempty.mkdir()
+            (nonempty / 'keep').write_text('x')
+            assert cli('export', str(nonempty), '--experiment', number, code=1)['issues'][0]['code'] == 'EXPORT_REFUSED'
+            link = work / f'link-{number}'
+            link.symlink_to(nonempty, target_is_directory=True)
+            for bad in (link, link / 'nested', state, state / 'subdir', state.parent):
+                assert cli('export', str(bad), code=1)['issues'][0]['code'] == 'EXPORT_REFUSED'
+            assert list(nonempty.iterdir()) == [nonempty / 'keep']
+            meta = state / 'harness/versions/v2.json'
+            meta.write_text('{}')
+            assert cli('verify', code=1)['harness_versions']
+            assert cli('export', str(work / 'broken'), code=1)['issues'][0]['code'] == 'EXPORT_REFUSED'
+            assert not (work / 'broken').exists() and len(stub.received) - before == 7
+        stub.fail_status = 503
+        plan = cli(*flags)
+        failed = cli(*flags, '--foreground', '--accept-plan', plan['plan_id'], code=1)
+        assert not failed['reached'] and failed['stopped_at'] == 'check' and not failed['ready']
+        assert cli('results')['output'] is None
+        assert Path(failed['report']['json']).is_file()
+        assert [s['step'] for s in failed['steps']] == ['check']
+        stub.fail_status = None
+        resume = ('optimize', '--resume', plan['experiment']['id'])
+        assert cli(*resume)['plan_id'] == plan['plan_id']
+        retry = cli(*resume, '--accept-plan', plan['plan_id'], '--foreground')
+        assert retry['reached'] and retry['deadline'] == failed['deadline']
+        assert cli('results')['costs']['access_checks']['requests'] == 2
+        assert cli('results', '../other', code=1)['issues']
+        env['HB_INTAKE_DEADLINE'] = '1900000000'
+        assert cli('results', code=1)['issues'][0]['code'] == 'INTAKE_ONLY'
+        del env['HB_INTAKE_DEADLINE']
+        print('PASS: standalone foreground and detached delivery, accounting, access failure and tamper detection')
+    finally:
+        stub.stop()
+
 
 def verify(binary, root, reference=None):
     binary = Path(shutil.copy2(binary, root / 'hb-host'))
@@ -22,6 +161,8 @@ def verify(binary, root, reference=None):
         return json.loads(run.stdout)
 
     assert not cli('system')['runtime_present']
+    assert cli('results')['stage'] == 'not_started'
+    assert cli('export', code=2)['issues'][0]['code'] == 'USAGE_ERROR'
     cli('new', 'tickets', '--example', 'tickets-native')
     work = root / 'tickets'
     cli('prepare', '--local', '--apply', '--model', 'offline')
@@ -112,6 +253,7 @@ def verify(binary, root, reference=None):
     assert cli(*flags)['experiment']['id'] == '000008'
     assert cli(*flags, '--accept-plan', preview['plan_id'], code=1)['issues'][0]['code'] == 'PLAN_CHANGED'
     assert not (history / '000008').exists()
+    deliveries(cli, env, work, flags)
     assert 'Blind exams' in str(cli('plan', '--exam', code=1))
     prompt = work / 'prompt.txt'
     original = prompt.read_bytes()

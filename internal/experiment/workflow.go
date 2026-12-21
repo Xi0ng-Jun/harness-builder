@@ -1,0 +1,126 @@
+package experiment
+
+import (
+	"errors"
+	"maps"
+
+	"harness-builder/internal/ledger"
+	"harness-builder/internal/workflow"
+)
+
+// A resumed workflow reports only sessions and checks from this invocation.
+// The baseline, however, includes completed slots from earlier invocations.
+func (r *Runtime) steps(first int, actions map[string]bool) ([]any, error) {
+	var check, named, delivery any
+	var task any
+	checks, sessions := []any{}, []any{}
+	baseline := map[string][]Object{}
+	err := r.history(func(kind string, seq int, d Object) error {
+		switch kind {
+		case "check_started":
+			task = d["task"]
+		case "check_step":
+			if seq >= first {
+				step := Object{"step": d["step"], "ok": d["ok"]}
+				facts, _ := d["facts"].(Object)
+				maps.Copy(step, facts)
+				checks = append(checks, step)
+			}
+		case "check_finished":
+			if seq >= first {
+				d["task"], d["steps"] = task, checks
+			}
+			check = d
+		case "baseline_run":
+			id, _ := d["task"].(string)
+			baseline[id] = append(baseline[id], d)
+		case "dev_session_finished":
+			if seq >= first {
+				sessions = append(sessions, d)
+			}
+		case "delivery_designated":
+			named = d
+		case "delivery_checked":
+			if seq >= first {
+				delivery = d
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	steps := []any{Object{"step": "check", "skipped": actions["skip_check"], "result": check}}
+	if actions["skip_baseline"] || actions["baseline"] {
+		var result any
+		if actions["baseline"] {
+			runs, missing := []any{}, []any{}
+			for _, id := range r.Plan.Project.Tasks.Practice {
+				rows := baseline[id]
+				for _, row := range rows {
+					runs = append(runs, row)
+				}
+				if len(rows) > 0 && rows[len(rows)-1]["invalid"] == "invalid" {
+					missing = append(missing, Object{"task": id, "repeat": 1})
+				}
+			}
+			result = Object{"runs": runs, "without_valid_run": missing}
+		}
+		steps = append(steps, Object{"step": "baseline", "skipped": actions["skip_baseline"], "result": result})
+	}
+	if actions["summarize"] || actions["skip_development"] {
+		var dev any
+		if actions["summarize"] {
+			dev = Object{"sessions": sessions, "designated": named}
+		}
+		steps = append(steps, Object{"step": "develop", "skipped": len(sessions) == 0, "result": dev}, Object{"step": "deliver", "skipped": delivery == nil, "result": delivery})
+	}
+	return steps, nil
+}
+
+// Optimize delegates stage order, retries and stopping rules to the same
+// controller used by the compatibility engine. No exam is authorized here.
+func (r *Runtime) Optimize() (Object, error) {
+	var result Object
+	head, err := ledger.Read(r.Log, nil)
+	if err != nil {
+		return nil, err
+	}
+	actions := map[string]bool{}
+	cfg := workflow.Config{Ledger: r.Log, Target: "deliver", Bounded: true, Reruns: r.Plan.Inputs["exam"].(Object)["invalid_reruns"].(int)}
+	err = workflow.Run(cfg, func(action workflow.Action) (workflow.Response, error) {
+		actions[action.Op] = true
+		var reply workflow.Response
+		if err := r.ctx.Err(); err != nil {
+			return reply, err
+		}
+		switch action.Op {
+		case "check":
+			id, ok, err := r.Check()
+			return workflow.Response{Check: id, OK: ok}, err
+		case "baseline":
+			return reply, r.Baseline()
+		case "materials":
+			return reply, r.recheck()
+		case "develop":
+			return r.develop()
+		case "delivery":
+			outcome, err := r.delivery(action.Version)
+			return workflow.Response{Outcome: outcome}, err
+		case "skip_check", "skip_baseline", "skip_development", "summarize":
+			return reply, nil
+		case "finish":
+			result = Object{"target": "deliver", "reached": action.Stopped == "", "stopped_at": nil, "reason": nil}
+			if action.Stopped != "" {
+				result["stopped_at"], result["reason"] = action.Stopped, action.Reason
+			}
+			return reply, r.append(event{"workflow_finished", result})
+		default:
+			return reply, errors.New("unexpected standalone workflow stage")
+		}
+	})
+	if err == nil {
+		result["steps"], err = r.steps(head.Count, actions)
+	}
+	return result, err
+}

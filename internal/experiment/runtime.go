@@ -99,6 +99,20 @@ func (s *Session) Start(ctx context.Context) (*Runtime, error) {
 		cancel()
 		return nil, err
 	}
+	// An interrupted request can be in the gateway log before its receipt is
+	// committed. The reverse would silently restore previously spent budget.
+	if s.head != "" {
+		result, err := Results(s.State, false)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		settled := result["costs"].(Object)["development"].(Object)["total"].(Object)
+		if g.PoolUsage("dev")["requests"].(int64) < settled["requests"].(int64) {
+			cancel()
+			return nil, errors.New("model request log is missing settled development usage")
+		}
+	}
 	g.SetDeadline(s.Deadline)
 	g.SetCaps("dev", gateway.Caps{"requests": s.Plan.Project.Developer.Requests})
 	url, err := g.Start()

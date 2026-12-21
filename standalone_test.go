@@ -312,6 +312,50 @@ func TestApprovedRecovery(t *testing.T) {
 	}
 }
 
+func TestResumeAccounting(t *testing.T) {
+	p := staticFixture(t)
+	cleanupSnapshots(t, p)
+	ctx := t.Context()
+	if _, err := p.Qualify(ctx, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	s, err := experiment.Open(ctx, p, p.ID, "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	charge := func(usage string) {
+		t.Helper()
+		if _, err := ledger.Append(s.Log, []ledger.Entry{{Kind: "dev_session_finished", Data: json.RawMessage(usage)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	charge(`{"seconds":1,"usage":{"requests":1}}`)
+	saved, err := experiment.Resume(p, "000001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err = experiment.Open(ctx, p, p.ID, "test", saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime, err := s.Start(ctx); err == nil {
+		runtime.Stop()
+		t.Fatal("restored spent budget from missing log")
+	} else if !strings.Contains(err.Error(), "missing settled") {
+		t.Fatal(err)
+	}
+	s.Close()
+	charge(`{"seconds":1,"usage":{"requests":39}}`)
+	if _, err := experiment.Resume(p, "000001"); err == nil || !strings.Contains(err.Error(), "BUDGET_EXHAUSTED") {
+		t.Fatal(err)
+	}
+	charge(`{"seconds":-2,"usage":{"requests":-1}}`)
+	if _, err := experiment.Resume(p, "000001"); err == nil || !strings.Contains(err.Error(), "invalid development duration") {
+		t.Fatal(err)
+	}
+}
+
 func TestStandaloneBaseline(t *testing.T) {
 	p := staticFixture(t)
 	ctx := t.Context()
@@ -497,5 +541,86 @@ func TestCancelDuringModelCall(t *testing.T) {
 	_, err := ledger.Read(r.Log, func(e ledger.Record) error { last = e.Kind; return nil })
 	if err != nil || last != "run_aborted" {
 		t.Fatal(last, err)
+	}
+}
+
+func TestNativeOptimization(t *testing.T) {
+	var edits, solves atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var body struct {
+			System   string
+			Messages []struct{ Content string }
+		}
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		text := "{}"
+		if strings.Contains(body.System, "This is the portable file editor.") {
+			n := edits.Add(1)
+			var prompt struct {
+				Files, Practice map[string]string
+				Feedback        plan.Object
+			}
+			if err := json.Unmarshal([]byte(body.Messages[0].Content), &prompt); err != nil {
+				t.Error(err)
+				return
+			}
+			for name := range prompt.Practice {
+				if !(strings.HasPrefix(name, "D01/") || strings.HasPrefix(name, "D02/")) || strings.Contains(name, "tests/") {
+					t.Error(name)
+				}
+			}
+			if len(prompt.Practice) != 6 {
+				t.Error("practice inputs missing")
+			}
+			if n == 1 {
+				text = `{"files":{"prompt.txt":"Candidate"},"test":"D01","reason":"trial"}`
+			} else {
+				if prompt.Files["prompt.txt"] != "Candidate" || prompt.Feedback["task"] != "D01" || prompt.Feedback["score"] == nil {
+					t.Error("no trial feedback")
+				}
+				text = `{"files":{"prompt.txt":"Revised"},"reason":"after practice"}`
+			}
+		} else {
+			n := solves.Add(1)
+			if n == 4 && !strings.HasPrefix(body.System, "Candidate\n\n") || n == 5 && !strings.HasPrefix(body.System, "Revised\n\n") {
+				t.Error("wrong version", n)
+			}
+		}
+		json.NewEncoder(w).Encode(plan.Object{"model": "offline", "content": []plan.Object{{"type": "text", "text": text}}, "usage": plan.Object{"input_tokens": 15, "output_tokens": 7}})
+	}))
+	defer server.Close()
+	r := approvedRuntime(t, t.Context(), server.URL)
+	result, err := r.Optimize()
+	if err != nil || result["reached"] != true || edits.Load() != 2 || solves.Load() != 5 {
+		t.Fatal(result, err, edits.Load(), solves.Load())
+	}
+	for name, expected := range map[string]string{"v1": "Candidate", "v2": "Revised"} {
+		raw, err := os.ReadFile(filepath.Join(r.State, "harness/versions", name, "prompt.txt"))
+		if err != nil || string(raw) != expected {
+			t.Error(name, err)
+		}
+	}
+	if err = r.Plan.Recheck(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	log, err := os.ReadFile(filepath.Join(r.State, "model-requests.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	for _, line := range bytes.Split(bytes.TrimSpace(log), []byte("\n")) {
+		var row struct {
+			Pool     string
+			Requests int
+		}
+		if err = json.Unmarshal(line, &row); err != nil {
+			t.Fatal(err)
+		}
+		counts[row.Pool] += row.Requests
+	}
+	if len(counts) != 4 || counts["check"] != 1 || counts["baseline"] != 2 || counts["dev"] != 3 || counts["delivery"] != 1 {
+		t.Fatal(counts)
 	}
 }

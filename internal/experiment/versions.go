@@ -1,0 +1,243 @@
+package experiment
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"time"
+
+	"harness-builder/internal/identity"
+	"harness-builder/internal/ledger"
+)
+
+var versionName = regexp.MustCompile(`^v(0|[1-9][0-9]*)$`)
+
+func (s *Session) history(visit func(string, int, Object) error) error {
+	_, err := ledger.Read(s.Log, func(e ledger.Record) error {
+		decoded, err := identity.Decode(e.Data)
+		if err != nil {
+			return err
+		}
+		return visit(e.Kind, e.Seq, decoded.(Object))
+	})
+	return err
+}
+
+func (s *Session) versionPath(version string) string {
+	return filepath.Join(s.State, "harness/versions", version)
+}
+
+// The portable solver is built into this executable. Its prompt and manifest
+// are the complete editable tree; no replacement launchers are accepted.
+func (s *Session) candidate(path string) (string, error) {
+	if real, err := filepath.EvalSymlinks(path); err != nil || real != path {
+		return "", errors.New("invalid harness directory")
+	}
+	err := filepath.WalkDir(path, func(file string, e os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if file == path {
+			return nil
+		}
+		rel, err := filepath.Rel(path, file)
+		if err != nil {
+			return err
+		}
+		if e.IsDir() && strings.HasPrefix(s.Plan.Prompt, rel+"/") {
+			return nil
+		}
+		info, err := e.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 || rel != s.Plan.Prompt && rel != "MANIFEST.md" {
+			return errors.New("unexpected path in portable candidate")
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	for _, name := range []string{s.Plan.Prompt, "MANIFEST.md"} {
+		if _, err = identity.File(filepath.Join(path, name)); err != nil {
+			return "", err
+		}
+	}
+	return identity.Tree(path)
+}
+
+func (s *Session) saveCandidate(note string) (string, string, error) {
+	src := filepath.Join(s.State, "workspace/harness")
+	hash, err := s.candidate(src)
+	if err != nil {
+		return "", "", err
+	}
+	existing := ""
+	err = s.history(func(kind string, _ int, data Object) error {
+		if kind == "harness_saved" && data["hash"] == hash {
+			existing, _ = data["version"].(string)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", "", err
+	}
+	if existing != "" {
+		if !versionName.MatchString(existing) {
+			return "", "", errors.New("invalid stored version")
+		}
+		if got, err := s.candidate(s.versionPath(existing)); err != nil || got != hash {
+			return "", "", errors.New("saved version changed")
+		}
+		return existing, hash, nil
+	}
+	parent := s.versionPath("")
+	tmp, err := os.MkdirTemp(parent, ".incoming-")
+	if err != nil {
+		return "", "", err
+	}
+	defer os.RemoveAll(tmp)
+	if err = os.CopyFS(tmp, os.DirFS(src)); err != nil {
+		return "", "", err
+	}
+	if got, err := s.candidate(tmp); err != nil || got != hash {
+		return "", "", errors.New("candidate changed while saving")
+	}
+	// The session owns the exclusive lock; don't reuse a number left by an interrupted save.
+	var version, path string
+	for n := 1; ; n++ {
+		version = fmt.Sprintf("v%d", n)
+		path = s.versionPath(version)
+		_, err = os.Lstat(path)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", "", err
+		}
+		_, err = os.Lstat(path + ".json")
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if err != nil {
+			return "", "", err
+		}
+	}
+	if err = os.Rename(tmp, path); err != nil {
+		return "", "", err
+	}
+	if err = seal(path); err != nil {
+		return "", "", err
+	}
+	data := Object{"version": version, "hash": hash, "note": note, "created": time.Now().UTC().Format(stamp)}
+	if err = store(path+".json", data); err != nil {
+		return "", "", err
+	}
+	return version, hash, s.append(event{"harness_saved", data})
+}
+
+func (r *Runtime) delivery(version string) (string, error) {
+	if err := r.recheck(); err != nil {
+		return "", err
+	}
+	if !versionName.MatchString(version) {
+		return "", errors.New("invalid nominated version")
+	}
+	var designation int
+	var named, stored string
+	err := r.history(func(kind string, seq int, d Object) error {
+		switch kind {
+		case "harness_saved":
+			if d["version"] == version {
+				stored, _ = d["hash"].(string)
+			}
+		case "delivery_designated":
+			designation = seq
+			named = ""
+			if d["version"] == version {
+				named, _ = d["hash"].(string)
+			}
+		case "exam_started":
+			return errors.New("development is closed")
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if named == "" || named != stored {
+		return "", errors.New("delivery designation changed")
+	}
+	data := Object{"version": version, "hash": named, "designation": designation}
+	path := r.versionPath(version)
+	fail := func(message string) (string, error) {
+		data["outcome"], data["problems"] = "failed", []string{message}
+		data["task"], data["area"], data["run"] = nil, nil, nil
+		return "failed", r.append(event{"delivery_checked", data})
+	}
+	if hash, err := r.candidate(path); err != nil || hash != named {
+		return fail("the stored version differs from the nomination")
+	}
+	manifest := filepath.Join(path, "MANIFEST.md")
+	raw, err := os.ReadFile(manifest)
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return fail("MANIFEST.md is missing or empty")
+	}
+	data["manifest_sha256"], err = identity.File(manifest)
+	if err != nil {
+		return "", err
+	}
+	if err = r.append(event{"delivery_frozen", data}); err != nil {
+		return "", err
+	}
+	tmp, err := os.MkdirTemp(r.State, ".trial-")
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		filepath.WalkDir(tmp, func(path string, e os.DirEntry, err error) error {
+			if err == nil && e.IsDir() {
+				return os.Chmod(path, 0700)
+			}
+			return err
+		})
+		os.RemoveAll(tmp)
+	}()
+	if err = os.CopyFS(tmp, os.DirFS(path)); err != nil {
+		return "", err
+	}
+	if err = seal(tmp); err != nil {
+		return "", err
+	}
+	a := attempt{version: version, harness: tmp, hash: named, pool: "delivery", area: "dev/trial", task: r.Plan.Project.Tasks.Practice[0]}
+	outcome := "passed"
+	a.completion = func(record Object) event {
+		problems := []string{}
+		if invalid := record["invalid"].(Object); invalid["verdict"] == "invalid" {
+			outcome = "invalid"
+			problems = append(problems, "the trial run met the invalid-run condition: "+fmt.Sprint(invalid["reason"]))
+		} else {
+			for _, op := range []string{"run", "score"} {
+				result := record[op+"_result"].(Object)
+				if result["timed_out"] == true {
+					problems = append(problems, "the "+op+" command ran into its time limit")
+				} else if result["exit_code"] != 0 {
+					problems = append(problems, fmt.Sprintf("the %s command ended with exit code %v", op, result["exit_code"]))
+				}
+			}
+			if len(problems) > 0 {
+				outcome = "failed"
+			}
+		}
+		data["outcome"], data["problems"], data["run"], data["area"], data["task"] = outcome, problems, record["run"], a.area, a.task
+		return event{"delivery_checked", data}
+	}
+	_, err = r.run(r.ctx, a)
+	return outcome, err
+}

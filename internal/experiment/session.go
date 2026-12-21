@@ -33,6 +33,36 @@ var busy = errors.New("ALREADY_RUNNING: experiment is in use")
 var expired = errors.New("TIME_LIMIT: experiment expired; review results before a new optimize")
 var changed = errors.New("PLAN_CHANGED: cannot resume changed inputs; start a new experiment")
 
+func StatePath(root, id string) string {
+	return filepath.Join(root, ".hb", "experiments", id, "state")
+}
+
+func LatestState(root string) (string, string, error) {
+	base := filepath.Join(root, ".hb", "experiments")
+	if real, err := filepath.EvalSymlinks(base); errors.Is(err, os.ErrNotExist) {
+		return "", "", nil
+	} else if err != nil || real != base {
+		return "", "", errors.New("invalid experiment directory")
+	}
+	entries, err := os.ReadDir(base)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	best := ""
+	for _, entry := range entries {
+		if entry.IsDir() && idPattern.MatchString(entry.Name()) && entry.Name() > best {
+			best = entry.Name()
+		}
+	}
+	if best == "" {
+		return "", "", nil
+	}
+	return best, StatePath(root, best), nil
+}
+
 func location(p *plan.Plan, id string) *Session {
 	state := filepath.Join(p.Project.Root, ".hb", "experiments", id, "state")
 	return &Session{Plan: p, State: state, Log: filepath.Join(state, "ledger")}
@@ -181,7 +211,17 @@ func (s *Session) inspect(id string) error {
 	}
 	s.head, s.snapshot, s.Deadline = head.Hash, hash, time.Unix(saved.Deadline, 0)
 	if accepted {
-		return s.verifySnapshot()
+		if err = s.verifySnapshot(); err != nil {
+			return err
+		}
+		result, err := Results(s.State, false)
+		if err != nil {
+			return err
+		}
+		if outcome, ok := result["outcome"].(Object); !ok || outcome["budget_exhausted"] == true {
+			return errors.New("BUDGET_EXHAUSTED: review results before a new optimization")
+		}
+		return nil
 	}
 	if _, err = os.Lstat(filepath.Join(s.State, "frozen")); !errors.Is(err, os.ErrNotExist) {
 		return errors.New("incomplete snapshot; preserve this state and start a new experiment")

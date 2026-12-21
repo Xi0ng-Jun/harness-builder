@@ -39,7 +39,7 @@ func resolveStatic(given string) (*plan.Plan, error) {
 }
 
 type staticOptions struct {
-	test                             bool
+	test, foreground, background     bool
 	only, total, dev, accept, resume string
 }
 
@@ -58,9 +58,13 @@ func parseStatic(args []string) (staticOptions, error) {
 		}
 		return opts, nil
 	}
-	usage = errors.New("Use optimize [--test] [--time-limit 30m] [--development-time 10m] [--accept-plan ID] or optimize --resume NUMBER.")
+	usage = errors.New("Use optimize [--test] [--time-limit 30m] [--development-time 10m] [--accept-plan ID] [--foreground] or optimize --resume NUMBER.")
 	values := map[string]*string{"--time-limit": &opts.total, "--development-time": &opts.dev, "--accept-plan": &opts.accept, "--resume": &opts.resume}
 	for i := 1; i < len(args); i++ {
+		if args[i] == "--foreground" && !opts.foreground {
+			opts.foreground = true
+			continue
+		}
 		if args[i] == "--test" && !opts.test {
 			opts.test = true
 			continue
@@ -85,7 +89,93 @@ func parseStatic(args []string) (staticOptions, error) {
 	return opts, nil
 }
 
+func standaloneResults(args []string, jsonMode bool) (int, bool) {
+	if slices.Equal(args, []string{"results", "--list"}) {
+		return 0, false
+	}
+	root, err := os.Getwd()
+	if err != nil {
+		return 1, true
+	}
+	id := ""
+	state := ""
+	if len(args) > 2 || len(args) == 2 && !experimentID.MatchString(args[1]) {
+		err = errors.New("expected a six-digit experiment ID")
+	} else if len(args) == 2 {
+		id = args[1]
+		state = experiment.StatePath(root, id)
+	} else {
+		id, state, err = experiment.LatestState(root)
+	}
+	if err == nil && state == "" {
+		if jsonMode {
+			json.NewEncoder(os.Stdout).Encode(plan.Object{"schema_version": 1, "stage": "not_started", "next_action": "plan", "ready": true, "issues": []any{}})
+		} else {
+			fmt.Println("Not started. Preview with hb-host plan.")
+		}
+		return 0, true
+	}
+	if err != nil {
+		if jsonMode {
+			_ = json.NewEncoder(os.Stdout).Encode(plan.Object{"schema_version": 1, "stage": "results", "ready": false, "issues": []plan.Object{plan.Issue("NO_EXPERIMENT", "results", err.Error())}, "next_action": "optimize"})
+		} else {
+			fmt.Fprintln(os.Stderr, "hb-host:", err)
+		}
+		return 1, true
+	}
+	var result plan.Object
+	if err = directories(".hb", experimentsDir, filepath.Dir(state), state); err == nil {
+		var busy bool
+		if busy, err = running(state); err == nil {
+			if args[0] == "status" {
+				result, err = experiment.Status(state, busy)
+				if err == nil {
+					result["in_use"], result["go"] = nil, nil
+					if busy {
+						for key, name := range map[string]string{"in_use": "busy.lock", "go": "go.lock"} {
+							if file, e := regular(filepath.Join(state, name)); e == nil {
+								var holder struct {
+									PID  int    `json:"pid"`
+									What string `json:"what"`
+								}
+								if json.NewDecoder(file).Decode(&holder) == nil && holder.PID > 0 {
+									result[key] = holder
+								}
+								file.Close()
+							}
+						}
+					}
+				}
+			} else {
+				result, err = experiment.Results(state, busy)
+			}
+		}
+	}
+	if err != nil {
+		if jsonMode {
+			_ = json.NewEncoder(os.Stdout).Encode(plan.Object{"schema_version": 1, "stage": "results", "ready": false, "experiment": id, "issues": []plan.Object{plan.Issue("HISTORY_INVALID", "results", err.Error())}, "next_action": "review_history"})
+		} else {
+			fmt.Fprintln(os.Stderr, "hb-host:", err)
+		}
+		return 1, true
+	}
+	if _, ok := result["ready"]; !ok {
+		result["ready"] = true
+	}
+	result["issues"] = []plan.Object{}
+	if jsonMode {
+		_ = json.NewEncoder(os.Stdout).Encode(result)
+	} else {
+		printResults(id, result)
+	}
+	return 0, true
+}
+
 func standaloneCLI(args []string) (int, bool) {
+	background := len(args) > 0 && args[0] == "_background"
+	if background {
+		args = args[1:]
+	}
 	jsonMode := len(args) > 0 && args[0] == "--json"
 	if jsonMode {
 		args = args[1:]
@@ -95,7 +185,7 @@ func standaloneCLI(args []string) (int, bool) {
 		given = args[1]
 		args = args[2:]
 	}
-	if len(args) == 0 || (args[0] != "plan" && args[0] != "optimize") {
+	if len(args) == 0 || !slices.Contains([]string{"plan", "optimize", "results", "status", "report", "verify", "export"}, args[0]) {
 		return 0, false
 	}
 	// A bundled project must keep the engine identity used by its approval and
@@ -118,10 +208,90 @@ func standaloneCLI(args []string) (int, bool) {
 	if _, limited := os.LookupEnv("HB_INTAKE_DEADLINE"); limited {
 		return problem("INTAKE_ONLY", "Limited intake requires the compatibility engine.", 1)
 	}
+	if args[0] == "results" || args[0] == "status" {
+		return standaloneResults(args, jsonMode)
+	}
+	if args[0] == "export" || args[0] == "report" || args[0] == "verify" {
+		pos := 1
+		if args[0] == "export" {
+			if len(args) < 2 || args[1] == "" || strings.HasPrefix(args[1], "-") {
+				return problem("USAGE_ERROR", "Use export DIR [--experiment NUMBER].", 2)
+			}
+			pos++
+		}
+		if len(args) != pos && (len(args) != pos+2 || args[pos] != "--experiment" || !experimentID.MatchString(args[pos+1])) {
+			return problem("USAGE_ERROR", "Expected [--experiment NUMBER].", 2)
+		}
+		root, err := os.Getwd()
+		if err != nil {
+			return problem("CONFIG_INVALID", err.Error(), 1)
+		}
+		var state string
+		if len(args) > pos {
+			state = experiment.StatePath(root, args[pos+1])
+		} else {
+			_, state, err = experiment.LatestState(root)
+		}
+		if err != nil || state == "" {
+			return problem("NO_EXPERIMENT", "No experiment available.", 1)
+		}
+		if args[0] == "verify" {
+			problems, err := experiment.Verify(state)
+			if err != nil {
+				return problem("HISTORY_INVALID", err.Error(), 1)
+			}
+			status := 0
+			for name, items := range problems {
+				for _, msg := range items.([]string) {
+					status = 1
+					if !jsonMode {
+						fmt.Fprintln(os.Stderr, name+":", msg)
+					}
+				}
+			}
+			if jsonMode {
+				json.NewEncoder(os.Stdout).Encode(problems)
+			} else if status == 0 {
+				fmt.Println("Verified experiment history, materials and versions.")
+			}
+			return status, true
+		}
+		if args[0] == "report" {
+			paths, err := experiment.WriteReport(state)
+			if err != nil {
+				return problem("REPORT_FAILED", err.Error(), 1)
+			}
+			if jsonMode {
+				json.NewEncoder(os.Stdout).Encode(paths)
+			} else {
+				raw, err := os.ReadFile(paths["text"].(string))
+				if err != nil {
+					return problem("REPORT_FAILED", err.Error(), 1)
+				}
+				fmt.Print(string(raw))
+				fmt.Fprintln(os.Stderr, "Written to", paths["text"], "and", paths["json"])
+			}
+			return 0, true
+		}
+		row, err := experiment.Export(state, args[1])
+		if err != nil {
+			return problem("EXPORT_REFUSED", err.Error(), 1)
+		}
+		if jsonMode {
+			json.NewEncoder(os.Stdout).Encode(row)
+		} else {
+			fmt.Println("Exported", row["version"], "to", row["export"])
+		}
+		return 0, true
+	}
 	if slices.Contains(args, "--exam") {
 		return problem("CONFIG_INVALID", "Blind exams require an isolated backend; trusted-native cannot run exams.", 1)
 	}
 	opts, err := parseStatic(args)
+	opts.background = background
+	if background && (!jsonMode || opts.accept == "" || !opts.foreground) {
+		return problem("USAGE_ERROR", "Invalid background launch.", 2)
+	}
 	if err != nil {
 		return problem("USAGE_ERROR", err.Error(), 2)
 	}
@@ -137,13 +307,7 @@ func standaloneCLI(args []string) (int, bool) {
 		err = p.Configure(opts.total, opts.dev)
 	}
 	if err != nil {
-		code := "CONFIG_INVALID"
-		tag, _, _ := strings.Cut(err.Error(), ":")
-		switch tag {
-		case "EXAM_EXPOSED", "SPLIT_REQUIRED", "PLAN_CHANGED", "ALREADY_RUNNING", "ALREADY_DELIVERED", "TIME_LIMIT":
-			code = tag
-		}
-		return problem(code, err.Error(), 1)
+		return problem(errorCode(err), err.Error(), 1)
 	}
 	if opts.accept != "" && opts.accept != p.ID {
 		return problem("PLAN_CHANGED", "Preview optimize again; do not reuse an earlier approval.", 1)
@@ -190,7 +354,20 @@ func standaloneCLI(args []string) (int, bool) {
 			result["next_command"] = append(cmd, "optimize", "--resume", opts.resume)
 		}
 		if opts.accept != "" && result["launch_ready"] == true {
-			return problem("ENGINE_REQUIRED", "Approved execution still requires the complete distribution and its own plan.", 1)
+			payload, status, err := launchStatic(p, saved, opts, args)
+			if err != nil {
+				return problem(errorCode(err), err.Error(), 1)
+			}
+			if jsonMode {
+				if json.NewEncoder(os.Stdout).Encode(payload) != nil {
+					return 1, true
+				}
+			} else if payload["detached"] == true {
+				fmt.Printf("Experiment %s started | PID %v | Log: %s\n", p.Experiment["id"], payload["pid"], payload["log"])
+			} else {
+				printResults(p.Experiment["id"].(string), payload)
+			}
+			return status, true
 		}
 	} else {
 		result, code = p.Preview(given, sample)
@@ -218,4 +395,20 @@ func standaloneCLI(args []string) (int, bool) {
 		fmt.Printf("Ready: %t | Next: %s\n", result["ready"], result["next_action"])
 	}
 	return code, true
+}
+
+func errorCode(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "TIME_LIMIT"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "STOPPED"
+	}
+	tag, _, _ := strings.Cut(err.Error(), ":")
+	switch tag {
+	case "EXAM_EXPOSED", "SPLIT_REQUIRED", "PLAN_CHANGED", "ALREADY_RUNNING", "ALREADY_DELIVERED", "TIME_LIMIT", "MODEL_ENV_REQUIRED", "BUDGET_EXHAUSTED":
+		return tag
+	default:
+		return "CONFIG_INVALID"
+	}
 }

@@ -30,7 +30,7 @@ hb-host connect --apply
 
 将 `YOUR_MODEL` 换成服务支持的模型名。交互确认示例的正确、错误、缺交分数为 `1 0 0`。真实项目必须按自己的评分规则确认。没有自备做题程序时，可以用 `hb-host connect --agent portable --apply`。在当前终端设置 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN`，不要写入项目文件。`prepare` 仅记录变量名，不联网。
 
-本分支源码构建的新版可改用 `hb-host new demo --example tickets-native` 和 `hb-host connect --agent portable --apply`。新示例不含 Python 程序，使用内置做题 Agent 和 `weights.score.json`；完整优化流程仍需要随包的运行目录。
+本分支源码构建的新版可改用 `hb-host new demo --example tickets-native`。新示例不含 Python 程序，使用内置做题 Agent 和 `weights.score.json`。完整发行包支持交互式 `hb-host connect --agent portable --apply`；单文件版使用下方的 JSON 接入流程，可独立完成从验题到交付的优化。
 
 自动接入时，独立二进制可用 `hb-host --json connect --agent portable` 发现配对目录。取返回的 `draft` 对象，确认模型和 `evaluation.scores` 后，通过标准输入交给 `hb-host --json connect --check` 核对预算、分组与评分，再将同一份草稿交给 `hb-host --json connect --apply`。检查不写文件，创建不会覆盖 `project.toml`，两者都不会调用模型。仅一道公开题时只提示确认试跑，不授权正式实验。此路径要求内置双 Agent、默认开发方法、项目内资料和显式加权规则，其他项目仍使用随包引擎。
 
@@ -65,7 +65,11 @@ hb-host --json events 000001 --from 0 --limit 100
 
 静态程序独立支持环境信息、`--help`、版本、示例创建、`prepare` 和普通会话的 `results --list`、`events`。新站点以 `builtin = true` 标记内置产品，兼容读取原有的路径配置。受限接入会话禁止 `prepare`、`events`，列表沿用原引擎的截止时间检查。
 
-不带 `runtime/` 的单文件程序还可在 `tickets-native` 这类内置双 Agent、默认方法、加权 JSON 规则的配对项目中执行 `--json connect --agent portable`、`--json connect --check` 和 `--json connect --apply`（后两者从标准输入读取已确认的草稿）、`plan`、`plan --test-one D02`、`plan --test` 和 `optimize --test`。验题要求显式设置 `HB_TRUSTED_NATIVE=1`，不调用模型。`optimize --time-limit 30m --development-time 10m` 仅预览实验，不创建实验、不开始计时。验题通过不代表模型配置齐备。正式启动仍需完整发行包，须在该引擎重新验题并确认，不能混用两个引擎的计划 ID。
+不带 `runtime/` 的单文件程序可在 `tickets-native` 这类内置双 Agent、默认方法、加权 JSON 规则的配对项目中运行。`plan --test-one D02` 只检查公开练习，`plan --test` 和 `optimize --test` 完成全量验题；要求显式设置 `HB_TRUSTED_NATIVE=1`，不调用模型。`optimize --time-limit 30m --development-time 10m` 仅预览实验，不创建实验、不开始计时。授权时保留相同的时间参数，追加 `--accept-plan ID`。默认后台执行，`--foreground` 等待结束。不得跨引擎复用计划 ID。
+
+`status NUMBER` 查看进度，`results NUMBER` 查看成绩、成本和交付目录。`optimize --resume NUMBER` 只读预览，确认后追加 `--accept-plan ID`，沿用原截止时间、预算和已完成基线。`report --experiment NUMBER` 生成 JSON 和 Markdown；`verify --experiment NUMBER` 复核账本、冻结输入、划分和已存版本。交付副本丢失或被改动后，可用 `export DIR --experiment NUMBER` 从验收版本恢复到空目录，无需重新调用模型。上述查询、报告与导出省略编号时选最新实验。
+
+单文件版尚未覆盖自备程序、其他评分器、表格接入、试跑、研究和经验复用。保留原发行包处理这些项目。两种本机方式都不提供权限隔离，交付试跑和练习成绩均不是盲考结果。
 
 发行包的兼容命令通过 `exec` 进入随包 CPython 引擎，保留进程信号与退出码。构建机需要 Go 1.24+、Python 3.12+、GNU tar、readelf 和干净的 python-build-standalone 3.13 x86_64 GNU 安装目录（本版使用 uv 管理的 3.13.15）。不要用个人虚拟环境做发行前缀。仅构建机需预先缓存 `go.sum` 锁定的 TOML 解析库，目标服务器无需安装。
 
@@ -73,6 +77,7 @@ hb-host --json events 000001 --from 0 --limit 100
 go mod download
 CGO_ENABLED=0 go test ./...
 CGO_ENABLED=0 GOAMD64=v1 go build -o /tmp/hb-host .
+python3 -B tools/verify_static.py /tmp/hb-host
 python3 -B tools/test_native_gateway.py /tmp/hb-host -q tests/test_gateway.py tests/test_gateway_migration.py tests/test_develop.py
 python3 -B tools/test_native_qualification.py /tmp/hb-host -q tests/test_evaluation.py tests/test_assisted_program.py tests/test_paired.py
 PYTHONPATH=src python3 -B -m pytest -q

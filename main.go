@@ -41,8 +41,11 @@ const help = `hb-host [--json] COMMAND [OPTIONS]
   connect                    Preview project inputs and grading rules
   plan [--test | --test-one ID]  Review a plan or check its samples offline
   optimize --test            Validate known answers without model calls
-  optimize --accept-plan ID  Run an approved optimization
+  optimize --accept-plan ID [--foreground]  Run an approved optimization
+  optimize --resume NUMBER   Preview the remaining approved window
   status | results           Inspect progress or delivery
+  report | verify            Write a report or verify saved evidence
+  export DIR [--experiment NUMBER]  Export an accepted version
   results --list             List verified local experiments
   events ID [--from N] [--limit N]  Read verified event metadata
   help                       Show all engine commands
@@ -218,6 +221,9 @@ func run(args []string) error {
 		case "--help", "-h":
 			return output(map[string]any{"help": help}, help)
 		case "help":
+			if os.IsNotExist(syscall.Access(python, 1)) {
+				return output(map[string]any{"help": help}, help)
+			}
 			args = []string{"--help"}
 		case "system":
 			kernel, _ := os.ReadFile("/proc/sys/kernel/osrelease")
@@ -243,6 +249,9 @@ func run(args []string) error {
 			next = append(next, "--agent", "portable")
 		}
 		return output(map[string]any{"stage": "new", "created": true, "cwd": dir, "ready": false, "issues": []string{}, "next_action": "connect", "next_command": next}, "Created "+dir+". Next: cd "+cmd[1]+" && hb-host prepare --local --apply")
+	}
+	if os.IsNotExist(syscall.Access(python, 1)) {
+		return fmt.Errorf("this command or project requires the complete distribution; see hb-host --help for standalone commands")
 	}
 	os.Setenv("PATH", filepath.Dir(python)+":"+os.Getenv("PATH"))
 	os.Unsetenv("PYTHONHOME")
