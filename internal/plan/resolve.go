@@ -16,6 +16,7 @@ import (
 	"harness-builder/internal/project"
 	"harness-builder/internal/qualification"
 	"harness-builder/internal/site"
+	"harness-builder/internal/window"
 )
 
 type Object = project.Object
@@ -132,7 +133,19 @@ func Resolve(root, given string, method Object) (*Plan, error) {
 	if _, err = os.Lstat(filepath.Join(root, "state")); !errors.Is(err, os.ErrNotExist) {
 		return nil, errors.New("existing state requires its original engine")
 	}
-	return resolveProject(p, method)
+	plan, err := resolveProject(p, method)
+	if err != nil {
+		return nil, err
+	}
+	if p.Deadline != 0 {
+		plan.Inputs["deadline"] = p.Deadline
+		plan.ID, err = identity.Digest(plan.Inputs)
+		if err != nil {
+			return nil, err
+		}
+		plan.Summary["deadline"], plan.Summary["plan_id"] = window.Text(p.Deadline), plan.ID
+	}
+	return plan, nil
 }
 
 func resolveProject(p *project.Project, method Object) (*Plan, error) {

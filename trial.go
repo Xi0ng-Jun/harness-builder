@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -12,6 +13,7 @@ import (
 
 	"harness-builder/internal/experiment"
 	"harness-builder/internal/plan"
+	"harness-builder/internal/window"
 )
 
 func trialCLI(args []string, given string, machine bool) int {
@@ -19,7 +21,9 @@ func trialCLI(args []string, given string, machine bool) int {
 	fail := func(code, msg string, status int) int {
 		if machine {
 			action := "resolve_issues"
-			if code == "PLAN_CHANGED" {
+			if code == "TIME_LIMIT" {
+				action = "review_budget"
+			} else if code == "PLAN_CHANGED" {
 				action = "plan"
 			} else if code == "MODEL_ENV_REQUIRED" {
 				action = "configure_model"
@@ -67,19 +71,33 @@ func trialCLI(args []string, given string, machine bool) int {
 	}
 	t, err := plan.ResolveTrial(root, given, method, task)
 	if err != nil {
-		return fail(errorCode(err), err.Error(), 1)
+		code := errorCode(err)
+		if code == "CONFIG_INVALID" {
+			code = "REQUEST_REFUSED"
+		}
+		return fail(code, err.Error(), 1)
+	}
+	if window.Expired(t.Plan.Project.Deadline) {
+		return fail("TIME_LIMIT", expiredMessage, 124)
 	}
 	row := t.Proposal()
 	summary := fmt.Sprintf("Trial %s: one run, model %s, budget %v", task, row["model"], row["budget"])
+	if row["deadline"] != nil {
+		summary += fmt.Sprint("; stop by ", row["deadline"])
+	}
 	if accepted == "" {
 		warning := summary + "\nThis case will no longer be blind. Confirm with --accept-plan " + t.ID
 		if !machine {
 			fmt.Println(warning)
-			if st, err := os.Stdin.Stat(); err == nil && st.Mode()&os.ModeCharDevice != 0 {
-				fmt.Fprint(os.Stderr, "Expose this practice case and run once? [y/N] ")
-				line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-				switch strings.ToLower(strings.TrimSpace(line)) {
-				case "yes", "y":
+			if terminalInput() {
+				approved, err := confirm(bufio.NewReader(os.Stdin), "Expose this practice case and run once?", t.Plan.Project.Deadline)
+				if errors.Is(err, context.DeadlineExceeded) {
+					return fail("TIME_LIMIT", expiredMessage, 124)
+				}
+				if err != nil {
+					return fail("STOPPED", "Interrupted. No trial started.", 130)
+				}
+				if approved {
 					accepted = t.ID
 				}
 			}
@@ -98,6 +116,9 @@ func trialCLI(args []string, given string, machine bool) int {
 	defer cancel()
 	row, err = experiment.Try(ctx, t, accepted)
 	if err != nil {
+		if errorCode(err) == "TIME_LIMIT" {
+			return fail("TIME_LIMIT", expiredMessage, 124)
+		}
 		return fail(errorCode(err), err.Error(), 1)
 	}
 	verdict := row["invalid"].(plan.Object)["verdict"]

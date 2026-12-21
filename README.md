@@ -65,7 +65,11 @@ hb-host --json events 000001 --from 0 --limit 100
 
 静态程序独立支持环境信息、`--help`、版本、示例创建、`prepare` 和普通会话的 `results --list`、`events`。新站点以 `builtin = true` 标记内置产品，兼容读取原有的路径配置。受限接入会话禁止 `prepare`、`events`，列表沿用原引擎的截止时间检查。
 
-不带 `runtime/` 的单文件程序可在 `tickets-native` 这类内置双 Agent、默认方法、加权 JSON 规则的配对项目中运行。`plan --test-one D02` 只检查公开练习，`plan --test` 和 `optimize --test` 完成全量验题；要求显式设置 `HB_TRUSTED_NATIVE=1`，不调用模型。`optimize --time-limit 30m --development-time 10m` 仅预览实验，不创建实验、不开始计时。授权时保留相同的时间参数，追加 `--accept-plan ID`。默认后台执行，`--foreground` 等待结束。不得跨引擎复用计划 ID。
+不带 `runtime/` 的单文件程序可在 `tickets-native` 这类内置双 Agent、默认方法、加权 JSON 规则的配对项目中运行。`plan --test-one D02` 只检查公开练习，`plan --test` 和 `--json optimize --test` 可完成全量验题；要求显式设置 `HB_TRUSTED_NATIVE=1`，验题不调用模型。
+
+`hb-host --json optimize --time-limit 30m --development-time 10m` 仅预览实验，不创建实验、不开始计时。授权时保留相同的时间参数，追加 `--accept-plan ID`。交互终端中的 `optimize` 会先询问是否验题（尚未验题且未指定 `--test` 时），再单独展示评分、分组、模型和预算并请求授权。回车默认拒绝，管道输入 `yes` 不算授权。默认后台执行，`--foreground` 等待结束。不得跨引擎复用计划 ID。
+
+可用 `hb-host --json connect --apply --time-limit 30m` 为项目验题和试跑设定截止时间，读取草稿也计时。若同时设有 `HB_INTAKE_DEADLINE`（Unix 秒），取两者较早值。受限接入会话可以接入、验题、预览单题试跑和查询进度，不能授权模型调用。项目到期后，`plan` 仍能查看记录，验题和试跑返回 `124`。回到原终端另行批准的 `optimize` 使用独立的实验预算，不修改项目期限，恢复不会续时。接入限制是 CLI 审批规则，不是系统权限隔离。
 
 `status NUMBER` 查看进度，`results NUMBER` 查看成绩、成本和交付目录。`optimize --resume NUMBER` 只读预览，确认后追加 `--accept-plan ID`，沿用原截止时间、预算和已完成基线。`report --experiment NUMBER` 生成 JSON 和 Markdown；`verify --experiment NUMBER` 复核账本、冻结输入、划分和已存版本。交付副本丢失或被改动后，可用 `export DIR --experiment NUMBER` 从验收版本恢复到空目录，无需重新调用模型。上述查询、报告与导出省略编号时选最新实验。
 

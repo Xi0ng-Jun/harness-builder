@@ -2,12 +2,14 @@ package project
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pelletier/go-toml/v2"
 	"harness-builder/internal/identity"
@@ -52,6 +54,31 @@ func encode(t *testing.T, data Object) []byte {
 		t.Fatal(err)
 	}
 	return raw
+}
+
+func TestConnectUntil(t *testing.T) {
+	root, draft := prepared(t)
+	raw := encode(t, draft)
+	path := filepath.Join(root, "project.toml")
+	if _, _, err := ConnectUntil(t.Context(), root, "", bytes.NewReader(raw), true, 1); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	end := time.Now().Unix() + 60
+	if _, _, err := ConnectUntil(t.Context(), root, "", bytes.NewReader(raw), true, end); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := Load(root, ""); err != nil || p == nil || p.Deadline != end {
+		t.Fatal(p, err)
+	}
+	for _, value := range []string{"true", "0", "-1", "1.5", "253402300799", `"123"`} {
+		put(t, root, "project.toml", "deadline = "+value+"\n")
+		if _, err := Load(root, ""); err == nil || !strings.Contains(err.Error(), "deadline") {
+			t.Fatal(value, err)
+		}
+	}
 }
 
 func TestExclusiveConnect(t *testing.T) {

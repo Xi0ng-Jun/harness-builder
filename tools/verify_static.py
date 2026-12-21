@@ -1,12 +1,15 @@
 """Black-box checks for the single executable, with no interpreter on its PATH."""
 import json
 import fcntl
+import os
+import pty
 from hashlib import sha256
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -106,6 +109,132 @@ def single_trial(cli, env, work, draft):
         assert cli('results')['stage'] == 'not_started'
         assert not (work / 'task-check').exists() and not (work / 'state').exists()
         print('PASS: single public trial keeps tighter limits; zero score is valid and never triggers optimization')
+    finally:
+        stub.stop()
+
+
+def timed_intake(cli, binary, env, work, draft, reference):
+    config = work / 'project.toml'
+    exposure = work / '.hb/exposures.jsonl'
+    key = 'HB_INTAKE_DEADLINE'
+    for opts in [('--check', '--time-limit', '1m'), ('--apply', '--time-limit=0s'),
+                 ('--apply', '--time-limit'), ('--apply', '--time-limit=1h', '--time-limit=2h')]:
+        assert cli('connect', *opts, data=draft, code=1)['issues']
+    assert 'deadline' in str(cli('connect', '--apply', data=dict(draft, deadline=123), code=1))
+    with subprocess.Popen([binary, '--json', 'connect', '--apply', '--time-limit=1s'], cwd=work,
+                          env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as pending:
+        try:
+            pending.stdin.write(json.dumps(draft).encode())
+            pending.stdin.flush()
+            assert pending.wait(timeout=5) == 124
+            assert json.load(pending.stdout)['issues'][0]['code'] == 'TIME_LIMIT'
+        finally:
+            if pending.poll() is None:
+                pending.kill()
+    assert not config.exists()
+    env[key] = '1'
+    assert cli('connect', '--apply', data=draft, code=124)['next_action'] == 'review_budget'
+    env[key] = 'invalid'
+    assert cli('results', code=1)['issues'][0]['code'] == 'CONFIG_INVALID'
+    end = int(time.time()) + 90
+    env[key] = str(end)
+    assert cli('connect', '--check', data=draft)['next_action'] == 'confirm_inputs'
+    assert not config.exists()
+    assert cli('connect', '--time-limit', '10m', '--apply', data=draft)['created']
+    contents = config.read_text()
+    assert f'deadline = {end}\n' in contents
+    assert cli('connect', '--apply', data=draft, code=1)['issues'][0]['code'] == 'PROJECT_EXISTS'
+    first = cli('plan')
+    assert first['deadline'] == datetime.fromtimestamp(end, timezone.utc).isoformat()
+    assert 'optimization' not in first and 0 < first['window']['remaining_seconds'] <= 90
+    assert first['window']['validation_cases'] == len(first['checks'])
+    if reference:
+        other = cli('plan', exe=reference)
+        for field in ('budget', 'deadline', 'split', 'scoring', 'checks'):
+            assert other[field] == first[field], field
+        assert first['window']['validation_cases'] == other['window']['validation_cases']
+    assert cli('plan', '--test-one', 'D01')['sample']['passed']
+    checked = cli('plan', '--test')
+    assert checked['ready'] and 'next_command' not in checked and 'optimization' not in checked
+    proposal = cli('try', 'D01', code=1)
+    assert proposal['deadline'] == first['deadline']
+    for args in [('try', 'D01', '--accept-plan', proposal['plan_id']),
+                 ('try', 'D01', '--accept-plan=' + proposal['plan_id']), ('plan', '--exam'),
+                 ('optimize', '--test'), ('go',), ('prepare', '--local', '--apply'), ('stop',),
+                 ('connect', '--handoff=other'), ('events', '000001'), ('_gateway',), ('_worker', 'qualify')]:
+        assert cli(*args, code=1)['issues'][0]['code'] == 'INTAKE_ONLY', args
+    assert not exposure.exists() and not (work / '.hb/experiments').exists()
+    del env[key]
+    optimized = cli('optimize')
+    assert 'deadline' not in optimized and 'window' not in optimized
+    config.write_text(contents.replace(f'deadline = {end}', f'deadline = {end + 1}'))
+    assert cli('try', 'D01', code=1)['plan_id'] != proposal['plan_id']
+    assert cli('try', 'D01', '--accept-plan', proposal['plan_id'], code=1)['issues'][0]['code'] == 'PLAN_CHANGED'
+    config.write_text(contents.replace(f'deadline = {end}', 'deadline = 1'))
+    expired = cli('plan', code=1)
+    assert expired['issues'][0]['code'] == 'TIME_LIMIT' and expired['next_action'] == 'review_budget'
+    assert not expired['ready'] and not expired['launch_ready'] and expired['window']['remaining_seconds'] == 0
+    assert expired['plan_id'] != first['plan_id'] and expired['evaluation_id'] == first['evaluation_id']
+    for args in [('plan', '--test'), ('plan', '--test-one', 'D01'), ('try', 'D01')]:
+        assert cli(*args, code=124)['issues'][0]['code'] == 'TIME_LIMIT'
+    assert not exposure.exists() and cli('optimize', '--test')['plan_id'] == optimized['plan_id']
+    assert 'deadline = 1\n' in config.read_text()
+    stub = StubModel(key='private-canary').start()
+    env['ANTHROPIC_BASE_URL'] = stub.url
+    stub.wait_for_disconnect = threading.Event()
+    try:
+        stop = int(time.time()) + 3
+        config.write_text(contents.replace(f'deadline = {end}', f'deadline = {stop}'))
+        trial = cli('try', 'D01', code=1)
+        error = cli('try', 'D01', '--accept-plan', trial['plan_id'], code=124)
+        assert error['next_action'] == 'review_budget' and time.time() < stop + 3
+        assert stub.wait_for_disconnect.wait(1), 'upstream request not cancelled'
+        assert len(stub.received) == len(exposure.read_text().splitlines()) == 1
+    finally:
+        stub.stop()
+    print('PASS: intake and project deadlines, blocked input, separate budget, interrupted upstream trial')
+
+
+def terminal_consent(cli, binary, env, work, draft):
+    cli('connect', '--apply', data=draft)
+    stub = StubModel(key='private-canary').start()
+    env['ANTHROPIC_BASE_URL'] = stub.url
+    stub.fail_status = 503
+
+    def terminal(*args, answers, code=0):
+        master, slave = pty.openpty()
+        try:
+            os.write(master, answers.encode())
+            run = subprocess.run([binary, *args], cwd=work, env=env, stdin=slave,
+                                 capture_output=True, timeout=15)
+        finally:
+            os.close(slave)
+            os.close(master)
+        text = (run.stdout + run.stderr).decode()
+        assert run.returncode == code and 'private-canary' not in text, text
+        return text
+
+    try:
+        assert 'Validate the fixed scorer' in terminal('optimize', answers='n\n', code=1)
+        assert not (work / 'task-check').exists()
+        declined = terminal('optimize', '--time-limit=90s', answers='yes\n\n')
+        for expected in ['Not started.', 'reference / wrong / missing', 'Total after approval: 90 s',
+                         'Reserved (no exam)', 'Authorize these model calls', 'Development cap']:
+            assert expected in declined, declined
+        piped = subprocess.run([binary, 'optimize'], cwd=work, env=env, capture_output=True,
+                               input=b'yes\n', check=True, timeout=10)
+        assert b'confirm_plan' in piped.stdout and not stub.received
+        assert not (work / '.hb/experiments').exists()
+        assert 'started' in terminal('optimize', '--time-limit=90s', answers='y\n')
+        for _ in range(150):
+            if cli('results', '--list')['experiments'][0]['stage'] != 'running':
+                break
+            time.sleep(.05)
+        assert len(stub.received) == 1
+        resume = terminal('optimize', '--resume', '000001', answers='no\n')
+        assert 'no extra time or requests' in resume and 'Not started' in resume
+        assert len(stub.received) == 1
+        print('PASS: terminal validation and approval, pipes cannot authorize, detached launch and resume')
     finally:
         stub.stop()
 
@@ -237,8 +366,10 @@ def deliveries(cli, env, work, flags):
         assert retry['reached'] and retry['deadline'] == failed['deadline']
         assert cli('results')['costs']['access_checks']['requests'] == 2
         assert cli('results', '../other', code=1)['issues']
-        env['HB_INTAKE_DEADLINE'] = '1900000000'
-        assert cli('results', code=1)['issues'][0]['code'] == 'INTAKE_ONLY'
+        env['HB_INTAKE_DEADLINE'] = str(int(time.time()) + 60)
+        assert cli('results')['stage'] == 'delivered'
+        assert cli('results', '--list')['experiments'] and cli('status')['ready']
+        assert cli('report', code=1)['issues'][0]['code'] == 'INTAKE_ONLY'
         del env['HB_INTAKE_DEADLINE']
         print('PASS: standalone foreground and detached delivery, accounting, access failure and tamper detection')
     finally:
@@ -381,6 +512,16 @@ def verify(binary, root, reference=None):
     work = root / 'single'
     cli('prepare', '--local', '--apply', '--model', 'offline')
     single_trial(cli, env, work, draft)
+    work = root
+    cli('new', 'timed', '--example', 'tickets-native')
+    work = root / 'timed'
+    cli('prepare', '--local', '--apply', '--model', 'offline')
+    timed_intake(cli, binary, env, work, draft, reference)
+    work = root
+    cli('new', 'terminal', '--example', 'tickets-native')
+    work = root / 'terminal'
+    cli('prepare', '--local', '--apply', '--model', 'offline')
+    terminal_consent(cli, binary, env, work, draft)
 
 
 if __name__ == '__main__':

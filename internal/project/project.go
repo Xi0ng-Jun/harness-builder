@@ -16,9 +16,11 @@ import (
 	"github.com/pelletier/go-toml/v2"
 	"harness-builder/internal/identity"
 	"harness-builder/internal/site"
+	"harness-builder/internal/window"
 )
 
 type Project struct {
+	Deadline     int64 `json:"-"`
 	prior        int
 	SourceDigest string     `json:"-"`
 	Root         string     `json:"-"`
@@ -131,6 +133,10 @@ func tomlValue(v any) (any, error) {
 }
 
 func parseDraft(root, given string, raw []byte) (*Project, []byte, error) {
+	return parseProject(root, given, raw, 0)
+}
+
+func parseProject(root, given string, raw []byte, deadline int64) (*Project, []byte, error) {
 	value, err := identity.Decode(raw)
 	if err != nil {
 		return nil, nil, err
@@ -174,7 +180,7 @@ func parseDraft(root, given string, raw []byte) (*Project, []byte, error) {
 	if _, err = tomlValue(data); err != nil {
 		return nil, nil, err
 	}
-	p := &Project{Root: root}
+	p := &Project{Root: root, Deadline: deadline}
 	p.Agent.HoursPerTask = 2
 	p.Limits.ScoreSeconds, p.Limits.EnterSeconds, p.Limits.Parallel = 1800, 600, 1
 	p.Developer.Method = "default"
@@ -217,6 +223,9 @@ func parseDraft(root, given string, raw []byte) (*Project, []byte, error) {
 	}
 	if err = p.validate(); err != nil {
 		return nil, nil, err
+	}
+	if deadline != 0 {
+		data["deadline"] = deadline
 	}
 	text, err := toml.Marshal(data)
 	if err != nil {
@@ -308,14 +317,20 @@ func Load(root, given string) (*Project, error) {
 	if err = toml.Unmarshal(raw, &data); err != nil {
 		return nil, errors.New("invalid project.toml")
 	}
-	if _, limited := data["deadline"]; limited {
-		return nil, nil
+	var deadline int64
+	if supplied, limited := data["deadline"]; limited {
+		var ok bool
+		deadline, ok = supplied.(int64)
+		if !ok || !window.Valid(deadline) {
+			return nil, errors.New("Invalid project deadline; expected Unix seconds.")
+		}
+		delete(data, "deadline")
 	}
 	encoded, err := identity.Canonical(data)
 	if err != nil {
 		return nil, err
 	}
-	p, _, err := parseDraft(root, given, encoded)
+	p, _, err := parseProject(root, given, encoded, deadline)
 	if p != nil {
 		p.SourceDigest = literal(string(raw)).digest
 	}

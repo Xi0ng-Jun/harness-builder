@@ -1,12 +1,14 @@
 package project
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 
 	"harness-builder/internal/configfile"
+	"harness-builder/internal/window"
 )
 
 func (p *Project) Budget() Object {
@@ -26,6 +28,16 @@ var existsError = errors.New("PROJECT_EXISTS: connect never overwrites project.t
 // Connect returns the original stdin bytes only when a different adapter is
 // required. A refused native draft must never be retried with looser checks.
 func Connect(root, given string, in io.Reader, apply bool) (Object, []byte, error) {
+	return ConnectUntil(context.Background(), root, given, in, apply, 0)
+}
+
+func ConnectUntil(ctx context.Context, root, given string, in io.Reader, apply bool, end int64) (Object, []byte, error) {
+	if end != 0 && !window.Valid(end) {
+		return nil, nil, errors.New("invalid project deadline")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	path := filepath.Join(root, "project.toml")
 	info, err := os.Lstat(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -34,11 +46,14 @@ func Connect(root, given string, in io.Reader, apply bool) (Object, []byte, erro
 	if info != nil && (apply || info.Mode()&os.ModeSymlink != 0) {
 		return nil, nil, existsError
 	}
-	raw, err := io.ReadAll(in)
+	raw, err := readDraft(ctx, in)
 	if err != nil {
 		return nil, nil, err
 	}
-	p, text, err := parseDraft(root, given, raw)
+	if err = ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	p, text, err := parseProject(root, given, raw, end)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -51,6 +66,12 @@ func Connect(root, given string, in io.Reader, apply bool) (Object, []byte, erro
 		prefix = append(prefix, "--site", given)
 	}
 	if apply {
+		if err = ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		if window.Expired(end) {
+			return nil, nil, context.DeadlineExceeded
+		}
 		if err = configfile.Create(path, text); err != nil {
 			if errors.Is(err, os.ErrExist) {
 				return nil, nil, existsError
@@ -73,6 +94,26 @@ func Connect(root, given string, in io.Reader, apply bool) (Object, []byte, erro
 		result["next_command"] = append(prefix, "plan")
 	}
 	return result, nil, nil
+}
+
+// A pipe may remain open without ever delivering EOF. Only the reader may
+// outlive cancellation; parsing and project publication stay on the caller.
+func readDraft(ctx context.Context, in io.Reader) ([]byte, error) {
+	if ctx.Done() == nil {
+		return io.ReadAll(in)
+	}
+	type read struct {
+		raw []byte
+		err error
+	}
+	done := make(chan read, 1)
+	go func() { data, err := io.ReadAll(in); done <- read{data, err} }()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case r := <-done:
+		return r.raw, r.err
+	}
 }
 
 func (p *Project) Program() Object {

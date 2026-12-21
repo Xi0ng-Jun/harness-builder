@@ -8,6 +8,7 @@ import (
 
 	"harness-builder/internal/identity"
 	"harness-builder/internal/project"
+	"harness-builder/internal/window"
 )
 
 // Trial approvals are single use. An ordinary evaluation or optimization ID
@@ -36,7 +37,11 @@ func ResolveTrial(root, given string, method Object, task string) (*Trial, error
 	if err != nil {
 		return nil, err
 	}
-	id, err := identity.Digest(Object{"trial": plan.Inputs, "case": candidate, "prior": prior, "deadline": nil})
+	var deadline any
+	if p.Deadline != 0 {
+		deadline = p.Deadline
+	}
+	id, err := identity.Digest(Object{"trial": plan.Inputs, "case": candidate, "prior": prior, "deadline": deadline})
 	if err != nil {
 		return nil, err
 	}
@@ -44,7 +49,11 @@ func ResolveTrial(root, given string, method Object, task string) (*Trial, error
 }
 
 func (t *Trial) Proposal() Object {
-	return Object{"schema_version": 1, "stage": "try", "plan_id": t.ID, "task": t.Task, "runs": 1, "model": t.Plan.Project.Agent.Model, "budget": t.Plan.Project.Budget()["per_run"], "deadline": nil, "has_exam": t.HasExam, "next_action": "confirm_trial"}
+	var deadline any
+	if end := t.Plan.Project.Deadline; end != 0 {
+		deadline = window.Text(end)
+	}
+	return Object{"schema_version": 1, "stage": "try", "plan_id": t.ID, "task": t.Task, "runs": 1, "model": t.Plan.Project.Agent.Model, "budget": t.Plan.Project.Budget()["per_run"], "deadline": deadline, "has_exam": t.HasExam, "next_action": "confirm_trial"}
 }
 
 func (t *Trial) Recheck(ctx context.Context) error {

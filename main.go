@@ -3,8 +3,10 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -23,6 +25,7 @@ import (
 	"harness-builder/internal/portable"
 	"harness-builder/internal/project"
 	"harness-builder/internal/qualification"
+	"harness-builder/internal/window"
 	"harness-builder/internal/worker"
 	"harness-builder/internal/workflow"
 )
@@ -39,6 +42,7 @@ const help = `hb-host [--json] COMMAND [OPTIONS]
   new NAME --example tickets-native  Use the built-in solver and weighted JSON rule
   prepare --local --apply    Register this installation for the project
   connect                    Preview project inputs and grading rules
+  --json connect --apply [--time-limit 30m]  Create from a confirmed draft on stdin
   plan [--test | --test-one ID]  Review a plan or check its samples offline
   try TASK [--accept-plan ID]  Preview or authorize one public solver attempt
   optimize --test            Validate known answers without model calls
@@ -201,7 +205,7 @@ func run(args []string) error {
 		}
 		return output(data, text)
 	}
-	if !intake && len(cmd) == 2 && cmd[0] == "results" && cmd[1] == "--list" {
+	if (!intake || standalone()) && len(cmd) == 2 && cmd[0] == "results" && cmd[1] == "--list" {
 		rows, err := listExperiments()
 		if err != nil {
 			return err
@@ -263,6 +267,11 @@ func run(args []string) error {
 }
 
 func main() {
+	if _, limited := os.LookupEnv("HB_INTAKE_DEADLINE"); limited && standalone() {
+		if code := guardIntake(os.Args[1:]); code != 0 {
+			os.Exit(code)
+		}
+	}
 	if code, handled := standaloneCLI(os.Args[1:]); handled {
 		os.Exit(code)
 	}
@@ -316,9 +325,6 @@ func replayDraft(raw []byte) error {
 }
 
 func connectCLI(args []string) (int, bool) {
-	if _, limited := os.LookupEnv("HB_INTAKE_DEADLINE"); limited {
-		return 0, false
-	}
 	if len(args) == 0 || args[0] != "--json" {
 		return 0, false
 	}
@@ -328,24 +334,45 @@ func connectCLI(args []string) (int, bool) {
 		given = args[1]
 		args = args[2:]
 	}
-	preview := slices.Equal(args, []string{"connect", "--agent", "portable"})
-	if !preview && !(len(args) == 2 && args[0] == "connect" && (args[1] == "--check" || args[1] == "--apply")) {
+	if len(args) == 0 || args[0] != "connect" {
 		return 0, false
 	}
-	root, err := os.Getwd()
+	single := standalone()
+	end, err := window.Intake()
+	preview := slices.Equal(args, []string{"connect", "--agent", "portable"})
+	if !single && (end != 0 || err != nil || !preview && !(len(args) == 2 && (args[1] == "--check" || args[1] == "--apply"))) {
+		return 0, false
+	}
+	var apply bool
+	if err == nil && !preview {
+		apply, end, err = connectOptions(args[1:], end)
+	}
+	var root string
+	if err == nil {
+		root, err = os.Getwd()
+	}
 	var result project.Object
 	if err == nil && preview {
 		result, err = project.DiscoverPortable(root, given)
 	} else if err == nil {
-		if info, e := os.Stdin.Stat(); e == nil && info.Mode()&os.ModeCharDevice != 0 {
+		if terminalInput() {
 			err = fmt.Errorf("Pass the confirmed draft as a JSON object on stdin.")
 		} else {
 			var fallback []byte
-			result, fallback, err = project.Connect(root, given, os.Stdin, args[1] == "--apply")
+			ctx, cancel := window.Bound(context.Background(), end)
+			defer cancel()
+			result, fallback, err = project.ConnectUntil(ctx, root, given, os.Stdin, apply, end)
 			if err == nil && result == nil {
-				err = replayDraft(fallback)
+				if single {
+					err = errors.New("This draft requires the complete distribution.")
+				} else {
+					err = replayDraft(fallback)
+				}
 			}
 		}
+	}
+	if errors.Is(err, context.DeadlineExceeded) || (!apply && window.Expired(end)) {
+		return deadlineFailure(true, "connect"), true
 	}
 	if err == nil && result == nil {
 		return 0, false

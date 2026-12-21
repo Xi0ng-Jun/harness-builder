@@ -11,6 +11,7 @@ import (
 
 	"harness-builder/internal/identity"
 	"harness-builder/internal/plan"
+	"harness-builder/internal/window"
 )
 
 func exposureFile(dir, name string, flags int) (*os.File, error) {
@@ -71,6 +72,14 @@ func disclose(dir string, t *plan.Trial) error {
 }
 
 func Try(ctx context.Context, t *plan.Trial, accepted string) (Object, error) {
+	if _, limited := os.LookupEnv("HB_INTAKE_DEADLINE"); limited {
+		return nil, errors.New("INTAKE_ONLY: trial execution requires separate authorization")
+	}
+	ctx, cancel := window.Bound(ctx, t.Plan.Project.Deadline)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if accepted == "" || accepted != t.ID {
 		return nil, errors.New("PLAN_CHANGED: trial changed or already used; confirm a fresh single attempt")
 	}
@@ -116,6 +125,9 @@ func Try(ctx context.Context, t *plan.Trial, accepted string) (Object, error) {
 		return nil, err
 	}
 	s := Session{Plan: t.Plan, State: tmp, Log: filepath.Join(tmp, "ledger")}
+	if end, ok := ctx.Deadline(); ok {
+		s.Deadline = end
+	}
 	if err = os.Mkdir(s.Log, 0700); err != nil {
 		return nil, err
 	}
@@ -133,6 +145,9 @@ func Try(ctx context.Context, t *plan.Trial, accepted string) (Object, error) {
 	a := r.initial("try", "try", t.Task)
 	a.harness = filepath.Join(scene, "harness")
 	record, err := r.run(ctx, a)
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
 	if err != nil {
 		return nil, errors.Join(err, errors.New("trial interrupted; exposure retained"))
 	}

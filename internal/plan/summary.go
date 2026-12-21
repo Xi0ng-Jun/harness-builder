@@ -1,12 +1,40 @@
 package plan
 
-import "maps"
+import (
+	"maps"
+	"os"
+	"time"
+
+	"harness-builder/internal/window"
+)
 
 func Issue(code, path, message string) Object {
 	return Object{"code": code, "path": path, "message": message, "requires_user": false}
 }
 
 func (p *Plan) Preview(given string, sample Object) (Object, int) {
+	result, code := p.preview(given, sample)
+	if end := p.Project.Deadline; end != 0 && p.Experiment == nil {
+		left := max(int64(0), int64(time.Until(time.Unix(end, 0)).Seconds()))
+		n := len(p.Layout.Checks)
+		var each any
+		if n > 0 {
+			each = left / int64(n)
+		}
+		result["window"] = Object{"remaining_seconds": left, "validation_cases": n, "seconds_per_case_if_only_validation": each, "estimated_duration_seconds": nil}
+		if window.Expired(end) {
+			issue := Issue("TIME_LIMIT", "deadline", "Project time expired. Review results before starting a new experiment.")
+			issue["requires_user"] = true
+			result["issues"] = append([]Object{issue}, result["issues"].([]Object)...)
+			result["ready"], result["launch_ready"], result["next_action"] = false, false, "review_budget"
+			delete(result, "next_command")
+			code = 1
+		}
+	}
+	return result, code
+}
+
+func (p *Plan) preview(given string, sample Object) (Object, int) {
 	result := maps.Clone(p.Summary)
 	prefix := []string{"hb-host"}
 	if given != "" {
@@ -21,7 +49,8 @@ func (p *Plan) Preview(given string, sample Object) (Object, int) {
 		result["validation"] = report.Report
 	}
 	trial := len(p.Project.Tasks.Exam) == 0
-	if !trial {
+	_, limited := os.LookupEnv("HB_INTAKE_DEADLINE")
+	if !trial && !limited && (p.Project.Deadline == 0 || p.Experiment != nil) {
 		result["optimization"] = Object{"default_seconds": 1800, "starts": "after_approval", "includes_preparation": false, "separate_plan_required": true}
 	}
 	if sample != nil {
@@ -54,7 +83,7 @@ func (p *Plan) Preview(given string, sample Object) (Object, int) {
 	}
 	result["ready"], result["next_action"] = true, "confirm_plan"
 	result["launch_ready"] = len(result["launch_issues"].([]Object)) == 0 && !trial
-	if result["launch_ready"] == true {
+	if result["launch_ready"] == true && result["optimization"] != nil {
 		result["next_action"], result["next_command"] = "preview_optimization", append(prefix, "--json", "optimize")
 	}
 	return result, 0

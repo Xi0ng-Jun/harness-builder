@@ -11,12 +11,12 @@ import (
 
 func TestDuration(t *testing.T) {
 	for text, want := range map[string]int{"90s": 90, "30m": 1800, "2h": 7200, "9999999h": 35999996400} {
-		if got, err := duration(text); err != nil || got != want {
+		if got, err := Duration(text); err != nil || got != want {
 			t.Fatalf("%q: %d %v", text, got, err)
 		}
 	}
 	for _, text := range []string{"", "0s", "01m", "-1h", "1.5h", "1h30m", "10000000s", " 1s", "1s\n", "１s"} {
-		if _, err := duration(text); err == nil {
+		if _, err := Duration(text); err == nil {
 			t.Fatalf("accepted %q", text)
 		}
 	}

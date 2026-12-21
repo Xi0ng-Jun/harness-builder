@@ -302,6 +302,9 @@ func (s *Session) recover() error {
 // Open never grants extra time on resume. Caller keeps the locks until all
 // workers and model requests have stopped.
 func Open(ctx context.Context, p *plan.Plan, accepted, version string, saved *Session) (*Session, error) {
+	if _, limited := os.LookupEnv("HB_INTAKE_DEADLINE"); limited {
+		return nil, errors.New("INTAKE_ONLY: optimization requires separate authorization")
+	}
 	if accepted == "" || accepted != p.ID || p.Experiment == nil || p.Inputs["target"] != "deliver" {
 		return nil, changed
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"embed"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 	"harness-builder/internal/experiment"
 	"harness-builder/internal/plan"
 	"harness-builder/internal/qualification"
+	"harness-builder/internal/window"
 )
 
 //go:embed src/harness_builder/methods/default
@@ -175,6 +177,15 @@ func standaloneResults(args []string, jsonMode bool) (int, bool) {
 	return 0, true
 }
 
+func standalone() bool {
+	exe, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	_, err = os.Lstat(filepath.Join(filepath.Dir(exe), "runtime"))
+	return errors.Is(err, os.ErrNotExist)
+}
+
 func standaloneCLI(args []string) (int, bool) {
 	background := len(args) > 0 && args[0] == "_background"
 	if background {
@@ -194,11 +205,7 @@ func standaloneCLI(args []string) (int, bool) {
 	}
 	// A bundled project must keep the engine identity used by its approval and
 	// its later optimization. Never issue an interchangeable authorization.
-	exe, err := os.Executable()
-	if err != nil {
-		return 0, false
-	}
-	if _, err = os.Lstat(filepath.Join(filepath.Dir(exe), "runtime")); !errors.Is(err, os.ErrNotExist) {
+	if !standalone() {
 		return 0, false
 	}
 	problem := func(code, message string, status int) (int, bool) {
@@ -208,9 +215,6 @@ func standaloneCLI(args []string) (int, bool) {
 			fmt.Fprintln(os.Stderr, "hb-host:", message)
 		}
 		return status, true
-	}
-	if _, limited := os.LookupEnv("HB_INTAKE_DEADLINE"); limited {
-		return problem("INTAKE_ONLY", "Limited intake requires the compatibility engine.", 1)
 	}
 	if args[0] == "try" && !background {
 		return trialCLI(args[1:], given, jsonMode), true
@@ -320,10 +324,20 @@ func standaloneCLI(args []string) (int, bool) {
 		return problem("PLAN_CHANGED", "Preview optimize again; do not reuse an earlier approval.", 1)
 	}
 	var sample plan.Object
+	interactive := optimize && !jsonMode && opts.accept == "" && terminalInput()
+	reader := bufio.NewReader(os.Stdin)
+	if interactive && saved == nil && !opts.test && p.Session.Read().Reason != "" {
+		opts.test, err = confirm(reader, "Validate the fixed scorer first (no model calls)?", 0)
+		if err != nil {
+			return problem("STOPPED", "Interrupted. No experiment started.", 130)
+		}
+	}
 	only := opts.only
+	if !optimize && (opts.test || only != "") && window.Expired(p.Project.Deadline) {
+		return deadlineFailure(jsonMode, "plan"), true
+	}
 	if only != "" || (opts.test && saved == nil && opts.accept == "" && (!optimize || p.Session.Read().Reason != "")) {
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer cancel()
 		sample, err = p.Qualify(ctx, only, func(i int, id string) {
 			if !jsonMode {
 				total := len(p.Session.Order)
@@ -333,7 +347,11 @@ func standaloneCLI(args []string) (int, bool) {
 				fmt.Fprintf(os.Stderr, "Validating %d/%d %s (no model calls)\n", i, total, id)
 			}
 		})
+		cancel()
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return deadlineFailure(jsonMode, "plan"), true
+			}
 			if errors.Is(err, context.Canceled) {
 				return problem("VALIDATION_INTERRUPTED", "Validation interrupted. Check the remaining time before retrying.", 130)
 			}
@@ -359,6 +377,26 @@ func standaloneCLI(args []string) (int, bool) {
 				cmd = append(cmd, "--site", given)
 			}
 			result["next_command"] = append(cmd, "optimize", "--resume", opts.resume)
+		}
+		if interactive && result["launch_ready"] == true {
+			describeApproval(p, result)
+			var end int64
+			if saved != nil {
+				end = saved.Deadline.Unix()
+			}
+			approved, err := confirm(reader, "Authorize these model calls and limits, without an exam?", end)
+			if errors.Is(err, context.DeadlineExceeded) {
+				return deadlineFailure(false, "optimize"), true
+			}
+			if err != nil {
+				return problem("STOPPED", "Interrupted. No experiment started.", 130)
+			}
+			if !approved {
+				fmt.Println("Not started.")
+				return 0, true
+			}
+			opts.accept = p.ID
+			args = append(args, "--accept-plan", p.ID)
 		}
 		if opts.accept != "" && result["launch_ready"] == true {
 			payload, status, err := launchStatic(p, saved, opts, args)
@@ -388,6 +426,9 @@ func standaloneCLI(args []string) (int, bool) {
 		}
 	} else {
 		fmt.Printf("%s\n%s | %d practice, %d reserved | %s\nPlan: %s\n", result["warning"], p.Project.Name, len(p.Project.Tasks.Practice), len(p.Project.Tasks.Exam), p.Project.Evaluation.Rule, p.ID)
+		if end, ok := result["deadline"].(string); ok {
+			fmt.Println("Project stop time (UTC):", end)
+		}
 		if saved != nil {
 			fmt.Printf("Experiment %s | Resume until: %s (no extra time or requests)\n", opts.resume, result["resume_until"])
 		} else if optimize {

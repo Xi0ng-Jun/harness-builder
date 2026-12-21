@@ -13,6 +13,7 @@ import (
 
 	"harness-builder/internal/configfile"
 	"harness-builder/internal/identity"
+	"harness-builder/internal/window"
 )
 
 type verifier struct {
@@ -22,6 +23,18 @@ type verifier struct {
 }
 
 func (p *Plan) Qualify(ctx context.Context, only string, notify func(int, string)) (Object, error) {
+	end, err := window.Intake()
+	if err != nil {
+		return nil, err
+	}
+	if p.Experiment == nil {
+		end = window.Earlier(end, p.Project.Deadline)
+	}
+	ctx, cancel := window.Bound(ctx, end)
+	defer cancel()
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
 	if os.Getenv("HB_TRUSTED_NATIVE") != "1" {
 		return nil, errors.New("Set HB_TRUSTED_NATIVE=1 explicitly to allow host execution.")
 	}

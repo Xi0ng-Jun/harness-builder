@@ -199,7 +199,7 @@ func LayoutControl(in io.Reader, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if p == nil {
+	if p == nil || p.Deadline != 0 {
 		_, err = io.WriteString(out, "null\n")
 		return err
 	}

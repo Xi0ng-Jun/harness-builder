@@ -14,7 +14,7 @@ import (
 var durationPattern = regexp.MustCompile(`^[1-9][0-9]{0,6}[smh]$`)
 var experimentPattern = regexp.MustCompile(`^[0-9]{6}$`)
 
-func duration(text string) (int, error) {
+func Duration(text string) (int, error) {
 	if !durationPattern.MatchString(text) {
 		return 0, errors.New("Use --time-limit 30m, 2h or 90s.")
 	}
@@ -62,11 +62,11 @@ func (p *Plan) Configure(total, development string) error {
 	if development == "" {
 		development = total
 	}
-	seconds, err := duration(total)
+	seconds, err := Duration(total)
 	if err != nil {
 		return err
 	}
-	dev, err := duration(development)
+	dev, err := Duration(development)
 	if err != nil {
 		return err
 	}
@@ -88,6 +88,10 @@ func (p *Plan) BindExperiment(exp Object) error {
 		return errors.New("invalid experiment settings")
 	}
 	p.Experiment = exp
+	// A separately approved optimization has its own clock. Never update the
+	// project file or carry its intake window into the experiment identity.
+	delete(p.Inputs, "deadline")
+	delete(p.Summary, "deadline")
 	p.Inputs["experiment"] = exp
 	p.Inputs["limits"].(Object)["dev_seconds"] = float64(dev)
 	digest, err := identity.Digest(p.Inputs)

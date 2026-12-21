@@ -38,6 +38,7 @@ class StubModel:
         self.reply_model = None
         self.reply_text = 'ok'
         self.delay = 0
+        self.wait_for_disconnect = None
         self._server = None
 
     def start(self):
@@ -91,6 +92,12 @@ class _Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(n) or b"null")
         self._record(body)
         if not self._authorised():
+            return
+        if self.stub.wait_for_disconnect is not None:
+            self.connection.settimeout(10)
+            if self.connection.recv(1) == b'':
+                self.stub.wait_for_disconnect.set()
+            self.close_connection = True
             return
         if self.stub.delay:
             time.sleep(self.stub.delay)
