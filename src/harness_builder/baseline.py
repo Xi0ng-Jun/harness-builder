@@ -61,14 +61,18 @@ def run(state: State, gateway, *, tasks: list[str] | None = None, repeats: int =
         def one(slot) -> None:
             task, repeat = slot
             attempts = done.setdefault(slot, [])
+
+            def completed(record):
+                row = dict(task=task, repeat=repeat, attempt=len(attempts) + 1,
+                           area=runner.area, run=record['run'], version=VERSION,
+                           invalid=record['invalid']['verdict'])
+                attempts.append(row)
+                return 'baseline_run', row
+
             try:
                 while not halt.is_set() and (not attempts or (
                         attempts[-1]["invalid"] == "invalid" and len(attempts) <= reruns)):
-                    record = runner.run(task, VERSION)
-                    attempts.append(ledger.append(
-                        "baseline_run", task=task, repeat=repeat, attempt=len(attempts) + 1,
-                        area=runner.area, run=record["run"], version=VERSION,
-                        invalid=record["invalid"]["verdict"])["data"])
+                    runner.run(task, VERSION, completion=completed)
             except BaseException:
                 halt.set()
                 raise

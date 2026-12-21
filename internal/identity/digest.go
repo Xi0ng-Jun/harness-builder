@@ -119,8 +119,11 @@ func canonical(dst []byte, v any) ([]byte, error) {
 	}
 }
 
+// Canonical serializes a decoded JSON value using the persisted Python format.
+func Canonical(v any) ([]byte, error) { return canonical(nil, v) }
+
 func Digest(v any) (string, error) {
-	b, err := canonical(nil, v)
+	b, err := Canonical(v)
 	if err != nil {
 		return "", err
 	}

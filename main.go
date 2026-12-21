@@ -19,6 +19,7 @@ import (
 
 	"harness-builder/internal/gateway"
 	"harness-builder/internal/identity"
+	"harness-builder/internal/ledger"
 	"harness-builder/internal/portable"
 	"harness-builder/internal/worker"
 )
@@ -95,6 +96,12 @@ func progress(args []string) (map[string]any, string, error) {
 }
 
 func run(args []string) error {
+	if len(args) == 1 && args[0] == "_ledger" {
+		if _, intake := os.LookupEnv("HB_INTAKE_DEADLINE"); intake {
+			return fmt.Errorf("ledger unavailable during intake")
+		}
+		return ledger.Control(os.Stdin, os.Stdout)
+	}
 	if len(args) == 1 && args[0] == "_verify-approval" {
 		return identity.Verify(os.Stdin, os.Stdout)
 	}

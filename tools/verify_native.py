@@ -1,4 +1,5 @@
 """Black-box test of the extracted distribution. No user site, credentials or external model."""
+import fcntl
 import json
 import shutil
 from pathlib import Path
@@ -234,11 +235,53 @@ def verify(archive, root, model, *, builtin=False):
         return json.dumps({'files': {'prompt.txt': 'Revised'}, 'reason': 'after practice'})
 
     model.reply_text = reply
-    cli('optimize', '--accept-plan', plan['plan_id'])
+    log = cwd / '.hb/experiments/000001/state/ledger'
+    path = log / 'ledger.jsonl'
+    pending = log / 'pending.jsonl'
+
+    def encode(obj):
+        return json.dumps(obj, separators=(',', ':')).encode()
+
+    def interrupt_last_write():
+        rows = path.read_bytes().splitlines(keepends=True)
+        final = json.loads((log / 'head.json').read_bytes())
+        prefix = b''.join(rows[:-1])
+        pending.write_bytes(encode(dict(offset=len(prefix), final=final)) + b'\n' + rows[-1])
+        if prefix:
+            previous = dict(count=len(rows)-1, hash=json.loads(rows[-2])['hash'])
+            (log / 'head.json').write_bytes(encode(previous))
+        else:
+            (log / 'head.json').unlink()
+        torn = prefix + rows[-1][:10]
+        path.write_bytes(torn)
+        return torn
+
+    if builtin:
+        log.mkdir(parents=True)
+        deadline = int(time.time()) + plan['experiment']['seconds']
+        started = dict(experiment=plan['experiment'], plan_id=plan['plan_id'], deadline=deadline)
+        request = dict(action='append', dir=str(log), entries=[dict(kind='experiment_started', data=started)])
+        first = subprocess.check_output([binary, '_ledger'], input=encode(request), env={}, timeout=10)
+        assert json.loads(first)[0]['data'] == started
+        torn = interrupt_last_write()
+        resume = ('optimize', '--resume', '000001')
+        assert cli(*resume)['plan_id'] == plan['plan_id']
+        denied = cli(*resume, '--accept-plan', 'wrong', code=1)
+        assert 'PLAN_CHANGED' in str(denied) and not model.received
+        assert pending.exists() and path.read_bytes() == torn
+        cli(*resume, '--accept-plan', plan['plan_id'])
+        with (log / 'lock').open('rb') as guard:
+            fcntl.flock(guard, fcntl.LOCK_SH)
+            assert not pending.exists()
+            assert json.loads(path.read_bytes().splitlines()[0])['data'] == started
+        print('PASS: approved resume repairs interrupted first record with original deadline')
+    else:
+        cli('optimize', '--accept-plan', plan['plan_id'])
     for _ in range(60):
         result = cli('results')
         # Acceptance is recorded before the detached worker publishes the files.
-        if result['stage'] == 'delivered' and result['output']:
+        if (result['stage'] == 'delivered' and result['output'] and
+                cli('results', '--list')['experiments'][0]['stage'] == 'delivered'):
             break
         time.sleep(.25)
     assert result['stage'] == 'delivered' and result['output'] and not result['exams'], result
@@ -263,6 +306,15 @@ def verify(archive, root, model, *, builtin=False):
     assert edits[1]['files']['prompt.txt'] == 'Candidate'
     assert edits[1]['feedback']['task'] == 'D01' and 'score.json' in edits[1]['feedback']['score']
     assert result['development_runs'] == 1
+    # Simulate losing power during the final journaled event, in a test project only.
+    torn = interrupt_last_write()
+    requests = len(model.received)
+    assert cli('results')['stage'] == 'delivered'
+    assert cli('results', '--list')['experiments'][0]['stage'] == 'delivered'
+    denied = cli('optimize', '--resume', '000001', '--accept-plan', plan['plan_id'], code=1)
+    assert 'ALREADY_DELIVERED' in str(denied) and len(model.received) == requests, denied
+    assert pending.exists() and path.read_bytes() == torn
+    print('PASS: interrupted publication remains readable; no re-launch or implicit repair')
     original = subprocess.check_output([binary.parent / 'runtime/bin/python3', '-I', '-B', '-m',
                                         'harness_builder', '--json', 'results', '--list'], cwd=cwd, env=env)
     binary = Path(shutil.copy2(binary, root / 'standalone'))

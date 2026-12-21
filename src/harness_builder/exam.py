@@ -206,15 +206,19 @@ def run(state: State, gateway, *, common=None) -> dict:
         def sit(slot) -> None:
             repeat, task, name = slot
             attempts = done.get(slot, [])
+
+            def completed(record):
+                outcome, score = _outcome(state, runner, record)
+                row = dict(exam=xid, object=name, version=versions[name], task=task,
+                           repeat=repeat, attempt=len(attempts) + 1, area=runner.area,
+                           run=record['run'], outcome=outcome, score=score)
+                attempts.append(row)
+                return 'exam_run', row
+
             try:
                 while not halt.is_set() and (not attempts or (
                         attempts[-1]["outcome"] == "invalid" and len(attempts) <= reruns)):
-                    record = runner.run(task, versions[name], model=with_model[name])
-                    outcome, score = _outcome(state, runner, record)
-                    attempts.append(ledger.append(
-                        "exam_run", exam=xid, object=name, version=versions[name], task=task,
-                        repeat=repeat, attempt=len(attempts) + 1, area=runner.area,
-                        run=record["run"], outcome=outcome, score=score)["data"])
+                    runner.run(task, versions[name], model=with_model[name], completion=completed)
             except BaseException:
                 halt.set()
                 raise

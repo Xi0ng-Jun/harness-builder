@@ -1,5 +1,6 @@
 """Separate reusable file-project inputs from approved, time-limited runs."""
 from pathlib import Path
+import os
 import re
 import shlex
 import sys
@@ -90,6 +91,16 @@ def listing():
     return rows
 
 
+def _check_remaining(ns):
+    if Ledger(ns.state / 'ledger').last('plan_accepted'):
+        from . import cli, results
+        summary = results.summary(cli._history(ns))
+        if summary['delivery']['delivered']:
+            raise ConfigError(f'ALREADY_DELIVERED: see hb-host results {ns.resume}.')
+        if summary['outcome']['budget_exhausted']:
+            raise ConfigError(f'BUDGET_EXHAUSTED: see hb-host results {ns.resume}.')
+
+
 def _configure(ns):
     if ns.scenario or ns.state:
         raise ConfigError('optimize manages its own state. Use it in the file project directory.')
@@ -104,19 +115,22 @@ def _configure(ns):
         if ns.time_limit or ns.development_time:
             raise ConfigError('Resume keeps the original budget. Omit new limits or start a new experiment.')
         ns.state = select(ns.resume)
-        saved = _saved(ns.state)
+        ns.pending_head = None
+        if os.path.lexists(ns.state / 'ledger/pending.jsonl'):
+            pending = Ledger(ns.state / 'ledger').preview_pending()
+            approvals = [e['data'] for e in pending['entries'] if e['kind'] == 'experiment_started']
+            if len(approvals) != 1 or approvals[0].get('experiment', {}).get('id') != ns.resume:
+                raise ConfigError('Missing or mismatched experiment approval.')
+            saved = approvals[0]
+            ns.pending_head = pending['head']['hash']
+        else:
+            saved = _saved(ns.state)
         ns.experiment = saved['experiment']
         if saved['deadline'] <= time.time():
             raise ConfigError('TIME_LIMIT: experiment expired. Review hb-host results before a new optimize.')
         if holder(ns.state, GO_NAME) or holder(ns.state):
             raise ConfigError(f'ALREADY_RUNNING: see hb-host results {ns.resume}.')
-        if Ledger(ns.state / 'ledger').last('plan_accepted'):
-            from . import cli, results
-            summary = results.summary(cli._history(ns))
-            if summary['delivery']['delivered']:
-                raise ConfigError(f'ALREADY_DELIVERED: see hb-host results {ns.resume}.')
-            if summary['outcome']['budget_exhausted']:
-                raise ConfigError(f'BUDGET_EXHAUSTED: see hb-host results {ns.resume}.')
+        _check_remaining(ns)
         return saved
     history = ids()
     number = f'{int(history[-1]) + 1 if history else 1:06d}'
@@ -204,6 +218,11 @@ def run(ns, *, validate=False, prepare_only=False):
     ns.accept_plan = s['plan_id']
     if saved:
         deadline = saved['deadline']
+        if ns.pending_head:
+            Ledger(ns.state / 'ledger').recover(ns.pending_head)
+            if _saved(ns.state) != saved:
+                raise ConfigError('PLAN_CHANGED: experiment approval changed during recovery.')
+            _check_remaining(ns)
     else:
         deadline = int(time.time()) + ns.experiment['seconds']
         base = _folder()

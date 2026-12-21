@@ -33,7 +33,7 @@ import math
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 from . import predictions
 from .harness_repo import make_read_only, tree_hash
@@ -103,7 +103,8 @@ class Runner:
         return seconds
 
     def run(self, task: str, version: str, *, seconds: float | None = None,
-            harness: Path | None = None, model: bool = True, expect: dict | None = None) -> dict:
+            harness: Path | None = None, model: bool = True, expect: dict | None = None,
+            completion: Callable[[dict], tuple[str, dict]] | None = None) -> dict:
         """Run harness ``version`` on ``task``, score it, apply the invalid-run condition.
 
         ``seconds`` asks for a shorter time limit. ``harness`` is a copy of the version at
@@ -175,7 +176,10 @@ class Runner:
             record['prediction'] = predictions.observe(self.scenario, d / 'score', record)
         (d / "record.json").write_text(json.dumps(record, indent=1))
         make_read_only(d)
-        self.ledger.append("run_finished", **record)
+        if completion is None:
+            self.ledger.append("run_finished", **record)
+        else:
+            self.ledger.append_batch([('run_finished', record), completion(record)])
         return record
 
     def score(self, task: str, product: str | Path, *, expect: dict | None = None) -> dict:
