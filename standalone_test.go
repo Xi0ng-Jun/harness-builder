@@ -228,7 +228,8 @@ func TestApprovedWindow(t *testing.T) {
 	}
 	reopened.Close()
 	h, err := readHistory("000001", 0, 10)
-	if err != nil || h.Count != 6 || h.deadline != s.Deadline.Unix() {
+	// Every resumed invocation records the scope it was authorized for.
+	if err != nil || h.Count != 7 || h.deadline != s.Deadline.Unix() || h.Events[6].Kind != "workflow_authorized" {
 		t.Fatal(h, err)
 	}
 	if err = os.WriteFile(filepath.Join(s.State, "split.lock.json"), []byte("{}"), 0600); err != nil {

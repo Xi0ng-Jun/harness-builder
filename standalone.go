@@ -61,6 +61,40 @@ func packagedMethod(name string) (plan.Object, error) {
 type staticOptions struct {
 	test, foreground, background     bool
 	only, total, dev, accept, resume string
+	// target is the last workflow stage this invocation may reach. Approval
+	// IDs are scoped to it, so a narrower approval never authorizes more.
+	target string
+}
+
+var stages = []string{"baseline", "develop", "deliver"}
+
+// goArgs maps the unattended `go` spelling onto optimize. It stays in the
+// foreground unless --detach is given, as the original command did.
+func goArgs(args []string) ([]string, error) {
+	out := []string{"optimize"}
+	detach := false
+	for _, arg := range args[1:] {
+		key, _, _ := strings.Cut(arg, "=")
+		switch key {
+		case "--detach":
+			if detach || arg != key {
+				return nil, errors.New("Use go [--until STAGE] [--detach] [--accept-plan ID] or go --resume NUMBER.")
+			}
+			detach = true
+			continue
+		case "--foreground":
+			return nil, errors.New("go runs in the foreground already; use --detach to run in the background.")
+		case "--sandbox":
+			return nil, errors.New("Native runs have no container sandbox; omit --sandbox.")
+		case "--materials":
+			return nil, errors.New("Declare materials in project.toml [materials] paths; they are frozen with the plan.")
+		}
+		out = append(out, arg)
+	}
+	if !detach {
+		out = append(out, "--foreground")
+	}
+	return out, nil
 }
 
 func parseStatic(args []string) (staticOptions, error) {
@@ -76,10 +110,11 @@ func parseStatic(args []string) (staticOptions, error) {
 		default:
 			return opts, usage
 		}
+		opts.target = "deliver"
 		return opts, nil
 	}
-	usage = errors.New("Use optimize [--test] [--time-limit 30m] [--development-time 10m] [--accept-plan ID] [--foreground] or optimize --resume NUMBER.")
-	values := map[string]*string{"--time-limit": &opts.total, "--development-time": &opts.dev, "--accept-plan": &opts.accept, "--resume": &opts.resume}
+	usage = errors.New("Use optimize [--test] [--time-limit 30m] [--development-time 10m] [--until baseline|develop|deliver] [--accept-plan ID] [--foreground] or optimize --resume NUMBER [--until STAGE].")
+	values := map[string]*string{"--time-limit": &opts.total, "--development-time": &opts.dev, "--accept-plan": &opts.accept, "--resume": &opts.resume, "--until": &opts.target}
 	for i := 1; i < len(args); i++ {
 		if args[i] == "--foreground" && !opts.foreground {
 			opts.foreground = true
@@ -106,7 +141,23 @@ func parseStatic(args []string) (staticOptions, error) {
 		}
 		*dest = value
 	}
+	if opts.target == "" {
+		opts.target = "deliver"
+	}
+	if !slices.Contains(stages, opts.target) {
+		return opts, usage
+	}
 	return opts, nil
+}
+
+// scopeCommand appends the stage to a suggested command so that the next
+// preview shows the same scoped approval ID.
+func scopeCommand(cmd any, target string) any {
+	list, ok := cmd.([]string)
+	if !ok || target == "deliver" {
+		return cmd
+	}
+	return append(slices.Clip(list), "--until", target)
 }
 
 func standaloneResults(args []string, jsonMode bool) (int, bool) {
@@ -247,6 +298,18 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 		if code, handled := studyCLI(args, given, jsonMode); handled {
 			return code, true
 		}
+	}
+	if len(args) > 0 && args[0] == "go" && !background && standalone() {
+		mapped, err := goArgs(args)
+		if err != nil {
+			if jsonMode {
+				json.NewEncoder(os.Stdout).Encode(plan.Object{"schema_version": 1, "stage": "go", "ready": false, "next_action": "resolve_issues", "issues": []plan.Object{plan.Issue("USAGE_ERROR", "go", err.Error())}})
+			} else {
+				fmt.Fprintln(os.Stderr, "hb-host:", err)
+			}
+			return 2, true
+		}
+		args = mapped
 	}
 	if len(args) == 0 || !slices.Contains([]string{"init", "tasks", "start", "guide", "plan", "try", "optimize", "results", "status", "stop", "report", "verify", "export"}, args[0]) {
 		return 0, false
@@ -420,8 +483,14 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 	if err != nil {
 		return problem(errorCode(err), err.Error(), 1)
 	}
-	if opts.accept != "" && opts.accept != p.ID {
-		return problem("PLAN_CHANGED", "Preview optimize again; do not reuse an earlier approval.", 1)
+	// The approval shown for a narrower stage differs from the full plan ID.
+	// Neither one can be presented for another scope.
+	approval, err := experiment.ApprovalID(p, opts.target)
+	if err != nil {
+		return problem("USAGE_ERROR", err.Error(), 2)
+	}
+	if opts.accept != "" && opts.accept != approval {
+		return problem("PLAN_CHANGED", "Preview optimize again for this scope; do not reuse an earlier approval.", 1)
 	}
 	var sample plan.Object
 	interactive := optimize && !jsonMode && opts.accept == "" && terminalInput()
@@ -477,6 +546,8 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 			}
 			result["next_command"] = append(cmd, "optimize", "--resume", opts.resume)
 		}
+		result["target"], result["plan_id"] = opts.target, approval
+		result["next_command"] = scopeCommand(result["next_command"], opts.target)
 		if prepareOnly && result["ready"] == true {
 			describeApproval(p, result)
 			fmt.Println("Prepared. No experiment started.")
@@ -488,7 +559,11 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 			if saved != nil {
 				end = saved.Deadline.Unix()
 			}
-			approved, err := confirm(reader, "Authorize these model calls and limits, without an exam?", end)
+			question := "Authorize these model calls and limits, without an exam?"
+			if opts.target != "deliver" {
+				question = fmt.Sprintf("Authorize these model calls and limits up to %s only, without delivery or an exam?", opts.target)
+			}
+			approved, err := confirm(reader, question, end)
 			if errors.Is(err, context.DeadlineExceeded) {
 				return deadlineFailure(false, "optimize"), true
 			}
@@ -499,8 +574,8 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 				fmt.Println("Not started.")
 				return 0, true
 			}
-			opts.accept = p.ID
-			args = append(args, "--accept-plan", p.ID)
+			opts.accept = approval
+			args = append(args, "--accept-plan", approval)
 		}
 		if opts.accept != "" && result["launch_ready"] == true {
 			payload, status, err := launchStatic(p, saved, opts, args)
@@ -510,6 +585,13 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 				}
 				return problem(errorCode(err), err.Error(), 1)
 			}
+			if payload["detached"] != true && opts.target != "deliver" && status == 0 {
+				cmd := []string{"hb-host"}
+				if given != "" {
+					cmd = append(cmd, "--site", given)
+				}
+				payload["next_command"] = append(cmd, "optimize", "--resume", p.Experiment["id"].(string))
+			}
 			if jsonMode {
 				if json.NewEncoder(os.Stdout).Encode(payload) != nil {
 					return 1, true
@@ -518,6 +600,9 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 				fmt.Printf("Experiment %s started | PID %v | Log: %s\n", p.Experiment["id"], payload["pid"], payload["log"])
 			} else {
 				printResults(p.Experiment["id"].(string), payload)
+				if cmd, ok := payload["next_command"].([]string); ok {
+					fmt.Printf("Stopped after %s as authorized. Not delivered. Preview continuing with: %s\n", opts.target, strings.Join(cmd, " "))
+				}
 			}
 			return status, true
 		}
@@ -532,7 +617,14 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 			return 1, true
 		}
 	} else {
-		fmt.Printf("%s\n%s | %d practice, %d reserved | %s\nPlan: %s\n", result["warning"], p.Project.Name, len(p.Project.Tasks.Practice), len(p.Project.Tasks.Exam), p.Project.Evaluation.Rule, p.ID)
+		id := p.ID
+		if optimize {
+			id = approval
+		}
+		fmt.Printf("%s\n%s | %d practice, %d reserved | %s\nPlan: %s\n", result["warning"], p.Project.Name, len(p.Project.Tasks.Practice), len(p.Project.Tasks.Exam), p.Project.Evaluation.Rule, id)
+		if optimize && opts.target != "deliver" {
+			fmt.Printf("Scope: stops after %s; continuing needs a separate approval.\n", opts.target)
+		}
 		if end, ok := result["deadline"].(string); ok {
 			fmt.Println("Project stop time (UTC):", end)
 		}

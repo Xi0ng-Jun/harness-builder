@@ -1047,6 +1047,74 @@ def exam_history_cycle(cli, state):
     print('PASS: historical exam progress, accounting, aggregate and report parity; duplicate close refused')
 
 
+def staged_cycle(cli, env, work, draft):
+    from harness_builder.ledger import Ledger
+    stub = StubModel(key='private-canary').start()
+    env['ANTHROPIC_BASE_URL'] = stub.url
+    edits = []
+
+    def reply(body):
+        if 'This is the portable file editor.' in body.get('system', ''):
+            edits.append(1)
+            return json.dumps(dict(files={'prompt.txt': 'Staged'}, reason='staged'))
+        return '{}'
+
+    stub.reply_text = reply
+    try:
+        cli('connect', '--apply', data=draft)
+        cli('optimize', '--test')
+        full = cli('optimize')
+        narrow = cli('optimize', '--until', 'baseline')
+        assert narrow['target'] == 'baseline' and narrow['plan_id'] != full['plan_id']
+        assert narrow['next_command'][-2:] == ['--until', 'baseline'] and full['plan_id'] not in json.dumps(narrow)
+        for bad in [('--until', 'baseline', '--accept-plan', full['plan_id']),
+                    ('--until', 'develop', '--accept-plan', narrow['plan_id']),
+                    ('--accept-plan', narrow['plan_id'])]:
+            assert cli('optimize', *bad, code=1)['issues'][0]['code'] == 'PLAN_CHANGED'
+        for bad in [('--until', 'exam'), ('--until', 'baseline', '--until', 'develop'), ('--until',)]:
+            assert cli('optimize', *bad, code=2)['issues'][0]['code'] == 'USAGE_ERROR'
+        assert cli('go', '--sandbox', 'local', code=2)['issues'][0]['code'] == 'USAGE_ERROR'
+        assert not (work / '.hb/experiments').exists()
+        launch = cli('optimize', '--until', 'baseline', '--accept-plan', narrow['plan_id'])
+        assert launch['detached'] and launch['target'] == 'baseline'
+        for _ in range(200):
+            if cli('results', '--list')['experiments'][0]['stage'] != 'running':
+                break
+            time.sleep(.05)
+        listed = cli('results', '--list')['experiments'][0]
+        assert listed['stage'] == 'baseline_reached', listed
+        first = cli('results')
+        assert first['stage'] != 'delivered' and first['output'] is None and first['outcome']['code'] == 'STAGE_REACHED'
+        calls = len(stub.received)
+        assert calls == 1 + len(draft['tasks']['practice']) and not edits
+        resume = cli('optimize', '--resume', '000001', '--until', 'develop')
+        assert resume['target'] == 'develop' and resume['resume_until'] == launch['deadline']
+        assert cli('go', '--resume', '000001', '--until', 'develop', '--accept-plan', narrow['plan_id'], code=1)['issues'][0]['code'] == 'PLAN_CHANGED'
+        developed = cli('go', '--resume', '000001', '--until', 'develop', '--accept-plan', resume['plan_id'])
+        assert developed['reached'] and developed['target'] == 'develop' and developed['output'] is None
+        assert developed['next_command'][-3:] == ['optimize', '--resume', '000001']
+        assert [s['step'] for s in developed['steps']] == ['check', 'baseline', 'develop']
+        assert cli('results')['stage'] == 'nominated' and edits
+        final = cli('optimize', '--resume', '000001')
+        assert final['plan_id'] == full['plan_id'] and final['target'] == 'deliver'
+        done = cli('optimize', '--resume', '000001', '--foreground', '--accept-plan', final['plan_id'])
+        assert done['reached'] and done['output'] and done['deadline'] == launch['deadline']
+        result = cli('results')
+        assert result['stage'] == 'delivered' and result['costs']['baseline']['requests'] == len(draft['tasks']['practice'])
+        assert result['costs']['access_checks']['requests'] == 1
+        assert cli('optimize', '--resume', '000001', code=1)['issues'][0]['code'] == 'ALREADY_DELIVERED'
+        state = work / '.hb/experiments/000001/state'
+        ledger = Ledger(state / 'ledger')
+        assert len(ledger.entries('baseline_run')) == len(draft['tasks']['practice'])
+        assert [e['data']['target'] for e in ledger.entries('workflow_authorized')] == ['baseline', 'develop', 'deliver']
+        assert [e['data']['target'] for e in ledger.entries('workflow_finished')] == ['baseline', 'develop', 'deliver']
+        compare_history(state, result, json.loads(Path(done['report']['json']).read_text()))
+        assert not any(cli('verify').values())
+        print('PASS: staged go until baseline and develop, scoped approvals, same clock, no repeated baseline, delivery')
+    finally:
+        stub.stop()
+
+
 def baseline_cycle(cli, env, work, draft):
     from harness_builder import baseline_import
     from harness_builder.ledger import Ledger
@@ -1566,7 +1634,7 @@ def research_methods(cli, env, work, draft):
         stub.stop()
 
 
-def verify(binary, root, reference=None, *, study_only=False, baseline_only=False):
+def verify(binary, root, reference=None, *, study_only=False, baseline_only=False, staged_only=False):
     binary = Path(shutil.copy2(binary, root / 'hb-host'))
     env = dict(PATH='/no-tools', HOME=str(root))
     work = root
@@ -1581,9 +1649,11 @@ def verify(binary, root, reference=None, *, study_only=False, baseline_only=Fals
         return json.loads(run.stdout)
 
     assert not cli('system')['runtime_present']
-    if study_only or baseline_only:
+    if study_only or baseline_only or staged_only:
         env.update(HB_TRUSTED_NATIVE='1', ANTHROPIC_AUTH_TOKEN='private-canary')
-        checks = [('baseline-case', baseline_cycle)] if baseline_only else [('researcher', researcher_cycle), ('study-case', study_cycle)]
+        checks = ([('staged-case', staged_cycle)] if staged_only else
+                  [('baseline-case', baseline_cycle)] if baseline_only else
+                  [('researcher', researcher_cycle), ('study-case', study_cycle)])
         for name, check in checks:
             work = root
             cli('new', name, '--example', 'tickets-native')
@@ -1767,6 +1837,11 @@ def verify(binary, root, reference=None, *, study_only=False, baseline_only=Fals
     cli('prepare', '--local', '--apply', '--model', 'offline')
     baseline_cycle(cli, env, work, draft)
     work = root
+    cli('new', 'staged-case', '--example', 'tickets-native')
+    work = root / 'staged-case'
+    cli('prepare', '--local', '--apply', '--model', 'offline')
+    staged_cycle(cli, env, work, draft)
+    work = root
     cli('new', 'transfer', '--example', 'tickets-native')
     work = root / 'transfer'
     cli('prepare', '--local', '--apply', '--model', 'offline')
@@ -1818,4 +1893,4 @@ def verify(binary, root, reference=None, *, study_only=False, baseline_only=Fals
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='hb static ') as folder:
         verify(Path(sys.argv[1]).resolve(), Path(folder), study_only='--study-only' in sys.argv[2:],
-               baseline_only='--baseline-only' in sys.argv[2:])
+               baseline_only='--baseline-only' in sys.argv[2:], staged_only='--staged-only' in sys.argv[2:])

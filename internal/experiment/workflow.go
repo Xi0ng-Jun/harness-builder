@@ -76,7 +76,10 @@ func (r *Runtime) steps(first int, actions map[string]bool) ([]any, error) {
 		if actions["summarize"] {
 			dev = Object{"sessions": sessions, "designated": named}
 		}
-		steps = append(steps, Object{"step": "develop", "skipped": len(sessions) == 0, "result": dev}, Object{"step": "deliver", "skipped": delivery == nil, "result": delivery})
+		steps = append(steps, Object{"step": "develop", "skipped": len(sessions) == 0, "result": dev})
+		if r.target != "develop" {
+			steps = append(steps, Object{"step": "deliver", "skipped": delivery == nil, "result": delivery})
+		}
 	}
 	return steps, nil
 }
@@ -91,7 +94,11 @@ func (r *Runtime) Optimize() (Object, error) {
 	}
 	actions := map[string]bool{}
 	accepted := false
-	cfg := workflow.Config{Ledger: r.Log, Target: "deliver", Bounded: true, Reruns: r.Plan.Inputs["exam"].(Object)["invalid_reruns"].(int)}
+	target := r.target
+	if target == "" {
+		target = "deliver"
+	}
+	cfg := workflow.Config{Ledger: r.Log, Target: target, Bounded: true, Reruns: r.Plan.Inputs["exam"].(Object)["invalid_reruns"].(int)}
 	cfg.Research = r.Plan.Method["name"] == "research-v2"
 	err = workflow.Run(cfg, func(action workflow.Action) (workflow.Response, error) {
 		actions[action.Op] = true
@@ -139,7 +146,7 @@ func (r *Runtime) Optimize() (Object, error) {
 		case "reuse", "skip_check", "skip_baseline", "skip_development", "summarize", "rollback":
 			return reply, nil
 		case "finish":
-			result = Object{"target": "deliver", "reached": action.Stopped == "", "stopped_at": nil, "reason": nil}
+			result = Object{"target": target, "reached": action.Stopped == "", "stopped_at": nil, "reason": nil}
 			if action.Stopped != "" {
 				result["stopped_at"], result["reason"] = action.Stopped, action.Reason
 			}

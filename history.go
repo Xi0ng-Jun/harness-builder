@@ -31,6 +31,7 @@ type history struct {
 	deadline  int64
 	delivered bool
 	examStage string
+	staged    string
 }
 
 func directories(paths ...string) error {
@@ -111,11 +112,19 @@ func readHistory(id string, from, limit int) (history, error) {
 		case "exam_finished":
 			result.examStage = "examined"
 		case "workflow_finished":
-			var end struct{ Reached *bool }
+			var end struct {
+				Reached *bool
+				Target  string
+			}
 			if json.Unmarshal(r.Data, &end) != nil || end.Reached == nil {
 				return errors.New("invalid workflow result")
 			}
-			result.delivered = *end.Reached
+			// An intermediate stage reached under a narrower approval is not a delivery.
+			result.delivered = *end.Reached && (end.Target == "" || end.Target == "deliver")
+			result.staged = ""
+			if *end.Reached && (end.Target == "baseline" || end.Target == "develop") {
+				result.staged = end.Target
+			}
 		}
 		if r.Seq >= from && len(result.Events) < limit {
 			result.Events = append(result.Events, r.Event)
@@ -173,6 +182,8 @@ func listExperiments() ([]experimentRow, error) {
 			stage = "delivered"
 		case time.Now().Unix() >= h.deadline:
 			stage = "expired"
+		case h.staged != "":
+			stage = h.staged + "_reached"
 		}
 		rows = append(rows, experimentRow{id, stage, time.Unix(h.deadline, 0).UTC().Format("2006-01-02T15:04:05-07:00")})
 	}

@@ -55,7 +55,9 @@ const help = `hb-host [--json] COMMAND [OPTIONS]
   try TASK [--accept-plan ID]  Preview or authorize one public solver attempt
   optimize --test            Validate known answers without model calls
   optimize --accept-plan ID [--foreground]  Run an approved optimization
+  optimize --until STAGE     Preview a run that stops after baseline or develop
   optimize --resume NUMBER   Preview the remaining approved window
+  go [--until STAGE] [--detach]  Same as optimize, in the foreground by default
   status | results           Inspect progress or delivery
   stop [NUMBER]              Stop scheduling work and finish active runs
   report | verify            Write a report or verify saved evidence

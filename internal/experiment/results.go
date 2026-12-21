@@ -96,7 +96,7 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 	checks, names, invalid := []any{}, []any{}, []any{}
 	runs, scorings := 0, 0
 	var stop, code any
-	var stoppedAt string
+	var stoppedAt, staged string
 	var timedOut, interrupted, checkFailed bool
 	head, err := ledger.Read(filepath.Join(state, "ledger"), func(e ledger.Record) error {
 		value, err := identity.Decode(e.Data)
@@ -110,7 +110,7 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 		if facts != nil {
 			facts.observe(e, data)
 		}
-		stop = nil
+		stop, staged = nil, ""
 		last = Object{"seq": e.Seq, "kind": e.Kind, "time": e.Time}
 		switch e.Kind {
 		case "baseline_imported":
@@ -231,6 +231,11 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 		case "workflow_finished":
 			stop = data["reason"]
 			stoppedAt, _ = data["stopped_at"].(string)
+			// Reaching an authorized intermediate stage is neither delivery nor
+			// a failure; it only says another approval is needed.
+			if target, _ := data["target"].(string); data["reached"] == true && (target == "baseline" || target == "develop") {
+				staged = target
+			}
 		case "check_finished":
 			checkFailed = data["ok"] == false
 		case "stop_requested":
@@ -330,6 +335,8 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 			if stoppedAt == "develop" && timedOut {
 				code = "DEVELOPMENT_TIMEOUT"
 			}
+		case staged != "":
+			code, stop = "STAGE_REACHED", "Stopped after the authorized "+staged+" stage; not delivered. Preview optimize --resume to continue."
 		case timedOut:
 			code, stop = "DEVELOPMENT_TIMEOUT", "Development session timed out."
 		case left == 0:

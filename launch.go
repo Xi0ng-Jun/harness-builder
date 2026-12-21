@@ -75,7 +75,7 @@ func detachStatic(ctx context.Context, p *plan.Plan, args []string) (plan.Object
 	return nil, 1, err
 }
 
-func announce(s *experiment.Session, deadline string) error {
+func announce(s *experiment.Session, deadline, target string) error {
 	path := filepath.Join(s.State, "go.log")
 	log, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
@@ -85,7 +85,7 @@ func announce(s *experiment.Session, deadline string) error {
 		log.Close()
 		return errors.New("invalid background log")
 	}
-	reply := plan.Object{"schema_version": 1, "stage": "go", "ready": true, "issues": []any{}, "next_action": "status", "detached": true, "target": "deliver", "pid": os.Getpid(), "log": path, "experiment": s.Plan.Experiment, "deadline": deadline}
+	reply := plan.Object{"schema_version": 1, "stage": "go", "ready": true, "issues": []any{}, "next_action": "status", "detached": true, "target": target, "pid": os.Getpid(), "log": path, "experiment": s.Plan.Experiment, "deadline": deadline}
 	if err = json.NewEncoder(os.Stdout).Encode(reply); err != nil {
 		log.Close()
 		return err
@@ -101,7 +101,7 @@ func launchStatic(p *plan.Plan, saved *experiment.Session, opts staticOptions, a
 	if !opts.foreground {
 		return detachStatic(ctx, p, args)
 	}
-	s, err := experiment.Open(ctx, p, opts.accept, version, saved)
+	s, err := experiment.OpenUntil(ctx, p, opts.accept, version, saved, opts.target)
 	if err != nil {
 		return nil, 1, err
 	}
@@ -118,7 +118,7 @@ func launchStatic(p *plan.Plan, saved *experiment.Session, opts staticOptions, a
 	defer closeControl()
 	deadline := s.Deadline.UTC().Format("2006-01-02T15:04:05-07:00")
 	if opts.background {
-		if err = announce(s, deadline); err != nil {
+		if err = announce(s, deadline, opts.target); err != nil {
 			return nil, 1, err
 		}
 	}
@@ -148,6 +148,10 @@ func launchStatic(p *plan.Plan, saved *experiment.Session, opts staticOptions, a
 		issue["requires_user"] = code == "BUDGET_EXHAUSTED"
 		out["issues"] = []any{issue}
 		return out, 1, nil
+	}
+	if opts.target != "deliver" {
+		out["next_action"] = "resume"
+		return out, 0, nil
 	}
 	path, err := runtime.Publish()
 	if err != nil {

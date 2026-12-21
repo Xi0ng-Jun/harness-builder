@@ -26,6 +26,7 @@ type Session struct {
 	Deadline       time.Time
 	snapshot, head string
 	locks          []*os.File
+	target         string
 }
 
 var idPattern = regexp.MustCompile(`^[0-9]{6}$`)
@@ -200,11 +201,14 @@ func (s *Session) inspect(id string) error {
 			}
 			accepted = true
 		case "workflow_finished":
-			var v struct{ Reached *bool }
+			var v struct {
+				Reached *bool
+				Target  string
+			}
 			if json.Unmarshal(r.Data, &v) != nil || v.Reached == nil {
 				return errors.New("invalid workflow result")
 			}
-			delivered = delivered || *v.Reached
+			delivered = delivered || *v.Reached && (v.Target == "" || v.Target == "deliver")
 		case "delivery_checked":
 			var v struct{ Outcome string }
 			if err := json.Unmarshal(r.Data, &v); err != nil {
@@ -329,10 +333,27 @@ func (s *Session) recover() error {
 // Open never grants extra time on resume. Caller keeps the locks until all
 // workers and model requests have stopped.
 func Open(ctx context.Context, p *plan.Plan, accepted, version string, saved *Session) (*Session, error) {
+	return OpenUntil(ctx, p, accepted, version, saved, "deliver")
+}
+
+// A stage approval is narrower than the frozen experiment identity. Extending
+// the workflow requires another approval, not a new clock or a new baseline.
+func ApprovalID(p *plan.Plan, target string) (string, error) {
+	switch target {
+	case "deliver":
+		return p.ID, nil
+	case "baseline", "develop":
+		return identity.Digest(Object{"experiment_plan": p.ID, "until": target})
+	}
+	return "", errors.New("invalid workflow target")
+}
+
+func OpenUntil(ctx context.Context, p *plan.Plan, accepted, version string, saved *Session, target string) (*Session, error) {
 	if _, limited := os.LookupEnv("HB_INTAKE_DEADLINE"); limited {
 		return nil, errors.New("INTAKE_ONLY: optimization requires separate authorization")
 	}
-	if accepted == "" || accepted != p.ID || p.Experiment == nil || p.Inputs["target"] != "deliver" {
+	expected, scopeErr := ApprovalID(p, target)
+	if scopeErr != nil || accepted == "" || accepted != expected || p.Experiment == nil || p.Inputs["target"] != "deliver" {
 		return nil, changed
 	}
 	if os.Getenv("HB_TRUSTED_NATIVE") != "1" {
@@ -348,6 +369,7 @@ func Open(ctx context.Context, p *plan.Plan, accepted, version string, saved *Se
 		return nil, errors.New("MODEL_ENV_REQUIRED: configure model access")
 	}
 	s := location(p, p.Experiment["id"].(string))
+	s.target = target
 	var err error
 	if saved == nil {
 		err = s.reserve()
@@ -371,7 +393,7 @@ func Open(ctx context.Context, p *plan.Plan, accepted, version string, saved *Se
 	ctx, cancel := context.WithDeadline(ctx, s.Deadline)
 	defer cancel()
 	if s.snapshot == "" {
-		if s.snapshot, err = p.Freeze(ctx, s.State, accepted); err != nil {
+		if s.snapshot, err = p.Freeze(ctx, s.State, p.ID); err != nil {
 			return nil, err
 		}
 		if err = s.initialize(version); err != nil {
@@ -380,6 +402,11 @@ func Open(ctx context.Context, p *plan.Plan, accepted, version string, saved *Se
 	}
 	if err = ctx.Err(); err != nil {
 		return nil, err
+	}
+	if target != "deliver" || saved != nil {
+		if err = s.append(event{"workflow_authorized", Object{"target": target, "approval_id": accepted, "plan_id": p.ID}}); err != nil {
+			return nil, err
+		}
 	}
 	ok = true
 	return s, nil

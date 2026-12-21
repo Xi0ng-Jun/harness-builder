@@ -89,5 +89,8 @@ func describeApproval(p *plan.Plan, row plan.Object) {
 	}
 	budget := row["budget"].(plan.Object)
 	fmt.Printf("Development cap: %v | per run: %v | parallel runs: %v\n", budget["developer"], budget["per_run"], budget["parallel_runs"])
-	fmt.Printf("Access check: 1 run; baseline up to %v runs; delivery up to %v per nomination.\nPlan: %s\n", budget["baseline"].(plan.Object)["max_runs"], budget["delivery_per_nomination"].(plan.Object)["max_runs"], p.ID)
+	fmt.Printf("Access check: 1 run; baseline up to %v runs; delivery up to %v per nomination.\nPlan: %s\n", budget["baseline"].(plan.Object)["max_runs"], budget["delivery_per_nomination"].(plan.Object)["max_runs"], row["plan_id"])
+	if target, _ := row["target"].(string); target != "" && target != "deliver" {
+		fmt.Printf("Scope: stops after %s. The same clock keeps running; delivery needs a separate approval.\n", target)
+	}
 }
