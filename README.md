@@ -53,10 +53,14 @@ hb-host --json events 000001 --from 0 --limit 100
 
 ## 构建和验证
 
+发行包中，模型网关及连通性检查由同一份静态 `hb-host` 执行，调度引擎通过私有管道交接配置，不通过命令行传递上游密钥。源码下保留 Python 网关作为行为对照。迁移验收规则和剩余工作见 [原生迁移](docs/native-migration.md)。
+
 Go 标准库实现静态命令入口、环境信息、`--help`、版本、示例创建和普通会话的 `results --list`、`events`。受限接入会话禁止 `events`，列表沿用原引擎的截止时间检查。其余命令通过 `exec` 进入随包 CPython 引擎，保留进程信号与退出码。构建机需要 Go 1.24+、Python 3.12+、GNU tar、readelf 和干净的 python-build-standalone 3.13 x86_64 GNU 安装目录（本版使用 uv 管理的 3.13.15）。不要用个人虚拟环境做发行前缀。
 
 ```sh
 CGO_ENABLED=0 go test ./...
+CGO_ENABLED=0 GOAMD64=v1 go build -o /tmp/hb-host .
+python3 -B tools/test_native_gateway.py /tmp/hb-host -q tests/test_gateway.py tests/test_gateway_migration.py tests/test_develop.py
 PYTHONPATH=src python3 -B -m pytest -q
 python3 tools/build_native.py /path/to/standalone-prefix
 python3 tools/verify_native.py dist-release/hb-0.6.0a2-linux-amd64.tar.gz

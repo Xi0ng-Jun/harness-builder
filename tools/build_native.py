@@ -63,6 +63,7 @@ def build(prefix, dest):
             'site-packages', '__pycache__', '*.pyc', 'ensurepip', 'idlelib', 'tkinter', '_tkinter*', 'turtledemo'))
         shutil.copytree(ROOT / 'src/harness_builder', lib / 'site-packages/harness_builder',
                         ignore=shutil.ignore_patterns('__pycache__', '*.pyc', 'tiny', 'install'))
+        (lib / 'site-packages/harness_builder/_native_distribution').touch()
         shutil.copytree(ROOT / 'skills/hb-operator', runtime / 'share/harness-builder')
         audit(root)
         subprocess.run([binary, 'prepare', '--help'], check=True, cwd=tmp, stdout=subprocess.DEVNULL,

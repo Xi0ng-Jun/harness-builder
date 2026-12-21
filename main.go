@@ -15,6 +15,8 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+
+	"harness-builder/internal/gateway"
 )
 
 var version = "dev"
@@ -89,6 +91,9 @@ func progress(args []string) (map[string]any, string, error) {
 }
 
 func run(args []string) error {
+	if len(args) == 1 && args[0] == "_gateway" {
+		return gateway.Control(os.Stdin, os.Stdout)
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return err

@@ -804,3 +804,10 @@ class _Handler(BaseHTTPRequestHandler):
                 client_ok = False
         if not (complete and client_ok):
             self.close_connection = True
+
+
+# Only the distribution build installs this marker. Source installations keep
+# the reference implementation for differential tests during the migration.
+ReferenceGateway = Gateway
+if Path(__file__).with_name('_native_distribution').is_file():
+    from .gateway_native import NativeGateway as Gateway

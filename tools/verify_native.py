@@ -33,6 +33,9 @@ def verify(archive, root, model):
         return json.loads(p.stdout)
 
     assert cli('system')['runtime_present']
+    subprocess.run([binary.parent / 'runtime/bin/python3', '-I', '-B', '-c',
+                    'from harness_builder.gateway import Gateway; assert Gateway.__name__ == "NativeGateway"'],
+                   check=True, cwd=cwd, env=env)
     cli('new', 'demo', '--example', 'tickets')
     cwd = root / 'demo'
     site = cli('prepare', '--local', '--apply', '--model', 'offline')
