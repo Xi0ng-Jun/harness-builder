@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 from datetime import datetime, timezone
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
@@ -196,12 +197,7 @@ def timed_intake(cli, binary, env, work, draft, reference):
     print('PASS: intake and project deadlines, blocked input, separate budget, interrupted upstream trial')
 
 
-def terminal_consent(cli, binary, env, work, draft):
-    cli('connect', '--apply', data=draft)
-    stub = StubModel(key='private-canary').start()
-    env['ANTHROPIC_BASE_URL'] = stub.url
-    stub.fail_status = 503
-
+def terminal_runner(binary, env, work):
     def terminal(*args, answers, code=0):
         master, slave = pty.openpty()
         try:
@@ -214,6 +210,94 @@ def terminal_consent(cli, binary, env, work, draft):
         text = (run.stdout + run.stderr).decode()
         assert run.returncode == code and 'private-canary' not in text, text
         return text
+    return terminal
+
+
+def guided(cli, binary, env, work, reference, table):
+    terminal = terminal_runner(binary, env, work)
+    stub = StubModel(key='private-canary').start()
+    env.update(ANTHROPIC_BASE_URL=stub.url, HB_PROJECT_PYTHON=sys.executable)
+    config = work / 'project.toml'
+    mapping = dict(program='route.py', editable=['prompt.txt'], args=['{prompt}', '{input}', '{output}'],
+                   scorer='score.py', grade_args=['{label}', '{submission}'], field='score', scores=[1, 0, 0],
+                   wrong='wrong.json', materials=['notes'], per_case=True)
+    try:
+        (work / '.env').write_text('private-canary')
+        (work / 'README.md').write_text('Approved description')
+        (work / 'other.md').write_text('private-canary')
+        (work / 'answers/holdout/private-canary.py').touch()
+        (work / 'interface.py').write_text('raise Exception("private-canary")\np.add_argument("--dry-run")\n')
+        (work / 'data.jsonl').write_text('{"job":1,"描述":"private-canary","signed":null}\n')
+        args = ('start', '--inspect-script', 'interface.py', '--inspect-table', 'data.jsonl')
+        before = set(work.iterdir())
+        info = cli(*args)
+        assert info['columns'] == {'data.jsonl': ['job', '描述', 'signed']}, info
+        assert info['interfaces']['interface.py']['arguments'] == ['--dry-run'], info
+        assert info['model_service']['developer']['key_configured'] and not info['model_service']['probed']
+        assert 'discovery' not in cli('start') and cli('guide')['guide']
+        if reference:
+            old = cli(*args, exe=reference)
+            for key in (info.keys() | old.keys()) - {'version'}:
+                assert info[key] == old[key], (key, info[key], old[key])
+            assert cli('guide') == cli('guide', exe=reference)
+        env['HB_INTAKE_DEADLINE'] = str(int(time.time()) + 30)
+        assert cli('start')['model_service'] == dict(probed=False, check_in_original_terminal=True)
+        for action, code in [('start', 0), ('optimize', 1)]:
+            proc = subprocess.run([binary, '--site', info['site'], '--json', action], cwd=work, env=env,
+                                  capture_output=True, timeout=10)
+            assert proc.returncode == code and b'private-canary' not in proc.stdout + proc.stderr
+            row = json.loads(proc.stdout)
+            if code:
+                assert row['issues'][0]['code'] == 'INTAKE_ONLY'
+            else:
+                assert row['next_command'] == ['hb-host', '--site', info['site'], '--json', 'connect']
+        del env['HB_INTAKE_DEADLINE']
+        assert before == set(work.iterdir()) and not stub.received
+        (work / 'answers/holdout/private-canary.py').unlink()
+        (work / 'interface.py').unlink()
+        if table:
+            mapping['table'] = dict(path='data.jsonl', id='job', input='note', label='signed',
+                                    split='group', practice='dev', exam='holdout')
+            rows = [dict(job=tid, note='private-canary-' + tid, group=group,
+                         signed=json.loads((work / 'answers' / group / (tid + '.json')).read_text()))
+                    for tid, group in [('D01', 'dev'), ('H01', 'holdout')]]
+            (work / 'data.jsonl').write_text('\n'.join(map(json.dumps, rows)))
+        piped = subprocess.run([binary, 'start', 'test'], cwd=work, env=env, capture_output=True, input=b'y\ny\n')
+        assert piped.returncode == 1 and 'Cancelled' in terminal('start', 'test', answers='n\n')
+        assert not stub.received and not config.exists()
+        stub.reply_text = json.dumps(dict(mapping, command=['other']))
+        assert 'Mapping rejected' in terminal('start', '--requests=1', 'test', answers='y\n', code=1)
+        assert not config.exists() and not (work / 'task-check').exists()
+        replies = iter([{'question': 'Materials?'} if table else dict(mapping, materials=['answers']), mapping])
+        stub.reply_text = lambda body: json.dumps(next(replies))
+        result = terminal('start', '--prepare-only', '--solver-model', 'solver', 'test',
+                          answers='yes\nuse notes\ny\n' if table else 'yes\ny\n')
+        assert 'Score field: score' in result and 'Authorize these model calls' not in result, result
+        assert ('Validated: 2' if table else 'Validated: 4') in result, result
+        assert len(stub.received) == 3 and all(r['body']['model'] == 'offline' for r in stub.received)
+        assert 'private-canary' not in str([r['body'] for r in stub.received])
+        sent = stub.received[-1]['body']['messages'][0]['content']
+        assert 'Approved description' in sent and ('use notes' if table else 'retry') in sent
+        raw = config.read_bytes()
+        saved = tomllib.loads(raw.decode())
+        assert 'deadline' not in saved and saved['developer']['hours'] == .5
+        assert saved['agent']['env']['key'] == 'SUPPORT_KEY' and saved['agent']['model'] == 'solver'
+        assert 'Validating' not in terminal('start', '--prepare-only', answers='')
+        assert 'Not started.' in terminal('start', answers='n\n')
+        assert len(stub.received) == 3 and config.read_bytes() == raw
+        assert not (work / '.hb').exists() and not (work / 'state').exists()
+        print('PASS: read-only intake, scoped consent, no automatic launch,', 'table' if table else 'directories')
+    finally:
+        del env['HB_PROJECT_PYTHON']
+        stub.stop()
+
+
+def terminal_consent(cli, binary, env, work, draft):
+    cli('connect', '--apply', data=draft)
+    stub = StubModel(key='private-canary').start()
+    env['ANTHROPIC_BASE_URL'] = stub.url
+    stub.fail_status = 503
+    terminal = terminal_runner(binary, env, work)
 
     try:
         assert 'Validate the fixed scorer' in terminal('optimize', answers='n\n', code=1)
@@ -784,6 +868,13 @@ def verify(binary, root, reference=None):
         for field in ('budget', 'experiment', 'models', 'split', 'scoring'):
             assert expected[field] == actual[field], (field, expected[field], actual[field])
     env.update(ANTHROPIC_AUTH_TOKEN='private-canary', ANTHROPIC_BASE_URL='http://127.0.0.1:1')
+    for table in (False, True):
+        work = root
+        name = 'guided-table' if table else 'guided'
+        cli('new', name, '--example', 'tickets')
+        work = root / name
+        cli('prepare', '--local', '--apply', '--model', 'offline')
+        guided(cli, binary, env, work, reference, table)
     for separate in (False, True):
         work = root
         name = 'jsonl' if separate else 'csv'

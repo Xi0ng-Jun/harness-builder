@@ -187,6 +187,10 @@ func standalone() bool {
 }
 
 func standaloneCLI(args []string) (int, bool) {
+	return runStandalone(args, bufio.NewReader(os.Stdin), false, nil)
+}
+
+func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approved *plan.Plan) (int, bool) {
 	background := len(args) > 0 && args[0] == "_background"
 	if background {
 		args = args[1:]
@@ -200,13 +204,16 @@ func standaloneCLI(args []string) (int, bool) {
 		given = args[1]
 		args = args[2:]
 	}
-	if len(args) == 0 || !slices.Contains([]string{"plan", "try", "optimize", "results", "status", "stop", "report", "verify", "export"}, args[0]) {
+	if len(args) == 0 || !slices.Contains([]string{"start", "guide", "plan", "try", "optimize", "results", "status", "stop", "report", "verify", "export"}, args[0]) {
 		return 0, false
 	}
 	// A bundled project must keep the engine identity used by its approval and
 	// its later optimization. Never issue an interchangeable authorization.
 	if !standalone() {
 		return 0, false
+	}
+	if !background && (args[0] == "start" || args[0] == "guide") {
+		return startCLI(args, given, jsonMode), true
 	}
 	problem := func(code, message string, status int) (int, bool) {
 		if jsonMode {
@@ -341,6 +348,9 @@ func standaloneCLI(args []string) (int, bool) {
 	}
 	var saved *experiment.Session
 	p, err := resolveStatic(given)
+	if err == nil && approved != nil && (p.ID != approved.ID || p.Project.Station.Digest != approved.Project.Station.Digest) {
+		return problem("PLAN_CHANGED", "Project changed after confirmation. Review the plan again.", 1)
+	}
 	if err == nil && opts.resume != "" {
 		saved, err = experiment.Resume(p, opts.resume)
 	} else if err == nil && optimize {
@@ -354,7 +364,6 @@ func standaloneCLI(args []string) (int, bool) {
 	}
 	var sample plan.Object
 	interactive := optimize && !jsonMode && opts.accept == "" && terminalInput()
-	reader := bufio.NewReader(os.Stdin)
 	if interactive && saved == nil && !opts.test && p.Session.Read().Reason != "" {
 		opts.test, err = confirm(reader, "Validate the fixed scorer first (no model calls)?", 0)
 		if err != nil {
@@ -407,7 +416,12 @@ func standaloneCLI(args []string) (int, bool) {
 			}
 			result["next_command"] = append(cmd, "optimize", "--resume", opts.resume)
 		}
-		if interactive && result["launch_ready"] == true {
+		if prepareOnly && result["ready"] == true {
+			describeApproval(p, result)
+			fmt.Println("Prepared. No experiment started.")
+			return 0, true
+		}
+		if interactive && !prepareOnly && result["launch_ready"] == true {
 			describeApproval(p, result)
 			var end int64
 			if saved != nil {

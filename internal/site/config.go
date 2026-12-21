@@ -73,23 +73,46 @@ func ExpandURL(address string) (string, error) {
 	return expanded, nil
 }
 
+func (s *Site) ModelField(role, key string) string {
+	if role == "developer" {
+		if v, ok := s.Models["developer_"+key].(string); ok {
+			return v
+		}
+	}
+	v, _ := s.Models[key].(string)
+	return v
+}
+
+// Summarize configuration locally. Never publish expanded URLs or key values.
+func (s *Site) ModelStatus(restricted bool) table {
+	if restricted {
+		return table{"probed": false, "check_in_original_terminal": true}
+	}
+	if s == nil {
+		s = &Site{Models: table{"upstream_url": "${ANTHROPIC_BASE_URL}", "upstream_key_env": "ANTHROPIC_AUTH_TOKEN"}}
+	}
+	result := table{"probed": false}
+	for _, role := range []string{"solver", "developer"} {
+		key, address := s.ModelField(role, "upstream_key_env"), s.ModelField(role, "upstream_url")
+		var name any
+		if mid, ok := strings.CutPrefix(address, "${"); ok && strings.HasSuffix(mid, "}") && variable.MatchString(mid[:len(mid)-1]) {
+			name = mid[:len(mid)-1]
+		}
+		result[role] = table{"key_env": key, "key_configured": os.Getenv(key) != "", "url_env": name, "url_configured": URLConfigured(address)}
+	}
+	return result
+}
+
 func (s *Site) LaunchIssues() []table {
 	issues := []table{}
 	seen := map[string]bool{}
-	for _, prefix := range []string{"", "developer_"} {
-		field := func(k string) string {
-			v, _ := s.Models[prefix+k].(string)
-			if v == "" {
-				v, _ = s.Models[k].(string)
-			}
-			return v
-		}
-		key := field("upstream_key_env")
+	for _, role := range []string{"solver", "developer"} {
+		key := s.ModelField(role, "upstream_key_env")
 		if os.Getenv(key) == "" && !seen[key] {
 			seen[key] = true
 			issues = append(issues, issue("KEY_REQUIRED", key, "Set $"+key+" in the launch environment.", true))
 		}
-		if msg := URLProblem(field("upstream_url")); msg != "" && !seen[msg] {
+		if msg := URLProblem(s.ModelField(role, "upstream_url")); msg != "" && !seen[msg] {
 			seen[msg] = true
 			issues = append(issues, issue("SERVICE_REQUIRED", "models", msg, true))
 		}

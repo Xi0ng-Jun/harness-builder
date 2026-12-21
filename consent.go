@@ -70,6 +70,9 @@ func describeApproval(p *plan.Plan, row plan.Object) {
 	list("Practice", project.Tasks.Practice)
 	list("Reserved (no exam)", project.Tasks.Exam)
 	fmt.Printf("Scoring: %s | higher is better, mean, missing = %v\n", project.Evaluation.Rule, row["scoring"].(plan.Object)["failure_score"])
+	if project.Evaluation.Field != "" {
+		fmt.Println("Score field:", project.Evaluation.Field)
+	}
 	names := []string{}
 	for _, file := range row["materials"].([]any) {
 		names = append(names, file.(plan.Object)["name"].(string))

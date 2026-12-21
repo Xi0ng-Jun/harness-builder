@@ -110,7 +110,12 @@ func Resolve(root, given string, method Object) (*Plan, error) {
 	if p == nil {
 		return nil, errors.New("project needs the compatibility engine")
 	}
-	if _, err = os.Lstat(filepath.Join(root, "state")); !errors.Is(err, os.ErrNotExist) {
+	return ResolveDraft(p, method)
+}
+
+// ResolveDraft binds the same inputs before and after exclusive project creation.
+func ResolveDraft(p *project.Project, method Object) (*Plan, error) {
+	if _, err := os.Lstat(filepath.Join(p.Root, "state")); !errors.Is(err, os.ErrNotExist) {
 		return nil, errors.New("existing state requires its original engine")
 	}
 	plan, err := resolveProject(p, method)

@@ -38,6 +38,10 @@ var examples embed.FS
 const help = `hb-host [--json] COMMAND [OPTIONS]
 
   system                     Inspect the host and bundled engine
+  start [--prepare-only] [REQUEST]  Review a mapping and validate before launch
+  --json start [--discover]  List project candidates without launching a model
+  --json start --inspect-script FILE --inspect-table FILE  Inspect names only
+  guide                      Read the embedded operator instructions
   new NAME --example tickets Create a sample project without overwriting files
   new NAME --example tickets-native  Use the built-in solver and weighted JSON rule
   prepare --local --apply    Register this installation for the project
@@ -269,6 +273,10 @@ func run(args []string) error {
 }
 
 func main() {
+	// The reference CLI emits both orders. Normalize before intake checks.
+	if len(os.Args) >= 5 && os.Args[1] == "--site" && os.Args[3] == "--json" {
+		os.Args[1], os.Args[2], os.Args[3] = "--json", "--site", os.Args[2]
+	}
 	if _, limited := os.LookupEnv("HB_INTAKE_DEADLINE"); limited && standalone() {
 		if code := guardIntake(os.Args[1:]); code != 0 {
 			os.Exit(code)

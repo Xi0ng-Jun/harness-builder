@@ -78,7 +78,7 @@ const syntaxFacts = `import ast,json,sys
 source=sys.stdin.buffer.read()
 if not source.strip(): sys.exit(1)
 tree=ast.parse(source)
-names,modules,required=set(),set(),[]
+names,modules,required,arguments=set(),set(),[],[]
 def literal(x):
     return x.value if isinstance(x,ast.Constant) and isinstance(x.value,str) else ''
 def environ(x):
@@ -91,12 +91,15 @@ for n in ast.walk(tree):
     f=n.func
     if n.args and ((f.attr=='get' and environ(f.value)) or (f.attr=='getenv' and isinstance(f.value,ast.Name) and f.value.id=='os')):
         names.add(literal(n.args[0]))
-    if f.attr=='add_argument' and any(k.arg=='required' and isinstance(k.value,ast.Constant) and k.value.value is True for k in n.keywords):
+    if f.attr!='add_argument': continue
+    arguments.extend(literal(a) for a in n.args if literal(a).lstrip('-').replace('-','_').isidentifier())
+    if any(k.arg=='required' and isinstance(k.value,ast.Constant) and k.value.value is True for k in n.keywords):
         flags=[literal(a) for a in n.args if literal(a).startswith('-')]
         if flags: required.append(flags)
-print(json.dumps(dict(names=sorted(names),modules=sorted(modules),required=required)))`
+print(json.dumps(dict(names=sorted(names),modules=sorted(modules),required=required,arguments=arguments)))`
 
 type facts struct {
+	Arguments      []string
 	Names, Modules []string
 	Required       [][]string
 }

@@ -32,6 +32,10 @@ hb-host connect --apply
 
 本分支源码构建的新版可改用 `hb-host new demo --example tickets-native`。新示例不含 Python 程序，使用内置做题 Agent 和 `weights.score.json`。完整发行包支持交互式 `hb-host connect --agent portable --apply`；单文件版使用下方的 JSON 接入流程，可独立完成从验题到交付的优化。
 
+只读检查用 `hb-host --json start`。默认只列顶层候选名称和本机配置状态，不请求模型。`--discover` 有限递归发现目录；`--inspect-script route.py` 和 `--inspect-table cases.csv` 可分别查看 Python 参数与模型变量名、表格列名。`hb-host guide` 直接读取内嵌说明。
+
+已有 Python 做题程序和固定 Python 评分器的配对项目，可在终端运行 `HB_TRUSTED_NATIVE=1 hb-host start --prepare-only '沿用现有评分和划分'`。首次接入需先确认允许向开发模型服务发送目标、回复、顶层名称和说明文档（默认取存在的 `README.md`，可用 `--brief` 选择），默认最多两次请求。核对参数、分数和划分后再确认写入与验题。`--prepare-only` 不启动正式优化，但首次接入可能产生模型费用。已有 `project.toml` 时跳过接入，不覆盖配置。省略 `--prepare-only` 后仍须单独批准实验。外部代理会话 `start --interactive` 仍需完整发行包。
+
 自动接入时，独立二进制用 `hb-host --json connect` 发现配对目录中的自备 Python 程序（如 `tickets`），或用 `hb-host --json connect --agent portable` 选择内置做题 Agent。取返回的 `draft` 对象，确认模型和 `evaluation.scores` 后，通过标准输入交给 `hb-host --json connect --check` 核对预算、分组与评分，再将同一份草稿交给 `hb-host --json connect --apply`。检查不写文件，创建不会覆盖 `project.toml`，两者都不会调用模型。仅一道公开题时只提示确认试跑，不授权正式实验。
 
 若目录名称不符合默认约定，发现时可显式指定，例如 `hb-host --json connect --inputs raw --labels expected-files --practice-value tune --exam-value sealed`。输入和标签目录须各含这两个分组。映射已包含在草稿内，`--check` 和 `--apply` 无需重复传入。

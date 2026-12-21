@@ -28,11 +28,11 @@ var excluded = strings.Fields("state output task-check scenario private secrets 
 
 type tree struct{ path, practice, exam string }
 type inventory struct {
-	dataRoots     []string
-	remaining     int
-	truncated     bool
-	trees         []tree
-	scripts, docs []string
+	dataRoots             []string
+	remaining             int
+	truncated             bool
+	trees                 []tree
+	scripts, docs, tables []string
 }
 
 func stem(name string) string {
@@ -142,6 +142,8 @@ func (inv *inventory) visit(root, rel string, depth int) error {
 			inv.scripts = append(inv.scripts, path)
 		case ".txt", ".md", ".rst":
 			inv.docs = append(inv.docs, path)
+		case ".csv", ".jsonl":
+			inv.tables = append(inv.tables, path)
 		}
 	}
 	return nil
