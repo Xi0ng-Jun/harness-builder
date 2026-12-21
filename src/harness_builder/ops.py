@@ -19,7 +19,7 @@ from statistics import median
 from uuid import uuid4
 from pathlib import Path
 
-from . import evidence, method
+from . import evidence, method, predictions
 from .harness_repo import HarnessError
 from .materials import MaterialsError, Materials
 from .runs import Runner, RunRefused
@@ -192,7 +192,7 @@ class OpsServer:
                     self._running -= 1
 
     def _finish_batch(self, batch, children):
-        result = {**batch, 'children': children}
+        result = {**batch, 'children': children, **self._feedback(batch['version'])}
         self.ledger.append('batch_done', **result)
         return result
 
@@ -286,14 +286,45 @@ class OpsServer:
     def _history(self):
         return [r for r in evidence.history(self.ledger.entries()) if r['task'] in self.runner.tasks]
 
+    def _feedback(self, version):
+        if 'researcher' not in self.tools or version == 'v0':
+            return {}
+        review = evidence.review(self.ledger.entries(), self.runner.tasks, 'v0', version)
+        return {'practice_review': evidence.summary(review)}
+
+    @staticmethod
+    def _page(args):
+        offset, limit = args.get('offset', 0), args.get('limit', 20)
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
+            raise OpError('Use offset >= 0 and limit 1..100')
+        return offset, limit
+
+    def _expectation(self, args):
+        if 'expect' not in args:
+            return None
+        if 'predictions' not in self.tools:
+            raise OpError('Predictions are unavailable for this method')
+        try:
+            predictions.validate(args['expect'], self.ledger, self.runner.tasks)
+        except ValueError as exc:
+            raise OpError(str(exc)) from None
+        return args['expect']
+
+    def _op_predictions(self, args):
+        task = self._task(args) if args.get('task') is not None else None
+        offset, limit = self._page(args)
+        rows = predictions.history(self.ledger.entries(), self.runner.tasks)
+        if task is not None:
+            rows = [r for r in rows if r['task'] == task]
+        end = offset + limit
+        return {'rows': rows[offset:end], 'next_offset': end if end < len(rows) else None}
+
     def _op_history(self, args):
         task = args.get('task')
         if not isinstance(task, str) or task not in self.runner.tasks:
             raise OpError('Unknown practice task')
         version = self._saved(args) if args.get('version') is not None else None
-        offset, limit = args.get('offset', 0), args.get('limit', 20)
-        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
-            raise OpError('Use offset >= 0 and limit 1..100')
+        offset, limit = self._page(args)
         matches = [r for r in self._history() if r['task'] == task and (not version or r['version'] == version)]
         fields = ('run', 'version', 'task', 'pool', 'status', 'score', 'condition_id', 'run_seconds', 'shortened', 'imported')
         rows = [{**{k:r.get(k) for k in fields}, 'path': self._view('records','runs',r['run']),
@@ -301,7 +332,10 @@ class OpsServer:
         return {'rows': rows, 'next_offset': offset+limit if offset+limit < len(matches) else None}
 
     def _op_compare(self, args):
-        return evidence.compare(self._history(), self._saved(args, 'left'), self._saved(args, 'right'))
+        left, right = self._saved(args, 'left'), self._saved(args, 'right')
+        if 'researcher' in self.tools:
+            return evidence.review(self.ledger.entries(), self.runner.tasks, left, right)
+        return evidence.compare(self._history(), left, right)
 
     def _op_diff(self, args):
         paths = [self.state.repo.path(self._saved(args, k)) for k in ('left','right')]
@@ -313,7 +347,8 @@ class OpsServer:
         return self.state.repo.restore(self._saved(args), self.workspace, args['to'])
 
     def _op_save(self, args):
-        return self.state.repo.get(self._version(args))
+        version = self._version(args)
+        return {**self.state.repo.get(version), **self._feedback(version)}
 
     def _op_researcher(self, args):
         return Researchers(self.state).operate(args, self.workspace)
@@ -324,25 +359,29 @@ class OpsServer:
         problems, _ = _folder_problems(self.state, version)
         if problems:
             raise OpError('; '.join(problems))
-        return self.ledger.append('delivery_fallback', version=version,
-                                  hash=self.state.repo.get(version)['hash'])['data']
+        feedback = self._feedback(version)
+        choice = self.ledger.append('delivery_fallback', version=version,
+                                    hash=self.state.repo.get(version)['hash'])['data']
+        return {**choice, **feedback}
 
     def _op_run(self, args) -> dict:
         task = self._task(args)
+        expect = self._expectation(args)
         seconds = args.get("seconds")
         self.runner.run_limit(seconds)  # refuse a bad time limit before storing a version
         version = self._version(args)
         with self._slot():
-            record = self.runner.run(task, version, seconds=seconds)
+            record = self.runner.run(task, version, seconds=seconds, expect=expect)
         d = self.runner.run_dir(record["run"])
         return {"record": record, "run_dir": self._view("records", "runs", record["run"]),
-                "score_output": _small_files(d / "score")}
+                "score_output": _small_files(d / "score"), **self._feedback(version)}
 
     def _op_score(self, args) -> dict:
         task = self._task(args)
+        expect = self._expectation(args)
         product = self._host_path(args.get("product"))
         with self._slot():
-            record = self.runner.score(task, product)
+            record = self.runner.score(task, product, expect=expect)
         d = self.runner.score_dir(record["score"])
         return {"record": record,
                 "score_dir": self._view("records", "scores", record["score"]),
@@ -376,7 +415,11 @@ class OpsServer:
         meta = self.state.repo.get(version)
         reply = {"version": version, "hash": meta["hash"]}
         if 'compare' in self.tools:
-            comparison = evidence.compare(self._history(), 'v0', version)
+            if 'researcher' in self.tools and version != 'v0':
+                comparison = evidence.review(self.ledger.entries(), self.runner.tasks, 'v0', version)
+                reply['practice_review'] = evidence.summary(comparison)
+            else:
+                comparison = evidence.compare(self._history(), 'v0', version)
             reply.update(common=comparison['common'], regressions=comparison['regressions'],
                          unverified=sorted(set(self.runner.tasks) - set(comparison['tasks'])))
         self.ledger.append("delivery_designated", version=version, hash=meta["hash"])

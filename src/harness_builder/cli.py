@@ -50,6 +50,7 @@ the host side is called ``hb-host`` so the two cannot be confused.
                       a running session keeps the limits it started with)
   stop                stop the running go or development session; runs under way finish first
   status              what is on record so far
+  study status        read paired rounds and common exam progress (only --state is needed)
   deliver [--task TASK]
                       check the nominated version (static or one practice trial per scenario)
   exam [--close]      hold the final exam or continue an interrupted one;
@@ -97,7 +98,7 @@ from .state import Busy, State, holder, open_state, read_state
 PROG = "hb-host"
 REQUEST_LOG = "model-requests.jsonl"  # the model exit's request log, in the state directory
 NEEDS_CURRENT_SCENARIO = ("check", "baseline", "develop", "deliver", "exam", "go")
-OPERATOR = {'start', 'guide', 'prepare', 'connect', 'new', 'init', 'plan', 'try', 'go', 'status', 'results', 'doctor', 'setup', 'study', 'optimize'}
+OPERATOR = {'start', 'guide', 'prepare', 'connect', 'new', 'init', 'plan', 'try', 'go', 'status', 'results', 'doctor', 'setup', 'study', 'experience', 'optimize'}
 
 
 class Refused(Exception):
@@ -459,6 +460,13 @@ def _report(ns) -> int:
     return 0
 
 
+def _experience(ns) -> int:
+    from . import experience
+    row = experience.inspect(ns.state, ns.version)
+    _emit(ns, row, lambda: json.dumps(row, indent=2, ensure_ascii=False))
+    return 0
+
+
 def _verify(ns) -> int:
     state = _history(ns)
     problems = {"ledger": state.ledger.verify(),
@@ -476,6 +484,15 @@ def _verify(ns) -> int:
                 repo.checked(version)
             except (HarnessError, OSError, ValueError, KeyError) as exc:
                 problems['researcher_versions'].append(f'{version}: {exc}')
+    if shared := state.ledger.entries('experience_saved'):
+        from . import experience
+        problems['experience_versions'] = []
+        for entry in shared:
+            version = entry['data']['version']
+            try:
+                experience.inspect(state.root, version)
+            except (HarnessError, OSError) as exc:
+                problems['experience_versions'].append(f'{version}: {exc}')
     plan = state.ledger.last('plan_accepted')
     if plan and (imported := plan['data']['inputs'].get('baseline_import')):
         from . import baseline_import
@@ -752,7 +769,8 @@ def _study(ns):
         row = study.execute(ns, _gateway)
     except KeyboardInterrupt:
         raise Refused('Study interrupted; resume the same approved action') from None
-    _emit(ns, row, lambda: json.dumps(row, indent=2, ensure_ascii=False))
+    _emit(ns, row, lambda: display.study_text(row) if ns.action == 'status' else
+          json.dumps(row, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -771,8 +789,20 @@ def _parser() -> argparse.ArgumentParser:
         c.set_defaults(func=func)
         return c
 
+    c = command('experience', _experience, 'list shared research snapshots or verify one and show its files')
+    c.add_argument('version', nargs='?', metavar='eN')
     c = command('study', _study, 'compare methods in isolated rounds and one shared exam')
-    c.add_argument('action', choices=('plan', 'run', 'seal', 'exam', 'results'))
+    c.add_argument('action', choices=('plan', 'run', 'status', 'seal', 'exam', 'results'))
+    c.add_argument('--sandbox', choices=('container', 'local'), default='container',
+                   help='local: trusted native scenarios only, no container isolation; repeat for seal and exam')
+    transfer = c.add_mutually_exclusive_group()
+    transfer.add_argument('--experience', type=Path, metavar='DIR',
+                          help='plan/run: give one arm reviewed research materials')
+    transfer.add_argument('--researcher', type=Path, metavar='DIR',
+                          help='plan/run: start one arm with a reviewed researcher/versions/rN snapshot; '
+                               'may run code in the container; local accepts a plain GUIDE.md only')
+    transfer.add_argument('--compare-tool', metavar='NAME',
+                          help='plan/run: compare a declared developer adapter tool off vs on (native local only)')
     c.add_argument('--pairs', type=int, default=1)
     c.add_argument('--min-delta', type=float)
     c.add_argument('--max-requests', type=int)
@@ -950,7 +980,7 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("dir", metavar="DIR", help="destination directory (new or empty)")
     command("report", _report, "write and print the report")
     command("verify", _verify, "check ledger, materials and harness versions")
-    for name in ('export', 'report', 'view', 'verify'):
+    for name in ('export', 'report', 'view', 'verify', 'experience'):
         sub.choices[name].add_argument('--experiment', dest='number', metavar='ID', help='default: latest experiment')
     for name in ('baseline', 'develop', 'deliver', 'exam', 'go'):
         sub.choices[name].add_argument('--accept-plan', metavar='ID',
@@ -993,7 +1023,7 @@ def main(argv=None) -> int:
             return ns.func(ns)
         if ns.cmd == 'results' and ns.list and (ns.number or ns.state or ns.scenario):
             raise Refused('Use results --list without a number, --scenario or --state.')
-        if ns.cmd in ('results', 'status', 'stop', 'view', 'export', 'report', 'verify') and not (ns.state or ns.scenario):
+        if ns.cmd in ('results', 'status', 'stop', 'view', 'export', 'report', 'verify', 'experience') and not (ns.state or ns.scenario):
             from . import experiments
             if ns.cmd == 'results' and ns.list:
                 return _results(ns)
@@ -1006,7 +1036,8 @@ def main(argv=None) -> int:
         elif getattr(ns, 'number', None):
             raise Refused('Use either an experiment number or explicit --state/--scenario, not both.')
         if ns.cmd not in ('start', 'guide', "prepare", "connect", "new", "doctor", "setup", "tasks", "product", "plan", "init", "try"):
-            need_scenario = ns.cmd not in ("view", "export", "results") and ns.scenario is None
+            study_read = ns.cmd == 'study' and ns.action in ('status', 'results') and ns.state is not None
+            need_scenario = not study_read and ns.cmd not in ('view', 'export', 'results', 'experience') and ns.scenario is None
             if need_scenario or ns.state is None:
                 if not (Path(project.PROJECT_NAME).exists() or Path(project.PROJECT_NAME).is_symlink()):
                     if ns.json and ns.cmd in OPERATOR:
@@ -1016,7 +1047,7 @@ def main(argv=None) -> int:
                                                         ("--state", ns.state is None)) if needed]
                     parser.error("the following arguments are required: " + ", ".join(missing))
                 path, data, _ = project._read(project.PROJECT_NAME)
-                if ns.cmd in ('results', 'view', 'export', 'status', 'report', 'verify') and ns.scenario is None:
+                if ns.cmd in ('results', 'view', 'export', 'status', 'report', 'verify', 'experience') and ns.scenario is None:
                     state_name = data.get('state', 'state')
                     if not project._is(state_name, str):
                         raise Refused('Invalid project state path')

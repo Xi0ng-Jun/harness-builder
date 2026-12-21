@@ -40,6 +40,26 @@ def usage_of(gw, key):
     return gw.close(key)
 
 
+def test_reset_only_ignored_while_waiting_for_new_request(monkeypatch):
+    from http.server import BaseHTTPRequestHandler
+    from harness_builder.gateway import _Handler
+
+    handler = object.__new__(_Handler)
+    def reset(self):
+        raise ConnectionResetError
+    monkeypatch.setattr(BaseHTTPRequestHandler, 'handle_one_request', reset)
+    handler.raw_requestline = b'previous request'
+    handler.handle_one_request()
+    assert handler.close_connection
+
+    def mid_request(self):
+        self.raw_requestline = b'POST / HTTP/1.1'
+        raise ConnectionResetError
+    monkeypatch.setattr(BaseHTTPRequestHandler, 'handle_one_request', mid_request)
+    with pytest.raises(ConnectionResetError):
+        handler.handle_one_request()
+
+
 # --- forwarding and metering ---------------------------------------------------------------
 
 def test_deadline_refuses_forwarding_while_workers_stop(make_gateway, monkeypatch):

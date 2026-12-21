@@ -21,6 +21,16 @@ prescribed topology. Keep reusable research capabilities in {workspace}/research
 private scratch work in tools/, experiments in research/experiments/, and a short
 current handoff in {workspace}/research/progress.md. Don't ship them by accident.
 
+tools/, progress.md and researcher revisions stay in this experiment. What,
+if anything, would help a future developer starting from scratch? Optionally
+put a self-contained selection in {workspace}/experience/ and run
+`hb researcher share` for operator review before exiting. This changes neither
+the solver nor the active researcher. Include limitations; omit answers, credentials and solver
+snapshots. Prior experience in {materials} is optional evidence, never activated
+automatically. Decide what still applies. `hb researcher share --help` can
+publish just one scoped note with practice references. `hb researcher review`
+optionally records when you would use, adapt or set aside a supplied material.
+
 Practice: {practice} in {tasks}. Materials: {materials}. Runs: {records}/runs.
 Solver versions: {versions} (original v0); edit {workspace}/harness.
 Per solver run: {run_seconds} s, {run_budget}. Solver settings: {solver_settings}.
@@ -39,9 +49,24 @@ runs, including grading. You can finish early. Avoid idle polling.
 - `hb run TASK [--version V | --harness DIR]` saves and tests. `--seconds N` is a
   shortened probe, not comparable. `hb run-many --version V --tasks A B --no-wait`
   then `hb wait ID`. Inspect every outcome; a submission is not a result.
-- `hb compare v0 V`: compare same-condition full runs. Look for regressions,
-  unsupported changes and gaps. Prefer the candidate with strongest relevant
-  evidence, not necessarily the newest. Explain uncertainty and selection.
+- Optional on `run` or `score`: `--expect '{{"why":"...","min":0.5}}'` records
+  a prediction before execution. Use min and/or max (inclusive), optional metric
+  (numeric dotted key in public scoring JSON; default: official score). Inspect
+  `hb predictions [--task TASK]`. An unexpected observation can change your
+  explanation; link a revised prediction with `"revises":"s0001"` or a run ID.
+  If useful, add `"alternatives":[{{"why":"...","max":0.2}}]` (1-4 more ranges
+  for that measurement). `matches` lists all compatible indices, starting at 0
+  for the original. No matches = `[]`; no usable reading = `null`.
+  A match tests one observation, not its cause. Unknown is not a counterexample.
+- `hb compare V W`: compare same-condition full runs and inspect gaps and run IDs.
+  For non-original versions, save/run/run-many/fallback/deliver include a short
+  `practice_review` vs v0. `right_tested` counts tasks with eligible results for
+  this snapshot. `delta` uses only `common` tasks, `single_each` counts tasks with
+  one run each, `ranges_cross` flags observed differences in both directions.
+  `misses_without_rerun`, when present, points to missed predictions with no
+  later full scored run on that task by this snapshot. A rerun need not test
+  the same explanation. Decide which evidence matters within your budget.
+  Other versions' runs are leads only. Explain uncertainty and selection.
 - Early on, explicitly choose `hb fallback --version V` for expiry; update as
   evidence changes. This does not finish development. No implicit latest version.
 - To finish: `hb deliver --version V` then exit. Only this version travels.

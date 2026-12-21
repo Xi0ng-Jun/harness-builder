@@ -89,6 +89,19 @@ class Jobs(socketserver.StreamRequestHandler):
             pass  # The caller can still read the receipt in the job directory.
 
 
+def _jobs_directory():
+    # Keep the Unix socket path short even when a runner sets a deep TMPDIR.
+    for parent in dict.fromkeys((tempfile.gettempdir(), '/tmp', '/var/tmp')):
+        try:
+            directory = tempfile.TemporaryDirectory(prefix='hb-jobs-', dir=parent)
+        except (PermissionError, FileNotFoundError, NotADirectoryError):
+            continue
+        if len(os.fsencode(Path(directory.name) / 'jobs.sock')) < 104:
+            return directory
+        directory.cleanup()
+    raise RuntimeError('Set TMPDIR to a short writable path for the developer job socket')
+
+
 def main():
     if sys.argv[1:] in (['base'], ['child']):
         launch()
@@ -96,7 +109,7 @@ def main():
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
     # DSH intentionally strips model credentials from shell tools. Launch each
     # worker as a sibling with the original sandbox environment, not from a tool.
-    with tempfile.TemporaryDirectory(prefix='hb-jobs-', dir='/tmp') as tmp:
+    with _jobs_directory() as tmp:
         path = str(Path(tmp) / 'jobs.sock')
         os.environ['HB_WORKER_SOCKET'] = path
         with socketserver.ThreadingUnixStreamServer(path, Jobs) as server:

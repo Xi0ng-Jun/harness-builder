@@ -22,7 +22,7 @@ from pathlib import Path
 from .gateway import secret_envs
 from .harness_repo import make_read_only, remove_tree, tree_hash
 from .materials import Materials
-from . import evidence, method, runtime, window
+from . import evidence, method, predictions, runtime, window
 from .researcher import Researchers
 from .ops import OpsServer
 from .runs import Runner, result_dict
@@ -213,6 +213,12 @@ class DevSession:
         saved = next((v['version'] for v in versions if v['hash'] == current), None)
         named = ledger.last('delivery_designated')
         fallback = ledger.last('delivery_fallback')
+        reviews = {}
+        if self.v2:
+            choices = [saved, *(e['data']['version'] for e in (named, fallback) if e)]
+            for version in dict.fromkeys(choices):
+                if version and version != 'v0':
+                    reviews[version] = evidence.summary(evidence.review(entries, practice, 'v0', version))
         caps = self.scenario.limits['dev_budget'] or {}
         used = self.gateway.pool_usage(POOL)
         seconds = self.scenario.limits['dev_seconds']
@@ -224,7 +230,12 @@ class DevSession:
             'baseline_gaps': sorted(practice - complete), 'pending_requests': sorted(pending),
             'workspace_version': saved, 'unsaved': saved is None, 'versions': len(versions),
             'nomination': named['data']['version'] if named else None,
-            **({'fallback': fallback['data']['version'] if fallback else None} if self.v2 else {}),
+            **({'recent_predictions': predictions.recent(entries, practice)} if 'predictions' in self.tools else {}),
+            **({'fallback': fallback['data']['version'] if fallback else None,
+                'practice_reviews': reviews,
+                'material_folders': [m['material'] for m in self.materials.entries()],
+                'shared_experience': [e['data']['version'] for e in entries if e['kind'] == 'experience_saved']}
+               if self.v2 else {}),
             'delivery_checks': [{k: e['data'].get(k) for k in ('version','outcome','run')}
                                 for e in ledger.entries('delivery_checked')[-5:]],
             'recent_runs': [{k: r.get(k) for k in ('task','run','version','status','score')}
@@ -291,12 +302,19 @@ class DevSession:
                         requests=lay.requests, responses=lay.responses,
                         workspace=lay.workspace, view=self.sandbox.view(lay),
                         parallel_runs=lim["parallel_runs"], status_extra=time_status, tools=self.tools)
-        ledger.append("dev_session_started", session=sid, sandbox=self.sandbox.kind,
+        marker = ledger.last('study_round')
+        condition = {}
+        if marker and 'tool' in marker['data']:
+            spec = marker['data']
+            condition['disabled_tool'] = spec['tool'] if spec['arm'] == 'without' else None
+        ledger.append("dev_session_started", session=sid, sandbox=self.sandbox.kind, **condition,
                       brief_sha256=sha256(lay.brief.read_bytes()).hexdigest(),
                       **({'researcher': Path(self.research_env['HB_RESEARCHER']).name} if self.v2 else {}),
                       command=self.command, model=model, remaining_seconds=remaining)
         command = self.command
         env = {'HB_MODEL_KEY': key, 'HB_MODEL': model}
+        if condition.get('disabled_tool'):
+            env['HB_DISABLED_TOOL'] = condition['disabled_tool']
         if self.v2:
             env.update(self.research_env)
             command = ['sh', '-c', 'exec "$HB_PYTHON" -B "$HB_BIN/research_runtime.py"']

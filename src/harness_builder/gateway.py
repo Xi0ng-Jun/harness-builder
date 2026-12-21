@@ -598,6 +598,16 @@ class _Handler(BaseHTTPRequestHandler):
     gateway: Gateway
     protocol_version = "HTTP/1.1"
 
+    def handle_one_request(self):
+        # Short-lived clients may reset the idle keep-alive socket after a full reply.
+        self.raw_requestline = None
+        try:
+            super().handle_one_request()
+        except ConnectionResetError:
+            if self.raw_requestline is not None:
+                raise
+            self.close_connection = True
+
     def log_message(self, fmt, *args):
         return
 

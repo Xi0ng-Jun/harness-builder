@@ -4,6 +4,7 @@ import json
 import pytest
 
 from harness_builder.materials import Materials
+from harness_builder import method
 from harness_builder.ops import OpsServer
 from harness_builder.runs import Runner
 
@@ -89,11 +90,44 @@ def test_research_tools_are_host_gated_and_private(server, make_harness):
     args = {'left':'v0', 'right':version}
     pair = request(server, 'compare', args)['result']
     assert pair['common'] == 1
+    assert 'gaps' not in pair
     diff = request(server, 'diff', args)['result']
     text = json.dumps([first, second, pair, diff])
     assert 'blob' in text and 'binary-secret' not in text and 'hidden' not in text
     assert str(server.state.root) not in text and 'exam/x1' not in text
     assert len(server.ledger.entries('run_started')) == 2
+
+
+def test_v2_review_follows_exact_snapshot_across_operations(server, make_harness):
+    import shutil
+    server.tools = method.load('research-v2')['tools']
+    server.ledger.append('evaluation_frozen', evaluation_id='fixed')
+    server.ledger.append('plan_accepted', inputs={'products': {'solver': {'runtime': 'test'}}})
+    server.runner.run('p1', 'v0')
+    server.runner.run('p2', 'v0')
+    server.ledger.append('run_finished', area='exam/x1', pool='exam', task='e1', run='r0001', secret='hidden')
+    folder = server.workspace / 'harness'
+    shutil.copytree(make_harness('correct'), folder)
+    saved = request(server, 'save')['result']
+    assert saved['version'] == 'v1' and saved['practice_review']['right_tested'] == 0
+    run = request(server, 'run', {'task': 'p1'})['result']
+    assert run['practice_review']['common'] == 1 and run['practice_review']['delta'] == 1
+    batch = request(server, 'run-many', {'version': 'v1', 'tasks': ['p2']}, rid='batch')['result']
+    assert batch['practice_review']['common'] == 2
+    fallback = request(server, 'fallback', {'version': 'v1'})['result']
+    assert fallback['practice_review'] == batch['practice_review']
+    assert 'practice_review' not in server.ledger.last('delivery_fallback')['data']
+    (folder / 'MANIFEST.md').write_text('new claims, same solver code')
+    result = request(server, 'deliver')['result']
+    assert result['version'] == 'v2' and result['common'] == 0
+    assert result['practice_review']['other_versions_only'] == 2
+    assert result['practice_review']['delta'] is None
+    detail = request(server, 'compare', {'left': 'v0', 'right': 'v2'})['result']
+    assert detail['other_version_runs']['p1']['v1'] == [run['record']['run']]
+    assert detail['gaps'] == {'p1': 'missing_right', 'p2': 'missing_right', 'p3': 'missing_both'}
+    assert 'hidden' not in str(detail) and 'exam/x1' not in str(detail)
+    assert server.ledger.last('delivery_designated')['data']['version'] == 'v2'
+    assert len(server.ledger.entries('run_started')) == 4
 
 
 def test_restore_cannot_overwrite_or_escape(server, tmp_path):

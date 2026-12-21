@@ -38,9 +38,11 @@ class SubmissionAgent(BaseAgent):
         entries = json.loads((hb / 'submission.json').read_bytes())
 
         async def sh(*argv):
-            result = await environment.exec(shlex.join(argv), user='root')
+            # Docker must be able to start mkdir after rm removed the image's WORKDIR.
+            result = await environment.exec(shlex.join(argv), cwd='/', user='root')
             if result.return_code != 0:
-                raise RuntimeError('cannot prepare a declared output location')
+                raise RuntimeError(f'cannot prepare a declared output location: '
+                                   f'{argv[0]} {argv[-1]} exited {result.return_code}')
 
         for remote, rel in entries.items():
             dst = PurePosixPath(remote)

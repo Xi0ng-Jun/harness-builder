@@ -12,7 +12,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from . import baseline, check, delivery, display, exam
+from . import baseline, check, delivery, display, evidence, exam, predictions
 from .gateway import TOKEN_COUNTERS
 from .harness_repo import HarnessError, tree_hash
 from .ledger import now
@@ -324,9 +324,46 @@ def build(state: State) -> dict:
         dev_runs + asked("run_aborted", False))
     sessions = of("dev_session_finished")
     research = {}
+    practice = set(of('split_locked')[0]['data']['split']['practice'])
+    if observed := predictions.history(entries, practice, with_records=True):
+        research['predictions'] = []
+        for row in observed:
+            prediction = row.pop('prediction')
+            expect = prediction['expect']
+            bounds = {k: expect[k] for k in ('min', 'max', 'metric', 'revises') if k in expect}
+            if 'alternatives' in expect:
+                bounds['alternatives'] = [{k: c[k] for k in ('min', 'max') if k in c} for c in expect['alternatives']]
+                bounds['matches'] = prediction['matches']
+            research['predictions'].append({**row, **bounds, 'outcome': prediction['outcome'],
+                                            'actual': prediction['actual'], 'reason': prediction.get('reason')})
+        if named := of('delivery_designated'):
+            last = named[-1]
+            version = last['data']['version']
+            gaps = evidence.misses_without_rerun(entries[:last['seq']], practice, version)
+            research['last_nomination'] = dict(version=version, record=last['seq'], misses_without_rerun=gaps)
+    if shared := of('experience_saved'):
+        research['experience'] = _count(shared)
+    if reviews := of('experience_reviewed'):
+        research['experience_reviews'] = [dict(record=e['seq'], **{k: e['data'][k] for k in
+                                          ('material', 'hash', 'decision', 'sources')}) for e in reviews]
     if saved := of('researcher_saved'):
         selections, fallbacks = of('researcher_selected'), of('delivery_fallback')
+        finished = {e['data']['session']: e for e in sessions}
+        launches = []
+        for start in of('dev_session_started'):
+            info = start['data']
+            if 'researcher' not in info:
+                continue
+            row = dict(session=info['session'], researcher=info['researcher'], records=[start['seq']])
+            if end := finished.get(info['session']):
+                data = end['data']
+                row['records'].append(end['seq'])
+                row.update(rolled_back=data.get('rolled_back', False), seconds=data['seconds'],
+                           exit_code=data.get('agent_result', {}).get('exit_code'),
+                           requests=(data.get('usage') or {}).get('requests'))
+            launches.append(row)
         research['researcher'] = dict(
+            sessions=launches,
             selected=selections[-1]['data']['version'] if selections else 'r0',
             versions=_count(saved), selections=_count(selections),
             fallback=fallbacks[-1]['data']['version'] if fallbacks else None)
@@ -595,10 +632,42 @@ def render(r: dict) -> str:
     out.append("")
 
     out += ["### 开发过程", ""]
+    if observed := dev.get('predictions'):
+        labels = {'met': '符合', 'missed': '偏离', 'unknown': '无法判断'}
+        out.append('实验前的预测与观察（最近 5 条，完整记录见 JSON；不是评分或因果判定）：')
+        out.append('')
+        for row in observed[:5]:
+            kind = '产物评分' if row['kind'] == 'score' else '缩时试跑' if row.get('shortened') else '做题运行'
+            link = f"，修正 {row['revises']}" if 'revises' in row else ''
+            label = labels[row['outcome']]
+            if 'matches' in row:
+                matches = row['matches']
+                label = ('无有效读数' if matches is None else '均未命中' if not matches
+                         else '命中 ' + '、'.join(map(str, matches)))
+                label = f"{1 + len(row['alternatives'])} 个预测区间（0 为原预测）：{label}"
+            out.append(f"- {row['id']}（{kind}{link}）：{label}{_refs(row['records'])}")
+        nomination = dev.get('last_nomination', {})
+        if gaps := nomination.get('misses_without_rerun'):
+            examples = '、'.join(f"{row['task']} ({row['id']})" for row in gaps[:5])
+            out.append(f"- 截至最后提名{_refs(nomination['record'])}，{nomination['version']} 在预测偏离后"
+                       f"未再完整试跑并取得有效分数的练习有 {len(gaps)} 道：{examples}。")
+        out.append('')
+    if shared := dev.get('experience'):
+        out.append(f"- 待审阅的研究经验：{shared['count']} 份{_refs(shared['records'])}，用 `hb-host experience` 查看。")
+    if reviews := dev.get('experience_reviews'):
+        out.append('- 材料适用性判断（开发者自述，最近 5 条，不代表实际使用或效果）：')
+        for row in reviews[-5:]:
+            refs = '、'.join(s['id'] for s in row['sources']) or '未引用练习'
+            out.append(f"  - {row['material']}：{row['decision']}（{refs}）{_refs(row['record'])}")
     if research := dev.get('researcher'):
         out.append(f"- 开发 Agent 选定版本：{research['selected']}；已保存 "
                    f"{research['versions']['count']} 个版本{_refs(research['versions']['records'])}；"
                    f"超时保底：{research['fallback'] or '未指定'}")
+        for row in research.get('sessions', [])[-5:]:
+            state = '未记录结束' if 'exit_code' not in row else '已回退' if row['rolled_back'] else '已结束'
+            out.append(f"- 会话 {row['session']} 使用 {row['researcher']} 启动：{state}"
+                       f"（开发请求 {row.get('requests') if row.get('requests') is not None else '未知'}）"
+                       f"{_refs(row['records'])}")
     for label, key in (
         ("开发前基线运行次数", "baseline_runs"),
         ("开发运行次数", "runs"),

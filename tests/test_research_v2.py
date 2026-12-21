@@ -19,6 +19,21 @@ from test_go import host
 from tools import prepare_alw_research as alw
 
 
+def test_job_socket_uses_writable_short_temp_directory(monkeypatch):
+    from harness_builder import research_runtime as rt
+
+    with rt.tempfile.TemporaryDirectory(dir='/var/tmp') as short:
+        monkeypatch.setattr(rt.tempfile, 'gettempdir', lambda: short)
+        with rt._jobs_directory() as folder:
+            assert Path(folder).parent == Path(short)
+        long = Path(short) / ('x' * 100)
+        long.mkdir()
+        monkeypatch.setattr(rt.tempfile, 'gettempdir', lambda: str(long))
+        with rt._jobs_directory() as folder:
+            assert len(os.fsencode(Path(folder) / 'jobs.sock')) < 104
+            assert not list(long.iterdir())
+
+
 @pytest.fixture
 def v2(edit_config, open_stub_state):
     edit_config(lambda c: c['developer'].update(method='research-v2', delivery_check='static'))
@@ -107,9 +122,16 @@ def test_researcher_fail_closed_and_rollback(v2, make_gateway, tmp_path):
     bad.chmod(0o755)
     version = repo.operate({'action':'save'}, lay.workspace)['version']
     repo.select(version)
+    from harness_builder import report
+    assert report.build(v2)['development']['researcher']['sessions'] == []
     rec = dev.run()
     assert rec['agent_result']['exit_code'] == 42 and rec['rolled_back']
     assert repo.active() == 'r0'
+    page = report.build(v2)
+    session, = page['development']['researcher']['sessions']
+    assert session['researcher'] == version and session['rolled_back'] and session['exit_code'] == 42
+    assert session['requests'] == 0 and session['records'][0] < session['records'][1]
+    assert '已回退' in report.render(page)
     with pytest.raises(HarnessError):
         repo.select('v0')
     box = ContainerSandbox('offline')

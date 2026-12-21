@@ -24,6 +24,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from .harness_repo import remove_tree
 from .runtime import PRODUCT_MOUNT
 from .scenario import CommandResult, call
 
@@ -74,9 +75,15 @@ def install_bin(bin_dir: Path, *, developer: Path | None = None) -> None:
         (bin_dir / name).chmod(0o755)
     shutil.copy(PACKAGE / "client.py", bin_dir / "hb_client.py")
     shutil.copy(PACKAGE / "forward.py", bin_dir / "hb_forward.py")
-    shutil.rmtree(bin_dir / "developer", ignore_errors=True)
+    # Frozen adapters keep read-only directory modes across session restarts.
+    target = bin_dir / "developer"
+    if target.is_symlink():
+        raise ValueError('Developer adapter directory cannot be a link')
+    remove_tree(target)
+    if target.exists():
+        raise OSError(f'Cannot replace previous developer adapter: {target}')
     if developer is not None:
-        shutil.copytree(developer, bin_dir / "developer",
+        shutil.copytree(developer, target,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
 
 

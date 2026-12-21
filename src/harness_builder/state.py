@@ -64,12 +64,12 @@ def exclusive(root: str | Path, what: str, name: str = BUSY_NAME):
 def holder(root: str | Path, name: str = BUSY_NAME) -> dict | None:
     """Who holds the state directory (or lock file ``name``) right now: {"what", "pid"}, or None."""
     try:
-        fd = os.open(Path(root) / name, os.O_RDWR)
+        fd = os.open(Path(root) / name, os.O_RDONLY)
     except FileNotFoundError:
         return None
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except OSError:
             try:
                 return json.loads(_holder_text(fd))

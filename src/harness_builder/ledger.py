@@ -87,13 +87,29 @@ class Ledger:
 
     def verify(self) -> list[str]:
         """Problems found; an empty list means the ledger is intact."""
-        problems = []
         with self._locked():  # not between an append's two writes
             try:
                 lines = self.path.read_text(encoding="utf-8").splitlines()
             except FileNotFoundError:
                 lines = []
             head = self._head()
+        return self._problems(lines, head)
+
+    def verified_entries(self) -> list[dict]:
+        """Read a recorded experiment once, even when its archive is read-only."""
+        with self.lock_path.open('rb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            lines = self.path.read_text(encoding='utf-8').splitlines()
+            head = self._head()
+        entries = []
+        problems = self._problems(lines, head, entries)
+        if problems:
+            raise LedgerError(f'{self.path}: ' + '; '.join(problems))
+        return entries
+
+    @staticmethod
+    def _problems(lines, head, entries=None):
+        problems = []
         prev, count = "", 0
         for i, line in enumerate(lines):
             try:
@@ -111,10 +127,11 @@ class Ledger:
                 problems.append(f"line {i + 1}: does not follow the previous entry")
             if e.get("hash") != _entry_hash(e):
                 problems.append(f"line {i + 1}: content does not match its hash")
+            if entries is not None:
+                entries.append(e)
             prev, count = e.get("hash"), i + 1
         if head != {"count": count, "hash": prev or ""}:
-            problems.append(f"head says {head['count']} entries ending {head['hash'][:12]}, "
-                            f"file has {count} ending {(prev or '')[:12]}")
+            problems.append(f"head says {head!r}, file has {count} ending {str(prev or '')[:12]}")
         return problems
 
     def check(self) -> None:

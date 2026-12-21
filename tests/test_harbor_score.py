@@ -30,8 +30,11 @@ work = trial / 'container'
 (work / 'task/answer/nested/value').write_text('correct')
 (work / 'task/answer/starter').write_text('from the image')
 class Env:
-    async def exec(self, cmd, user=None):
+    async def exec(self, cmd, user=None, cwd=None):
         assert user == 'root'
+        # Docker enters the workdir before starting a shell, even for mkdir.
+        if not (work / (cwd or '/task/answer').lstrip('/')).is_dir():
+            return SimpleNamespace(return_code=126, stderr='missing workdir')
         verb, flag, stop, dst = shlex.split(cmd)
         path = work / dst.lstrip('/')
         if (verb, flag, stop) == ('rm', '-rf', '--'):

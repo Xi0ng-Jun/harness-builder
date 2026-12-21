@@ -42,6 +42,45 @@ def _num(value) -> str:
     return str(value)
 
 
+def study_text(status: dict) -> str:
+    state = 'busy' if status['busy'] else 'idle'
+    arms = [r['arm'] + (' ' + r['tool'] if 'tool' in r else '') for r in status['rounds']]
+    width = max(13, max(map(len, arms), default=0) + 1)
+    lines = [f"Study ({state}): {status['finished']}/{status['total']} rounds finished, "
+             f"{status['delivered']} delivered",
+             f"Round  Pair  {'Arm':<{width}}Last stage    Launched   Selected  Solver  Score   Requests  Seconds"]
+    for row, arm in zip(status['rounds'], arms, strict=True):
+        launches = ','.join(row['launched']) or '-'
+        lines.append(f"{row['name']:<7}{_num(row['pair']):<6}{arm:<{width}}{row['phase']:<14}"
+                     f"{launches:<11}{row['selected'] or '-':<10}{row['delivery'] or '-':<8}"
+                     f"{_num(row['score']):<8}{_num(row.get('requests')):<10}{_num(row.get('seconds'))}")
+    for row in status['rounds']:
+        for session in row.get('no_request_sessions', []):
+            lines.append(f"{row['name']} {session}: no developer model requests recorded; "
+                         f"check rounds/{row['name']}/sessions/{session}/agent.stderr")
+        for timeout in row.get('timeouts', []):
+            lines.append(f"{row['name']} {timeout['session']}: agent timed out at {timeout['agent_seconds']}s; "
+                         f"session including cleanup: {timeout['seconds']}s")
+        if row.get('in_flight_at_close'):
+            lines.append(f"{row['name']}: {row['in_flight_at_close']} in flight at close; usage may be incomplete")
+    for pair in status.get('baseline_comparison', []):
+        for key in ('different', 'unavailable'):
+            if pair[key]:
+                lines.extend(_wrap(f"Pair {pair['pair']} practice baseline scores {key}: " + ', '.join(pair[key])))
+    if exam := status['exam']:
+        lines.append(f"Exam: {exam['finished']}/{exam['total']} slots finished, {exam['attempts']} attempts")
+        if exam.get('baseline_missing'):
+            lines.append(f"Baseline missing {len(exam['baseline_missing'])} exam slot(s); no full baseline delta")
+    if transfer := status.get('transfer') or status.get('tool_effect'):
+        lines.append(f"Complete pairs: {transfer['complete_pairs']}/{transfer['total_pairs']}; "
+                     f"mean {transfer['contrast']}: {_num(transfer['mean_delta'])}")
+        for pair in transfer['pairs']:
+            if pair['reason']:
+                lines.append(f"Pair {pair['pair']}: {pair['reason']}")
+    lines.append(f"Next: {status['next_action']}")
+    return '\n'.join(lines)
+
+
 def _wrap(text: str, *, indent: str = "", subsequent: str = "  ") -> list[str]:
     if not text:
         return [indent] if indent else [""]
@@ -354,6 +393,8 @@ def status_text(
     if research := dev.get('researcher'):
         lines.append(f"researcher:  selected {research['selected']}, {research['versions']['count']} saved, "
                      f"solver fallback: {research['fallback'] or 'none'}")
+    if shared := dev.get('experience'):
+        lines.append(f"experience:  {shared['count']} snapshot(s) for review (hb-host experience)")
 
     deliv = report_data["delivery"]
     designations = deliv["designations"]
@@ -458,11 +499,13 @@ def exam_text(record: dict, *, closed: bool = False) -> str:
 def verify_text(problems: dict) -> str:
     """Format `hb-host verify` result."""
     if not any(problems.values()):
+        if 'experience_versions' in problems:
+            return 'ok: ledger, materials, harness, researcher and experience versions verified'
         if 'researcher_versions' in problems:
             return 'ok: ledger, materials, harness and researcher versions verified'
         return "ok: ledger, materials, and harness versions verified"
     lines: list[str] = []
-    for key in ("ledger", "materials", "harness_versions", "researcher_versions", "baseline_import"):
+    for key in ("ledger", "materials", "harness_versions", "researcher_versions", "experience_versions", "baseline_import"):
         items = problems.get(key) or []
         if items:
             for item in items:

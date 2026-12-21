@@ -39,6 +39,13 @@ distinct. Reassess the incumbent as evidence arrives; do not combine scores from
 different versions as if they were one candidate. Weigh the time to resolve an
 uncertainty against the cost of leaving the strongest candidate untested.
 
+For example, two revisions can each beat the original while being tested on
+different tasks. Their reported gains alone cannot rank them. What result
+would make you reverse your preference? Check whether that observation is
+already in the records before spending another run. If a repeated test shows
+both better and worse outcomes, compare those traces at the decision you
+expected to change. A score difference alone does not establish the cause.
+
 ## Improve the research process when it pays back
 
 If repeated trace analysis dominates, a reusable query may help. If alternatives

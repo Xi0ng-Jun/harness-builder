@@ -20,6 +20,24 @@ from harness_builder.state import exclusive, open_state
 from project_support import SITE, call, fill, make_runtime, make_task
 
 
+def test_reinstall_frozen_developer_for_next_session(tmp_path):
+    bin_dir = tmp_path / 'bin'
+    for name in ('first', 'second'):
+        adapter = tmp_path / name
+        nested = adapter / 'src'
+        nested.mkdir(parents=True)
+        (nested / name).write_text(name)
+        nested.chmod(0o500)
+        adapter.chmod(0o500)
+        install_bin(bin_dir, developer=adapter)
+        assert [p.name for p in (bin_dir / 'developer/src').iterdir()] == [name]
+        assert adapter.stat().st_mode & 0o777 == 0o500
+        nested.chmod(0o700)
+        adapter.chmod(0o700)
+    install_bin(bin_dir)
+    assert not (bin_dir / 'developer').exists()
+
+
 def test_tiny_first_use_offline(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
     monkeypatch.delenv('HB_SITE', raising=False)
@@ -500,8 +518,12 @@ def _no_json(adapter):
 
 
 def _bad_json(adapter):
-    (adapter / 'product.json').write_text('{"launcher": "run.py",}')
-    return 'product.json: not valid JSON', 'line 1 column 22'
+    malformed = '{"launcher": "run.py",}'
+    (adapter / 'product.json').write_text(malformed)
+    # Depending on Python, the decoder points to the trailing comma or the closing brace.
+    with pytest.raises(json.JSONDecodeError) as error:
+        json.loads(malformed)
+    return 'product.json: not valid JSON', f'line {error.value.lineno} column {error.value.colno}'
 
 
 def _no_key(adapter):

@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
+from . import predictions
 from .harness_repo import make_read_only, tree_hash
 from .scenario import INVALID_EXIT, CommandResult
 from .state import State
@@ -102,7 +103,7 @@ class Runner:
         return seconds
 
     def run(self, task: str, version: str, *, seconds: float | None = None,
-            harness: Path | None = None, model: bool = True) -> dict:
+            harness: Path | None = None, model: bool = True, expect: dict | None = None) -> dict:
         """Run harness ``version`` on ``task``, score it, apply the invalid-run condition.
 
         ``seconds`` asks for a shorter time limit. ``harness`` is a copy of the version at
@@ -136,6 +137,8 @@ class Runner:
                 "version": version, "harness_hash": meta["hash"], "run_seconds": run_seconds,
                 "solver_settings": dict(self.scenario.solver_settings),
                 "model_allowed": model, **conditions}
+        if expect is not None:
+            base['prediction'] = {'expect': expect}
         self.ledger.append("run_started", **base)
         limits = self.scenario.limits
         usage = None
@@ -168,12 +171,14 @@ class Runner:
             imported = self.ledger.last('baseline_imported')
             if imported and (usage or {}).get('response_models') != imported['data']['response_models']:
                 record.update(condition_id=None, comparison_excluded='solver_response_model_changed')
+        if expect is not None:
+            record['prediction'] = predictions.observe(self.scenario, d / 'score', record)
         (d / "record.json").write_text(json.dumps(record, indent=1))
         make_read_only(d)
         self.ledger.append("run_finished", **record)
         return record
 
-    def score(self, task: str, product: str | Path) -> dict:
+    def score(self, task: str, product: str | Path, *, expect: dict | None = None) -> dict:
         """Score a copy of ``product`` (a directory) for ``task``."""
         self._allowed(task)
         product = Path(product)
@@ -183,6 +188,8 @@ class Runner:
         shutil.copytree(product, d / "product", symlinks=True)
         base = {"area": self.area, "score": d.name, "task": task, "source": str(product),
                 "product_hash": tree_hash(d / "product")}
+        if expect is not None:
+            base['prediction'] = {'expect': expect}
         self.ledger.append("score_started", **base)
         try:
             r = self.scenario.score(task, d / "product", d / "score", d,
@@ -193,6 +200,8 @@ class Runner:
             self.ledger.append("score_aborted", **base, error=repr(e))
             raise
         record = {**base, "score_result": result_dict(r)}
+        if expect is not None:
+            record['prediction'] = predictions.observe(self.scenario, d / 'score', record)
         (d / "record.json").write_text(json.dumps(record, indent=1))
         make_read_only(d)
         self.ledger.append("score_finished", **record)

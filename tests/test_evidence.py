@@ -39,6 +39,58 @@ def test_missing_valid_score_and_normal_timeout():
     assert evidence.compare(rows, 'v0', 'v1')['delta'] == 1
 
 
+def review(rows, tasks=('a',)):
+    entries = [dict(kind='harness_saved', data={'version': v, 'hash': v + '-hash'})
+               for v in ('v0', 'v1', 'v2')]
+    entries.extend(dict(kind='run_' + r['status'], data=r) for r in rows)
+    return evidence.review(entries, tasks, 'v0', 'v2')
+
+
+def test_review_separates_candidate_coverage_from_other_versions_and_unseen_tasks():
+    rows = [row('a', 'v0', .4, 'r1'), row('a', 'v1', 1, 'r2'),
+            row('a', 'v2', None, 'r3', status='aborted', error='/host/private'),
+            row('b', 'v2', .8, 'r4'), row('b', 'v0', 0, 'r5', invalid={'verdict': 'invalid'}),
+            row('exam-task', 'v2', 1, 'hidden'), row('c', 'v2', 1, 'hidden', area='exam/x1'),
+            row('c', 'v2', 1, 'hidden', pool='check')]
+    result = review(rows, ('a', 'b', 'c'))
+    assert result['practice_total'] == 3 and result['right_tested'] == ['b']
+    assert result['common'] == 0 and result['delta'] is None and result['regressions'] == []
+    assert result['unverified'] == ['a', 'b', 'c']
+    assert result['gaps'] == {'a': 'missing_right', 'b': 'missing_left', 'c': 'missing_both'}
+    assert result['other_version_runs'] == {'a': {'v1': ['r2']}}
+    assert result['excluded'] == {'a': {'v2': {'aborted': ['r3']}}, 'b': {'v0': {'invalid': ['r5']}}}
+    assert 'hidden' not in str(result) and 'private' not in str(result)
+    summary = evidence.summary(result)
+    assert summary['right_tested'] == 1 and summary['other_versions_only'] == 1
+    assert summary['common'] == 0 and summary['delta'] is None
+
+
+def test_review_exposes_contrary_samples_without_changing_the_mean():
+    rows = [row('a', 'v0', .4, 'r1'), row('a', 'v2', .2, 'r2'), row('a', 'v2', 1, 'r3'),
+            row('b', 'v0', .9, 'r4'), row('b', 'v2', .8, 'r5'),
+            row('b', 'v2', 1, 'r6', shortened=True), row('b', 'v2', 1, 'r7', status='started'),
+            row('c', 'v0', None, 'r8'), row('c', 'v2', 0, 'r9'), row('c', 'v2', -1, 'r10')]
+    result = review(rows, ('a', 'b', 'c'))
+    assert result['delta'] == pytest.approx((.2 - .1 + .5) / 3)
+    assert result['regressions'] == ['b'] and result['ranges_cross'] == ['a']
+    assert result['tasks']['c']['left']['missing'] == 1
+    assert result['excluded']['b']['v2'] == {'shortened': ['r6'], 'started': ['r7']}
+    summary = evidence.summary(result)
+    assert summary['single_each'] == 1 and summary['ranges_cross'] == ['a']
+    assert summary['excluded_runs'] == {'shortened': 1, 'started': 1}
+
+
+def test_review_rejects_wrong_bytes_and_ambiguous_conditions():
+    rows = [row('a', 'v0', 0, 'r1'), row('a', 'v2', 1, 'r2', harness_hash='wrong'),
+            row('b', 'v0', 0, 'r3'), row('b', 'v2', 1, 'r4', condition_id='different'),
+            row('c', 'v0', 0, 'r5'), row('c', 'v2', 1, 'r6'),
+            row('c', 'v0', 1, 'r7', condition_id='second'), row('c', 'v2', 0, 'r8', condition_id='second')]
+    result = review(rows, ('a', 'b', 'c'))
+    assert result['common'] == 0 and result['delta'] is None
+    assert result['excluded']['a']['v2'] == {'version_mismatch': ['r2']}
+    assert result['gaps'] == {'a': 'missing_right', 'b': 'condition_mismatch', 'c': 'ambiguous'}
+
+
 def test_runner_and_view_use_same_frozen_evidence(open_stub_state, make_harness, tmp_path):
     state = open_stub_state()
     state.ledger.append('evaluation_frozen', evaluation_id='verified')

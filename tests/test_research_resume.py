@@ -72,6 +72,32 @@ def test_nomination_without_any_practice_run(server):
     result = request(server, 'deliver')['result']
     assert result['common'] == 0 and result['unverified'] == ['p1', 'p2', 'p3']
     assert result['regressions'] == []
+    assert 'practice_review' not in result
+
+
+def test_v2_resume_separates_unsaved_work_and_recomputes_fallback(edit_config, open_stub_state, make_gateway):
+    edit_config(lambda c: c['developer'].update(method='research-v2'))
+    state = open_stub_state()
+    dev = DevSession(state, make_gateway(), ContainerSandbox('offline'))
+    lay = dev.prepare()
+    folder = lay.workspace / 'harness'
+    (folder / 'other').write_text('new version')
+    meta = state.repo.save(folder)
+    state.ledger.append('delivery_fallback', version='v1', hash=meta['hash'])
+    state.ledger.append('run_finished', area='dev', pool='dev', task='p2', version='v1', run='r0010',
+                        harness_hash=meta['hash'], score=.8, condition_id='fixed', invalid={'verdict': 'valid'})
+    state.ledger.append('run_aborted', area='dev', pool='dev', task='p3', version='v1', run='r0011',
+                        error='private path /host/error')
+    state.ledger.append('run_finished', area='exam/x1', pool='exam', task='e1', version='v1', run='r0099')
+    (folder / 'other').write_text('unsaved edit')
+    text = dev.prepare().brief.read_text()
+    snapshot = json.loads(next(line for line in text.splitlines() if line.startswith('{"baseline_gaps"')))
+    assert snapshot['unsaved'] and snapshot['workspace_version'] is None
+    assert list(snapshot['practice_reviews']) == ['v1']
+    review = snapshot['practice_reviews']['v1']
+    assert review['right_tested'] == 1 and review['common'] == 0
+    assert review['excluded_runs'] == {'aborted': 1}
+    assert 'r0099' not in text and '/host/error' not in text
 
 
 def test_killed_product_restarts_from_evidence_not_chat(research, make_gateway):

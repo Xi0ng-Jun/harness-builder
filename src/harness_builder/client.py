@@ -4,8 +4,9 @@ Every command writes a request into the request directory and (unless --no-wait)
 waits for the outside program's reply, which it prints as JSON. Exit status 0
 means the request succeeded, 1 that it was refused or failed, 2 a usage error.
 
-  hb run TASK [--version V | --harness DIR] [--seconds N] [--no-wait]
-  hb score TASK PRODUCT_DIR [--no-wait]
+  hb run TASK [--version V | --harness DIR] [--seconds N] [--expect JSON] [--no-wait]
+  hb score TASK PRODUCT_DIR [--expect JSON] [--no-wait]
+  hb predictions [--task TASK] [--limit N] [--offset N]
   hb enter [--work DIR] TASK -- COMMAND [ARG...]
   hb deliver [--version V | --harness DIR]
   hb status
@@ -77,6 +78,11 @@ def main(argv=None):
     s.add_argument("task")
     s.add_argument("product")
     s.add_argument("--no-wait", action="store_true")
+    for command in (r, s):
+        command.add_argument('--expect', type=json.loads, default=argparse.SUPPRESS, metavar='JSON',
+                             help='research-v2: predict the score or a numeric public metric; '
+                                  'give why, min and/or max; optional metric, revises, and alternatives '
+                                  '(1-4 more intervals with their own why, same measurement)')
     e = sub.add_parser("enter", help="run a command in a practice task's environment")
     e.add_argument("task")
     e.add_argument("--work", help="exchange directory in the workspace "
@@ -89,6 +95,17 @@ def main(argv=None):
     actions = researcher.add_subparsers(dest='action', required=True)
     actions.add_parser('list')
     actions.add_parser('save')
+    share = actions.add_parser('share', help='snapshot experience/ or a standalone note for review')
+    share.add_argument('--note', default=argparse.SUPPRESS, help='share only this note; requires --scope, --recheck, --from')
+    share.add_argument('--scope', default=argparse.SUPPRESS, help='conditions where the note applied')
+    share.add_argument('--recheck', default=argparse.SUPPRESS, help='when to question or re-test it')
+    review = actions.add_parser('review', help='record a judgment about supplied material, without activating it')
+    review.add_argument('material', help='folder name from hb status, e.g. 0001-experience')
+    review.add_argument('--decision', required=True, choices=['use', 'adapt', 'set-aside', 'unsure'])
+    review.add_argument('--why', required=True)
+    for command in (share, review):
+        command.add_argument('--from', dest='sources', nargs='+', default=argparse.SUPPRESS, metavar='ID',
+                             help='completed practice IDs (run/score/enter); references stay in this experiment')
     actions.add_parser('use').add_argument('version')
     diff = actions.add_parser('diff')
     diff.add_argument('left')
@@ -111,8 +128,11 @@ def main(argv=None):
     h = sub.add_parser('history', help='inspect public practice runs')
     h.add_argument('--task', required=True)
     h.add_argument('--version')
-    h.add_argument('--limit', type=int, default=20)
-    h.add_argument('--offset', type=int, default=0)
+    forecasts = sub.add_parser('predictions', help='inspect prior practice predictions and observations')
+    forecasts.add_argument('--task')
+    for command in (h, forecasts):
+        command.add_argument('--limit', type=int, default=20)
+        command.add_argument('--offset', type=int, default=0)
     for name in ('compare', 'diff'):
         c = sub.add_parser(name)
         c.add_argument('left')
@@ -127,8 +147,8 @@ def main(argv=None):
 
     # Shared sandbox, so this prevents accidental changes, not hostile ones.
     if os.environ.get('HB_WORKER') and (ns.cmd in ('deliver', 'fallback') or
-            (ns.cmd == 'researcher' and ns.action == 'use')):
-        p.error('Leave researcher selection and solver nomination to the main developer')
+            (ns.cmd == 'researcher' and ns.action in ('use', 'share'))):
+        p.error('Leave researcher selection, experience sharing and solver nomination to the main developer')
 
     if ns.cmd == 'worker':
         if not os.environ.get('HB_RESEARCHERS'):
@@ -147,8 +167,10 @@ def main(argv=None):
     args, no_wait = {}, getattr(ns, "no_wait", False)
     if ns.cmd == 'run-many':
         args = {'tasks': ns.tasks, 'version': ns.version}
-    if ns.cmd in ('history', 'compare', 'diff', 'restore', 'fallback', 'researcher'):
+    if ns.cmd in ('history', 'predictions', 'compare', 'diff', 'restore', 'fallback', 'researcher'):
         args = {k: v for k,v in vars(ns).items() if k != 'cmd'}
+    if hasattr(ns, 'expect'):
+        args['expect'] = ns.expect
     if ns.cmd in ("run", "deliver", "save"):
         if getattr(ns, 'version', None):
             args["version"] = ns.version

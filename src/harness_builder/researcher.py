@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 from . import evidence
+from .experience import ExperienceRepo, review
 from .harness_repo import HarnessError, HarnessRepo
 
 
@@ -54,7 +55,15 @@ class Researchers(HarnessRepo):
     def operate(self, args, workspace: Path):
         action, version = args.get('action'), args.get('version')
         if action == 'list':
-            return dict(selected=self.active(), versions=self.versions())
+            entries = self.ledger.entries()
+            return dict(selected=self.active(), versions=self.versions(),
+                        reviews=[dict(e['data'], record=e['seq']) for e in reversed(entries)
+                                 if e['kind'] == 'experience_reviewed'][:20],
+                        experience=[e['data'] for e in entries if e['kind'] == ExperienceRepo.saved_event])
+        if action == 'share':
+            return ExperienceRepo(self.root.parent / 'knowledge', self.ledger).share(workspace, args)
+        if action == 'review':
+            return review(self.root.parent, self.ledger, args)
         if action == 'save':
             folder = workspace / 'researcher'
             self.validate(folder)
