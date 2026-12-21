@@ -26,6 +26,8 @@ type Runtime struct {
 	stopping   context.Context
 	stopWork   context.CancelFunc
 	finished   bool
+	// examDomain is set only by Pack.OpenSitting inside the exam server.
+	examDomain bool
 }
 
 func endpoints(m Object) (gateway.Config, error) {

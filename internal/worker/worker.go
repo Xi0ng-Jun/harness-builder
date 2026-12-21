@@ -172,6 +172,11 @@ func invalid() (int, error) {
 		} `json:"request_params"`
 	}
 	err := read(filepath.Join(folder, "out/meta.json"), &meta)
+	// A run without model access is valid once the solver started; there is
+	// no model accounting to check (the original invalid rule).
+	if err == nil && os.Getenv("HB_NO_MODEL") == "1" {
+		return 0, nil
+	}
 	if err == nil {
 		err = read(filepath.Join(folder, "usage.json"), &usage)
 	}

@@ -126,8 +126,13 @@ func (r *Runtime) run(ctx context.Context, a attempt) (Object, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if r.Plan.Session.Sides[a.task] != "practice" {
+	// Holdout tasks run only inside the independent exam domain, never in a
+	// development runtime, and only for exam attempts.
+	if side := r.Plan.Session.Sides[a.task]; side != "practice" && !(side == "exam" && r.examDomain && a.pool == "exam") {
 		return nil, errors.New("expected a public practice task")
+	}
+	if r.examDomain && a.pool != "exam" {
+		return nil, errors.New("the exam domain runs exam attempts only")
 	}
 	limit := r.Plan.Inputs["limits"].(Object)["run_seconds"].(float64)
 	if a.seconds == 0 {
