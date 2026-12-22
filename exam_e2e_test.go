@@ -231,12 +231,6 @@ func TestExamDomainEndToEndAndZeroCanaryLeak(t *testing.T) {
 	<-srvDone
 }
 
-func TestExamOSIsolationGated(t *testing.T) {
-	if os.Getenv("HB_EXAM_TEST_USER") == "" {
-		t.Skip("OS isolation not exercised (set HB_EXAM_TEST_USER to run separate-account EACCES check)")
-	}
-}
-
 func assertNoCanary(t *testing.T, root string, canaries ...string) {
 	t.Helper()
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, werr error) error {

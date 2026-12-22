@@ -138,7 +138,7 @@ func (d *developer) runResearchJob(job researchJob) (Object, error) {
 	cmd := exec.CommandContext(ctx, d.Plan.Executable, "_research-worker")
 	cmd.Dir, cmd.Stdout, cmd.Stderr = root, out, stderr
 	cmd.Env = []string{"PATH=/no-tools", "HOME=" + home, "HB_WORKER=" + filepath.Base(root), "HB_ROOT_BRIEF=" + filepath.Join(d.dir, "rules.md"), "HB_BRIEF=" + brief,
-		"HB_WORKSPACE=" + d.workspace, "HB_TASKS=" + filepath.Join(d.scene, "practice"), "HB_MATERIALS=" + d.materials,
+		"HB_WORKSPACE=" + d.workspace, "HB_TASKS=" + d.practiceDir(), "HB_MATERIALS=" + d.materials,
 		"HB_MODEL=" + d.Plan.Project.Developer.Model, "HB_MODEL_URL=" + d.url, "HB_MODEL_KEY=" + d.workerKey}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
 	start := time.Now()

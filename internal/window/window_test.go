@@ -2,6 +2,8 @@ package window
 
 import (
 	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -35,5 +37,61 @@ func TestBound(t *testing.T) {
 	defer stop()
 	if expired.Err() != context.DeadlineExceeded || !Expired(1) || Expired(0) {
 		t.Fatal(expired.Err())
+	}
+}
+
+// skew shifts the wall clock seen by wallContext, standing in for a clock step.
+var skew atomic.Int64
+
+func init() {
+	wallNow = func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }
+}
+
+func TestWallClockStep(t *testing.T) {
+	end := time.Now().Unix() + 3600
+	ctx, cancel := Bound(t.Context(), end)
+	defer cancel()
+	child, closeChild := context.WithCancel(ctx)
+	defer closeChild()
+	if got, ok := ctx.Deadline(); !ok || !got.Equal(time.Unix(end, 0)) || ctx.Err() != nil {
+		t.Fatal(got, ok, ctx.Err())
+	}
+	// The wall clock jumps past the window while the monotonic timer still has
+	// an hour to go: the window must close within one poll interval.
+	skew.Store(int64(time.Hour + time.Second))
+	defer skew.Store(0)
+	select {
+	case <-child.Done():
+	case <-time.After(5 * wallPoll):
+		t.Fatal("wall-clock step not observed")
+	}
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) || !errors.Is(child.Err(), context.DeadlineExceeded) {
+		t.Fatal(ctx.Err(), child.Err())
+	}
+}
+
+func TestWallClockCancel(t *testing.T) {
+	parent, stopParent := context.WithCancel(t.Context())
+	ctx, cancel := Bound(parent, time.Now().Unix()+3600)
+	defer cancel()
+	stopParent()
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("parent cancellation not propagated")
+	}
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatal(ctx.Err())
+	}
+	own, closeOwn := Bound(t.Context(), time.Now().Unix()+3600)
+	closeOwn()
+	if !errors.Is(own.Err(), context.Canceled) {
+		t.Fatal(own.Err())
+	}
+	// Exactly at the boundary the window is closed.
+	at, closeAt := Bound(t.Context(), time.Now().Unix())
+	defer closeAt()
+	if !errors.Is(at.Err(), context.DeadlineExceeded) {
+		t.Fatal(at.Err())
 	}
 }

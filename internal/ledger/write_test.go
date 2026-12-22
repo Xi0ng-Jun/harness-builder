@@ -194,3 +194,35 @@ func TestInvalidAppend(t *testing.T) {
 		t.Fatal("appended after torn record")
 	}
 }
+
+func TestDecodeFastEdgeCases(t *testing.T) {
+	dir := t.TempDir()
+	// Escaped/non-ASCII kind falls back to decode() cleanly, large >256KiB line exercises ErrBufferFull.
+	big := `{"blob":"` + strings.Repeat("x", 300*1024) + `"}`
+	lines, err := Append(dir, []Entry{
+		{"plain", json.RawMessage(`{"a":1}`)},
+		{"kind\"中文", json.RawMessage(`{"b":2}`)},
+		{"huge", json.RawMessage(big)},
+	})
+	must(t, err)
+	var seen []string
+	h, err := Read(dir, func(r Record) error {
+		seen = append(seen, r.Kind)
+		return nil
+	})
+	must(t, err)
+	if h.Count != 3 || seen[0] != "plain" || seen[1] != `kind"中文` || seen[2] != "huge" {
+		t.Fatalf("unexpected records: head=%v seen=%v", h, seen)
+	}
+	// Tampered hash, tampered data, and leading-zero seq must all fail verification.
+	first := bytes.Split(lines, []byte("\n"))[0]
+	for _, bad := range [][]byte{
+		bytes.Replace(first, []byte(`{"a":1}`), []byte(`{"a":2}`), 1),
+		bytes.Replace(first, []byte(`"seq":0`), []byte(`"seq":00`), 1),
+		bytes.Replace(first, []byte(`"plain"`), []byte(`"other"`), 1),
+	} {
+		if _, err := scan(bytes.NewReader(append(bad, '\n')), Head{}, nil); err == nil {
+			t.Fatalf("expected failure for tampered line %q", bad)
+		}
+	}
+}

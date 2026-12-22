@@ -78,8 +78,10 @@ func Serve(ctx context.Context, rw io.ReadWriteCloser, h Handler, idle time.Dura
 			return err
 		}
 		emit := func(sr SignedRecord) error {
-			if m.Type != TypeSit {
-				return errors.New("events are only sent for sit")
+			// sit streams settled slots; close first replays the slots the
+			// client has not mirrored so both sides close on the same rows.
+			if m.Type != TypeSit && m.Type != TypeClose {
+				return errors.New("events are only sent for sit and close")
 			}
 			return s.reply(m.ID, TypeEvent, sr)
 		}

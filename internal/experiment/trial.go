@@ -71,6 +71,23 @@ func disclose(dir string, t *plan.Trial) error {
 	return nil
 }
 
+// settleTrial decides how a trial attempt ended. Several components enforce
+// the same project deadline: the gateway refuses new calls by wall clock and
+// cancels in-flight calls, which makes the solver exit and its run complete
+// with an invalid record. That can happen before this context's own timer has
+// fired, so the wall clock is authoritative: once the window has closed the
+// outcome is TIME_LIMIT, never an ordinary failed trial. A user interrupt or an
+// upstream failure inside the window keeps its own result.
+func settleTrial(ctx context.Context, end, now time.Time, err error) error {
+	if !end.IsZero() && !now.Before(end) {
+		return context.DeadlineExceeded
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
 func Try(ctx context.Context, t *plan.Trial, accepted string) (Object, error) {
 	if _, limited := os.LookupEnv("HB_INTAKE_DEADLINE"); limited {
 		return nil, errors.New("INTAKE_ONLY: trial execution requires separate authorization")
@@ -145,10 +162,7 @@ func Try(ctx context.Context, t *plan.Trial, accepted string) (Object, error) {
 	a := r.initial("try", "try", t.Task)
 	a.harness = filepath.Join(scene, "harness")
 	record, err := r.run(ctx, a)
-	if ctx.Err() != nil {
-		err = ctx.Err()
-	}
-	if err != nil {
+	if err = settleTrial(ctx, s.Deadline, time.Now(), err); err != nil {
 		return nil, errors.Join(err, errors.New("trial interrupted; exposure retained"))
 	}
 	result := t.Proposal()

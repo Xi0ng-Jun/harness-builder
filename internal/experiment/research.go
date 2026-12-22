@@ -137,7 +137,7 @@ func (d *developer) researchSnapshot(current string) (string, error) {
 	if n := d.Plan.Project.Developer.Requests; n > 0 {
 		remaining["requests"] = max(0, n-d.proxy.PoolUsage("dev")["requests"].(int64))
 	}
-	view := Object{"prior_sessions": prior, "used_seconds": d.used, "remaining_seconds": max(0, d.remaining), "remaining": remaining,
+	view := Object{"prior_sessions": prior, "used_seconds": d.used, "remaining_seconds": finiteOrNil(max(0, d.remaining)), "remaining": remaining,
 		"baseline_gaps": slices.Sorted(maps.Keys(gaps)), "pending_requests": slices.Sorted(maps.Keys(pending)),
 		"workspace_version": saved, "unsaved": saved == nil, "versions": len(p.hashes), "nomination": named,
 		"delivery_checks": checks[max(0, len(checks)-5):], "recent_runs": recent}
@@ -170,6 +170,12 @@ func (r *Runtime) checkedChoice(version, hash string) error {
 	// The approved worker supplies the entry point, outside the editable tree.
 	if raw, err := os.ReadFile(filepath.Join(dir, "MANIFEST.md")); err != nil || len(bytes.TrimSpace(raw)) == 0 {
 		return errors.New("MANIFEST.md is missing or empty")
+	}
+	if r.Plan.Scenario != nil {
+		// A scenario harness is started through its own executable entry point.
+		if info, err := os.Lstat(filepath.Join(dir, "start")); err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
+			return errors.New("start is missing or not executable")
+		}
 	}
 	return nil
 }

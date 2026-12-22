@@ -125,6 +125,9 @@ func (d *developer) request(id, op string, args Object) (Object, error) {
 	if op == "score" {
 		return d.probe(args)
 	}
+	if op == "enter" {
+		return d.enterOp(args)
+	}
 	if op == "researcher" && d.Plan.Method["name"] == "research-v2" {
 		return d.researchAction(args)
 	}

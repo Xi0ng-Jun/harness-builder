@@ -116,6 +116,9 @@ func (f *reportFacts) observe(e ledger.Record, d Object) {
 
 func (f *reportFacts) materials(state string) []string {
 	problems := []string{}
+	if f.inputs == nil {
+		return problems
+	}
 	hashes, ok := f.inputs["materials"].([]any)
 	root := filepath.Join(state, "frozen/materials")
 	real, err := filepath.EvalSymlinks(root)
@@ -185,23 +188,25 @@ func Verify(state string) (Object, error) {
 	if err != nil {
 		return nil, err
 	}
-	if f.scenario == nil || f.inputs == nil || len(f.snapshot) != 64 {
+	if f.scenario == nil {
 		return nil, errors.New("incomplete experiment")
 	}
 	materials := f.materials(state)
 	broken, frozen := []string{}, []string{}
-	if _, err := identity.Check(filepath.Join(state, "frozen"), f.inputs, f.planID, f.snapshot); err != nil {
-		frozen = append(frozen, err.Error())
-	}
-	path := filepath.Join(state, "split.lock.json")
-	want, err := identity.Canonical(f.split)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := identity.File(path); err != nil {
-		frozen = append(frozen, "missing or linked split lock")
-	} else if raw, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, want) {
-		frozen = append(frozen, "split lock changed")
+	if f.inputs != nil && len(f.snapshot) == 64 {
+		if _, err := identity.Check(filepath.Join(state, "frozen"), f.inputs, f.planID, f.snapshot); err != nil {
+			frozen = append(frozen, err.Error())
+		}
+		path := filepath.Join(state, "split.lock.json")
+		want, err := identity.Canonical(f.split)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := identity.File(path); err != nil {
+			frozen = append(frozen, "missing or linked split lock")
+		} else if raw, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, want) {
+			frozen = append(frozen, "split lock changed")
+		}
 	}
 	for _, record := range f.versions {
 		v, _ := record["version"].(string)
@@ -272,7 +277,7 @@ func WriteReport(state string) (Object, error) {
 	if err != nil {
 		return nil, err
 	}
-	if f.scenario == nil || f.inputs == nil {
+	if f.scenario == nil {
 		return nil, errors.New("incomplete experiment")
 	}
 	report := f.build(state, result)

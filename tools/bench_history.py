@@ -9,7 +9,9 @@ import tarfile
 import tempfile
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+REF_DEFAULT = Path('/home/wabiwabi/silicon-notebook/harness-builder')
+REF_SRC = (REF_DEFAULT if REF_DEFAULT.exists() else Path(__file__).resolve().parents[1]) / 'src'
+sys.path.insert(0, str(REF_SRC))
 from harness_builder.ledger import _canonical, _entry_hash
 
 
@@ -31,26 +33,39 @@ def generate(root, count):
     (ledger / 'head.json').write_text(_canonical(dict(count=count, hash=prev)))
 
 
-def compare(archive, root):
-    with tarfile.open(archive) as tar:
-        tar.extractall(root, filter='data')
-    binary, = root.glob('*/hb-host')
-    commands = {'go': [binary], 'python': [binary.parent / 'runtime/bin/python3', '-I', '-B',
-                                         '-X', 'utf8', '-m', 'harness_builder']}
+def resolve_binary(target, root):
+    path = Path(target).resolve()
+    if path.suffix in ('.gz', '.tgz') or str(path).endswith('.tar.gz'):
+        with tarfile.open(path) as tar:
+            tar.extractall(root / 'bin', filter='data')
+        binary, = (root / 'bin').glob('*/hb-host')
+        return binary
+    return path
+
+
+def compare(target, root):
+    binary = resolve_binary(target, root)
+    py_env = dict(HOME=str(root), PATH=os.defpath, PYTHONPATH=str(REF_SRC))
+    go_env = dict(HOME=str(root), PATH=os.defpath)
+    commands = {
+        'go': ([str(binary), '--json', 'results', '--list'], go_env),
+        'python': ([sys.executable, '-B', '-X', 'utf8', '-m', 'harness_builder', '--json', 'results', '--list'], py_env),
+    }
     for count in (2, 50000):
         generate(root, count)
         times = {key: [] for key in commands}
         expected = None
         for i in range(8):
             for key in list(commands)[::1 if i % 2 else -1]:
+                cmd, env = commands[key]
                 start = time.perf_counter()
-                raw = subprocess.check_output([*commands[key], '--json', 'results', '--list'], cwd=root,
-                                              env=dict(HOME=str(root), PATH=os.defpath), timeout=60)
+                raw = subprocess.check_output(cmd, cwd=root, env=env, timeout=120)
                 elapsed = (time.perf_counter() - start) * 1000
+                data = json.loads(raw)
                 if expected is None:
-                    expected = json.loads(raw)
-                if json.loads(raw) != expected:
-                    raise RuntimeError('experiment lists differ')
+                    expected = data
+                if data != expected:
+                    raise RuntimeError(f'experiment lists differ: {data!r} != {expected!r}')
                 if i:
                     times[key].append(elapsed)
         print(count, 'records, median ms:', {k: round(statistics.median(v), 2) for k, v in times.items()})

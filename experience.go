@@ -54,7 +54,7 @@ func experienceCLI(args []string) (int, bool) {
 		case "--json":
 			machine = true
 			args = args[1:]
-		case "--state", "--site":
+		case "--state", "--site", "--scenario":
 			if len(args) < 2 {
 				return 0, false
 			}

@@ -59,17 +59,11 @@ func (r *Runtime) steps(first int, actions map[string]bool) ([]any, error) {
 			result = Object{"reused": len(r.Plan.Project.Tasks.Practice)}
 		}
 		if actions["baseline"] {
-			runs, missing := []any{}, []any{}
-			for _, id := range r.Plan.Project.Tasks.Practice {
-				rows := baseline[id]
-				for _, row := range rows {
-					runs = append(runs, row)
-				}
-				if len(rows) > 0 && rows[len(rows)-1]["invalid"] == "invalid" {
-					missing = append(missing, Object{"task": id, "repeat": 1})
-				}
+			summary, err := r.BaselineSummary()
+			if err != nil {
+				return nil, err
 			}
-			result = Object{"runs": runs, "without_valid_run": missing}
+			result = summary
 		}
 		steps = append(steps, Object{"step": "baseline", "skipped": actions["skip_baseline"] || actions["reuse"], "result": result})
 	}
@@ -103,7 +97,7 @@ func (r *Runtime) Optimize() (Object, error) {
 	if target == "" {
 		target = "deliver"
 	}
-	cfg := workflow.Config{Ledger: r.Log, Target: target, Bounded: true, Reruns: r.Plan.Inputs["exam"].(Object)["invalid_reruns"].(int)}
+	cfg := workflow.Config{Ledger: r.Log, Target: target, Bounded: r.bounded(), Reruns: r.Plan.Inputs["exam"].(Object)["invalid_reruns"].(int)}
 	cfg.Research = r.Plan.Method["name"] == "research-v2"
 	err = workflow.Run(cfg, func(action workflow.Action) (workflow.Response, error) {
 		actions[action.Op] = true

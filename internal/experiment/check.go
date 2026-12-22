@@ -82,13 +82,13 @@ func (r *Runtime) rescore(area, task, source string) (bool, Object, error) {
 		return false, nil, err
 	}
 	facts := brief(result)
-	facts["score_id"], facts["score"] = data["score"], scoreValue(dir)
+	facts["score_id"], facts["score"] = data["score"], r.scored(dir)
 	return succeeded(result), facts, r.append(event{"score_finished", data})
 }
 
 func (r *Runtime) workspaceProbe(area string) (bool, Object, error) {
 	start := time.Now()
-	entries, err := os.ReadDir(filepath.Join(r.scene, "practice"))
+	entries, err := os.ReadDir(r.practiceDir())
 	if err != nil {
 		return false, nil, err
 	}
@@ -170,7 +170,7 @@ func (r *Runtime) Check() (string, bool, error) {
 	run, score := record["run_result"].(Object), record["score_result"].(Object)
 	invalid, usage := record["invalid"].(Object), record["usage"].(Object)
 	runDir := filepath.Join(dir, "runs", record["run"].(string))
-	first := scoreValue(runDir)
+	first := r.scored(runDir)
 	passed = succeeded(run) && succeeded(score) && invalid["verdict"] == "valid" && usage["requests"] != json.Number("0")
 	facts = Object{"run": record["run"], "run_seconds": record["run_seconds"], "run_command": brief(run), "score_command": brief(score),
 		"invalid": invalid, "score": first, "solver_settings": record["solver_settings"], "model": usage}

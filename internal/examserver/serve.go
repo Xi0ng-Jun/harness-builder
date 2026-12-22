@@ -4,10 +4,13 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -167,7 +170,7 @@ func (h *session) Handle(ctx context.Context, req examproto.Request, emit func(e
 	case examproto.TypeSit:
 		return h.sitExam(ctx, req.Body.(examproto.SitRequest), emit)
 	case examproto.TypeClose:
-		return h.closeExam(ctx, req.Body.(examproto.CloseRequest))
+		return h.closeExam(ctx, req.Body.(examproto.CloseRequest), emit)
 	case examproto.TypeStatus:
 		return h.statusExam(req.Body.(examproto.StatusRequest))
 	}
@@ -251,31 +254,45 @@ func (h *session) startExam(r examproto.StartRequest) (any, error) {
 				return examproto.Errorf(examproto.CodeExamOpen, "another exam sitting is open on this grant")
 			}
 		}
+		// Check the whole request against the approved frozen pack before
+		// any approval or use is consumed.
+		purpose, err := validateStart(h.meta, r)
+		if err != nil {
+			return err
+		}
+		for _, ref := range g.UsedSittings {
+			var rec ExamRecord
+			if err := readJSONFile(h.srv.Store.examPath(ref), &rec); err != nil {
+				return examproto.Errorf(examproto.CodeInternal, "grant history unreadable")
+			}
+			prev, _ := rec.Plan["purpose"].(string)
+			if prev != purpose {
+				return examproto.Errorf(examproto.CodeExamChanged, "grant already used for a %s; a %s needs its own grant", prev, purpose)
+			}
+			// Development is closed once an exam starts: a later sitting on
+			// the same grant must examine the same delivered version.
+			if purpose == PurposeExam && deliveredHash(rec.StartAlias) != deliveredHash(r.Start) {
+				return examproto.Errorf(examproto.CodeExamChanged, "delivered version differs from the earlier exam on this grant; development after an exam is not allowed")
+			}
+		}
 		if g.RequireApproval && !slices.Contains(g.ApprovedRequests, r.Request) {
 			return examproto.Errorf(examproto.CodeApprovalPending, "owner approval required for request %s", r.Request)
 		}
-		if len(g.UsedSittings) >= g.Uses {
+		if len(g.UsedSittings) >= allowedUses(g, h.meta) {
 			return examproto.Errorf(examproto.CodeUsesExhausted, "grant uses exhausted")
 		}
-		if r.Start["scenario_hash"] != h.meta.ScenarioHash {
-			return examproto.Errorf(examproto.CodeExamChanged, "scenario hash mismatch")
-		}
-		// Ensure all tasks are valid aliases in this pack.
-		rawTasks, _ := r.Start["tasks"].([]any)
-		if len(rawTasks) == 0 {
-			return examproto.Errorf(examproto.CodeExamChanged, "missing exam tasks")
-		}
-		for _, item := range rawTasks {
-			alias, _ := item.(string)
-			if h.meta.AliasToReal[alias] == "" {
-				return examproto.Errorf(examproto.CodeExamChanged, "unknown exam task alias")
+		// The owner project must still match the sealed pack.
+		if h.srv.Resolve != nil {
+			ownerPlan, err := h.srv.Resolve(h.meta.ProjectRoot)
+			if err != nil {
+				return examproto.Errorf(examproto.CodeExamChanged, "owner project no longer resolves; the sealed pack cannot be examined")
+			}
+			if _, err := h.srv.Store.openPackHandle(h.meta, ownerPlan); err != nil {
+				return examproto.Errorf(examproto.CodeExamChanged, "owner project changed after the pack was sealed")
 			}
 		}
 		// Ensure all objects are already uploaded and match content hashes.
 		rawObjs, _ := r.Start["objects"].([]any)
-		if len(rawObjs) == 0 {
-			return examproto.Errorf(examproto.CodeExamChanged, "missing exam objects")
-		}
 		objDirs := map[string]string{}
 		for _, item := range rawObjs {
 			obj, _ := item.(map[string]any)
@@ -332,9 +349,46 @@ func (h *session) startExam(r examproto.StartRequest) (any, error) {
 	return out, nil
 }
 
+// normalizeJSONNumbers treats exact integer representations such as 60 and 60.0
+// as equal (identity.Canonical writes whole float64s with ".0" while
+// encoding/json omits it), without rounding fractional or >2^52 values.
+func normalizeJSONNumbers(v any) any {
+	switch x := v.(type) {
+	case json.Number:
+		s := string(x)
+		if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return i
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) &&
+			math.Trunc(f) == f && f >= -(1<<52) && f <= (1<<52) {
+			return int64(f)
+		}
+		return x
+	case float64:
+		if !math.IsNaN(x) && !math.IsInf(x, 0) && math.Trunc(x) == x && x >= -(1<<52) && x <= (1<<52) {
+			return int64(x)
+		}
+		return x
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, item := range x {
+			out[k] = normalizeJSONNumbers(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = normalizeJSONNumbers(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
 func sameCanon(a, b any) bool {
-	x, err1 := identity.Canonical(a)
-	y, err2 := identity.Canonical(b)
+	x, err1 := identity.Canonical(normalizeJSONNumbers(a))
+	y, err2 := identity.Canonical(normalizeJSONNumbers(b))
 	return err1 == nil && err2 == nil && string(x) == string(y)
 }
 

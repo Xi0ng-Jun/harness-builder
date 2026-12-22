@@ -1,4 +1,4 @@
-// Native Linux entry point. Only compatibility releases include a fallback engine.
+// Native Linux entry point.
 package main
 
 import (
@@ -47,6 +47,7 @@ const help = `hb-host [--json] COMMAND [OPTIONS]
   doctor [--model MODEL]     Check local settings; probe only with --model
   init [--rule FILE]         Create a draft or review differences without overwriting
   tasks list | new ID | check [TASK...] [--run]  Inspect or scaffold tasks
+  setup [--materials PATH]   Build an explicit scenario from project.toml
   connect [--agent NAME] [--handoff DIR] [--apply]  Preview, export or create
   --json connect --table FILE --per-case [--reserved-table FILE]  Project CSV or JSONL rows
   --json connect --apply [--time-limit 30m]  Create from a confirmed draft on stdin

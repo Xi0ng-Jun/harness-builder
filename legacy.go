@@ -1,366 +1,199 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
-	"os/signal"
 	"strconv"
 	"strings"
-	"syscall"
 
-	"harness-builder/internal/legacy"
-	"harness-builder/internal/legacystate"
-	"harness-builder/internal/scenario"
+	"harness-builder/internal/ledger"
+	"harness-builder/internal/plan"
 )
 
-func legacyCLI(args []string, machine bool) (int, bool) {
-	var scenDir, stateDir string
-	rest := make([]string, 0, len(args))
+// legacyOptions are the parsed arguments of one explicit-scenario command.
+type legacyOptions struct {
+	cmd, until, accept, sandbox, task, note, out string
+	exam, test, detach, failFast, close          bool
+	background                                   bool
+	tasks, materials, enter, positional          []string
+	repeats                                      int
+	seconds                                      float64
+	seen                                         map[string]bool
+}
+
+var legacyAllowed = map[string]string{
+	"plan":         "--test --until --exam --task --repeats --materials --sandbox",
+	"check":        "--task --seconds --sandbox --fail-fast --enter-command",
+	"baseline":     "--task --repeats --accept-plan",
+	"develop":      "--sandbox --materials --accept-plan",
+	"deliver":      "--task --accept-plan",
+	"go":           "--until --exam --sandbox --materials --detach --accept-plan --background-child",
+	"exam":         "--close --accept-plan",
+	"add-material": "--note",
+	"limits":       "",
+	"status":       "",
+	"results":      "",
+	"report":       "",
+	"verify":       "",
+	"stop":         "",
+	"export":       "",
+	"view":         "--out",
+}
+
+func usageError(format string, args ...any) error {
+	return fmt.Errorf("USAGE_ERROR: "+format, args...)
+}
+
+// parseLegacy rejects unknown, repeated or malformed options instead of
+// silently widening the scope with a default.
+func parseLegacy(cmd string, args []string) (legacyOptions, error) {
+	o := legacyOptions{cmd: cmd, repeats: 1, sandbox: "local", seen: map[string]bool{}}
+	allowed := strings.Fields(legacyAllowed[cmd])
+	repeatable := map[string]bool{"--materials": true}
+	if cmd == "baseline" || cmd == "plan" {
+		repeatable["--task"] = true
+	}
+	value := func(i int, name string) (string, error) {
+		if i+1 >= len(args) || strings.HasPrefix(args[i+1], "--") {
+			return "", usageError("%s requires a value", name)
+		}
+		return args[i+1], nil
+	}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		if arg == "--scenario" && i+1 < len(args) {
-			scenDir = args[i+1]
+		if !strings.HasPrefix(arg, "--") {
+			o.positional = append(o.positional, arg)
+			continue
+		}
+		name, inline, hasInline := strings.Cut(arg, "=")
+		if !contains(allowed, name) {
+			return o, usageError("unknown option %s for %s", name, cmd)
+		}
+		if o.seen[name] && !repeatable[name] {
+			return o, usageError("%s given more than once", name)
+		}
+		o.seen[name] = true
+		flag := map[string]*bool{"--test": &o.test, "--exam": &o.exam, "--detach": &o.detach, "--fail-fast": &o.failFast,
+			"--close": &o.close, "--background-child": &o.background}
+		if p, ok := flag[name]; ok {
+			if hasInline {
+				return o, usageError("%s takes no value", name)
+			}
+			*p = true
+			continue
+		}
+		if name == "--enter-command" {
+			o.enter = append([]string(nil), args[i+1:]...)
+			if len(o.enter) == 0 {
+				return o, usageError("--enter-command requires a command")
+			}
+			break
+		}
+		v := inline
+		if !hasInline {
+			var err error
+			if v, err = value(i, name); err != nil {
+				return o, err
+			}
 			i++
-			continue
 		}
-		if strings.HasPrefix(arg, "--scenario=") {
-			scenDir = strings.TrimPrefix(arg, "--scenario=")
-			continue
-		}
-		if arg == "--state" && i+1 < len(args) {
-			stateDir = args[i+1]
-			i++
-			continue
-		}
-		if strings.HasPrefix(arg, "--state=") {
-			stateDir = strings.TrimPrefix(arg, "--state=")
-			continue
-		}
-		rest = append(rest, arg)
-	}
-	if scenDir == "" && stateDir == "" {
-		return 0, false
-	}
-	if len(rest) == 0 {
-		return 0, false
-	}
-	cmd := rest[0]
-	// Only intercept study-free legacy state directories when --scenario is omitted.
-	if scenDir == "" {
-		switch cmd {
-		case "status", "results", "report", "verify", "export", "stop":
-			if !legacystate.IsLegacyState(stateDir) {
-				return 0, false
+		switch name {
+		case "--until":
+			if !contains([]string{"baseline", "develop", "deliver"}, v) {
+				return o, usageError("--until must be baseline, develop or deliver")
 			}
-		default:
-			return 0, false
-		}
-	}
-	switch cmd {
-	case "add-material", "limits", "check", "baseline", "develop", "deliver", "plan", "go", "status", "results", "report", "verify", "export", "stop":
-	default:
-		return 0, false
-	}
-
-	emit := func(data map[string]any, text string, code int) int {
-		if machine {
-			if data == nil {
-				data = map[string]any{}
+			o.until = v
+		case "--accept-plan":
+			o.accept = v
+		case "--sandbox":
+			if v == "container" || v == "docker" {
+				return o, errors.New("CONTAINER_REMOVED: Docker/container sandboxes have been removed; use --sandbox local (no isolation)")
 			}
-			_ = json.NewEncoder(os.Stdout).Encode(data)
-		} else if code != 0 {
-			fmt.Fprintln(os.Stderr, "hb-host:", text)
-		} else if text != "" {
-			fmt.Println(text)
-		}
-		return code
-	}
-	fail := func(err error, code int) int {
-		msg := err.Error()
-		return emit(map[string]any{"ready": false, "error": msg, "stage": cmd}, msg, code)
-	}
-
-	if stateDir == "" {
-		return fail(fmt.Errorf("--state DIR is required for legacy %s", cmd), 2), true
-	}
-
-	if cmd == "status" || cmd == "results" || cmd == "report" || cmd == "verify" || cmd == "export" || cmd == "stop" {
-		s, err := legacystate.Read(stateDir)
-		if err != nil {
-			return fail(err, 1), true
-		}
-		switch cmd {
-		case "status":
-			res, err := legacy.Status(s)
-			if err != nil {
-				return fail(err, 1), true
+			if !(v == "local" || cmd == "check" && v == "none") {
+				return o, usageError("invalid --sandbox %s", v)
 			}
-			return emit(res, fmt.Sprintf("state=%s records=%v", s.Root, res["records"]), 0), true
-		case "results":
-			res, err := legacy.Results(s)
-			if err != nil {
-				return fail(err, 1), true
+			o.sandbox = v
+		case "--task":
+			if contains(o.tasks, v) {
+				return o, usageError("task %s given more than once", v)
 			}
-			return emit(res, fmt.Sprintf("runs=%d versions=%d", len(res["runs"].([]any)), len(res["versions"].([]any))), 0), true
-		case "report":
-			text, err := legacy.Report(s)
-			if err != nil {
-				return fail(err, 1), true
+			o.tasks, o.task = append(o.tasks, v), v
+		case "--materials":
+			o.materials = append(o.materials, v)
+		case "--repeats":
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 {
+				return o, usageError("--repeats must be a positive whole number")
 			}
-			return emit(map[string]any{"report": text}, text, 0), true
-		case "verify":
-			res, err := legacy.Verify(s)
-			code := 0
-			if err != nil || res["ok"] != true {
-				code = 1
+			o.repeats = n
+		case "--seconds":
+			f, err := strconv.ParseFloat(v, 64)
+			if err != nil || !(f > 0) || f > 1e12 {
+				return o, usageError("--seconds must be a positive number")
 			}
-			return emit(res, fmt.Sprintf("ok=%v problems=%v", res["ok"], res["problems"]), code), true
-		case "export":
-			if len(rest) != 2 {
-				return fail(fmt.Errorf("use: --state DIR export DEST"), 2), true
-			}
-			res, err := legacy.Export(s, rest[1])
-			if err != nil {
-				return fail(err, 1), true
-			}
-			return emit(res, fmt.Sprintf("exported %v to %v", res["version"], res["dest"]), 0), true
-		case "stop":
-			res, err := legacy.Stop(s)
-			if err != nil {
-				return fail(err, 1), true
-			}
-			return emit(res, fmt.Sprintf("stop requested for %s", s.Root), 0), true
+			o.seconds = f
+		case "--note":
+			o.note = v
+		case "--out":
+			o.out = v
 		}
 	}
-
-	if scenDir == "" {
-		return fail(fmt.Errorf("--scenario DIR is required for legacy %s", cmd), 2), true
+	if o.exam && o.until != "" {
+		return o, usageError("--exam and --until cannot be combined")
 	}
-	sc, err := scenario.Load(scenDir)
-	if err != nil {
-		return fail(err, 1), true
+	want := map[string]int{"add-material": 1, "export": 1}
+	if n, ok := want[cmd]; ok && len(o.positional) != n {
+		return o, usageError("%s takes exactly %d path", cmd, n)
 	}
-	s, err := legacystate.Open(stateDir, sc)
-	if err != nil {
-		return fail(err, 1), true
+	if _, ok := want[cmd]; !ok && cmd != "limits" && len(o.positional) > 0 {
+		return o, usageError("unexpected argument %s", o.positional[0])
 	}
-	if err := s.Lock(cmd); err != nil {
-		return fail(err, 1), true
-	}
-	defer s.Close()
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	tail := rest[1:]
-	return runLegacyWriteCmd(ctx, s, cmd, tail, emit, fail), true
+	return o, nil
 }
 
-func runLegacyWriteCmd(ctx context.Context, s *legacystate.State, cmd string, tail []string,
-	emit func(map[string]any, string, int) int, fail func(error, int) int) int {
-	switch cmd {
-	case "plan":
-		res, err := legacy.Plan(s)
-		if err != nil {
-			return fail(err, 1)
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
 		}
-		hash, _ := res["hash"].(string)
-		pid, _ := res["plan_id"].(string)
-		return emit(res, fmt.Sprintf("scenario=%s hash=%s plan_id=%s practice=%v", s.Scenario.Root, hash[:12], pid[:12], s.Scenario.Practice), 0)
-	case "limits":
-		res, err := legacy.Limits(s, tail)
-		if err != nil {
-			return fail(err, 1)
-		}
-		b, _ := json.MarshalIndent(res, "", "  ")
-		return emit(res, string(b), 0)
-	case "add-material":
-		var paths []string
-		note := ""
-		for i := 0; i < len(tail); i++ {
-			if tail[i] == "--note" && i+1 < len(tail) {
-				note = tail[i+1]
-				i++
-			} else {
-				paths = append(paths, tail[i])
-			}
-		}
-		added, err := legacystate.AddMaterials(s, paths, note)
-		if err != nil {
-			return fail(err, 1)
-		}
-		return emit(map[string]any{"added": added}, fmt.Sprintf("added %d material(s)", len(added)), 0)
-	case "check":
-		var opts legacy.CheckOptions
-		for i := 0; i < len(tail); i++ {
-			switch tail[i] {
-			case "--task":
-				if i+1 < len(tail) {
-					opts.Task = tail[i+1]
-					i++
-				}
-			case "--seconds":
-				if i+1 < len(tail) {
-					opts.Seconds, _ = strconv.ParseFloat(tail[i+1], 64)
-					i++
-				}
-			case "--sandbox":
-				if i+1 < len(tail) {
-					opts.Sandbox = tail[i+1]
-					i++
-				}
-			case "--enter-command":
-				opts.EnterCommand = tail[i+1:]
-				i = len(tail)
-			default:
-				return fail(fmt.Errorf("unknown check option %s", tail[i]), 2)
-			}
-		}
-		res, err := legacy.Check(ctx, s, opts)
-		if err != nil {
-			return fail(err, 1)
-		}
-		code := 0
-		if res["ok"] != true {
-			code = 1
-		}
-		return emit(res, fmt.Sprintf("check ok=%v task=%v", res["ok"], res["task"]), code)
-	case "baseline":
-		var tasks []string
-		repeats := 1
-		accept := ""
-		for i := 0; i < len(tail); i++ {
-			switch tail[i] {
-			case "--task":
-				if i+1 < len(tail) {
-					tasks = append(tasks, tail[i+1])
-					i++
-				}
-			case "--repeats":
-				if i+1 < len(tail) {
-					repeats, _ = strconv.Atoi(tail[i+1])
-					i++
-				}
-			case "--accept-plan":
-				if i+1 < len(tail) {
-					accept = tail[i+1]
-					i++
-				}
-			default:
-				return fail(fmt.Errorf("unknown baseline option %s", tail[i]), 2)
-			}
-		}
-		if err := legacy.RequirePlan(s, accept); err != nil {
-			return fail(err, 1)
-		}
-		res, err := legacy.Baseline(ctx, s, tasks, repeats)
-		if err != nil {
-			return fail(err, 1)
-		}
-		return emit(res, fmt.Sprintf("baseline completed %v run(s)", res["count"]), 0)
-	case "develop":
-		var opts legacy.DevelopOptions
-		accept := ""
-		for i := 0; i < len(tail); i++ {
-			switch tail[i] {
-			case "--sandbox":
-				if i+1 < len(tail) {
-					opts.Sandbox = tail[i+1]
-					i++
-				}
-			case "--materials":
-				if i+1 < len(tail) {
-					opts.Materials = append(opts.Materials, tail[i+1])
-					i++
-				}
-			case "--accept-plan":
-				if i+1 < len(tail) {
-					accept = tail[i+1]
-					i++
-				}
-			default:
-				return fail(fmt.Errorf("unknown develop option %s", tail[i]), 2)
-			}
-		}
-		if err := legacy.RequirePlan(s, accept); err != nil {
-			return fail(err, 1)
-		}
-		res, err := legacy.Develop(ctx, s, opts)
-		if err != nil {
-			return fail(err, 1)
-		}
-		return emit(res, fmt.Sprintf("develop session %v exit=%v", res["session"], res["exit_code"]), 0)
-	case "deliver":
-		task := ""
-		accept := ""
-		for i := 0; i < len(tail); i++ {
-			switch tail[i] {
-			case "--task":
-				if i+1 < len(tail) {
-					task = tail[i+1]
-					i++
-				}
-			case "--accept-plan":
-				if i+1 < len(tail) {
-					accept = tail[i+1]
-					i++
-				}
-			default:
-				return fail(fmt.Errorf("unknown deliver option %s", tail[i]), 2)
-			}
-		}
-		if err := legacy.RequirePlan(s, accept); err != nil {
-			return fail(err, 1)
-		}
-		res, err := legacy.Deliver(ctx, s, task)
-		if err != nil {
-			return fail(err, 1)
-		}
-		code := 0
-		if res["outcome"] != "passed" {
-			code = 1
-		}
-		return emit(res, fmt.Sprintf("deliver %v: %v", res["version"], res["outcome"]), code)
-	case "go":
-		var opts legacy.GoOptions
-		accept := ""
-		for i := 0; i < len(tail); i++ {
-			switch tail[i] {
-			case "--until":
-				if i+1 < len(tail) {
-					opts.Until = tail[i+1]
-					i++
-				}
-			case "--exam":
-				opts.Exam = true
-			case "--sandbox":
-				if i+1 < len(tail) {
-					opts.Sandbox = tail[i+1]
-					i++
-				}
-			case "--materials":
-				if i+1 < len(tail) {
-					opts.Materials = append(opts.Materials, tail[i+1])
-					i++
-				}
-			case "--accept-plan":
-				if i+1 < len(tail) {
-					accept = tail[i+1]
-					i++
-				}
-			default:
-				return fail(fmt.Errorf("unknown go option %s", tail[i]), 2)
-			}
-		}
-		if err := legacy.RequirePlan(s, accept); err != nil {
-			return fail(err, 1)
-		}
-		res, err := legacy.Go(ctx, s, opts)
-		if err != nil {
-			return fail(err, 1)
-		}
-		return emit(res, fmt.Sprintf("go completed until=%v", res["until"]), 0)
 	}
-	return fail(fmt.Errorf("unsupported legacy command %s", cmd), 2)
+	return false
 }
+
+// scenarioState reports how an explicit --state directory was made:
+// "" (nothing yet), "scenario" (this engine), "legacy" (a ledger without a
+// frozen approval, read-only) or "other" (study, optimize: not ours).
+func scenarioState(state string) string {
+	if _, err := os.Lstat(state + "/ledger/ledger.jsonl"); err != nil {
+		return ""
+	}
+	kind := "legacy"
+	first := true
+	_, err := ledger.Read(state+"/ledger", func(r ledger.Record) error {
+		if first {
+			first = false
+			if r.Kind == "experiment_started" {
+				var v struct{ Experiment struct{ ID string } }
+				if json.Unmarshal(r.Data, &v) == nil && v.Experiment.ID == plan.ScenarioExperimentID {
+					kind = "scenario"
+				} else {
+					kind = "other"
+				}
+				return errStopScan
+			}
+		}
+		if r.Kind == "study_registered" || r.Kind == "study_round" {
+			kind = "other"
+			return errStopScan
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, errStopScan) {
+		return "legacy"
+	}
+	return kind
+}
+
+var errStopScan = errors.New("stop scan")

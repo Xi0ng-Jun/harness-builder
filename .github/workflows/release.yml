@@ -16,25 +16,35 @@ jobs:
           cache: false
       - uses: astral-sh/setup-uv@v6
       - run: uv python install 3.13.15
-      - run: CGO_ENABLED=0 go test ./...
-      - run: GORACE=atexit_sleep_ms=0 go test -race ./...
-      - run: CGO_ENABLED=0 GOAMD64=v1 go build -o "$RUNNER_TEMP/hb-host" .
-      - run: uv run --no-project --python 3.13.15 --with pytest python -B tools/test_native_gateway.py "$RUNNER_TEMP/hb-host" -q tests/test_gateway.py tests/test_gateway_migration.py tests/test_batches.py tests/test_report.py tests/test_exam.py tests/test_develop.py tests/test_delivery.py
-      - run: uv run --no-project --python 3.13.15 --with pytest python -B -m pytest -q
-        env:
-          PYTHONPATH: src
-      - name: Build and test standalone release
+      - run: CGO_ENABLED=0 GOAMD64=v1 go test -count=1 ./...
+      - run: CGO_ENABLED=0 go vet ./...
+      - run: GORACE=atexit_sleep_ms=0 go test -race -count=1 ./...
+      - name: Build and verify standalone static release
         run: |
-          python3 tools/build_native.py --static
-          (cd dist-release && sha256sum -c hb-*-static.tar.gz.sha256)
-          tar -xzf dist-release/hb-*-static.tar.gz -C "$RUNNER_TEMP" --strip-components=1
-          uv run --no-project --python 3.13.15 python -B tools/verify_static.py "$RUNNER_TEMP/hb-host"
-          cp install.sh dist-release/
+          python3 -B tools/build_native.py --static --output dist-release/static
+          (cd dist-release/static && sha256sum -c hb-*-static.tar.gz.sha256)
+          tar -ztvf dist-release/static/hb-*-static.tar.gz
+          tar -xzf dist-release/static/hb-*-static.tar.gz -C "$RUNNER_TEMP" --strip-components=1
+          go version -m "$RUNNER_TEMP/hb-host"
+          readelf -l -d "$RUNNER_TEMP/hb-host"
+          ! readelf -l "$RUNNER_TEMP/hb-host" | grep -q 'INTERP'
+          ! readelf -d "$RUNNER_TEMP/hb-host" | grep -q 'NEEDED'
+          uv run --no-project --python 3.13.15 python -B -u tools/verify_static.py "$RUNNER_TEMP/hb-host"
+          uv run --no-project --python 3.13.15 python -B -u tools/timed_trial_loop.py "$RUNNER_TEMP/hb-host" 20
+          uv run --no-project --python 3.13.15 python -B -u tools/verify_parity.py "$RUNNER_TEMP/hb-host" --ref-repo .
+          sh tools/target_acceptance.sh --archive dist-release/static/hb-*-static.tar.gz
+          cp install.sh dist-release/static/
+      - name: Run reference parity tests
+        run: |
+          uv run --no-project --python 3.13.15 --with pytest python -B tools/test_native_gateway.py "$RUNNER_TEMP/hb-host" -q tests/test_gateway.py tests/test_gateway_migration.py tests/test_batches.py tests/test_report.py tests/test_exam.py tests/test_develop.py tests/test_delivery.py
+          uv run --no-project --python 3.13.15 --with pytest python -B tools/test_native_qualification.py "$RUNNER_TEMP/hb-host" -q tests/test_evaluation.py tests/test_assisted_program.py tests/test_paired.py
+          uv run --no-project --python 3.13.15 --with pytest python -B tools/test_native_workflow.py "$RUNNER_TEMP/hb-host" -q tests/test_go.py
+          PYTHONPATH=src uv run --no-project --python 3.13.15 --with pytest python -B -m pytest -q tests/test_install_script.py
       - uses: actions/upload-artifact@v4
         with:
-          name: harness-builder-linux-amd64
-          path: dist-release/
+          name: harness-builder-linux-amd64-static
+          path: dist-release/static/
       - uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/v')
         with:
-          files: dist-release/*
+          files: dist-release/static/*

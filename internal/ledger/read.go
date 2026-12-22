@@ -9,9 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"syscall"
 
 	"harness-builder/internal/identity"
@@ -126,19 +128,148 @@ func decode(line []byte, h Head) (Record, error) {
 	return r, nil
 }
 
+var (
+	linePrefix = []byte(`{"data":`)
+	hashPrefix = []byte(`,"hash":"`)
+	kindPrefix = []byte(`","kind":"`)
+	prevPrefix = []byte(`","prev":"`)
+	seqPrefix  = []byte(`","seq":`)
+	timePrefix = []byte(`,"time":"`)
+	timeSuffix = []byte(`"}`)
+)
+
+func isLowerHex64(b []byte) bool {
+	if len(b) != 64 {
+		return false
+	}
+	for _, c := range b {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeASCII(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	for _, c := range b {
+		if c < 0x20 || c >= 0x7f || c == '"' || c == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+// decodeFast validates canonical ledger lines without reflection-based
+// json.Unmarshal while preserving full json.Valid(data) and SHA-256 chain
+// verification. Returns ok=false to fall back to decode() for escaped/non-ASCII
+// metadata strings or unexpected layouts.
+func decodeFast(line []byte, h Head, digest hash.Hash, sumBuf []byte, hexBuf []byte) (Record, bool, error) {
+	var r Record
+	if !bytes.HasPrefix(line, linePrefix) || !bytes.HasSuffix(line, timeSuffix) {
+		return r, false, nil
+	}
+	// Parse outer suffix fields from the right (metadata strings never contain
+	// quotes or backslashes on the fast path).
+	pos := len(line) - len(timeSuffix)
+	iTime := bytes.LastIndex(line[:pos], timePrefix)
+	if iTime < 0 {
+		return r, false, nil
+	}
+	timeBytes := line[iTime+len(timePrefix) : pos]
+	if !isSafeASCII(timeBytes) {
+		return r, false, nil
+	}
+	iSeq := bytes.LastIndex(line[:iTime], seqPrefix)
+	if iSeq < 0 {
+		return r, false, nil
+	}
+	seqBytes := line[iSeq+len(seqPrefix) : iTime]
+	if len(seqBytes) == 0 || (len(seqBytes) > 1 && seqBytes[0] == '0') {
+		return r, false, nil
+	}
+	seq, err := strconv.Atoi(string(seqBytes))
+	if err != nil || seq != h.Count {
+		return r, true, fmt.Errorf("ledger entry %d failed verification", h.Count)
+	}
+	iPrev := bytes.LastIndex(line[:iSeq], prevPrefix)
+	if iPrev < 0 {
+		return r, false, nil
+	}
+	prevBytes := line[iPrev+len(prevPrefix) : iSeq]
+	if len(prevBytes) != len(h.Hash) || string(prevBytes) != h.Hash {
+		return r, true, fmt.Errorf("ledger entry %d failed verification", h.Count)
+	}
+	iKind := bytes.LastIndex(line[:iPrev], kindPrefix)
+	if iKind < 0 {
+		return r, false, nil
+	}
+	kindBytes := line[iKind+len(kindPrefix) : iPrev]
+	if !isSafeASCII(kindBytes) {
+		return r, false, nil
+	}
+	iHash := iKind - 64 - len(hashPrefix)
+	if iHash < len(linePrefix)+2 || !bytes.Equal(line[iHash:iHash+len(hashPrefix)], hashPrefix) {
+		return r, false, nil
+	}
+	hashBytes := line[iHash+len(hashPrefix) : iKind]
+	if !isLowerHex64(hashBytes) {
+		return r, false, nil
+	}
+	data := line[len(linePrefix):iHash]
+	if len(data) < 2 || data[0] != '{' || !json.Valid(data) {
+		return r, false, nil
+	}
+	digest.Reset()
+	digest.Write(line[:iHash])
+	digest.Write(line[iKind+1:]) // `,"kind":"..."...,"time":"..."}`
+	hex.Encode(hexBuf, digest.Sum(sumBuf[:0]))
+	if !bytes.Equal(hexBuf, hashBytes) {
+		return r, true, fmt.Errorf("ledger entry %d failed verification", h.Count)
+	}
+	r = Record{
+		Event: Event{Seq: seq, Time: string(timeBytes), Kind: string(kindBytes)},
+		Data:  bytes.Clone(data),
+		Hash:  string(hashBytes),
+		Prev:  h.Hash,
+	}
+	return r, true, nil
+}
+
 func scan(input io.Reader, h Head, visit func(Record) error) (Head, error) {
-	stream := bufio.NewReader(input)
+	stream := bufio.NewReaderSize(input, 256*1024)
+	digest := sha256.New()
+	var sumBuf [sha256.Size]byte
+	var hexBuf [sha256.Size * 2]byte
+	var lineBuf []byte
 	for {
-		line, err := stream.ReadBytes('\n')
+		frag, err := stream.ReadSlice('\n')
+		var line []byte
+		if err == bufio.ErrBufferFull {
+			lineBuf = append(lineBuf[:0], frag...)
+			for err == bufio.ErrBufferFull {
+				frag, err = stream.ReadSlice('\n')
+				lineBuf = append(lineBuf, frag...)
+			}
+			line = lineBuf
+		} else {
+			line = frag
+		}
 		if err == io.EOF && len(line) == 0 {
 			return h, nil
 		}
 		if err != nil {
 			return h, fmt.Errorf("incomplete ledger: %w", err)
 		}
-		r, err := decode(line[:len(line)-1], h)
-		if err != nil {
-			return h, err
+		body := line[:len(line)-1]
+		r, handled, derr := decodeFast(body, h, digest, sumBuf[:0], hexBuf[:])
+		if !handled {
+			r, derr = decode(body, h)
+		}
+		if derr != nil {
+			return h, derr
 		}
 		if visit != nil {
 			if err = visit(r); err != nil {

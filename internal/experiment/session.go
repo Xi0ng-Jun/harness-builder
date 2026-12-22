@@ -65,6 +65,9 @@ func LatestState(root string) (string, string, error) {
 }
 
 func location(p *plan.Plan, id string) *Session {
+	if p.Scenario != nil {
+		return &Session{Plan: p, State: p.StateDir, Log: filepath.Join(p.StateDir, "ledger")}
+	}
 	state := filepath.Join(p.Project.Root, ".hb", "experiments", id, "state")
 	return &Session{Plan: p, State: state, Log: filepath.Join(state, "ledger")}
 }
@@ -157,6 +160,31 @@ func Resume(p *plan.Plan, id string) (*Session, error) {
 		return nil, err
 	}
 	if err := s.inspect(id); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// ResumeScenario reads an explicit --state experiment without writing. It
+// returns (nil, nil) when no experiment has been started there yet.
+func ResumeScenario(p *plan.Plan) (*Session, error) {
+	if p == nil || p.Scenario == nil {
+		return nil, errors.New("expected an explicit scenario plan")
+	}
+	s := location(p, plan.ScenarioExperimentID)
+	if _, err := os.Lstat(filepath.Join(s.Log, "ledger.jsonl")); errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Lstat(s.Log); err == nil {
+			return nil, errors.New("LEGACY_READ_ONLY: historical experiment has no frozen evaluation")
+		}
+		return nil, nil
+	}
+	if path, err := filepath.EvalSymlinks(s.Log); err != nil || path != s.Log {
+		return nil, errors.New("experiment unavailable or linked")
+	}
+	if err := s.lock(false); err != nil {
+		return nil, err
+	}
+	if err := s.inspect(plan.ScenarioExperimentID); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -273,6 +301,25 @@ func (s *Session) reserve() error {
 		return err
 	}
 	s.Deadline = time.Unix(time.Now().Unix()+int64(s.Plan.Experiment["seconds"].(int)), 0)
+	if s.Plan.Scenario != nil {
+		// An explicit state may already hold pending materials, never a ledger.
+		if err := os.MkdirAll(s.State, 0700); err != nil {
+			return err
+		}
+		if real, err := filepath.EvalSymlinks(s.State); err != nil || real != s.State {
+			return errors.New("invalid experiment directory")
+		}
+		if err := s.lock(true); err != nil {
+			return err
+		}
+		if _, err := os.Lstat(s.Log); err == nil {
+			return errors.New("LEGACY_READ_ONLY: historical experiment has no frozen evaluation")
+		}
+		if err := os.Mkdir(s.Log, 0700); err != nil {
+			return err
+		}
+		return s.append(event{"experiment_started", Object{"plan_id": s.Plan.ID, "experiment": s.Plan.Experiment, "deadline": s.Deadline.Unix()}})
+	}
 	base := filepath.Dir(s.State)
 	for _, path := range []string{filepath.Join(s.Plan.Project.Root, ".hb"), filepath.Dir(base)} {
 		if err := os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {
@@ -339,6 +386,9 @@ func Open(ctx context.Context, p *plan.Plan, accepted, version string, saved *Se
 // A stage approval is narrower than the frozen experiment identity. Extending
 // the workflow requires another approval, not a new clock or a new baseline.
 func ApprovalID(p *plan.Plan, target string) (string, error) {
+	if p != nil && p.Scenario != nil {
+		return p.ScenarioApproval(target)
+	}
 	switch target {
 	case "deliver":
 		return p.ID, nil
@@ -367,8 +417,10 @@ func OpenUntil(ctx context.Context, p *plan.Plan, accepted, version string, save
 	if err := p.Recheck(ctx); err != nil {
 		return nil, err
 	}
-	if r := p.Session.Read(); r.Reason != "" {
-		return nil, errors.New(r.Reason)
+	if p.Scenario == nil {
+		if r := p.Session.Read(); r.Reason != "" {
+			return nil, errors.New(r.Reason)
+		}
 	}
 	if len(p.Project.Station.LaunchIssues()) != 0 {
 		return nil, errors.New("MODEL_ENV_REQUIRED: configure model access")

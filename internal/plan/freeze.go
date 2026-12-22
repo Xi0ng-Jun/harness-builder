@@ -169,6 +169,9 @@ func (p *Plan) Freeze(ctx context.Context, state, accepted string) (string, erro
 	if p.Experiment == nil {
 		return "", errors.New("PLAN_CHANGED: expected an approved optimization")
 	}
+	if p.Scenario != nil {
+		return p.freezeScenario(ctx, state, accepted)
+	}
 	return p.freeze(ctx, state, accepted)
 }
 

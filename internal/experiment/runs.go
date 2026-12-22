@@ -73,6 +73,9 @@ func (r *Runtime) invalid(ctx context.Context, dir string, a attempt) (Object, e
 	if err != nil {
 		return nil, err
 	}
+	if check["no_condition"] == true {
+		return Object{"verdict": "no_condition"}, nil
+	}
 	result := Object{"check_result": check, "verdict": "check_error"}
 	if succeeded(check) {
 		result["verdict"] = "valid"
@@ -188,7 +191,7 @@ func (r *Runtime) run(ctx context.Context, a attempt) (Object, error) {
 	if base["condition_id"] != nil {
 		record["score"] = nil
 		if succeeded(score) {
-			record["score"] = scoreValue(dir)
+			record["score"] = r.scored(dir)
 		}
 		if imported, ok := r.Plan.Inputs["baseline_import"].(Object); ok && !sameStudy(usage["response_models"], imported["response_models"]) {
 			record["condition_id"], record["comparison_excluded"] = nil, "solver_response_model_changed"

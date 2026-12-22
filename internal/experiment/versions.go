@@ -32,7 +32,44 @@ func (s *Session) versionPath(version string) string {
 }
 
 func (s *Session) candidate(path string) (string, error) {
+	if s.Plan.Scenario != nil {
+		return scenarioCandidate(path)
+	}
 	return candidateTree(path, s.Plan.EditableTree(), s.Plan.Project.Agent.Editable)
+}
+
+// A scenario harness is the whole folder: regular files and directories
+// only, without links, devices or interpreter caches.
+func scenarioCandidate(path string) (string, error) {
+	if real, err := filepath.EvalSymlinks(path); err != nil || real != path {
+		return "", errors.New("invalid harness directory")
+	}
+	err := filepath.WalkDir(path, func(file string, e os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if file == path {
+			return nil
+		}
+		if e.Name() == "__pycache__" || e.Name() == ".git" {
+			return errors.New("untracked metadata in candidate")
+		}
+		if e.IsDir() {
+			return nil
+		}
+		info, err := e.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 {
+			return errors.New("harness may contain only regular files and directories")
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return identity.Tree(path)
 }
 
 // A trailing slash authorizes a subtree. A file, or the parent of an
@@ -175,9 +212,19 @@ func (s *Session) saveTree(src, note string) (string, string, error) {
 }
 
 func (r *Runtime) delivery(version string) (string, error) {
+	return r.deliveryTask(version, "")
+}
+
+func (r *Runtime) deliveryTask(version, task string) (string, error) {
 	if err := r.recheck(); err != nil {
 		return "", err
 	}
+	if task == "" {
+		task = r.Plan.Project.Tasks.Practice[0]
+	} else if r.Plan.Session.Sides[task] != "practice" {
+		return "", fmt.Errorf("task %q is not a practice task", task)
+	}
+	static := r.Plan.Scenario != nil && r.Plan.Scenario.Developer["delivery_check"] == "static"
 	if !versionName.MatchString(version) {
 		return "", errors.New("invalid nominated version")
 	}
@@ -207,6 +254,9 @@ func (r *Runtime) delivery(version string) (string, error) {
 		return "", errors.New("delivery designation changed")
 	}
 	data := Object{"version": version, "hash": named, "designation": designation}
+	if static {
+		data["mode"] = "static"
+	}
 	path := r.versionPath(version)
 	fail := func(message string) (string, error) {
 		data["outcome"], data["problems"] = "failed", []string{message}
@@ -223,6 +273,11 @@ func (r *Runtime) delivery(version string) (string, error) {
 	}
 	if err = r.begin(event{"delivery_frozen", data}); err != nil {
 		return "", err
+	}
+	if static {
+		data["outcome"], data["problems"] = "passed", []string{}
+		data["task"], data["area"], data["run"] = nil, nil, nil
+		return "passed", r.append(event{"delivery_checked", data})
 	}
 	tmp, err := os.MkdirTemp(r.State, ".trial-")
 	if err != nil {
@@ -243,7 +298,7 @@ func (r *Runtime) delivery(version string) (string, error) {
 	if err = seal(tmp); err != nil {
 		return "", err
 	}
-	a := attempt{version: version, harness: tmp, hash: named, pool: "delivery", area: "dev/trial", task: r.Plan.Project.Tasks.Practice[0]}
+	a := attempt{version: version, harness: tmp, hash: named, pool: "delivery", area: "dev/trial", task: task}
 	outcome := "passed"
 	a.completion = func(record Object) event {
 		problems := []string{}

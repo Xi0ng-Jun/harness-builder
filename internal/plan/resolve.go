@@ -19,6 +19,7 @@ import (
 	"harness-builder/internal/products"
 	"harness-builder/internal/project"
 	"harness-builder/internal/qualification"
+	"harness-builder/internal/scenario"
 	"harness-builder/internal/site"
 	"harness-builder/internal/window"
 )
@@ -34,6 +35,12 @@ type Plan struct {
 	editable, runtime                   *projection
 	Experiment                          Object
 	studyBase                           *Plan
+	// Scenario is set for an explicit --scenario DIR --state DIR plan. The
+	// same experiment engine runs it from StateDir/frozen/scenario.
+	Scenario        *scenario.Scenario
+	StateDir        string
+	ScenarioScope   ScenarioScope
+	scenarioFolders []string
 }
 
 const TaskPrompt = "Follow the task described in input.txt.\n"

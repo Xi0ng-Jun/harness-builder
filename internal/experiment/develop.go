@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,8 +19,47 @@ import (
 	"harness-builder/internal/hbclient"
 	"harness-builder/internal/identity"
 	"harness-builder/internal/opsserver"
+	"harness-builder/internal/scenario"
 	"harness-builder/internal/workflow"
 )
+
+func finiteOrNil(v float64) any {
+	if math.IsInf(v, 0) || math.IsNaN(v) {
+		return nil
+	}
+	return v
+}
+
+// scenarioDeveloperEnv mirrors the original local sandbox: the host
+// environment without HB_* variables or model secrets, plus hb on PATH.
+func scenarioDeveloperEnv(env []string, binDir string, models map[string]any) []string {
+	secret := map[string]bool{}
+	for _, k := range scenario.SecretEnvs(models) {
+		secret[k] = true
+	}
+	hostPath := "/usr/bin:/bin"
+	out := []string{}
+	for _, kv := range os.Environ() {
+		k, v, _ := strings.Cut(kv, "=")
+		if k == "PATH" {
+			if v != "" {
+				hostPath = v
+			}
+			continue
+		}
+		if strings.HasPrefix(k, "HB_") || secret[k] || k == "HOME" {
+			continue
+		}
+		out = append(out, kv)
+	}
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "PATH=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "PATH="+binDir+":"+hostPath)
+}
 
 func caps(values Object) string {
 	if len(values) == 0 {
@@ -41,6 +81,21 @@ func (d *developer) prepare() error {
 	harness := filepath.Join(d.workspace, "harness")
 	if _, err = os.Lstat(harness); errors.Is(err, os.ErrNotExist) {
 		if err = os.CopyFS(harness, os.DirFS(d.versionPath("v0"))); err != nil {
+			return err
+		}
+		if err = filepath.WalkDir(harness, func(path string, e os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			info, err := e.Info()
+			if err != nil {
+				return err
+			}
+			if e.IsDir() {
+				return os.Chmod(path, info.Mode().Perm()|0o700)
+			}
+			return os.Chmod(path, info.Mode().Perm()|0o200)
+		}); err != nil {
 			return err
 		}
 	} else if err != nil {
@@ -67,12 +122,16 @@ func (d *developer) prepare() error {
 		}
 	}
 	devBudget, _ := limits["dev_budget"].(Object)
+	devSecondsText := "unlimited"
+	if limits["dev_seconds"] != nil {
+		devSecondsText = fmt.Sprint(limits["dev_seconds"])
+	}
 	rendered := strings.NewReplacer("{{", "{", "}}", "}", "{bin}", d.dir, "{snapshot}", snapshot,
 		"{researcher}", d.researcher, "{delivery_check}", "trial",
-		"{tasks}", filepath.Join(d.scene, "practice"), "{materials}", d.materials,
+		"{tasks}", d.practiceDir(), "{materials}", d.materials,
 		"{practice}", strings.Join(d.Plan.Project.Tasks.Practice, ", "), "{records}", filepath.Join(d.State, "dev"),
 		"{versions}", d.versionPath(""), "{workspace}", d.workspace, "{solver_settings}", "none",
-		"{run_seconds}", fmt.Sprint(limits["run_seconds"]), "{dev_seconds}", fmt.Sprint(limits["dev_seconds"]),
+		"{run_seconds}", fmt.Sprint(limits["run_seconds"]), "{dev_seconds}", devSecondsText,
 		"{run_budget}", caps(limits["run_budget"].(Object)), "{dev_budget}", caps(devBudget)).Replace(templates["brief.md"].(string))
 	if d.researcher != "" {
 		if err := configfile.Create(filepath.Join(d.dir, "rules.md"), []byte(strings.ReplaceAll(rendered, "{guide}", ""))); err != nil {
@@ -92,6 +151,9 @@ func (d *developer) hasCustomResearcherStart() bool {
 }
 
 func (d *developer) developerCommand() []string {
+	if d.Plan.Scenario != nil {
+		return d.Plan.DeveloperCommand()
+	}
 	product := d.Plan.Project.Developer.Product
 	if product != "portable" {
 		argv := []string{d.Plan.Executable, "_develop-product", product}
@@ -132,7 +194,7 @@ func (d *developer) launch(key string) (int, error) {
 	cmd := exec.CommandContext(child, d.Plan.Executable, "_developer")
 	cmd.Dir, cmd.Stderr = d.workspace, stderr
 	env := []string{"PATH=/no-tools", "HB_MODEL_KEY=" + key, "HB_MODEL_URL=" + d.url, "HB_MODEL=" + d.Plan.Project.Developer.Model,
-		"HB_OPS=@stdio", "HB_BRIEF=" + d.brief, "HB_TASKS=" + filepath.Join(d.scene, "practice"), "HB_WORKSPACE=" + d.workspace, "HB_MATERIALS=" + d.materials}
+		"HB_OPS=@stdio", "HB_BRIEF=" + d.brief, "HB_TASKS=" + d.practiceDir(), "HB_WORKSPACE=" + d.workspace, "HB_MATERIALS=" + d.materials}
 	if d.disabledTool != "" {
 		env = append(env, "HB_DISABLED_TOOL="+d.disabledTool)
 	}
@@ -221,12 +283,15 @@ func (d *developer) launchExternal(child context.Context, key string, stderr *os
 		"HB_MODEL_URL=" + d.url,
 		"HB_MODEL=" + d.Plan.Project.Developer.Model,
 		"HB_BRIEF=" + d.brief,
-		"HB_TASKS=" + filepath.Join(d.scene, "practice"),
+		"HB_TASKS=" + d.practiceDir(),
 		"HB_WORKSPACE=" + d.workspace,
 		"HB_MATERIALS=" + d.materials,
 	}
 	product := d.Plan.Project.Developer.Product
-	if product != "portable" {
+	if d.Plan.Scenario != nil {
+		env = scenarioDeveloperEnv(env, binDir, d.Plan.Scenario.Models)
+		env = append(env, "HB_RECORDS="+filepath.Join(d.State, "dev"), "HB_VERSIONS="+d.versionPath(""), "HB_BIN="+binDir, "HB_SANDBOX=local")
+	} else if product != "portable" {
 		env = append(env, "HB_DEVELOPER_RUNTIME="+d.Plan.Project.Station.Products[product].Path)
 	}
 	if d.Plan.Method["name"] == "research-v2" {
@@ -302,7 +367,11 @@ func (r *Runtime) develop() (workflow.Response, error) {
 	if err != nil {
 		return reply, err
 	}
-	d.remaining = r.Plan.Inputs["limits"].(Object)["dev_seconds"].(float64) - d.used
+	if dev, ok := r.Plan.Inputs["limits"].(Object)["dev_seconds"].(float64); ok {
+		d.remaining = dev - d.used
+	} else {
+		d.remaining = math.Inf(1)
+	}
 	if d.remaining <= 0 {
 		return workflow.Response{Exhausted: "development time is used up"}, nil
 	}
@@ -325,7 +394,7 @@ func (r *Runtime) develop() (workflow.Response, error) {
 	var cancel context.CancelFunc
 	d.ctx, cancel = context.WithTimeout(r.ctx, time.Duration(min(d.remaining, time.Until(r.Deadline).Seconds())*float64(time.Second)))
 	defer cancel()
-	started := Object{"session": d.id, "sandbox": "trusted-native", "brief_sha256": hash, "command": d.developerCommand(), "model": model, "remaining_seconds": d.remaining}
+	started := Object{"session": d.id, "sandbox": "trusted-native", "brief_sha256": hash, "command": d.developerCommand(), "model": model, "remaining_seconds": finiteOrNil(d.remaining)}
 	if d.researcher != "" {
 		started["researcher"] = d.researcher
 	}

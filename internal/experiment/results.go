@@ -13,6 +13,7 @@ import (
 	"harness-builder/internal/configfile"
 	"harness-builder/internal/identity"
 	"harness-builder/internal/ledger"
+	"harness-builder/internal/plan"
 )
 
 var counters = []string{"requests", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "total_tokens"}
@@ -89,6 +90,8 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 	var deadline int64
 	var seconds float64
 	var limit, cap int64
+	var limitSet bool
+	var devCaps map[string]int64
 	var frozen, candidate, number string
 	var passed, program, last Object
 	var baselineImport, approvedImport Object
@@ -134,10 +137,36 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 			if e.Seq != 0 || json.Unmarshal(e.Data, &start) != nil || start.Deadline <= 0 || start.Deadline >= 253402300799 || start.Experiment.Dev <= 0 {
 				return errors.New("invalid experiment approval")
 			}
-			if start.Experiment.ID != filepath.Base(filepath.Dir(state)) && !(filepath.Base(filepath.Dir(state)) == "rounds" && start.Experiment.ID == filepath.Base(state) && studyStatusRoundName.MatchString(start.Experiment.ID)) {
+			if start.Experiment.ID != plan.ScenarioExperimentID && start.Experiment.ID != filepath.Base(filepath.Dir(state)) && !(filepath.Base(filepath.Dir(state)) == "rounds" && start.Experiment.ID == filepath.Base(state) && studyStatusRoundName.MatchString(start.Experiment.ID)) {
 				return errors.New("experiment location differs from approval")
 			}
-			number, deadline, limit = start.Experiment.ID, start.Deadline, start.Experiment.Dev
+			number, deadline, limit, limitSet = start.Experiment.ID, start.Deadline, start.Experiment.Dev, true
+		case "scenario":
+			if len(tasks) == 0 {
+				var sc struct {
+					Config struct {
+						Split  struct{ Practice []string }
+						Limits struct {
+							DevSeconds *float64         `json:"dev_seconds"`
+							DevBudget  map[string]int64 `json:"dev_budget"`
+						}
+					}
+				}
+				if json.Unmarshal(e.Data, &sc) == nil {
+					if len(sc.Config.Split.Practice) > 0 {
+						tasks = sc.Config.Split.Practice
+					}
+					if !limitSet && sc.Config.Limits.DevSeconds != nil && *sc.Config.Limits.DevSeconds > 0 {
+						limit, limitSet = int64(*sc.Config.Limits.DevSeconds), true
+					}
+					if devCaps == nil && len(sc.Config.Limits.DevBudget) > 0 {
+						devCaps = sc.Config.Limits.DevBudget
+						if r, ok := devCaps["requests"]; ok {
+							cap = r
+						}
+					}
+				}
+			}
 		case "split_locked":
 			var locked struct{ Split struct{ Practice []string } }
 			if err = json.Unmarshal(e.Data, &locked); err != nil {
@@ -148,26 +177,41 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 			frozen = e.Hash
 			program, _ = data["program"].(Object)
 		case "plan_accepted":
-			var approval struct {
-				Inputs struct {
-					Limits struct {
-						Dev *struct{ Requests int64 } `json:"dev_budget"`
-					}
-				}
-			}
-			if err = json.Unmarshal(e.Data, &approval); err != nil {
-				return err
-			}
 			inputs, _ := data["inputs"].(Object)
 			approvedImport, _ = inputs["baseline_import"].(Object)
 			limits, _ := inputs["limits"].(Object)
 			if _, ok := limits["dev_budget"]; !ok {
 				return errors.New("invalid development budget")
 			}
-			if dev := approval.Inputs.Limits.Dev; dev != nil {
-				cap = dev.Requests
-				if cap <= 0 {
-					return errors.New("invalid development budget")
+			if rawDev, ok := limits["dev_budget"].(Object); ok && len(rawDev) > 0 {
+				parsed := map[string]int64{}
+				for k, v := range rawDev {
+					var val int64
+					switch x := v.(type) {
+					case json.Number:
+						n, err := x.Int64()
+						if err != nil {
+							return errors.New("invalid development budget")
+						}
+						val = n
+					case int64:
+						val = x
+					case int:
+						val = int64(x)
+					default:
+						return errors.New("invalid development budget")
+					}
+					if val <= 0 {
+						return errors.New("invalid development budget")
+					}
+					parsed[k] = val
+				}
+				devCaps = parsed
+				cap = parsed["requests"]
+			}
+			if ds, ok := limits["dev_seconds"].(json.Number); ok {
+				if f, err := ds.Float64(); err == nil && f > 0 && number == plan.ScenarioExperimentID {
+					limit, limitSet = int64(f), true
 				}
 			}
 		case "dev_session_finished":
@@ -246,16 +290,48 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 	if err != nil {
 		return nil, err
 	}
-	if number == "" {
-		return nil, errors.New("missing experiment approval")
+	var left int64
+	var until any
+	hasDeadline := deadline > 0
+	if hasDeadline {
+		left = max(int64(0), int64(time.Until(time.Unix(deadline, 0)).Seconds()))
+		until = time.Unix(deadline, 0).UTC().Format(stamp)
 	}
-	left := max(int64(0), int64(time.Until(time.Unix(deadline, 0)).Seconds()))
-	until := time.Unix(deadline, 0).UTC().Format(stamp)
 	if frozen == "" {
+		if number == "" {
+			// Historical Python state without experiment_started or evaluation_frozen:
+			// return read-only summary instead of refusing.
+			costs := Object{"development": Object{"developer_agent": agent, "runs": dev, "total": dev}, "baseline": base, "delivery_trials": trial, "access_checks": check}
+			budget := Object{}
+			if limitSet {
+				budget["seconds"] = max(0, float64(limit)-seconds)
+			}
+			for k, v := range devCaps {
+				if u, ok := dev[k].(int64); ok {
+					budget[k] = max(int64(0), v-u)
+				}
+			}
+			baseline, pair := comparisons(tasks, rows, candidate)
+			stage := "legacy_read_only"
+			if passed != nil {
+				stage = "delivered"
+			}
+			outcome := Object{"id": nil, "deadline": nil, "remaining_seconds": nil, "reason": "Historical state without frozen evaluation (read-only).", "budget_exhausted": false, "code": "LEGACY_READ_ONLY", "activity": nil}
+			result := Object{"schema_version": 1, "stage": stage, "experiment": nil, "candidate": nil, "baseline_import": baselineImport, "baseline": baseline, "practice": pair, "output": nil,
+				"next_action": "plan", "delivery": Object{"designations": names, "checks": checks, "delivered": nil}, "costs": costs, "outcome": outcome, "exams": []any{}, "invalid": invalid,
+				"remaining_after_settled_usage": budget, "development_runs": runs, "scorings": scorings, "last_activity": last, "ledger": Object{"entries": head.Count, "last_hash": head.Hash, "problems": []any{}}}
+			if candidate != "" {
+				result["candidate"] = candidate
+			}
+			if pair == nil {
+				result["practice"] = nil
+			}
+			return result, nil
+		}
 		stage, action := "preparation_incomplete", "resume"
 		if running {
 			stage, action = "preparing", "status"
-		} else if left == 0 {
+		} else if hasDeadline && left == 0 {
 			action = "review_budget"
 		}
 		return Object{"schema_version": 1, "stage": stage, "ready": false, "next_action": action, "deadline": until, "experiment": Object{"id": number}}, nil
@@ -272,9 +348,20 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 		facts.seconds = seconds
 	}
 	costs := Object{"development": Object{"developer_agent": agent, "runs": dev, "total": total}, "baseline": base, "delivery_trials": trial, "access_checks": check}
-	budget := Object{"seconds": max(0, float64(limit)-seconds)}
+	budget := Object{}
+	if limitSet {
+		budget["seconds"] = max(0, float64(limit)-seconds)
+	}
 	if cap > 0 {
 		budget["requests"] = max(0, cap-total["requests"].(int64))
+	}
+	for k, v := range devCaps {
+		if k == "requests" {
+			continue
+		}
+		if u, ok := total[k].(int64); ok {
+			budget[k] = max(int64(0), v-u)
+		}
 	}
 	baseline, pair := comparisons(tasks, rows, candidate)
 	stage, action := "not_nominated", "resume"
@@ -322,7 +409,13 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 			stage = "examined"
 		}
 	}
-	exhausted := left == 0 || stage != "delivered" && stage != "examined" && stage != "nominated" && (budget["requests"] == int64(0) || budget["seconds"] == float64(0))
+	budgetDepleted := budget["seconds"] == float64(0)
+	for k := range devCaps {
+		if budget[k] == int64(0) {
+			budgetDepleted = true
+		}
+	}
+	exhausted := (hasDeadline && left == 0) || stage != "delivered" && stage != "examined" && stage != "nominated" && budgetDepleted
 	if !running && passed == nil && exhausted {
 		action = "review_budget"
 	}
@@ -339,7 +432,7 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 			code, stop = "STAGE_REACHED", "Stopped after the authorized "+staged+" stage; not delivered. Preview optimize --resume to continue."
 		case timedOut:
 			code, stop = "DEVELOPMENT_TIMEOUT", "Development session timed out."
-		case left == 0:
+		case hasDeadline && left == 0:
 			code, stop = "TIME_LIMIT", "The approved experiment window has ended."
 		case interrupted:
 			code, stop = "INTERRUPTED", "The run was interrupted."
@@ -349,7 +442,11 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 			code, stop = "CHECK_FAILED", "Access check failed before development."
 		}
 	}
-	outcome := Object{"id": number, "deadline": until, "remaining_seconds": left, "reason": stop, "budget_exhausted": exhausted, "code": code, "activity": nil}
+	var remainingSeconds any
+	if hasDeadline {
+		remainingSeconds = left
+	}
+	outcome := Object{"id": number, "deadline": until, "remaining_seconds": remainingSeconds, "reason": stop, "budget_exhausted": exhausted, "code": code, "activity": nil}
 	if running {
 		outcome["activity"] = "optimize"
 	}
@@ -415,26 +512,31 @@ func copyAccepted(state, dir string, report, program Object) (int, error) {
 	if hash, err := identity.Tree(harness); err != nil || hash != digest {
 		return 0, errors.New("export differs from accepted version")
 	}
-	editable, _ := program["editable"].([]any)
-	entry, _ := program["entry"].(string)
-	positions, _ := program["harness_args"].([]any)
-	fileProgram := program["mode"] == nil && filepath.IsLocal(entry) && entry != "." && len(positions) > 0
-	paired := program["mode"] == "paired" && (entry == "@portable" && len(editable) == 1 || filepath.Ext(entry) == ".py" && filepath.IsLocal(entry))
-	if len(editable) == 0 || !paired && !fileProgram {
-		return 0, errors.New("export this program using its original engine")
-	}
-	usage := fmt.Sprintf("Use harness/%s as the solver prompt. Restore the original prompt to roll back.", editable[0])
-	if fileProgram {
-		usage = fmt.Sprintf("Run the original %s with {harness} replaced by the absolute path to harness/ in argument positions %v. Restore the original arguments to roll back.", entry, positions)
-	} else if entry != "@portable" {
-		target := "harness/" + fmt.Sprint(editable[0])
-		args, _ := program["args"].([]any)
-		for _, arg := range args {
-			if arg == "{harness}" {
-				target = "harness/"
-			}
+	var usage string
+	if program == nil && report["outcome"] != nil && report["outcome"].(Object)["id"] == plan.ScenarioExperimentID {
+		usage = "Pass harness/ (with executable harness/start and MANIFEST.md) as the solver harness directory. Restore the original harness to roll back."
+	} else {
+		editable, _ := program["editable"].([]any)
+		entry, _ := program["entry"].(string)
+		positions, _ := program["harness_args"].([]any)
+		fileProgram := program["mode"] == nil && filepath.IsLocal(entry) && entry != "." && len(positions) > 0
+		paired := program["mode"] == "paired" && (entry == "@portable" && len(editable) == 1 || filepath.Ext(entry) == ".py" && filepath.IsLocal(entry))
+		if len(editable) == 0 || !paired && !fileProgram {
+			return 0, errors.New("export this program using its original engine")
 		}
-		usage = fmt.Sprintf("Run the original %s with %s at harness argument positions %v. Restore the original arguments to roll back.", entry, target, program["harness_args"])
+		usage = fmt.Sprintf("Use harness/%s as the solver prompt. Restore the original prompt to roll back.", editable[0])
+		if fileProgram {
+			usage = fmt.Sprintf("Run the original %s with {harness} replaced by the absolute path to harness/ in argument positions %v. Restore the original arguments to roll back.", entry, positions)
+		} else if entry != "@portable" {
+			target := "harness/" + fmt.Sprint(editable[0])
+			args, _ := program["args"].([]any)
+			for _, arg := range args {
+				if arg == "{harness}" {
+					target = "harness/"
+				}
+			}
+			usage = fmt.Sprintf("Run the original %s with %s at harness argument positions %v. Restore the original arguments to roll back.", entry, target, program["harness_args"])
+		}
 	}
 	note := fmt.Sprintf("# Delivery %s\n\n%s\n\nThis export documents delivery only. Refer to the experiment report for evaluation results.\n\nHarness SHA-256: %s\n", version, usage, digest)
 	if err = configfile.Create(filepath.Join(dir, "README.md"), []byte(note)); err != nil {

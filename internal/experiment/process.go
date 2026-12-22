@@ -107,6 +107,9 @@ func (r *Runtime) worker(ctx context.Context, dir, op, task string, seconds floa
 	if !(seconds > 0) || seconds >= float64((1<<63-1)/int64(time.Second)) {
 		return nil, errors.New("invalid worker timeout")
 	}
+	if r.Plan.Scenario != nil {
+		return r.scenarioWorker(ctx, dir, op, task, seconds, env, args...)
+	}
 	log := func(suffix string) (*os.File, error) {
 		return os.OpenFile(filepath.Join(dir, op+"."+suffix), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	}

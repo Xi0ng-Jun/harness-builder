@@ -142,5 +142,11 @@ func studyExam(ctx context.Context, p *plan.Plan, o StudyOptions) (Object, error
 	if err != nil {
 		return nil, err
 	}
-	return Object{"stage": "study", "action": "exam", "ready": true, "exam": start["exam"], "results": final["results"]}, nil
+	out := Object{"stage": "study", "action": "exam", "ready": true, "exam": start["exam"], "results": final["results"]}
+	isolation := parent.ExamIsolation()
+	out["isolation"], out["blind"] = isolation, isolation != "" && isolation != "same-user-test"
+	if isolation == "same-user-test" {
+		out["notice"] = "未隔离（同用户测试，非盲考） / Not isolated (same-user test, not a blind exam)"
+	}
+	return out, nil
 }

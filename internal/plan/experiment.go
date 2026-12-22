@@ -81,6 +81,13 @@ func (p *Plan) Configure(total, development string) error {
 }
 
 func (p *Plan) BindExperiment(exp Object) error {
+	if p.Scenario != nil {
+		if exp["id"] != ScenarioExperimentID {
+			return errors.New("invalid experiment settings")
+		}
+		p.Experiment = exp
+		return nil
+	}
 	id, _ := exp["id"].(string)
 	total, _ := exp["seconds"].(int)
 	dev, _ := exp["development_seconds"].(int)
@@ -105,6 +112,9 @@ func (p *Plan) BindExperiment(exp Object) error {
 }
 
 func (p *Plan) CheckNumber() error {
+	if p.Scenario != nil {
+		return nil
+	}
 	number, err := nextNumber(p.Project.Root)
 	if err != nil {
 		return err

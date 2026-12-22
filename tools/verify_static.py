@@ -1110,6 +1110,29 @@ def exam_cycle(cli, env, work, draft):
         assert dcli('exam', '--accept-plan', preview['plan_id'], code=1)['issues'][0]['code'] == 'USES_EXHAUSTED'
         # Development resume refused after exam started.
         assert 'closed after an exam starts' in str(dcli('optimize', '--resume', '000001', code=1))
+        # Verify combined `optimize --exam --foreground` in a single command on a fresh grant.
+        grant_c = cli('exam-server', 'grant', '--store', str(store), '--pack', pack['pack'], '--uses', '1')
+        tok_c = work.parent / 'exam_combo.token'
+        tok_c.write_text(grant_c['token'] + '\n')
+        tok_c.chmod(0o600)
+        dev_c = work.parent / 'combo-dev'
+        cli('exam-server', 'export-public', '--store', str(store), '--pack', pack['pack'],
+            '--out', str(dev_c), '--backend', f'unix:{sock}', '--grant', grant_c['grant'], '--token-file', str(tok_c))
+        def ccli(*args, code=0):
+            r = subprocess.run([env['_BIN'], '--json', *args], cwd=dev_c, env=run_env, capture_output=True, timeout=30)
+            assert r.returncode == code, (args, r.returncode, r.stdout[:1500], r.stderr[:500])
+            return json.loads(r.stdout)
+        ccli('prepare', '--local', '--apply', '--model', 'offline')
+        cplan = ccli('optimize', '--test', '--exam')
+        assert cplan['target'] == 'exam' and cplan['ready'] and cplan['launch_ready']
+        cdone = ccli('optimize', '--exam', '--foreground', '--accept-plan', cplan['plan_id'])
+        assert cdone['reached'] is True and cdone['target'] == 'exam', cdone
+        cres = ccli('results')
+        assert cres['stage'] == 'examined' and cres['exams'][-1]['status'] == 'finished', cres
+        for p in dev_c.rglob('*'):
+            if p.is_file():
+                b = p.read_bytes()
+                assert b'EXAM_IN_CANARY_8877' not in b and b'EXAM_LBL_CANARY_5544' not in b, p
         # Also verify study exam end-to-end on a fresh grant.
         grant2 = cli('exam-server', 'grant', '--store', str(store), '--pack', pack['pack'], '--uses', '1')
         tok2 = work.parent / 'exam2.token'
@@ -2047,38 +2070,85 @@ def extra_native_checks(binary, env, root, draft):
     assert inst['ready'] and (inst_dest / 'product-install.json').is_file(), inst
     assert rcli('prepare', '--pull-image', code=2)['issues'][0]['code'] == 'USAGE_ERROR'
 
-    # 5. Legacy --scenario/--state plan_id, check, --accept-plan, status, verify flow.
-    scen = root / 'legacy-scen'
-    (scen / 'harness').mkdir(parents=True)
-    for name, body in [
-        ('harness/start', '#!/bin/sh\necho ok > "$HB_OUT/out.txt"\n'),
-        ('run.sh', '#!/bin/sh\nmkdir -p "$HB_OUT"\n"$HB_HARNESS/start"\n'),
-        ('score.sh', '#!/bin/sh\nmkdir -p "$HB_OUT"\necho 1.0 > "$HB_OUT/score.txt"\n'),
-        ('enter.sh', '#!/bin/sh\nexec "$@"\n'),
-        ('dev.sh', '#!/bin/sh\nexit 0\n'),
-    ]:
-        p = scen / name
-        p.write_text(body)
-        p.chmod(0o755)
-    (scen / 'scenario.json').write_text(json.dumps({
-        'tasks': [{'id': 't1'}, {'id': 'e1'}],
-        'split': {'practice': ['t1'], 'exam': ['e1']},
-        'commands': {'run': [str(scen / 'run.sh')], 'score': [str(scen / 'score.sh')], 'enter': [str(scen / 'enter.sh')]},
-        'score': {'file': 'score.txt'},
-        'initial_harness': 'harness',
-        'limits': {'run_seconds': 30, 'score_seconds': 30, 'enter_seconds': 30, 'run_budget': {'requests': 5}, 'dev_budget': {'requests': 5}, 'dev_seconds': 60, 'parallel_runs': 1},
-        'models': {'solver': 'm', 'developer': 'm', 'upstream_url': 'http://127.0.0.1:1', 'upstream_key_env': 'HB_MISSING'},
-        'developer': {'command': [str(scen / 'dev.sh')], 'memory': '1g', 'cpus': 1},
-        'exam': {'compare': {}, 'repeats': 1, 'aggregate': 'mean', 'failure_score': 0, 'invalid_reruns': 0, 'uses': 1},
-    }))
-    lstate = root / 'legacy-state'
-    lplan = rcli('--scenario', str(scen), '--state', str(lstate), 'plan')
-    assert lplan['ready'] and len(lplan['plan_id']) == 64, lplan
-    assert rcli('--scenario', str(scen), '--state', str(lstate), 'check', '--sandbox', 'none')['ok']
-    assert 'PLAN_CHANGED' in str(rcli('--scenario', str(scen), '--state', str(lstate), 'baseline', '--accept-plan', 'bad-id', code=1))
-    assert rcli('--scenario', str(scen), '--state', str(lstate), 'baseline', '--accept-plan', lplan['plan_id'])['count'] == 1
-    assert rcli('--state', str(lstate), 'status')['records'] >= 3
-    assert rcli('--state', str(lstate), 'verify')['ok']
+    # 5. Explicit --scenario/--state unified engine flow: plan --test, unnominated deliver refusal,
+    #    partial baseline -> go --until baseline gap-fill, develop + deliver, status, verify, export.
+    lstub = StubModel(key='private-canary').start()
+    try:
+        scen = root / 'legacy-scen'
+        for d in ('harness', 'private/ref', 'private/wrong'):
+            (scen / d).mkdir(parents=True)
+        (scen / 'harness/MANIFEST.md').write_text('# Stub harness\n')
+        (scen / 'private/ref/out.txt').write_text('ok\n')
+        (scen / 'private/wrong/out.txt').write_text('no\n')
+        (scen / 'evaluation.toml').write_text(
+            'rule = "Exact match ok"\n'
+            '[checks.p1]\nreference = "private/ref"\nwrong = "private/wrong"\nscore = 1\nwrong_score = 0\nempty_score = 0\n'
+        )
+        py_exe = sys.executable
+        for name, body in [
+            ('harness/start', f'#!{py_exe}\nimport json, os, urllib.request\n'
+                              'if os.environ.get("HB_MODEL_URL"):\n'
+                              '    req = urllib.request.Request(os.environ["HB_MODEL_URL"]+"/v1/messages", '
+                              'data=json.dumps({"model":os.environ["HB_MODEL"],"max_tokens":4,"messages":[{"role":"user","content":"hi"}]}).encode(), '
+                              'headers={"x-api-key":os.environ["HB_MODEL_KEY"],"content-type":"application/json"})\n'
+                              '    urllib.request.urlopen(req).read()\n'
+                              'open("out.txt","w").write("ok\\n")\n'),
+            ('run.sh', '#!/bin/sh\nmkdir -p "$HB_OUT"\ncd "$HB_OUT"\nexec "$HB_HARNESS/start"\n'),
+            ('score.sh', '#!/bin/sh\nmkdir -p "$HB_OUT"\nif [ -f "$HB_PRODUCT/out.txt" ] && [ "$(cat "$HB_PRODUCT/out.txt")" = "ok" ]; then echo 1.0 > "$HB_OUT/score.txt"; else echo 0.0 > "$HB_OUT/score.txt"; fi\n'),
+            ('enter.sh', '#!/bin/sh\nexec "$@"\n'),
+            ('dev.sh', f'#!{py_exe}\nimport json, os, subprocess, urllib.request\n'
+                       'req = urllib.request.Request(os.environ["HB_MODEL_URL"]+"/v1/messages", '
+                       'data=json.dumps({"model":os.environ["HB_MODEL"],"max_tokens":4,"messages":[{"role":"user","content":"plan"}]}).encode(), '
+                       'headers={"x-api-key":os.environ["HB_MODEL_KEY"],"content-type":"application/json"})\n'
+                       'urllib.request.urlopen(req).read()\n'
+                       'subprocess.check_call(["hb", "deliver"])\n'),
+        ]:
+            p = scen / name
+            p.write_text(body)
+            p.chmod(0o755)
+        (scen / 'scenario.json').write_text(json.dumps({
+            'tasks': [{'id': 'p1'}, {'id': 'p2'}, {'id': 'e1'}],
+            'split': {'practice': ['p1', 'p2'], 'exam': ['e1']},
+            'commands': {'run': ['/bin/sh', str(scen / 'run.sh')], 'score': ['/bin/sh', str(scen / 'score.sh')], 'enter': ['/bin/sh', str(scen / 'enter.sh')], 'invalid': ['/bin/sh', '-c', 'exit 0']},
+            'score': {'file': 'score.txt'},
+            'initial_harness': 'harness',
+            'limits': {'run_seconds': 30, 'score_seconds': 30, 'enter_seconds': 30, 'run_budget': {'requests': 5}, 'dev_budget': {'requests': 5}, 'dev_seconds': 60, 'parallel_runs': 1},
+            'models': {'solver': 'sol-m', 'developer': 'dev-m', 'upstream_url': lstub.url, 'upstream_key_env': 'ANTHROPIC_AUTH_TOKEN'},
+            'developer': {'command': [str(scen / 'dev.sh')], 'memory': '1g', 'cpus': 1},
+            'exam': {'compare': {}, 'repeats': 1, 'aggregate': 'mean', 'failure_score': 0, 'invalid_reruns': 0, 'uses': 1},
+        }))
+        lstate = root / 'legacy-state'
+        assert rcli('--scenario', str(scen), '--state', str(lstate), 'plan', code=0)['ready'] is False
+        assert not lstate.exists()
+        lplan = rcli('--scenario', str(scen), '--state', str(lstate), 'plan', '--test')
+        assert lplan['ready'] and len(lplan['plan_id']) == 64, lplan
+        assert rcli('--scenario', str(scen), '--state', str(lstate), 'check', '--sandbox', 'none')['ok']
+        assert 'PLAN_CHANGED' in str(rcli('--scenario', str(scen), '--state', str(lstate), 'baseline', '--accept-plan', 'bad-id', code=1))
+        assert 'no version has been delivered' in str(rcli('--scenario', str(scen), '--state', str(lstate), 'deliver', '--accept-plan', lplan['plan_id'], code=1))
+        p1_id = rcli('--scenario', str(scen), '--state', str(lstate), 'plan', '--task', 'p1')['plan_id']
+        base_id = rcli('--scenario', str(scen), '--state', str(lstate), 'plan', '--until', 'baseline')['plan_id']
+        rcli('--scenario', str(scen), '--state', str(lstate), 'baseline', '--task', 'p1', '--accept-plan', p1_id)
+        n_after_p1 = len(lstub.received)
+        assert n_after_p1 == 1, n_after_p1
+        go_b = rcli('--scenario', str(scen), '--state', str(lstate), 'go', '--until', 'baseline', '--accept-plan', base_id)
+        assert go_b['reached'] is True and go_b['target'] == 'baseline', go_b
+        # 1 access check + 1 remaining baseline (p2) = 2 new requests (p1 NOT rerun).
+        assert len(lstub.received) - n_after_p1 == 2, len(lstub.received)
+        rcli('--scenario', str(scen), '--state', str(lstate), 'baseline', '--task', 'p1', '--accept-plan', p1_id)
+        assert len(lstub.received) - n_after_p1 == 2
+        assert 'PLAN_CHANGED' in str(rcli('--scenario', str(scen), '--state', str(lstate), 'develop', '--accept-plan', base_id, code=1))
+        rcli('--scenario', str(scen), '--state', str(lstate), 'develop', '--accept-plan', lplan['plan_id'])
+        ldel = rcli('--scenario', str(scen), '--state', str(lstate), 'deliver', '--accept-plan', lplan['plan_id'])
+        assert ldel['outcome'] == 'passed', ldel
+        lst = rcli('--state', str(lstate), 'status')
+        assert lst['stage'] == 'delivered', lst
+        lver = rcli('--state', str(lstate), 'verify')
+        assert not any(lver.values()), lver
+        lexp = root / 'legacy-export'
+        assert rcli('--state', str(lstate), 'export', str(lexp))['ready']
+        assert (lexp / 'README.md').is_file() and (lexp / 'harness/start').is_file()
+    finally:
+        lstub.stop()
 
     # 6. External solver product ([agent] product = "claude-code") + multi-task tasks check --run.
     ext = root / 'ext-solver'

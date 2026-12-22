@@ -120,17 +120,7 @@ func (h *session) sitExam(ctx context.Context, r examproto.SitRequest, emit func
 		}
 	}
 	final, err := st.Sit(realStart, rec.ObjectDirs, int(r.Since), func(res experiment.SlotResult) error {
-		runClean, examClean := h.translateSlotToAlias(res)
-		sr, err := h.srv.Store.SignRecord("slot_result", map[string]any{
-			"exam_ref":   rec.ExamRef,
-			"slot_index": json.Number(strconv.Itoa(res.Index)),
-			"run":        runClean,
-			"exam_run":   examClean,
-		})
-		if err != nil {
-			return err
-		}
-		return emit(sr)
+		return h.emitSlot(rec.ExamRef, res, emit)
 	})
 	if err != nil {
 		if strings.Contains(err.Error(), "EXAM_CHANGED") {
@@ -153,7 +143,21 @@ func (h *session) sitExam(ctx context.Context, r examproto.SitRequest, emit func
 	})
 }
 
-func (h *session) closeExam(ctx context.Context, r examproto.CloseRequest) (any, error) {
+func (h *session) emitSlot(ref string, res experiment.SlotResult, emit func(examproto.SignedRecord) error) error {
+	runClean, examClean := h.translateSlotToAlias(res)
+	sr, err := h.srv.Store.SignRecord("slot_result", map[string]any{
+		"exam_ref":   ref,
+		"slot_index": json.Number(strconv.Itoa(res.Index)),
+		"run":        runClean,
+		"exam_run":   examClean,
+	})
+	if err != nil {
+		return err
+	}
+	return emit(sr)
+}
+
+func (h *session) closeExam(ctx context.Context, r examproto.CloseRequest, emit func(examproto.SignedRecord) error) (any, error) {
 	rec, err := h.loadExam(r.ExamRef)
 	if err != nil {
 		return nil, err
@@ -174,6 +178,17 @@ func (h *session) closeExam(ctx context.Context, r examproto.CloseRequest) (any,
 	final, err := st.CloseExam(rec.ObjectDirs)
 	if err != nil {
 		return nil, examproto.Errorf(examproto.CodeNotFound, "no sitting to close")
+	}
+	// Replay every recorded slot the client has not mirrored, so the client
+	// closes over exactly the rows the server's results were computed from.
+	recorded, err := st.Recorded()
+	if err != nil {
+		return nil, examproto.Errorf(examproto.CodeInternal, "cannot read sitting")
+	}
+	for _, res := range recorded.Results[min(int(r.Since), len(recorded.Results)):] {
+		if err := h.emitSlot(rec.ExamRef, res, emit); err != nil {
+			return nil, err
+		}
 	}
 	cleanFinal := h.translateFinalToAlias(final)
 	_ = h.srv.Store.withLock("state", func() error {

@@ -121,6 +121,9 @@ type (
 	}
 	CloseRequest struct {
 		ExamRef string `json:"exam_ref"`
+		// Since is the first slot index the client has not mirrored; the
+		// server replays recorded slots from there before exam_closed.
+		Since int64 `json:"since,omitempty"`
 	}
 	StatusRequest struct {
 		ExamRef string `json:"exam_ref"`
@@ -213,7 +216,12 @@ func (r SitRequest) validate() error {
 	return nil
 }
 
-func (r CloseRequest) validate() error  { return validRef(r.ExamRef) }
+func (r CloseRequest) validate() error {
+	if r.Since < 0 {
+		return errBadFields
+	}
+	return validRef(r.ExamRef)
+}
 func (r StatusRequest) validate() error { return validRef(r.ExamRef) }
 
 func validRef(ref string) error {

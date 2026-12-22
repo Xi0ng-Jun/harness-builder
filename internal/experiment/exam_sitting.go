@@ -194,17 +194,34 @@ func (st *Sitting) Sit(start Object, objects map[string]string, since int, emit 
 						break
 					}
 					var row Object
+					// The slot index is the position of this exam_run in the
+					// sitting ledger, which is exactly how read() numbers results
+					// after a restart. The ordering lock is taken in the completion
+					// callback, immediately before run() appends the
+					// run_finished/exam_run batch, and is held until the result is
+					// numbered and emitted. Concurrent runs therefore commit, number
+					// and stream in one order, and live numbering equals recovered
+					// numbering.
+					committing := false
 					a := attempt{area: area, pool: "exam", task: slot.Task, version: v.version, harness: v.dir, hash: v.hash, noModel: v.noModel}
 					a.completion = func(record Object) event {
+						mu.Lock()
+						committing = true
 						row = examRow(st.State, area, start, slot, n+1, record)
 						return event{"exam_run", row}
 					}
 					record, err := st.run(st.ctx, a)
 					if err != nil {
+						if committing {
+							mu.Unlock()
+						}
 						fail(err)
 						return
 					}
-					mu.Lock()
+					if !committing {
+						fail(errors.New("exam run settled without its exam_run record"))
+						return
+					}
 					attempts[slot], last[slot] = n+1, row["outcome"].(string)
 					result := SlotResult{Index: len(results), Run: record, Exam: row}
 					results = append(results, result)

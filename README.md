@@ -17,16 +17,9 @@ export PATH="$PWD/hb-0.6.0a4-linux-amd64-static:$PATH"
 hb-host system
 ```
 
-默认发行的单文件版应显示 `Standalone Go host`，不会调用同目录下的 `runtime/`。已彻底移除 Python 兼容桥接分支；内置示例支持 `tiny` 和 `tickets-native`（以及带自备 Python 的 `tickets`）。普通文件项目、内置研究方法、成组对照（含 `--compare-tool`）、外部做题及开发产品（`claude-code`、`codex`、`dsh`）、`product install`、`start --interactive`、`connect --handoff`/`--agent`、`tasks list/check --run`、独立 `exam-server` 盲考权限域以及旧版 `--scenario`/`--state` 工作流（含 `plan_id`/`--accept-plan`）均已由单个静态 `hb-host` 原生实现；项目自带的 Python 代码仍需项目解释器。
+默认发行的单文件版应显示 `Standalone Go host`，不会调用同目录下的 `runtime/`。已彻底移除 Python 兼容桥接分支；内置示例支持 `tiny` 和 `tickets-native`（以及带自备 Python 的 `tickets`）。普通文件项目、内置研究方法、成组对照（含 `--compare-tool`）、外部做题及开发产品（`claude-code`、`codex`、`dsh`）、`product install`、`start --interactive`、`connect --handoff`/`--agent`、`setup`、`tasks list/check --run`（含 `--out`/`--reference`/`--score`/`--wrong`）、独立 `exam-server` 盲考权限域以及旧版 `--scenario`/`--state` 工作流（统一复用核心引擎，含 `plan_id`/`--accept-plan`）均已由单个静态 `hb-host` 原生实现；项目自带的 Python 代码仍需项目解释器。
 
-```sh
-sha256sum -c hb-0.6.0a4-linux-amd64.tar.gz.sha256
-tar -xzf hb-0.6.0a4-linux-amd64.tar.gz
-export PATH="$PWD/hb-0.6.0a4-linux-amd64:$PATH"
-hb-host system
-```
-
-也可以执行 `sh install.sh --archive hb-0.6.0a4-linux-amd64-static.tar.gz`，将命令安装到 `~/.local/bin`。安装程序不会替换已有安装。卸载使用 `sh install.sh --uninstall`。只有兼容包需要同目录的 `runtime/`，登记站点后不要移动运行目录。新版将原生程序摘要纳入验题身份；已授权的旧实验仍用原版本和原目录恢复，新版在新目录重新预览和授权。
+也可以执行 `sh install.sh --archive hb-0.6.0a4-linux-amd64-static.tar.gz`，将命令安装到 `~/.local/bin`。安装程序不会替换已有安装，校验失败不污染环境。卸载使用 `sh install.sh --uninstall`。新版将原生程序摘要纳入验题身份；已授权的旧实验保持只读复核，新版在新目录重新预览和授权。
 
 `hb-host doctor` 检查本机、站点和项目配置，不发模型请求。只有显式指定 `--model MODEL` 才探测模型服务。`hb-host view --experiment 000001 --out review.html` 在状态目录外生成只读离线快照，可能包含公开练习、版本差异及成本，分享前请审阅。核对证据请用 `hb-host verify`。
 
@@ -131,7 +124,7 @@ hb-host --json events 000001 --from 0 --limit 100
 
 内置编辑器可按版本号试跑或交付，`compare` 对照两版的同条件练习，`diff` 查看文件差异，`restore` 创建独立可写副本，不覆盖当前工作区。`research-v2` 的 `save` 可单独保存版本。`run` 的 `seconds` 若低于批准时限，该次试跑不参与正式比较。`run-many` 只接受同一已保存版本和互不重复的练习题，与单题试跑共用并发和预算限制。指定 `no_wait: true` 后可用 `wait` 查询批次；重复查询不会重跑。这些是内置编辑器的操作，不是宿主 CLI 子命令。
 
-`research-v2` 内置编辑器另有独立的研究者版本。`researcher save` 保存草稿及可选的 `GUIDE.md`，`list`、`diff`、`restore` 用于核对内容。`use` 结束本次会话，下次才启用指定版本，不重置预算、不覆盖草稿。非原始版本在未超时、没有改选其他版本的情况下，退出失败或没有模型请求时会回退到 `r0`。`worker` 支持并行委派只读分析，使用同一模型和开发预算，每个任务有独立目录、回执和可选超时。研究者文件不随做题版本交付。单文件版不执行研究者自定义 `start` 或插件；只读操作范围不等于操作系统隔离。
+`research-v2` 内置编辑器另有独立的研究者版本。`researcher save` 保存草稿及可选的 `GUIDE.md`，`list`、`diff`、`restore` 用于核对内容。`use` 结束本次会话，下次才启用指定版本，不重置预算、不覆盖草稿。非原始版本在未超时、没有改选其他版本的情况下，退出失败或没有模型请求时会回退到 `r0`。`worker` 支持并行委派只读分析，使用同一模型和开发预算，每个任务有独立目录、回执和可选超时。研究者文件不随做题版本交付。`HB_TRUSTED_NATIVE=1` 下支持常规可执行研究者 `start` 入口与外部开发产品（`claude-code`、`codex`、`dsh`），但只读操作范围不等于操作系统隔离。
 
 单文件版可在 `plan --test` 通过后运行成组对照。默认比较 `default` 和 `research-v1`；加 `--experience DIR` 或 `--researcher DIR` 则比较 `research-v2` 的全新组和继承组。只使用审阅过的经验目录，或已登记且只含不可执行 `GUIDE.md` 的非 `r0` 研究者版本。多对实验会交替安排全新组和继承组的先后顺序。
 
@@ -145,24 +138,27 @@ hb-host --json study results
 
 默认目录是 `.hb/studies/default`。另起对照时，在 `study` 前加 `--state .hb/studies/NAME`，每条命令使用同一路径。首次 `run` 要带上预览时的参数；中断后用原授权继续，可省略已经冻结的迁移材料路径。每轮有自己的预算和截止时间，不能超过项目期限。封存会复核各轮记录、交付和清单，封存后不可追加开发。
 
-内置编辑器仍只能替换已有可编辑文件，不能运行任意命令。不支持外部适配器的 `--compare-tool`。当前用户有权读取留出题和答案，因此本机单文件版拒绝 `study exam`。封存只确定待考版本和预计运行次数；没有独立考试时，结果只统计交付情况，分差为空。
+成组对照支持 `--compare-tool TOOL` 工具消融（配对 `without`/`with` 轮换、`disabled_tool` 校验）。盲考与 `study exam` 通过独立 `exam-server` 权限域（`init`/`pack`/`grant`/`approve`/`serve`/`status`/`export`）执行；当前用户同账号测试默认拒绝，仅显式设置 `HB_EXAM_SAME_USER_TEST=1` 时运行并在报告中持续标注“未隔离（同用户测试，非盲考）”。没有独立考试时，结果只统计交付情况，分差为空。
 
-默认 `go build` 只构建单文件版，构建这个二进制只需 Go 1.24+ 和 `go.sum` 锁定的 TOML 解析库。下方打包和验证工具另用 Python 3.12+、GNU tar、readelf。只有兼容版打包会指定 `hb_compat` 构建标签，并通过 `exec` 进入随包 CPython 引擎，保留进程信号与退出码。兼容版需干净的 python-build-standalone 3.13 x86_64 GNU 安装目录（本版使用 uv 管理的 3.13.15），不要用个人虚拟环境做发行前缀。
+默认 `go build` 构建纯静态单文件版，只需 Go 1.24+（CI 使用 Go 1.26）和 `go.sum` 锁定的 TOML 解析库。已彻底移除 `hb_compat` Python 桥接分支和兼容包打包路径。下方打包、对照与基准脚本另用 Python 3.12+、GNU tar、`readelf`；安装、启动、内置 Agent 和内置评分不依赖 Python。
 
 ```sh
 go mod download
-CGO_ENABLED=0 go test ./...
+CGO_ENABLED=0 GOAMD64=v1 go test -count=1 ./...
+CGO_ENABLED=0 go vet ./...
 CGO_ENABLED=0 GOAMD64=v1 go build -o /tmp/hb-host .
-python3 tools/build_native.py --static --output dist-release/static
-python3 -B tools/verify_static.py /tmp/hb-host
-python3 -B tools/test_native_gateway.py /tmp/hb-host -q tests/test_gateway.py tests/test_gateway_migration.py tests/test_develop.py
+python3 -B tools/build_native.py --static --output dist-release/static
+python3 -B -u tools/verify_static.py /tmp/hb-host
+python3 -B -u tools/timed_trial_loop.py /tmp/hb-host 20
+python3 -B -u tools/verify_parity.py /tmp/hb-host
+sh tools/target_acceptance.sh --archive dist-release/static/hb-0.6.0a4-linux-amd64-static.tar.gz
+python3 -B tools/test_native_gateway.py /tmp/hb-host -q tests/test_gateway.py tests/test_gateway_migration.py tests/test_batches.py tests/test_report.py tests/test_exam.py tests/test_develop.py tests/test_delivery.py
 python3 -B tools/test_native_qualification.py /tmp/hb-host -q tests/test_evaluation.py tests/test_assisted_program.py tests/test_paired.py
-PYTHONPATH=src python3 -B -m pytest -q
-python3 tools/build_native.py /path/to/standalone-prefix
-python3 tools/verify_native.py dist-release/hb-0.6.0a4-linux-amd64.tar.gz
-python3 tools/bench_history.py dist-release/hb-0.6.0a4-linux-amd64.tar.gz
+python3 -B tools/test_native_workflow.py /tmp/hb-host -q tests/test_go.py
+python3 -B tools/bench_history.py /tmp/hb-host
+python3 -B tools/bench_compare.py /tmp/hb-host
 ```
 
-构建时限制 `GOAMD64=v1` 并逐个检查 ELF 依赖与符号版本。`verify_native.py` 在临时目录用本机模拟模型检查未授权拒绝、验题、后台运行和交付，并脱离解释器复查列表和事件。另可传入第二个参数指定含 `ld-2.17.so` 和匹配的共享库及其 SONAME 链接的 `lib64` 目录；此时需要 `patchelf`，仅对临时解压副本切换加载器，并断言解释器实际加载 glibc 2.17。这不模拟旧内核或服务器本地限制。
+构建时限制 `GOAMD64=v1`、`CGO_ENABLED=0` 并检查单个静态 ELF 无 `INTERP`、无 `NEEDED`、无 `GLIBC_` 符号要求。完整命令对照表、旧配置/账本兼容说明与外部产品依赖见 [CLI 对照表](docs/cli-comparison.md)，离线部署与目标机验收见 [服务器验收](docs/server-acceptance.md)，迁移状态见 [原生迁移](docs/native-migration.md)。
 
-`bench_history.py` 对同一份模拟记录交替启动 Go 命令和随包 Python 命令，检查 JSON 结果相同，预热后报告七次完整查询的中位耗时，包含启动和校验，不包含模型推理。
+`bench_history.py` 与 `bench_compare.py` 在同一本机模拟响应下交替运行原版 Python `8b9c05f` 与静态 Go `hb-host`，核对结果一致并报告样本数、中位数、p95、峰值 RSS 与 CPU 时间。

@@ -116,8 +116,11 @@ func trialCLI(args []string, given string, machine bool) int {
 	defer cancel()
 	row, err = experiment.Try(ctx, t, accepted)
 	if err != nil {
-		if errorCode(err) == "TIME_LIMIT" {
+		switch errorCode(err) {
+		case "TIME_LIMIT":
 			return fail("TIME_LIMIT", expiredMessage, 124)
+		case "STOPPED":
+			return fail("STOPPED", "Trial interrupted; exposure retained.", 130)
 		}
 		return fail(errorCode(err), err.Error(), 1)
 	}

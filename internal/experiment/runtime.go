@@ -2,6 +2,7 @@ package experiment
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -103,7 +104,10 @@ func (s *Session) startGateway(ctx context.Context, scene string) (*Runtime, err
 		return nil, err
 	}
 	var cancel context.CancelFunc
-	if s.Deadline.IsZero() {
+	// Reuse the caller's timer when it already ends no later than the session:
+	// a second timer for the same instant could cut in-flight model calls
+	// before the caller observes its own deadline.
+	if cur, ok := ctx.Deadline(); s.Deadline.IsZero() || ok && !cur.After(s.Deadline) {
 		ctx, cancel = context.WithCancel(ctx)
 	} else {
 		ctx, cancel = context.WithDeadline(ctx, s.Deadline)
@@ -126,14 +130,51 @@ func (s *Session) startGateway(ctx context.Context, scene string) (*Runtime, err
 			cancel()
 			return nil, err
 		}
-		settled := result["costs"].(Object)["development"].(Object)["total"].(Object)
-		if g.PoolUsage("dev")["requests"].(int64) < settled["requests"].(int64) {
-			cancel()
-			return nil, errors.New("model request log is missing settled development usage")
+		costs := result["costs"].(Object)
+		checks := []struct {
+			pool    string
+			settled Object
+		}{
+			{"check", costs["access_checks"].(Object)},
+			{"baseline", costs["baseline"].(Object)},
+			{"dev", costs["development"].(Object)["total"].(Object)},
+			{"delivery", costs["delivery_trials"].(Object)},
+		}
+		for _, c := range checks {
+			actual := g.PoolUsage(c.pool)
+			for _, field := range []string{"requests", "input_tokens", "output_tokens"} {
+				got, _ := actual[field].(int64)
+				want, _ := c.settled[field].(int64)
+				if got < want {
+					cancel()
+					return nil, fmt.Errorf("model request log is missing settled %s usage (%s)", c.pool, field)
+				}
+			}
 		}
 	}
 	g.SetDeadline(s.Deadline)
-	if n := s.Plan.Project.Developer.Requests; n > 0 {
+	if budget, ok := s.Plan.Inputs["limits"].(Object)["dev_budget"].(Object); ok && len(budget) > 0 {
+		caps := gateway.Caps{}
+		for key, value := range budget {
+			switch n := value.(type) {
+			case int64:
+				caps[key] = n
+			case int:
+				caps[key] = int64(n)
+			case json.Number:
+				v, err := n.Int64()
+				if err != nil {
+					cancel()
+					return nil, errors.New("invalid development budget")
+				}
+				caps[key] = v
+			default:
+				cancel()
+				return nil, errors.New("invalid development budget")
+			}
+		}
+		g.SetCaps("dev", caps)
+	} else if n := s.Plan.Project.Developer.Requests; n > 0 {
 		g.SetCaps("dev", gateway.Caps{"requests": n})
 	}
 	url, err := g.Start()

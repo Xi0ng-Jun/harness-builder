@@ -3,10 +3,12 @@ package experiment
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"harness-builder/internal/configfile"
 	"harness-builder/internal/identity"
@@ -185,4 +187,100 @@ func practiceResponse(record Object, dir, key string) (Object, error) {
 		return nil, err
 	}
 	return Object{"record": record, key: dir, "score_output": scores}, nil
+}
+
+const inlineBytes = 16384
+
+func clipText(path string) string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	s := string(raw)
+	if len(s) <= inlineBytes {
+		return s
+	}
+	return s[:inlineBytes] + fmt.Sprintf("\n[... %d more characters in the file]", len(s)-inlineBytes)
+}
+
+func (d *developer) enterOp(args Object) (Object, error) {
+	for key := range args {
+		if !slices.Contains([]string{"task", "command", "work"}, key) {
+			return nil, errors.New("unexpected enter option")
+		}
+	}
+	task := practiceText(args, "task")
+	if d.Plan.Session.Sides[task] != "practice" {
+		return nil, errors.New("expected a practice task")
+	}
+	var command []string
+	switch raw := args["command"].(type) {
+	case []string:
+		command = slices.Clone(raw)
+	case []any:
+		for _, item := range raw {
+			s, ok := item.(string)
+			if !ok {
+				return nil, errors.New("command must be a non-empty list of strings")
+			}
+			command = append(command, s)
+		}
+	default:
+		return nil, errors.New("command must be a non-empty list of strings")
+	}
+	if len(command) == 0 {
+		return nil, errors.New("command must be a non-empty list of strings")
+	}
+	rel := filepath.Join("enter", task)
+	if w, ok := args["work"].(string); ok && w != "" {
+		rel = w
+	} else if args["work"] != nil {
+		return nil, errors.New("work must be relative to the workspace")
+	}
+	if filepath.IsAbs(rel) || !filepath.IsLocal(rel) {
+		return nil, errors.New("work path leaves the workspace")
+	}
+	cleanRel := filepath.Clean(rel)
+	if strings.HasPrefix(cleanRel, "..") {
+		return nil, errors.New("work path leaves the workspace")
+	}
+	work, err := ensure(d.workspace, cleanRel)
+	if err != nil {
+		return nil, err
+	}
+	dir, err := allocate(d.State, "dev/enters", "e")
+	if err != nil {
+		return nil, err
+	}
+	cmdAny := make([]any, len(command))
+	for i, c := range command {
+		cmdAny[i] = c
+	}
+	data := Object{"area": "dev", "enter": filepath.Base(dir), "task": task, "command": cmdAny, "work": work}
+	if err = d.begin(event{"enter_started", data}); err != nil {
+		return nil, err
+	}
+	result, err := d.worker(d.ctx, dir, "enter", task, d.Plan.Project.Limits.EnterSeconds, []string{"HB_WORK=" + work}, command...)
+	if err != nil {
+		data["error"] = err.Error()
+		return nil, errors.Join(err, seal(dir), d.append(event{"enter_aborted", data}))
+	}
+	data["enter_result"] = result
+	if err = store(filepath.Join(dir, "record.json"), data); err != nil {
+		return nil, err
+	}
+	if err = seal(dir); err != nil {
+		return nil, err
+	}
+	if err = d.append(event{"enter_finished", data}); err != nil {
+		return nil, err
+	}
+	return Object{
+		"record":    data,
+		"exit_code": result["exit_code"],
+		"timed_out": result["timed_out"],
+		"stdout":    clipText(filepath.Join(dir, "enter.stdout")),
+		"stderr":    clipText(filepath.Join(dir, "enter.stderr")),
+		"enter_dir": dir,
+	}, nil
 }

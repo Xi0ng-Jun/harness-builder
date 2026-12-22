@@ -26,7 +26,7 @@ import (
 
 // A qualification worker and its version probe re-enter the real CLI.
 func TestMain(m *testing.M) {
-	if filepath.Base(os.Args[0]) == "hb" {
+	if base := filepath.Base(os.Args[0]); base == "hb" || base == "hb-host" {
 		main()
 		return
 	}

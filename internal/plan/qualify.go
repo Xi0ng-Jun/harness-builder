@@ -196,6 +196,9 @@ func (v *Plan) Recheck(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if v.Scenario != nil {
+		return v.scenarioRecheck(ctx)
+	}
 	if v.studyBase != nil {
 		if err := v.studyBase.Recheck(ctx); err != nil {
 			return err

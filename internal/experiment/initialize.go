@@ -87,7 +87,7 @@ func (s *Session) initializeAt(version, published string) error {
 			return err
 		}
 	}
-	if err = os.CopyFS(v0, os.DirFS(filepath.Join(scene, "harness"))); err != nil {
+	if err = os.CopyFS(v0, os.DirFS(filepath.Join(scene, p.InitialHarness()))); err != nil {
 		return err
 	}
 	if err = filepath.WalkDir(v0, func(path string, e os.DirEntry, err error) error {
@@ -116,7 +116,7 @@ func (s *Session) initializeAt(version, published string) error {
 	frozen := Object{
 		"evaluation_id": p.Inputs["evaluation_id"], "hb_version": version, "program": p.Summary["program"],
 		"method_id": p.Inputs["method_id"], "snapshot_hash": s.snapshot, "protocol": p.Method["protocol"],
-		"developer_command": []string{p.Executable, "_developer"}, "source": p.Project.Root,
+		"developer_command": p.DeveloperCommand(), "source": p.Source(),
 	}
 	return s.append(event{"split_locked", split}, event{"scenario", Object{"hash": digest, "config": cfg, "path": filepath.Join(published, "frozen/scenario")}},
 		event{"harness_saved", meta}, event{"evaluation_frozen", frozen},

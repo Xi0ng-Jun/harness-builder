@@ -212,9 +212,17 @@ func (s *Session) RunExam(ctx context.Context, common Object, closeOnly bool) (O
 			return nil, err
 		}
 		var started examproto.StartOK
+		purpose := "exam"
+		if common != nil {
+			purpose = "study_exam"
+		}
+		binding, err := s.Plan.ExamBinding()
+		if err != nil {
+			return nil, err
+		}
 		if err := cli.conn.Call(ctx, examproto.TypeStart, examproto.StartRequest{
 			Request: "req-" + reqDigest[:24],
-			Plan:    Object{"plan_id": s.Plan.ID},
+			Plan:    Object{"plan_id": s.Plan.ID, "purpose": purpose, "binding": binding["digest"], "pack": eb["pack"]},
 			Start:   start,
 		}, &started); err != nil {
 			return nil, err
@@ -240,40 +248,21 @@ func (s *Session) RunExam(ctx context.Context, common Object, closeOnly bool) (O
 		openSit = &localSitting{start: recorded, backend: recorded["backend"].(Object), examRef: examRef, seenSeq: map[int]bool{}}
 	}
 
-	if closeOnly {
-		var sr examproto.SignedRecord
-		if err := cli.conn.Call(ctx, examproto.TypeClose, examproto.CloseRequest{ExamRef: examRef}, &sr); err != nil {
-			return nil, err
-		}
-		if err := examproto.VerifyRecord(cli.pub, sr); err != nil {
-			return nil, err
-		}
-		final, _ := sr.Record["final"].(Object)
-		if final == nil {
-			return nil, errors.New("exam server returned malformed exam_closed")
-		}
-		if len(changed) > 0 {
-			final["changed_since_start"] = changed
-		}
-		return final, s.append(event{"exam_closed", final})
-	}
-
-	if resuming {
-		if err := s.append(event{"exam_continued", Object{"exam": start["exam"]}}); err != nil {
-			return nil, err
-		}
-	}
-
-	since := int64(openSit.mirroredSeq)
+	// Mirror one signed slot_result: run receipt and exam_run row are written
+	// together, keyed by the server's slot index, so a replay never charges
+	// or counts a slot twice.
 	mirrored := slices.Clone(openSit.runs)
-	resp, err := cli.conn.Stream(ctx, examproto.TypeSit, examproto.SitRequest{ExamRef: examRef, Since: since}, func(sr examproto.SignedRecord) error {
+	mirror := func(sr examproto.SignedRecord) error {
 		if err := examproto.VerifyRecord(cli.pub, sr); err != nil {
 			return err
 		}
-		if sr.Record["kind"] != "slot_result" {
-			return errors.New("unexpected event kind from exam server")
+		if sr.Record["kind"] != "slot_result" || sr.Record["exam_ref"] != examRef {
+			return errors.New("unexpected event from exam server")
 		}
 		idx := intOf(sr.Record["slot_index"])
+		if idx < 0 {
+			return errors.New("malformed slot_result from exam server")
+		}
 		if openSit.seenSeq[idx] {
 			return nil
 		}
@@ -293,29 +282,86 @@ func (s *Session) RunExam(ctx context.Context, common Object, closeOnly bool) (O
 		openSit.seenSeq[idx] = true
 		mirrored = append(mirrored, examRec)
 		return nil
-	})
+	}
+	// Resume from the first slot index not yet mirrored. Indices already held
+	// are skipped when replayed, so a gap (never expected, since the server
+	// streams in ledger order) is refilled instead of silently skipped.
+	since := int64(firstMissingSlot(openSit.seenSeq))
+	// settle verifies the signed closing record and that the results the
+	// server signed are exactly those recomputed from the mirrored rows.
+	settle := func(resp examproto.Response, kind string) (Object, error) {
+		var finSR examproto.SignedRecord
+		if err := resp.Decode(&finSR); err != nil {
+			return nil, err
+		}
+		if err := examproto.VerifyRecord(cli.pub, finSR); err != nil {
+			return nil, err
+		}
+		final, _ := finSR.Record["final"].(Object)
+		if finSR.Record["kind"] != kind || final == nil {
+			return nil, fmt.Errorf("exam server returned malformed %s", kind)
+		}
+		recomputed, err := exam.Results(start, mirrored)
+		if err != nil || !sameStudy(recomputed, final["results"]) {
+			return nil, errors.New("exam results mismatch server signed summary")
+		}
+		return final, nil
+	}
+
+	if closeOnly {
+		resp, err := cli.conn.Stream(ctx, examproto.TypeClose, examproto.CloseRequest{ExamRef: examRef, Since: since}, mirror)
+		if err != nil {
+			return nil, err
+		}
+		final, err := settle(resp, "exam_closed")
+		if err != nil {
+			return nil, err
+		}
+		if len(changed) > 0 {
+			final["changed_since_start"] = changed
+		}
+		return final, s.append(event{"exam_closed", final})
+	}
+
+	if resuming {
+		if err := s.append(event{"exam_continued", Object{"exam": start["exam"]}}); err != nil {
+			return nil, err
+		}
+	}
+
+	resp, err := cli.conn.Stream(ctx, examproto.TypeSit, examproto.SitRequest{ExamRef: examRef, Since: since}, mirror)
 	if err != nil {
 		return nil, err
 	}
-	var finSR examproto.SignedRecord
-	if err := resp.Decode(&finSR); err != nil {
+	final, err := settle(resp, "exam_finished")
+	if err != nil {
 		return nil, err
-	}
-	if err := examproto.VerifyRecord(cli.pub, finSR); err != nil {
-		return nil, err
-	}
-	final, _ := finSR.Record["final"].(Object)
-	if final == nil {
-		return nil, errors.New("exam server returned malformed exam_finished")
-	}
-	recomputed, err := exam.Results(start, mirrored)
-	if err != nil || !sameStudy(recomputed, final["results"]) {
-		return nil, errors.New("exam results mismatch server signed summary")
 	}
 	if err := s.append(event{"exam_finished", final}); err != nil {
 		return nil, err
 	}
 	return final, nil
+}
+
+// ExamIsolation reports the isolation of the latest exam sitting recorded in
+// this session ("separate-uid", "remote" or "same-user-test"), or "".
+func (s *Session) ExamIsolation() string {
+	st, err := readLocalExamState(s.Log)
+	if err != nil || len(st.sittings) == 0 {
+		return ""
+	}
+	kind, _ := st.sittings[len(st.sittings)-1].backend["isolation"].(string)
+	return kind
+}
+
+// firstMissingSlot is the length of the contiguous prefix 0..n-1 of mirrored
+// slot indices.
+func firstMissingSlot(seen map[int]bool) int {
+	n := 0
+	for seen[n] {
+		n++
+	}
+	return n
 }
 
 func (s *Session) checkLocalObjects(start Object) (map[string]string, []any) {
