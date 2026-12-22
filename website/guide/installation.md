@@ -1,6 +1,6 @@
 # 安装和配置
 
-`main` 现在是 Go 版。Linux x86_64 或 WSL2 上的内置工作流只需要 `hb-host`，无需管理员权限、Docker、Python 或 Node.js。程序静态链接，目标是兼容 glibc 2.17；尚未在真实旧内核目标机上完成验收。自备脚本、仿真器和外部 Agent 的依赖需要另行确认。
+Linux x86_64 或 WSL2 上只需一个可执行文件 `hb-host`。普通账号就能安装，内置示例无需 Docker、Python 或 Node.js。部署到 glibc 2.17 等老系统时，用[服务器验收脚本](https://github.com/Xi0ng-Jun/harness-builder/blob/main/docs/server-acceptance.md)检查兼容性。
 
 ## 从源码构建
 
@@ -35,12 +35,17 @@ hb-host system
 
 在项目目录执行 `hb-host prepare --local --apply --model YOUR_MODEL`，将 `YOUR_MODEL` 换成实际模型名。它将站点配置写入当前目录的 `site.toml`。在启动实验的终端设置 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN`，不要把密钥写在项目文件中。离线安装不包含模型服务。
 
-`hb-host doctor` 只检查配置，显式附加 `--model MODEL` 才会发出真实请求。仅验题可以不配置密钥，见[工单示例](/tutorials/quickstart)。
+内置 Agent 使用兼容 Messages 的服务。在 Bash 中可以这样输入凭据，避免将密钥留在命令历史里：
 
-::: warning 只执行可信代码
-本机程序可以使用当前账号的文件和网络权限。`HB_TRUSTED_NATIVE=1` 表示允许运行已审阅的本机代码，不提供隔离。不要全局设置它。保密考试需要独立判卷账号或主机。
-:::
+```sh
+read -r -p '服务地址: ' ANTHROPIC_BASE_URL
+read -r -s -p '访问令牌: ' ANTHROPIC_AUTH_TOKEN
+export ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN
+hb-host doctor
+```
+
+`hb-host doctor` 只检查配置，显式附加 `--model MODEL` 才会发出真实请求。仅验题可以不配置密钥，见[工单示例](../tutorials/quickstart.md)。
 
 ## 从旧版迁移
 
-旧项目保留原目录和原程序，另建目录接入新版。原有镜像任务不能直接运行。参阅[迁移对照表](https://github.com/Xi0ng-Jun/harness-builder/blob/main/docs/cli-comparison.md)或[归档版安装指南](https://github.com/Xi0ng-Jun/harness-builder/blob/8b9c05f/website/guide/installation.md)。
+保留原目录，在新目录[重新接入](../tutorials/connect.md)。复现历史实验请查[归档版安装指南](https://github.com/Xi0ng-Jun/harness-builder/blob/8b9c05f/website/guide/installation.md)。

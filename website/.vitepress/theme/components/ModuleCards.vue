@@ -19,56 +19,35 @@ const { site } = useData()
 
 const TUTORIAL_CARDS: ModuleCardItem[] = [
   {
-    title: '教程 1：跑通示例项目',
+    title: '在本机安装',
     badge: '第一次用',
-    description: '用内置工单示例核对评分，再选择是否运行优化。',
-    href: '/tutorials/quickstart',
-    command: 'hb-host new demo --example tickets-native',
+    description: '从源码构建一个可执行文件，或把离线包带到服务器。',
+    href: '/guide/installation',
+    command: 'hb-host system',
   },
   {
-    title: '教程 2：接入自己的程序',
-    badge: '旧版',
-    description: '一个 35 行的脚本加三个接入文件，看它的提示词怎样被自动改好。',
-    href: '/tutorials/hello-world',
-    command: 'hb-host new try-hello --example tiny',
-  },
-  {
-    title: '教程 3：完整案例 signoff-bot',
-    badge: '旧版',
-    description: '一个带工具扩展的程序，加 5 道自己出的签核题，从拉取材料到导出。',
-    href: '/tutorials/custom-app',
-    command: 'hb-host tasks check --run timing-slack-audit --wrong ...',
+    title: '核对评分标准',
+    badge: '准备案例',
+    description: '用正确、错误和缺交样例检查评分，区分练习题和预留题。',
+    href: '/modules/tasks',
+    command: 'hb-host plan',
   },
 ]
 
 const MODULE_CARDS: ModuleCardItem[] = [
   {
-    title: '准备题目',
-    badge: '题目',
-    description: '把一个案例做成题、检验判卷、划分练习题和考试题、用现成的题集。',
-    href: '/modules/tasks',
-    command: 'hb-host tasks check --run',
-  },
-  {
-    title: '接入产品',
-    badge: '产品',
-    description: '内置三个产品的差别、接入自己程序的约定、开发 agent 用另一套模型服务。',
-    href: '/modules/products',
-    command: 'hb-host doctor',
-  },
-  {
-    title: '运行优化',
-    badge: '运行',
-    description: '一条命令跑完、中途查看和干预、给参考材料、定预算、手动分步执行。',
+    title: '控制时间和用量',
+    badge: '运行优化',
+    description: '先看计划和请求上限，确认后再让两个 Agent 开始工作。',
     href: '/modules/optimization',
-    command: 'hb-host go --exam --detach',
+    command: 'hb-host --json optimize',
   },
   {
     title: '看结果和导出',
     badge: '结果',
-    description: '怎么读对比表、网页里有什么、版本号的含义、导出外挂。',
+    description: '核对原版和新版本做过哪些题，查看交付记录，试用或回退。',
     href: '/modules/results',
-    command: 'hb-host report',
+    command: 'hb-host results',
   },
 ]
 
@@ -157,7 +136,7 @@ function resolveHref(raw: string): string {
   flex-direction: column;
   gap: 10px;
   padding: 20px;
-  border-radius: 12px;
+  border-radius: 8px;
   border: 1px solid var(--hb-hairline, #e5e5e5);
   background: var(--hb-surface, #ffffff);
   text-decoration: none !important;

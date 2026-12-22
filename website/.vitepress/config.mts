@@ -11,48 +11,48 @@ export default defineConfig({
   themeConfig: {
     siteTitle: 'harness-builder',
     nav: [
-      { text: '开始', link: '/guide/core', activeMatch: '^/guide/' },
-      { text: '教程', link: '/tutorials/quickstart', activeMatch: '^/tutorials/' },
-      { text: 'Go 命令参考', link: 'https://github.com/Xi0ng-Jun/harness-builder/blob/main/docs/cli-comparison.md' },
-      { text: '旧版资料', link: '/reference/cli', activeMatch: '^/(reference|modules)/' }
+      { text: '快速上手', link: '/tutorials/quickstart' },
+      { text: '接入项目', link: '/tutorials/connect' },
+      { text: '命令速查', link: '/reference/cli' },
+      { text: '参与开发', link: 'https://github.com/Xi0ng-Jun/harness-builder/blob/main/CONTRIBUTING.md' }
     ],
     sidebar: [
       {
         text: '开始',
         collapsed: false,
         items: [
+          { text: '一次实验怎样进行', link: '/guide/overview' },
+          { text: '安装和配置', link: '/guide/installation' },
+          { text: '用四张工单检查评分', link: '/tutorials/quickstart' }
+        ]
+      },
+      {
+        text: '使用自己的项目',
+        collapsed: false,
+        items: [
+          { text: '准备案例和评分规则', link: '/modules/tasks' },
+          { text: '接入文件或表格', link: '/tutorials/connect' },
+          { text: '接入已有程序', link: '/modules/products' },
+          { text: '运行一次优化', link: '/modules/optimization' },
+          { text: '看结果、导出和回退', link: '/modules/results' }
+        ]
+      },
+      {
+        text: '查问题',
+        collapsed: false,
+        items: [
+          { text: '命令速查', link: '/reference/cli' },
+          { text: '常见问题', link: '/reference/troubleshooting' },
+          { text: '预留题和盲考的区别', link: '/reference/architecture' }
+        ]
+      },
+      {
+        text: '研究与开发',
+        collapsed: false,
+        items: [
           { text: '我们为什么做这个项目', link: '/guide/core' },
-          { text: '它是什么、怎么工作', link: '/guide/overview' },
-          { text: '安装和配置', link: '/guide/installation' }
-        ]
-      },
-      {
-        text: '教程',
-        collapsed: false,
-        items: [
-          { text: '教程 1：跑通示例项目', link: '/tutorials/quickstart' },
-          { text: '直接接入已有文件程序', link: '/tutorials/connect' },
-          { text: '旧版：接入自己的程序', link: '/tutorials/hello-world' },
-          { text: '旧版：signoff-bot', link: '/tutorials/custom-app' }
-        ]
-      },
-      {
-        text: '旧版使用指南',
-        collapsed: false,
-        items: [
-          { text: '准备题目', link: '/modules/tasks' },
-          { text: '接入产品', link: '/modules/products' },
-          { text: '运行优化', link: '/modules/optimization' },
-          { text: '看结果和导出', link: '/modules/results' }
-        ]
-      },
-      {
-        text: '旧版参考',
-        collapsed: false,
-        items: [
-          { text: '命令和配置', link: '/reference/cli' },
-          { text: '排障', link: '/reference/troubleshooting' },
-          { text: '规则和隔离', link: '/reference/architecture' }
+          { text: '进阶指南', link: 'https://github.com/Xi0ng-Jun/harness-builder/blob/main/docs/README.md' },
+          { text: '贡献者指南', link: 'https://github.com/Xi0ng-Jun/harness-builder/blob/main/CONTRIBUTING.md' }
         ]
       }
     ],
