@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -72,6 +73,35 @@ func caps(values Object) string {
 	return strings.Join(parts, ", ")
 }
 
+func solverSettingsText(raw any) string {
+	values, _ := raw.(Object)
+	if len(values) == 0 {
+		return "none"
+	}
+	parts := make([]string, 0, len(values))
+	for _, key := range slices.Sorted(maps.Keys(values)) {
+		var text string
+		switch v := values[key].(type) {
+		case json.Number:
+			text = v.String()
+		case int, int64:
+			text = fmt.Sprint(v)
+		case float64:
+			text = strconv.FormatFloat(v, 'f', -1, 64)
+		case string:
+			if v != "" && !strings.ContainsAny(v, " \t\r\n,=\"") {
+				text = v
+			} else {
+				text = strconv.Quote(v)
+			}
+		default:
+			text = fmt.Sprint(v)
+		}
+		parts = append(parts, key+"="+text)
+	}
+	return strings.Join(parts, ", ")
+}
+
 func (d *developer) prepare() error {
 	var err error
 	d.workspace, err = ensure(d.State, "workspace")
@@ -127,10 +157,10 @@ func (d *developer) prepare() error {
 		devSecondsText = fmt.Sprint(limits["dev_seconds"])
 	}
 	rendered := strings.NewReplacer("{{", "{", "}}", "}", "{bin}", d.dir, "{snapshot}", snapshot,
-		"{researcher}", d.researcher, "{delivery_check}", "trial",
+		"{researcher}", d.researcher, "{delivery_check}", d.deliveryCheckMode(),
 		"{tasks}", d.practiceDir(), "{materials}", d.materials,
 		"{practice}", strings.Join(d.Plan.Project.Tasks.Practice, ", "), "{records}", filepath.Join(d.State, "dev"),
-		"{versions}", d.versionPath(""), "{workspace}", d.workspace, "{solver_settings}", "none",
+		"{versions}", d.versionPath(""), "{workspace}", d.workspace, "{solver_settings}", solverSettingsText(d.Plan.Inputs["settings"]),
 		"{run_seconds}", fmt.Sprint(limits["run_seconds"]), "{dev_seconds}", devSecondsText,
 		"{run_budget}", caps(limits["run_budget"].(Object)), "{dev_budget}", caps(devBudget)).Replace(templates["brief.md"].(string))
 	if d.researcher != "" {

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,7 +21,8 @@ import (
 
 type Endpoint struct{ URL, Key, Header, Prefix string }
 type Config struct {
-	Lifetime          context.Context `json:"-"`
+	Lifetime          context.Context  `json:"-"`
+	Now               func() time.Time `json:"-"`
 	Solver            Endpoint
 	Developer         *Endpoint
 	Listen, Host, Log string
@@ -37,6 +39,48 @@ type credential struct {
 	budget
 	owner, pool, model, role string
 	closed                   bool
+
+	reserved          int
+	infAdmitted       int64
+	infSettled        int64
+	infSuccess        int64
+	infUpstreamErrors int64
+	infInFlight       int
+	auxAdmitted       int64
+	auxSettled        int64
+	auxInFlight       int
+
+	rules         []ruleState
+	paramChecked  int64
+	firstFailPath string
+	firstFailRule string
+
+	issuedAt      time.Time
+	waitActive    int
+	waitBusySince time.Time
+	waitWall      float64
+	waitClosed    bool
+}
+
+func (c *credential) checkParams(req object) {
+	c.paramChecked++
+	for i := range c.rules {
+		r := &c.rules[i]
+		val, present := lookupDotted(req, r.Path)
+		if !present {
+			r.Missing++
+			if c.firstFailPath == "" {
+				c.firstFailPath, c.firstFailRule = r.Path, r.Name
+			}
+			continue
+		}
+		if !strictJSONEqual(val, r.Value) {
+			r.Mismatched++
+			if c.firstFailPath == "" {
+				c.firstFailPath, c.firstFailRule = r.Path, r.Name
+			}
+		}
+	}
 }
 
 type Gateway struct {
@@ -101,6 +145,13 @@ func New(cfg Config) (*Gateway, error) {
 	return g, nil
 }
 
+func (g *Gateway) now() time.Time {
+	if g.cfg.Now != nil {
+		return g.cfg.Now()
+	}
+	return time.Now()
+}
+
 func (g *Gateway) pool(name string) *budget {
 	if g.pools[name] == nil {
 		g.pools[name] = &budget{usage: newUsage()}
@@ -131,6 +182,10 @@ func (g *Gateway) PoolUsage(pool string) object {
 }
 
 func (g *Gateway) Issue(owner, pool, model string, caps Caps, role string) (string, error) {
+	return g.IssueWithRules(owner, pool, model, caps, role, nil)
+}
+
+func (g *Gateway) IssueWithRules(owner, pool, model string, caps Caps, role string, rules []Rule) (string, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.failed != nil {
@@ -150,9 +205,84 @@ func (g *Gateway) Issue(owner, pool, model string, caps Caps, role string) (stri
 		return "", err
 	}
 	key := "hb-" + base64.RawURLEncoding.EncodeToString(raw)
-	g.creds[key] = &credential{budget: budget{usage: newUsage(), caps: maps.Clone(caps)}, owner: owner, pool: pool, model: model, role: role}
+	g.creds[key] = &credential{
+		budget:   budget{usage: newUsage(), caps: maps.Clone(caps)},
+		owner:    owner,
+		pool:     pool,
+		model:    model,
+		role:     role,
+		rules:    normalizeRules(model, rules),
+		issuedAt: g.now(),
+	}
 	g.pool(pool)
 	return key, nil
+}
+
+func (g *Gateway) beginWait(c *credential, at time.Time) {
+	if c == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if c.waitClosed {
+		return
+	}
+	if at.Before(c.issuedAt) {
+		at = c.issuedAt
+	}
+	if c.waitActive == 0 {
+		c.waitBusySince = at
+	}
+	c.waitActive++
+}
+
+func (g *Gateway) endWait(c *credential, at time.Time) {
+	if c == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if c.waitActive <= 0 {
+		return
+	}
+	c.waitActive--
+	if !c.waitClosed && c.waitActive == 0 {
+		if at.After(c.waitBusySince) {
+			c.waitWall += at.Sub(c.waitBusySince).Seconds()
+		}
+		c.waitBusySince = time.Time{}
+	}
+}
+
+func (g *Gateway) sealWaitLocked(c *credential, windowStart, windowEnd time.Time) {
+	if c.waitClosed {
+		return
+	}
+	cutoff := windowEnd
+	if cutoff.IsZero() {
+		cutoff = g.now()
+	}
+	c.waitClosed = true
+	if c.waitActive > 0 && cutoff.After(c.waitBusySince) {
+		c.waitWall += cutoff.Sub(c.waitBusySince).Seconds()
+	}
+	c.waitBusySince = time.Time{}
+	if !windowStart.IsZero() && cutoff.After(windowStart) {
+		c.waitWall = min(c.waitWall, cutoff.Sub(windowStart).Seconds())
+	}
+}
+
+// SealKey revokes key and freezes its wall-clock wait union at windowEnd
+// before CloseKey waits for any in-flight settlements.
+func (g *Gateway) SealKey(key string, windowStart, windowEnd time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	c := g.creds[key]
+	if c == nil {
+		return
+	}
+	c.closed = true
+	g.sealWaitLocked(c, windowStart, windowEnd)
 }
 
 // Called with mu held. Notifications replace the channel under the same lock
@@ -192,12 +322,45 @@ func (g *Gateway) CloseKey(key string, timeout time.Duration) (object, error) {
 		return nil, errors.New("unknown key")
 	}
 	c.closed = true
+	g.sealWaitLocked(c, time.Time{}, g.now())
 	g.wait(&c.active, timeout)
 	if g.failed != nil {
 		return nil, g.failed
 	}
 	out := c.report(true)
-	out["owner"], out["pool"], out["model"], out["caps"], out["in_flight_at_close"] = c.owner, c.pool, c.model, c.caps, c.active
+	out["owner"], out["pool"], out["model"], out["caps"], out["in_flight_at_close"] = c.owner, c.pool, c.model, maps.Clone(c.caps), c.reserved
+	out["wait_wall_seconds"] = math.RoundToEven(c.waitWall*1000) / 1000
+	out["inference"] = object{
+		"admitted":             c.infAdmitted,
+		"settled":              c.infSettled,
+		"in_flight_at_close":   c.infInFlight,
+		"successful_responses": c.infSuccess,
+		"upstream_errors":      c.infUpstreamErrors,
+		"auxiliary_requests":   c.auxAdmitted,
+	}
+	ruleRows := make([]object, 0, len(c.rules))
+	for _, r := range c.rules {
+		ruleRows = append(ruleRows, object{
+			"name":       r.Name,
+			"path":       r.Path,
+			"expected":   r.Value,
+			"missing":    r.Missing,
+			"mismatched": r.Mismatched,
+		})
+	}
+	var failPath, failRule any
+	if c.firstFailPath != "" {
+		failPath = c.firstFailPath
+	}
+	if c.firstFailRule != "" {
+		failRule = c.firstFailRule
+	}
+	out["param_checks"] = object{
+		"checked":            c.paramChecked,
+		"first_failure_path": failPath,
+		"first_failure_rule": failRule,
+		"rules":              ruleRows,
+	}
 	if c.role == "developer" {
 		out["upstream"] = c.role
 	}
@@ -209,40 +372,71 @@ type refusal struct {
 	kind, message, reason string
 }
 
-func (g *Gateway) admit(token, method string, req object) (*credential, *refusal) {
+func hasPrefix(items []string, prefix string) bool {
+	for _, s := range items {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *Gateway) admit(token, method, rawURI string, req object) (*credential, bool, *refusal) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	c := g.creds[token]
 	if c == nil || c.closed {
-		return nil, &refusal{401, "authentication_error", "unknown or revoked key", ""}
+		return nil, false, &refusal{401, "authentication_error", "unknown or revoked key", ""}
 	}
 	c.active++
 	g.active++
 	if g.failed != nil {
-		return c, &refusal{503, "api_error", "usage log unavailable", "budget"}
+		return c, false, &refusal{503, "api_error", "usage log unavailable", "budget"}
 	}
-	if !g.deadline.IsZero() && !time.Now().Before(g.deadline) {
-		return c, &refusal{403, "permission_error", "project time expired", "budget"}
+	if !g.deadline.IsZero() && !g.now().Before(g.deadline) {
+		return c, false, &refusal{403, "permission_error", "project time expired", "budget"}
 	}
 	if method != "GET" && req["model"] != c.model {
-		return c, &refusal{403, "permission_error", "model not allowed; this key may use " + c.model, "model"}
+		return c, false, &refusal{403, "permission_error", "model not allowed; this key may use " + c.model, "model"}
 	}
 	p := g.pool(c.pool)
 	over := append(c.exceeded(c.caps), p.exceeded(p.caps)...)
-	if limit, ok := p.caps["requests"]; ok && p.counts["requests"]+int64(p.active) >= limit {
+	if limit, ok := c.caps["requests"]; ok && c.counts["requests"]+int64(c.reserved) >= limit && !hasPrefix(over, "requests ") {
+		over = append(over, "credential request slots exhausted")
+	}
+	if limit, ok := p.caps["requests"]; ok && p.counts["requests"]+int64(p.active) >= limit && !hasPrefix(over, "requests ") {
 		over = append(over, "pool request slots exhausted")
 	}
 	if len(over) > 0 {
-		return c, &refusal{403, "permission_error", "budget reached: " + strings.Join(over, "; "), "budget"}
+		return c, false, &refusal{403, "permission_error", "budget reached: " + strings.Join(over, "; "), "budget"}
 	}
+	up := g.cfg.Solver
+	if c.role == "developer" && g.cfg.Developer != nil {
+		up = *g.cfg.Developer
+	}
+	aux := isAuxiliary(up, method, rawURI)
+	c.reserved++
 	p.active++
-	return c, nil
+	if aux {
+		c.auxAdmitted++
+		c.auxInFlight++
+	} else {
+		c.infAdmitted++
+		c.infInFlight++
+		c.checkParams(req)
+	}
+	return c, aux, nil
 }
 
-func (g *Gateway) settle(c *credential, u *usage, entry object, denied *refusal) error {
+func (g *Gateway) settle(c *credential, u *usage, entry object, denied *refusal, aux bool) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if denied == nil {
+		if aux {
+			entry["category"] = "auxiliary"
+		} else {
+			entry["category"] = "inference"
+		}
 		maps.Copy(entry, u.report(false))
 	} else {
 		entry["refused"] = denied.message
@@ -254,7 +448,17 @@ func (g *Gateway) settle(c *credential, u *usage, entry object, denied *refusal)
 		c.add(u, params)
 		p.add(u, params)
 		if denied == nil {
+			c.reserved--
 			p.active--
+			if aux {
+				c.auxInFlight--
+				c.auxSettled++
+			} else {
+				c.infInFlight--
+				c.infSettled++
+				c.infSuccess += u.counts["successful_responses"]
+				c.infUpstreamErrors += u.counts["upstream_errors"]
+			}
 		}
 		c.active--
 		g.active--

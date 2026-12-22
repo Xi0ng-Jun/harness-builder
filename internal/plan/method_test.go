@@ -31,12 +31,12 @@ func TestLoadMethodResourcesParity(t *testing.T) {
 		templates []string
 	}{
 		"default": {
-			id:        "cd6904f0c8364ea8e3f6232f0b4f73b1ce3c49727105b5b2368c7811aea50f5f",
+			id:        "1e8ae6caa9b6e49a1583a3b5bca4deb74d99bf9c0b31fe699934401175035b76",
 			tools:     []string{"run", "score", "enter", "deliver", "status"},
 			templates: []string{"brief.md"},
 		},
 		"research-v1": {
-			id:        "2c87c116b982246fafed307b1aa334ebeb7dbbbe5c1de8d7cab74c587031d24f",
+			id:        "7c22a4d5b52d5f9592119416a389187de2af545632097fb10f52cc6628c39afa",
 			tools:     []string{"run", "score", "enter", "deliver", "status", "history", "compare", "diff", "restore", "run-many"},
 			templates: []string{"brief.md", "progress.md"},
 		},

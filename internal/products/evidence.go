@@ -19,6 +19,95 @@ import (
 // Python. share is gateway_wait_share_max (nil when not configured).
 // Configured request paths are checked with "model" first, then in sorted
 // order, so the reported path is deterministic.
+// CheckWaitShare validates gateway_wait_share_max against the credential's
+// wall-clock wait union (wait_wall_seconds). It never falls back to the
+// cumulative wait_seconds field on receipts without union evidence.
+func CheckWaitShare(meta, usage map[string]any, share any) (string, error) {
+	if share == nil {
+		return "", nil
+	}
+	limit, ok := pyNumber(share)
+	if !ok || limit > 1 {
+		return "", errors.New("invalid gateway_wait_share_max")
+	}
+	if meta["timed_out"] != true {
+		return "", nil
+	}
+	elapsed, okElapsed := pyNumber(meta["elapsed_seconds"])
+	wait, okWait := pyNumber(usage["wait_wall_seconds"])
+	if !okElapsed || elapsed <= 0 || !okWait {
+		return "missing or malformed gateway timing evidence", nil
+	}
+	if wait > elapsed*limit {
+		return "model wait exceeded configured share of solver time", nil
+	}
+	return "", nil
+}
+
+func validateShare(share any) error {
+	if share == nil {
+		return nil
+	}
+	limit, ok := pyNumber(share)
+	if !ok || limit > 1 {
+		return errors.New("invalid gateway_wait_share_max")
+	}
+	return nil
+}
+
+func isOmittedChars(v any) bool {
+	obj, ok := v.(map[string]any)
+	if !ok || len(obj) != 1 {
+		return false
+	}
+	n, ok := pyInt(obj["omitted_chars"])
+	return ok && n.Sign() >= 0
+}
+
+func checkLegacyPath(usage map[string]any, expectedTotal *big.Int, path string, target any) (string, error) {
+	raw, present := usage["request_params"]
+	if !present {
+		return "insufficient parameter evidence for " + path, nil
+	}
+	groups, ok := raw.([]any)
+	if !ok {
+		return "", errors.New("malformed request_params")
+	}
+	count := new(big.Int)
+	for _, item := range groups {
+		group, ok := item.(map[string]any)
+		if !ok {
+			return "", errors.New("malformed request_params")
+		}
+		n, ok := pyInt(group["requests"])
+		if !ok || n.Sign() <= 0 {
+			return "incomplete request accounting", nil
+		}
+		count.Add(count, n)
+		if group["params"] == nil {
+			return "insufficient parameter evidence: request_params summarized", nil
+		}
+		value := group["params"]
+		for _, key := range strings.Split(path, ".") {
+			if isOmittedChars(value) {
+				return "insufficient parameter evidence: request_params truncated", nil
+			}
+			obj, _ := value.(map[string]any)
+			value = obj[key]
+		}
+		if isOmittedChars(value) {
+			return "insufficient parameter evidence: request_params truncated", nil
+		}
+		if !pyEqual(value, target, true) {
+			return "gateway did not observe the configured " + path, nil
+		}
+	}
+	if count.Cmp(expectedTotal) != 0 {
+		return "incomplete request accounting", nil
+	}
+	return "", nil
+}
+
 func Issue(meta, usage map[string]any, rules map[string]Setting, share any, noModel bool) (string, error) {
 	if meta["isolation_passed"] != true {
 		return "task environment did not pass isolation checks", nil
@@ -28,6 +117,14 @@ func Issue(meta, usage map[string]any, rules map[string]Setting, share any, noMo
 	}
 	if noModel {
 		return "", nil
+	}
+	if err := validateShare(share); err != nil {
+		return "", err
+	}
+	_, hasInf := usage["inference"]
+	_, hasPC := usage["param_checks"]
+	if hasInf || hasPC {
+		return issueWithAdmissionEvidence(meta, usage, rules, share)
 	}
 	requests, ok := pyInt(usage["requests"])
 	if !ok || requests.Sign() <= 0 {
@@ -42,20 +139,13 @@ func Issue(meta, usage map[string]any, rules map[string]Setting, share any, noMo
 			return "upstream errors and no successful model response", nil
 		}
 	}
-	if share != nil {
-		limit, ok := pyNumber(share)
-		if !ok || limit > 1 {
-			return "", errors.New("invalid gateway_wait_share_max")
-		}
-		if meta["timed_out"] == true {
-			elapsed, okElapsed := pyNumber(meta["elapsed_seconds"])
-			wait, okWait := pyNumber(usage["wait_seconds"])
-			if !okElapsed || !okWait {
-				return "missing or malformed gateway timing evidence", nil
-			}
-			if wait > elapsed*limit {
-				return "model wait exceeded configured share of solver time", nil
-			}
+	if reason, err := CheckWaitShare(meta, usage, share); err != nil || reason != "" {
+		return reason, err
+	}
+	if rawInFlight, present := usage["in_flight_at_close"]; present && rawInFlight != nil {
+		inFlight, ok := pyInt(rawInFlight)
+		if !ok || inFlight.Sign() < 0 || inFlight.Sign() > 0 {
+			return "incomplete request accounting", nil
 		}
 	}
 	paths, expected, err := expectedParams(meta, rules)
@@ -79,11 +169,20 @@ func Issue(meta, usage map[string]any, rules map[string]Setting, share any, noMo
 			return "incomplete request accounting", nil
 		}
 		count.Add(count, n)
+		if group["params"] == nil {
+			return "insufficient parameter evidence: request_params summarized", nil
+		}
 		for _, path := range paths {
 			value := group["params"]
 			for _, key := range strings.Split(path, ".") {
+				if isOmittedChars(value) {
+					return "insufficient parameter evidence: request_params truncated", nil
+				}
 				obj, _ := value.(map[string]any)
 				value = obj[key]
+			}
+			if isOmittedChars(value) {
+				return "insufficient parameter evidence: request_params truncated", nil
 			}
 			if !pyEqual(value, expected[path], true) {
 				return "gateway did not observe the configured " + path, nil
@@ -94,6 +193,173 @@ func Issue(meta, usage map[string]any, rules map[string]Setting, share any, noMo
 		return "incomplete request accounting", nil
 	}
 	return "", nil
+}
+
+func parseAdmissionEvidence(usage map[string]any) (admitted, settled, inFlight, succ, upErr, aux, checked *big.Int, ruleMap map[string]map[string]any, ok bool) {
+	infObj, ok1 := usage["inference"].(map[string]any)
+	pcObj, ok2 := usage["param_checks"].(map[string]any)
+	if !ok1 || !ok2 {
+		return nil, nil, nil, nil, nil, nil, nil, nil, false
+	}
+	nonNeg := func(obj map[string]any, key string) (*big.Int, bool) {
+		n, valid := pyInt(obj[key])
+		return n, valid && n.Sign() >= 0
+	}
+	var v1, v2, v3, v4, v5, v6, v7 bool
+	admitted, v1 = nonNeg(infObj, "admitted")
+	settled, v2 = nonNeg(infObj, "settled")
+	inFlight, v3 = nonNeg(infObj, "in_flight_at_close")
+	succ, v4 = nonNeg(infObj, "successful_responses")
+	upErr, v5 = nonNeg(infObj, "upstream_errors")
+	aux, v6 = nonNeg(infObj, "auxiliary_requests")
+	checked, v7 = nonNeg(pcObj, "checked")
+	if !v1 || !v2 || !v3 || !v4 || !v5 || !v6 || !v7 {
+		return nil, nil, nil, nil, nil, nil, nil, nil, false
+	}
+	sum := new(big.Int).Add(settled, inFlight)
+	if admitted.Cmp(sum) != 0 || checked.Cmp(admitted) != 0 {
+		return nil, nil, nil, nil, nil, nil, nil, nil, false
+	}
+	rawRules, isList := pcObj["rules"].([]any)
+	if !isList {
+		return nil, nil, nil, nil, nil, nil, nil, nil, false
+	}
+	ruleMap = make(map[string]map[string]any, len(rawRules))
+	for _, item := range rawRules {
+		row, isObj := item.(map[string]any)
+		if !isObj {
+			return nil, nil, nil, nil, nil, nil, nil, nil, false
+		}
+		path, isStr := row["path"].(string)
+		if !isStr || path == "" {
+			return nil, nil, nil, nil, nil, nil, nil, nil, false
+		}
+		if _, dup := ruleMap[path]; dup {
+			return nil, nil, nil, nil, nil, nil, nil, nil, false
+		}
+		ruleMap[path] = row
+	}
+	return admitted, settled, inFlight, succ, upErr, aux, checked, ruleMap, true
+}
+
+func issueWithAdmissionEvidence(meta, usage map[string]any, rules map[string]Setting, share any) (string, error) {
+	admitted, settled, inFlight, succ, upErr, aux, _, ruleMap, ok := parseAdmissionEvidence(usage)
+	if !ok {
+		return "incomplete request accounting", nil
+	}
+	if admitted.Sign() == 0 {
+		return "no model requests recorded", nil
+	}
+	paths, expected, err := expectedParams(meta, rules)
+	if err != nil {
+		return "", err
+	}
+	for _, path := range paths {
+		if row, exists := ruleMap[path]; exists {
+			missing, okM := pyInt(row["missing"])
+			mismatched, okX := pyInt(row["mismatched"])
+			if !okM || missing.Sign() < 0 || !okX || mismatched.Sign() < 0 {
+				return "incomplete request accounting", nil
+			}
+			if !pyEqual(row["expected"], expected[path], true) {
+				return "insufficient parameter evidence for " + path, nil
+			}
+			if missing.Sign() > 0 || mismatched.Sign() > 0 {
+				return "gateway did not observe the configured " + path, nil
+			}
+			continue
+		}
+		if inFlight.Sign() > 0 || aux.Sign() > 0 {
+			return "insufficient parameter evidence for " + path, nil
+		}
+		reason, err := checkLegacyPath(usage, admitted, path, expected[path])
+		if err != nil || reason != "" {
+			return reason, err
+		}
+	}
+	if succ.Sign() == 0 && upErr.Sign() > 0 {
+		return "upstream errors and no successful model response", nil
+	}
+	if settled.Sign() == 0 {
+		return "incomplete request accounting: no settled model response", nil
+	}
+	return CheckWaitShare(meta, usage, share)
+}
+
+// OrdinaryIssue judges non-product native solver runs that check only the
+// configured model (plus wait-share when timed out and configured).
+func OrdinaryIssue(meta, usage map[string]any, share any) (string, error) {
+	if err := validateShare(share); err != nil {
+		return "", err
+	}
+	model, _ := meta["model"].(string)
+	if model == "" {
+		return "No successful response or inconsistent model accounting", nil
+	}
+	_, hasInf := usage["inference"]
+	_, hasPC := usage["param_checks"]
+	if hasInf || hasPC {
+		admitted, _, _, succ, _, _, _, ruleMap, ok := parseAdmissionEvidence(usage)
+		if !ok || admitted.Sign() <= 0 {
+			return "No successful response or inconsistent model accounting", nil
+		}
+		row, exists := ruleMap["model"]
+		if !exists {
+			return "Insufficient request parameter evidence", nil
+		}
+		missing, okM := pyInt(row["missing"])
+		mismatched, okX := pyInt(row["mismatched"])
+		if !okM || missing.Sign() < 0 || !okX || mismatched.Sign() < 0 {
+			return "No successful response or inconsistent model accounting", nil
+		}
+		if !pyEqual(row["expected"], model, true) || missing.Sign() > 0 || mismatched.Sign() > 0 {
+			return "No successful response or inconsistent model accounting", nil
+		}
+		if succ.Sign() <= 0 {
+			return "No successful response or inconsistent model accounting", nil
+		}
+		return CheckWaitShare(meta, usage, share)
+	}
+	requests, okR := pyInt(usage["requests"])
+	succ, okS := pyInt(usage["successful_responses"])
+	if !okR || requests.Sign() <= 0 || !okS || succ.Sign() <= 0 {
+		return "No successful response or inconsistent model accounting", nil
+	}
+	if rawInFlight, present := usage["in_flight_at_close"]; present && rawInFlight != nil {
+		inFlight, ok := pyInt(rawInFlight)
+		if !ok || inFlight.Sign() != 0 {
+			return "No successful response or inconsistent model accounting", nil
+		}
+	}
+	reason, err := checkLegacyPath(usage, requests, "model", model)
+	if err != nil {
+		return "", err
+	}
+	if reason != "" {
+		if strings.HasPrefix(reason, "insufficient parameter evidence") {
+			return "Insufficient request parameter evidence", nil
+		}
+		return "No successful response or inconsistent model accounting", nil
+	}
+	return CheckWaitShare(meta, usage, share)
+}
+
+// ExpectedRules returns the deterministic request paths ("model" first, then
+// sorted), expected JSON values, and rule names for a solver credential.
+func ExpectedRules(model string, settings map[string]any, rules map[string]Setting) ([]string, map[string]any, map[string]string, error) {
+	if settings == nil {
+		settings = map[string]any{}
+	}
+	paths, expected, err := expectedParams(map[string]any{"model": model, "settings": settings}, rules)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	names := map[string]string{"model": "model"}
+	for key := range settings {
+		rule := rules[key]
+		names[rule.RequestPath] = key
+	}
+	return paths, expected, names, nil
 }
 
 func expectedParams(meta map[string]any, rules map[string]Setting) ([]string, map[string]any, error) {

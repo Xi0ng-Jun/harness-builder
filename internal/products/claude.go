@@ -1,6 +1,7 @@
 package products
 
 import (
+	"errors"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -60,6 +61,7 @@ func claudeEnvironment(e environ, model, sessions string) (environ, error) {
 	}
 	out := e.clone()
 	delete(out, "ANTHROPIC_AUTH_TOKEN")
+	delete(out, "CLAUDE_CODE_EFFORT_LEVEL")
 	for _, slot := range claudeModelSlots {
 		out[slot] = model
 	}
@@ -96,6 +98,7 @@ func claudeSolver(f Fixed, runtime string, args []string, e environ) (Plan, erro
 	if effort != "" {
 		env["CLAUDE_CODE_EFFORT_LEVEL"] = effort
 	}
+	delete(env, "CLAUDE_CODE_MAX_OUTPUT_TOKENS")
 	if limit != "" {
 		env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = limit
 	}
@@ -104,7 +107,48 @@ func claudeSolver(f Fixed, runtime string, args []string, e environ) (Plan, erro
 		Dirs: []string{sessions}}, nil
 }
 
+func parseClaudeDeveloperEffort(argv []string) (string, error) {
+	effort := ""
+	seen := false
+	for i := 0; i < len(argv); i++ {
+		arg := argv[i]
+		if arg == "--effort" {
+			if i+1 >= len(argv) {
+				return "", errors.New("claude-code developer: --effort requires a value")
+			}
+			val := argv[i+1]
+			i++
+			if val == "" || strings.HasPrefix(val, "-") || !slices.Contains(claudeEfforts, val) {
+				return "", errors.New("claude-code developer: unsupported --effort value; expected low, medium, high or max")
+			}
+			if seen {
+				return "", errors.New("claude-code developer: duplicate or conflicting --effort")
+			}
+			effort, seen = val, true
+			continue
+		}
+		if val, ok := strings.CutPrefix(arg, "--effort="); ok {
+			if val == "" || !slices.Contains(claudeEfforts, val) {
+				return "", errors.New("claude-code developer: unsupported --effort value; expected low, medium, high or max")
+			}
+			if seen {
+				return "", errors.New("claude-code developer: duplicate or conflicting --effort")
+			}
+			effort, seen = val, true
+			continue
+		}
+		if slices.Contains(claudeOurs, arg) {
+			i++
+		}
+	}
+	return effort, nil
+}
+
 func claudeDeveloper(args []string, e environ) (Plan, error) {
+	effort, err := parseClaudeDeveloperEffort(args)
+	if err != nil {
+		return Plan{}, err
+	}
 	if err := e.require("HB_MODEL", "HOME", "HB_BRIEF"); err != nil {
 		return Plan{}, err
 	}
@@ -118,7 +162,10 @@ func claudeDeveloper(args []string, e environ) (Plan, error) {
 	if err != nil {
 		return Plan{}, err
 	}
+	if effort != "" {
+		env["CLAUDE_CODE_EFFORT_LEVEL"] = effort
+	}
 	binary := program(runtime, "claude")
-	return Plan{Argv: append([]string{binary}, claudeArguments(args, model, "")...), Env: env.list(),
+	return Plan{Argv: append([]string{binary}, claudeArguments(args, model, effort)...), Env: env.list(),
 		Stdin: e["HB_BRIEF"], Dirs: []string{sessions}}, nil
 }

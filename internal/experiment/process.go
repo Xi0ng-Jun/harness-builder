@@ -101,6 +101,10 @@ func seal(root string) error {
 func succeeded(result Object) bool { return result["exit_code"] == 0 && result["timed_out"] == false }
 
 func (r *Runtime) worker(ctx context.Context, dir, op, task string, seconds float64, env []string, args ...string) (Object, error) {
+	return r.workerWindow(ctx, dir, op, task, seconds, env, nil, args...)
+}
+
+func (r *Runtime) workerWindow(ctx context.Context, dir, op, task string, seconds float64, env []string, onFinish func(start, end time.Time), args ...string) (Object, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -136,12 +140,18 @@ func (r *Runtime) worker(ctx context.Context, dir, op, task string, seconds floa
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	start := time.Now()
+	end := start
 	result := Object{"started": start.UTC().Format(stamp), "timed_out": false, "error": nil, "exit_code": nil}
 	if err = cmd.Start(); err != nil {
+		end = time.Now()
 		result["error"] = err.Error()
 	} else {
 		err = cmd.Wait()
 		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		end = time.Now()
+		if onFinish != nil {
+			onFinish(start, end)
+		}
 		if cmd.ProcessState == nil {
 			return nil, err
 		}
@@ -152,7 +162,7 @@ func (r *Runtime) worker(ctx context.Context, dir, op, task string, seconds floa
 		result["exit_code"] = exit
 		result["timed_out"] = errors.Is(limit.Err(), context.DeadlineExceeded)
 	}
-	result["seconds"] = math.RoundToEven(time.Since(start).Seconds()*1000) / 1000
+	result["seconds"] = math.RoundToEven(end.Sub(start).Seconds()*1000) / 1000
 	// A per-run timeout is scored. Cancellation of the entire experiment is not.
 	return result, ctx.Err()
 }

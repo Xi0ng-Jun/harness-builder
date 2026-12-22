@@ -67,6 +67,9 @@ func (v *verifier) Prepare(ctx context.Context, dest string) error {
 		artifacts[id] = v.Project.Evaluation.Artifact
 	}
 	settings := Object{"backend": "trusted-native", "tasks_dir": "tasks", "native_artifacts": artifacts, "product_runtime": filepath.Dir(v.Executable)}
+	if share, ok := v.Project.Station.Raw["gateway_wait_share_max"]; ok {
+		settings["gateway_wait_share_max"] = share
+	}
 	entry := filepath.Base(v.Executable)
 	product := Object{"version_command": []string{"/opt/hb/product/" + entry, "--version"}}
 	if sp := v.Project.SolverProduct(); sp != "" {

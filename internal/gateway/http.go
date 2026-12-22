@@ -157,7 +157,7 @@ func (g *Gateway) Ask(p Probe) (object, error) {
 }
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
+	start := g.now()
 	if r.Method != "GET" && r.Method != "POST" {
 		reply(w, 405, "invalid_request_error", "unsupported method")
 		return
@@ -175,11 +175,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "GET" {
 		req = parse(body)
 	}
-	entry := object{"time": time.Now().UTC().Format("2006-01-02T15:04:05-07:00"), "owner": nil, "pool": nil, "method": r.Method, "path": r.URL.RequestURI()}
+	entry := object{"time": g.now().UTC().Format("2006-01-02T15:04:05-07:00"), "owner": nil, "pool": nil, "method": r.Method, "path": r.URL.RequestURI()}
 	if params := parameters(req, r.Header.Get("anthropic-beta")); params != nil {
 		entry["params"] = params
 	}
-	c, denied := g.admit(key, r.Method, req)
+	c, aux, denied := g.admit(key, r.Method, r.URL.RequestURI(), req)
 	u := newUsage()
 	settled := false
 	settle := func(status int) error {
@@ -188,8 +188,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		settled = true
 		entry["status"] = status
-		u.seconds = time.Since(start).Seconds()
-		return g.settle(c, &u, entry, denied)
+		u.seconds = max(0, g.now().Sub(start).Seconds())
+		return g.settle(c, &u, entry, denied, aux)
 	}
 	defer settle(0)
 	up := g.cfg.Solver
@@ -228,9 +228,20 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	request.Header.Del(up.Header)
 	request.Header[up.Header] = []string{up.Prefix + up.Key}
 	request.Header.Set("Accept-Encoding", "identity")
-	sent := time.Now()
+	sent := g.now()
+	g.beginWait(c, sent)
+	waiting := true
+	stopWait := func(at time.Time) {
+		if waiting {
+			waiting = false
+			g.endWait(c, at)
+		}
+	}
+	defer func() { stopWait(g.now()) }()
 	resp, err := g.transport.RoundTrip(request)
-	u.wait = time.Since(sent).Seconds()
+	doneWait := g.now()
+	stopWait(doneWait)
+	u.wait = max(0, doneWait.Sub(sent).Seconds())
 	if err != nil {
 		fail()
 		return

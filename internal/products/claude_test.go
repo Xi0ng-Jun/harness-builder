@@ -178,16 +178,68 @@ func TestClaudeDeveloperPlan(t *testing.T) {
 	if plan.Stdin != brief {
 		t.Fatalf("Stdin = %q, want %q", plan.Stdin, brief)
 	}
-	wantTail := []string{"--debug", "--print", "--verbose", "--output-format", "stream-json", "--model", "dev-model", "--permission-mode", "bypassPermissions"}
+	wantTail := []string{"--debug", "--print", "--verbose", "--output-format", "stream-json", "--model", "dev-model", "--permission-mode", "bypassPermissions", "--effort", "low"}
 	if !slices.Equal(plan.Argv[1:], wantTail) {
 		t.Fatalf("args = %v, want %v", plan.Argv[1:], wantTail)
 	}
 	em := envMap(t, plan.Env)
-	if em["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:23456" || em["ANTHROPIC_API_KEY"] != "dev-key" || em["ANTHROPIC_MODEL"] != "dev-model" {
-		t.Fatalf("unexpected dev env")
+	if em["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:23456" || em["ANTHROPIC_API_KEY"] != "dev-key" || em["ANTHROPIC_MODEL"] != "dev-model" || em["CLAUDE_CODE_EFFORT_LEVEL"] != "low" {
+		t.Fatalf("unexpected dev env: %v", em)
 	}
 	if _, ok := em["ANTHROPIC_AUTH_TOKEN"]; ok {
 		t.Fatal("ANTHROPIC_AUTH_TOKEN leaked")
+	}
+	// Effort table: unset, =form, space form, missing, empty, invalid, duplicate, conflicting, inherited env.
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		extraEnv  []string
+		wantEff   string
+		wantError string
+	}{
+		{"unset", []string{"--debug"}, []string{"CLAUDE_CODE_EFFORT_LEVEL=high"}, "", ""},
+		{"space_max", []string{"--effort", "max", "--debug"}, []string{"CLAUDE_CODE_EFFORT_LEVEL=low"}, "max", ""},
+		{"eq_medium", []string{"--effort=medium"}, nil, "medium", ""},
+		{"missing_val", []string{"--effort"}, nil, "", "requires a value"},
+		{"flag_as_val", []string{"--effort", "--debug"}, nil, "", "unsupported --effort"},
+		{"empty_eq", []string{"--effort="}, nil, "", "unsupported --effort"},
+		{"typo", []string{"--effort", "typo"}, nil, "", "unsupported --effort"},
+		{"dup_same", []string{"--effort", "max", "--effort=max"}, nil, "", "duplicate"},
+		{"conflict", []string{"--effort", "low", "--effort", "max"}, nil, "", "duplicate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := Develop("claude-code", tc.args, append(slices.Clone(tc.extraEnv), env...))
+			if tc.wantError != "" {
+				wantError(t, err, tc.wantError)
+				return
+			}
+			if err != nil {
+				t.Fatalf("Develop(%v): %v", tc.args, err)
+			}
+			m := envMap(t, p.Env)
+			if tc.wantEff == "" {
+				if slices.Contains(p.Argv, "--effort") {
+					t.Fatalf("unexpected --effort in %v", p.Argv)
+				}
+				if _, ok := m["CLAUDE_CODE_EFFORT_LEVEL"]; ok {
+					t.Fatalf("inherited CLAUDE_CODE_EFFORT_LEVEL leaked: %q", m["CLAUDE_CODE_EFFORT_LEVEL"])
+				}
+			} else {
+				if count := 0; func() int {
+					for _, a := range p.Argv {
+						if a == "--effort" || strings.HasPrefix(a, "--effort=") {
+							count++
+						}
+					}
+					return count
+				}() != 1 || value(t, p.Argv[1:], "--effort") != tc.wantEff {
+					t.Fatalf("argv = %v, want single --effort %s", p.Argv, tc.wantEff)
+				}
+				if m["CLAUDE_CODE_EFFORT_LEVEL"] != tc.wantEff {
+					t.Fatalf("CLAUDE_CODE_EFFORT_LEVEL = %q, want %q", m["CLAUDE_CODE_EFFORT_LEVEL"], tc.wantEff)
+				}
+			}
+		})
 	}
 	wantDir := filepath.Join(home, ".claude")
 	if em["CLAUDE_CONFIG_DIR"] != wantDir || !slices.Equal(plan.Dirs, []string{wantDir}) {

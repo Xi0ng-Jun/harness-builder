@@ -25,10 +25,10 @@ delivery. Leave a short handoff in {workspace}/research/progress.md.
 - `hb restore V --to candidates/NAME` creates a separate writable copy.
 - `hb deliver --version V` nominates one saved version. Last nomination counts.
   Include executable start and a MANIFEST.md describing changes and evidence.
-  Only that folder travels. A clean trial checks operability, not improvement.
+  Only that folder travels. A clean delivery check ({delivery_check}; static runs no trial) checks operability, not improvement.
 
 Run: {run_seconds} s, {run_budget}. Development (shared with runs): {dev_seconds} s,
-{dev_budget}. Fixed solver settings: {solver_settings}.
+{dev_budget}. Fixed solver settings: {solver_settings}. Delivery check: {delivery_check}.
 
 # Ledger snapshot (authoritative over notes; refresh with hb status)
 

@@ -211,6 +211,13 @@ func (s *Session) saveTree(src, note string) (string, string, error) {
 	return version, hash, s.append(event{"harness_saved", data})
 }
 
+func (r *Runtime) deliveryCheckMode() string {
+	if r.Plan != nil && r.Plan.Scenario != nil && r.Plan.Scenario.Developer["delivery_check"] == "static" {
+		return "static"
+	}
+	return "trial"
+}
+
 func (r *Runtime) delivery(version string) (string, error) {
 	return r.deliveryTask(version, "")
 }
@@ -224,7 +231,7 @@ func (r *Runtime) deliveryTask(version, task string) (string, error) {
 	} else if r.Plan.Session.Sides[task] != "practice" {
 		return "", fmt.Errorf("task %q is not a practice task", task)
 	}
-	static := r.Plan.Scenario != nil && r.Plan.Scenario.Developer["delivery_check"] == "static"
+	static := r.deliveryCheckMode() == "static"
 	if !versionName.MatchString(version) {
 		return "", errors.New("invalid nominated version")
 	}

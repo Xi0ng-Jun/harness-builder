@@ -10,6 +10,7 @@ import (
 type operation struct {
 	Op, Owner, Pool, Model, Role, Key, Path string
 	Caps                                    Caps
+	Rules                                   []Rule
 	Seconds                                 *float64
 	Deadline                                int64
 }
@@ -21,7 +22,7 @@ func (g *Gateway) execute(op operation) (any, error) {
 	}
 	switch op.Op {
 	case "issue":
-		return g.Issue(op.Owner, op.Pool, op.Model, op.Caps, op.Role)
+		return g.IssueWithRules(op.Owner, op.Pool, op.Model, op.Caps, op.Role, op.Rules)
 	case "close":
 		return g.CloseKey(op.Key, wait)
 	case "idle":

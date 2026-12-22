@@ -12,6 +12,7 @@ import (
 
 	"harness-builder/internal/gateway"
 	"harness-builder/internal/identity"
+	"harness-builder/internal/products"
 )
 
 type attempt struct {
@@ -89,6 +90,29 @@ func (r *Runtime) invalid(ctx context.Context, dir string, a attempt) (Object, e
 	return result, nil
 }
 
+func (r *Runtime) solverRules(model string) ([]gateway.Rule, error) {
+	if sp := r.Plan.Project.SolverProduct(); sp != "" {
+		desc, err := products.Lookup(sp)
+		if err != nil {
+			return nil, err
+		}
+		settings, _ := r.Plan.Inputs["settings"].(Object)
+		paths, expected, names, err := products.ExpectedRules(model, settings, desc.Settings)
+		if err != nil {
+			return nil, err
+		}
+		rules := make([]gateway.Rule, 0, len(paths))
+		for _, path := range paths {
+			rules = append(rules, gateway.Rule{Name: names[path], Path: path, Value: expected[path]})
+		}
+		return rules, nil
+	}
+	if model == "" {
+		return nil, nil
+	}
+	return []gateway.Rule{{Name: "model", Path: "model", Value: model}}, nil
+}
+
 func (r *Runtime) solve(ctx context.Context, dir string, a attempt) (Object, Object, error) {
 	out := filepath.Join(dir, "out")
 	if err := os.Mkdir(out, 0700); err != nil {
@@ -99,7 +123,11 @@ func (r *Runtime) solve(ctx context.Context, dir string, a attempt) (Object, Obj
 		caps = gateway.Caps{"requests": 0}
 	}
 	model := r.Plan.Project.Agent.Model
-	key, err := r.proxy.Issue(filepath.Join(a.area, "runs", filepath.Base(dir)), a.pool, model, caps, "solver")
+	rules, err := r.solverRules(model)
+	if err != nil {
+		return nil, nil, err
+	}
+	key, err := r.proxy.IssueWithRules(filepath.Join(a.area, "runs", filepath.Base(dir)), a.pool, model, caps, "solver", rules)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -107,7 +135,9 @@ func (r *Runtime) solve(ctx context.Context, dir string, a attempt) (Object, Obj
 	if a.noModel {
 		env = append(env, "HB_NO_MODEL=1")
 	}
-	result, runErr := r.worker(ctx, dir, "run", a.task, a.seconds, env)
+	result, runErr := r.workerWindow(ctx, dir, "run", a.task, a.seconds, env, func(start, end time.Time) {
+		r.proxy.SealKey(key, start, end)
+	})
 	wait := 5 * time.Second
 	if !r.Deadline.IsZero() {
 		wait = min(wait, max(0, time.Until(r.Deadline)))
@@ -120,7 +150,18 @@ func (r *Runtime) solve(ctx context.Context, dir string, a attempt) (Object, Obj
 	if err != nil {
 		return nil, nil, err
 	}
-	return result, usage, errors.Join(runErr, store(filepath.Join(dir, "usage.json"), usage))
+	var runMetaErr error
+	if r.Plan.Scenario == nil && result != nil {
+		runMeta := Object{
+			"timed_out":       result["timed_out"],
+			"elapsed_seconds": result["seconds"],
+			"exit_code":       result["exit_code"],
+			"started":         result["started"],
+			"error":           result["error"],
+		}
+		runMetaErr = store(filepath.Join(dir, "run_result.json"), runMeta)
+	}
+	return result, usage, errors.Join(runErr, runMetaErr, store(filepath.Join(dir, "usage.json"), usage))
 }
 
 // Judge every completed attempt, including a failed solver process. Only the

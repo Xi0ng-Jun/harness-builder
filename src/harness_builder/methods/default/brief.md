@@ -17,7 +17,7 @@ the result with the general agent as it was. Your cost is model tokens and time.
 - {records}: every run, scoring and environment command you asked for, complete:
   runs/rNNNN/out (the run's whole output = its product), runs/rNNNN/score (the raw
   output of the official scoring), logs, usage.json, record.json. Read-only.
-  {records}/trial holds the trial runs of delivery checks, in the same form.
+  {records}/trial holds any trial runs of delivery checks, in the same form.
   If the researcher ran v0 on practice tasks before you started (a baseline), those
   runs are here too, in the same form; `hb status` lists them under baseline_runs.
 - {versions}: every harness version (v0 = the general agent as it was). Read-only.
@@ -61,10 +61,11 @@ A harness folder with two things at its top level:
    was added (which material, or what you saw in which run); what
    would happen without it.
 
-Before the exam the delivered version is tried once on a practice task in a fresh
-environment; anything that only works inside this sandbox will fail there. If the
-trial fails the delivery is sent back: `hb status` shows why and where its records
-are, and you may deliver again.
+Delivery check: {delivery_check} (static checks only the saved folder and runs no
+trial). When trial, before the exam the delivered version is tried once on a
+practice task in a fresh environment; anything that only works inside this sandbox
+will fail there. If the delivery check fails the delivery is sent back: `hb status`
+shows why and where any trial records are, and you may deliver again.
 
 # Restarts
 

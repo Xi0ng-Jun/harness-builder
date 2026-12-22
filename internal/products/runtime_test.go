@@ -181,14 +181,62 @@ func TestIssueEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	meta := decodeObj(t, `{"isolation_passed":true,"agent_started":true,"elapsed_seconds":4,"model":"unit","settings":{"reasoning_effort":"high","max_output_tokens":"100"}}`)
-	usage := decodeObj(t, `{"requests":2,"wait_seconds":2,"request_params":[{"requests":2,"params":{"model":"unit","output_config":{"effort":"high"},"max_tokens":100}}]}`)
+	meta := decodeObj(t, `{"isolation_passed":true,"agent_started":true,"timed_out":true,"elapsed_seconds":4,"model":"unit","settings":{"reasoning_effort":"high","max_output_tokens":"100"}}`)
+	usage := decodeObj(t, `{"requests":2,"wait_seconds":8,"wait_wall_seconds":2,"request_params":[{"requests":2,"params":{"model":"unit","output_config":{"effort":"high"},"max_tokens":100}}]}`)
 	if reason, err := Issue(meta, usage, d.Settings, 0.5, false); err != nil || reason != "" {
 		t.Fatalf("exact threshold = (%q, %v)", reason, err)
 	}
-	badType := decodeObj(t, `{"requests":2,"wait_seconds":2,"request_params":[{"requests":2,"params":{"model":"unit","output_config":{"effort":"high"},"max_tokens":"100"}}]}`)
+	overWall := decodeObj(t, `{"requests":2,"wait_seconds":2.1,"wait_wall_seconds":2.001,"request_params":[{"requests":2,"params":{"model":"unit","output_config":{"effort":"high"},"max_tokens":100}}]}`)
+	if reason, err := Issue(meta, overWall, d.Settings, 0.5, false); err != nil || reason != "model wait exceeded configured share of solver time" {
+		t.Fatalf("over threshold = (%q, %v)", reason, err)
+	}
+	noWall := decodeObj(t, `{"requests":2,"wait_seconds":1,"request_params":[{"requests":2,"params":{"model":"unit","output_config":{"effort":"high"},"max_tokens":100}}]}`)
+	if reason, err := Issue(meta, noWall, d.Settings, 0.5, false); err != nil || reason != "missing or malformed gateway timing evidence" {
+		t.Fatalf("missing wait_wall_seconds = (%q, %v)", reason, err)
+	}
+	// Non-timed-out run never triggers threshold even with high wait_wall_seconds.
+	notTimedOut := decodeObj(t, `{"isolation_passed":true,"agent_started":true,"timed_out":false,"elapsed_seconds":4,"model":"unit","settings":{"reasoning_effort":"high","max_output_tokens":"100"}}`)
+	if reason, err := Issue(notTimedOut, overWall, d.Settings, 0, false); err != nil || reason != "" {
+		t.Fatalf("non-timeout share=0 = (%q, %v)", reason, err)
+	}
+	// Explicit share=0 on timed-out run: wait_wall=0 passes, wait_wall>0 fails.
+	zeroWall := decodeObj(t, `{"requests":2,"wait_seconds":0,"wait_wall_seconds":0,"request_params":[{"requests":2,"params":{"model":"unit","output_config":{"effort":"high"},"max_tokens":100}}]}`)
+	if reason, err := Issue(meta, zeroWall, d.Settings, 0, false); err != nil || reason != "" {
+		t.Fatalf("share=0 wait=0 = (%q, %v)", reason, err)
+	}
+	if reason, err := Issue(meta, usage, d.Settings, 0, false); err != nil || reason != "model wait exceeded configured share of solver time" {
+		t.Fatalf("share=0 wait>0 = (%q, %v)", reason, err)
+	}
+	// Explicit share=1 on timed-out run: wall==elapsed passes, wall>elapsed fails.
+	eqElapsed := decodeObj(t, `{"requests":2,"wait_seconds":8,"wait_wall_seconds":4,"request_params":[{"requests":2,"params":{"model":"unit","output_config":{"effort":"high"},"max_tokens":100}}]}`)
+	if reason, err := Issue(meta, eqElapsed, d.Settings, 1, false); err != nil || reason != "" {
+		t.Fatalf("share=1 wait==elapsed = (%q, %v)", reason, err)
+	}
+	gtElapsed := decodeObj(t, `{"requests":2,"wait_seconds":8,"wait_wall_seconds":4.1,"request_params":[{"requests":2,"params":{"model":"unit","output_config":{"effort":"high"},"max_tokens":100}}]}`)
+	if reason, err := Issue(meta, gtElapsed, d.Settings, 1, false); err != nil || reason != "model wait exceeded configured share of solver time" {
+		t.Fatalf("share=1 wait>elapsed = (%q, %v)", reason, err)
+	}
+	// Unconfigured share (nil) ignores timing even when timed_out=true.
+	if reason, err := Issue(meta, noWall, d.Settings, nil, false); err != nil || reason != "" {
+		t.Fatalf("share=nil = (%q, %v)", reason, err)
+	}
+	// Missing/zero elapsed_seconds on timed-out run with share configured fails.
+	badElapsed := decodeObj(t, `{"isolation_passed":true,"agent_started":true,"timed_out":true,"elapsed_seconds":0,"model":"unit","settings":{"reasoning_effort":"high","max_output_tokens":"100"}}`)
+	if reason, err := Issue(badElapsed, zeroWall, d.Settings, 0.5, false); err != nil || reason != "missing or malformed gateway timing evidence" {
+		t.Fatalf("elapsed=0 = (%q, %v)", reason, err)
+	}
+	badType := decodeObj(t, `{"requests":2,"wait_seconds":2,"wait_wall_seconds":2,"request_params":[{"requests":2,"params":{"model":"unit","output_config":{"effort":"high"},"max_tokens":"100"}}]}`)
 	if reason, err := Issue(meta, badType, d.Settings, 0.5, false); err != nil || !strings.Contains(reason, "max_tokens") {
 		t.Fatalf("string max_tokens = (%q, %v)", reason, err)
+	}
+	// Legacy summarized/truncated receipts report insufficient evidence, not model mismatch.
+	summarized := decodeObj(t, `{"requests":33,"wait_seconds":0,"wait_wall_seconds":0,"request_params":[{"requests":1,"params":null},{"requests":32,"params":{"model":"unit","output_config":{"effort":"high"},"max_tokens":100}}]}`)
+	if reason, err := Issue(meta, summarized, d.Settings, 0.5, false); err != nil || !strings.Contains(reason, "insufficient parameter evidence") {
+		t.Fatalf("legacy summarized = (%q, %v)", reason, err)
+	}
+	truncated := decodeObj(t, `{"requests":1,"wait_seconds":0,"wait_wall_seconds":0,"request_params":[{"requests":1,"params":{"model":"unit","output_config":{"omitted_chars":512},"max_tokens":100}}]}`)
+	if reason, err := Issue(meta, truncated, d.Settings, 0.5, false); err != nil || !strings.Contains(reason, "insufficient parameter evidence") {
+		t.Fatalf("legacy truncated = (%q, %v)", reason, err)
 	}
 	upstream := decodeObj(t, `{"requests":2,"successful_responses":0,"upstream_errors":1,"request_params":[]}`)
 	if reason, err := Issue(meta, upstream, d.Settings, 0.5, false); err != nil || reason != "upstream errors and no successful model response" {

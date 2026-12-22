@@ -180,22 +180,81 @@ func decodeObjectNum(path string) (map[string]any, error) {
 	return out, nil
 }
 
+func atomicDump(path string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if _, err = f.Write(append(b, '\n')); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err = f.Chmod(0600); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err = f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err = os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
 func invalid() (int, error) {
 	var s site
 	_ = read("site.json", &s)
+	siteMap, _ := decodeObjectNum("site.json")
+	var waitShare any
+	if siteMap != nil {
+		waitShare = siteMap["gateway_wait_share_max"]
+	}
 	folder := os.Getenv("HB_RUN")
+	metaMap, err := decodeObjectNum(filepath.Join(folder, "out/meta.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		fmt.Println("Missing native execution or gateway receipt")
+		return 10, nil
+	}
+	if err != nil {
+		return 1, err
+	}
+	if runRes, rerr := decodeObjectNum(filepath.Join(folder, "run_result.json")); rerr == nil {
+		if timedOut, ok := runRes["timed_out"]; ok {
+			metaMap["timed_out"] = timedOut
+		}
+		if elapsed, ok := runRes["elapsed_seconds"]; ok {
+			metaMap["elapsed_seconds"] = elapsed
+		}
+	} else if !errors.Is(rerr, os.ErrNotExist) {
+		return 1, rerr
+	}
+	noModel := os.Getenv("HB_NO_MODEL") == "1"
 	if s.ProductName != "" {
-		metaMap, err := decodeObjectNum(filepath.Join(folder, "out/meta.json"))
-		if errors.Is(err, os.ErrNotExist) {
-			fmt.Println("Missing native execution or gateway receipt")
-			return 10, nil
-		}
-		if err != nil {
-			return 1, err
-		}
 		metaMap["isolation_passed"] = true
+		if s.ProductSettings != "" {
+			if fixed, ferr := decodeObjectNum(s.ProductSettings); ferr == nil {
+				if m, ok := fixed["model"].(string); ok && m != "" {
+					metaMap["model"] = m
+				}
+				if st, ok := fixed["settings"].(map[string]any); ok {
+					metaMap["settings"] = st
+				} else {
+					metaMap["settings"] = map[string]any{}
+				}
+			}
+		}
 		var usageMap map[string]any
-		noModel := os.Getenv("HB_NO_MODEL") == "1"
 		if !noModel {
 			usageMap, err = decodeObjectNum(filepath.Join(folder, "usage.json"))
 			if errors.Is(err, os.ErrNotExist) {
@@ -210,7 +269,7 @@ func invalid() (int, error) {
 		if err != nil {
 			return 1, err
 		}
-		reason, err := products.Issue(metaMap, usageMap, desc.Settings, nil, noModel)
+		reason, err := products.Issue(metaMap, usageMap, desc.Settings, waitShare, noModel)
 		if err != nil {
 			return 1, err
 		}
@@ -220,24 +279,16 @@ func invalid() (int, error) {
 		}
 		return 0, nil
 	}
-	var meta struct{ Model string }
-	var usage struct {
-		Success  int `json:"successful_responses"`
-		Requests int
-		Groups   []struct {
-			Requests int
-			Params   struct{ Model string }
-		} `json:"request_params"`
-	}
-	err := read(filepath.Join(folder, "out/meta.json"), &meta)
 	// A run without model access is valid once the solver started; there is
 	// no model accounting to check (the original invalid rule).
-	if err == nil && os.Getenv("HB_NO_MODEL") == "1" {
+	if started, ok := metaMap["agent_started"]; ok && started != true {
+		fmt.Println("solver did not start")
+		return 10, nil
+	}
+	if noModel {
 		return 0, nil
 	}
-	if err == nil {
-		err = read(filepath.Join(folder, "usage.json"), &usage)
-	}
+	usageMap, err := decodeObjectNum(filepath.Join(folder, "usage.json"))
 	if errors.Is(err, os.ErrNotExist) {
 		fmt.Println("Missing native execution or gateway receipt")
 		return 10, nil
@@ -245,14 +296,12 @@ func invalid() (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	count := 0
-	valid := usage.Success > 0 && meta.Model != ""
-	for _, g := range usage.Groups {
-		count += g.Requests
-		valid = valid && g.Params.Model == meta.Model
+	reason, err := products.OrdinaryIssue(metaMap, usageMap, waitShare)
+	if err != nil {
+		return 1, err
 	}
-	if !valid || count != usage.Requests {
-		fmt.Println("No successful response or inconsistent model accounting")
+	if reason != "" {
+		fmt.Println(reason)
 		return 10, nil
 	}
 	return 0, nil
@@ -339,8 +388,32 @@ func (t task) execute(solve bool, argv []string) (int, error) {
 			cmd.Stdout = output
 		}
 	}
+	metaPath := filepath.Join(t.out, "meta.json")
+	var initialMeta map[string]any
+	if solve {
+		initialMeta = map[string]any{"backend": "trusted-native", "isolation_passed": false, "agent_started": true, "model": os.Getenv("HB_MODEL"), "submitted": false}
+		if t.ProductSettings != "" {
+			if fixed, ferr := decodeObjectNum(filepath.Join(t.sceneDir, t.ProductSettings)); ferr == nil {
+				if st, ok := fixed["settings"].(map[string]any); ok {
+					initialMeta["settings"] = st
+				} else {
+					initialMeta["settings"] = map[string]any{}
+				}
+			}
+		}
+	}
+	if err = cmd.Start(); err != nil {
+		return 1, err
+	}
+	if solve {
+		if derr := atomicDump(metaPath, initialMeta); derr != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			return 1, derr
+		}
+	}
 	code := 0
-	if err = cmd.Run(); err != nil {
+	if err = cmd.Wait(); err != nil {
 		var exit *exec.ExitError
 		if !errors.As(err, &exit) {
 			return 1, err
@@ -355,17 +428,14 @@ func (t task) execute(solve bool, argv []string) (int, error) {
 		if err != nil {
 			return 1, err
 		}
-		meta := map[string]any{"backend": "trusted-native", "isolation_passed": false, "agent_started": true, "model": os.Getenv("HB_MODEL"), "exit_code": code, "submitted": present}
-		if t.ProductSettings != "" {
-			if fixed, ferr := decodeObjectNum(filepath.Join(t.sceneDir, t.ProductSettings)); ferr == nil {
-				if st, ok := fixed["settings"].(map[string]any); ok {
-					meta["settings"] = st
-				} else {
-					meta["settings"] = map[string]any{}
-				}
-			}
+		meta := initialMeta
+		if existing, rerr := decodeObjectNum(metaPath); rerr == nil && existing["launch_failed"] == true {
+			meta["agent_started"] = false
+			meta["launch_failed"] = true
 		}
-		return code, dump(filepath.Join(t.out, "meta.json"), meta)
+		meta["exit_code"] = code
+		meta["submitted"] = present
+		return code, atomicDump(metaPath, meta)
 	}
 	return code, nil
 }
