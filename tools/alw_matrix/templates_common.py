@@ -66,6 +66,60 @@ def chown_back(s: dict, path: Path) -> None:
         pass
 
 
+def sanitize_for_seal(root: Path) -> dict:
+    """Ensure HB_OUT contains only directories and single-link regular files for Go seal()."""
+    import shutil
+    import stat
+    import tempfile
+
+    removed_special, unlinked_hard = 0, 0
+
+    def _walk(cur: Path) -> None:
+        nonlocal removed_special, unlinked_hard
+        try:
+            entries = list(os.scandir(cur))
+        except OSError:
+            return
+        for entry in entries:
+            p = Path(entry.path)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            mode = st.st_mode
+            if stat.S_ISDIR(mode):
+                try:
+                    os.chmod(p, 0o700)
+                except OSError:
+                    pass
+                _walk(p)
+            elif stat.S_ISREG(mode):
+                if st.st_nlink != 1:
+                    fd, tmp_name = tempfile.mkstemp(dir=str(cur), prefix=".hb-seal-")
+                    os.close(fd)
+                    tmp_p = Path(tmp_name)
+                    try:
+                        shutil.copyfile(p, tmp_p)
+                        os.chmod(tmp_p, 0o600)
+                        os.replace(tmp_p, p)
+                        unlinked_hard += 1
+                    except OSError:
+                        try:
+                            tmp_p.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            else:
+                try:
+                    os.unlink(p)
+                    removed_special += 1
+                except OSError:
+                    pass
+
+    if root.exists():
+        _walk(root)
+    return {"removed_special_or_links": removed_special, "broken_hardlinks": unlinked_hard}
+
+
 def remove_containers(label: str) -> None:
     try:
         ids = subprocess.run(["docker", "ps", "-aq", "--filter", f"label={label}"],

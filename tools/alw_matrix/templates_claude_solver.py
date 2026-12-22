@@ -224,6 +224,7 @@ def main():
         meta.update(harbor_exit_code=rc, stopped_by_signal=stopped,
                     harbor_seconds=round(time.monotonic() - started, 3))
         meta.update(collect(out, name))
+        meta["seal_sanitized"] = c.sanitize_for_seal(out)
         dump(out / "meta.json", meta)
     return 0 if rc == 0 and meta["agent_started"] and stopped is None else 1
 
@@ -315,6 +316,17 @@ def descendants():
         yield from children
 
 
+def copy_regular_tree(src: Path, dst: Path):
+    import stat
+    mode = src.lstat().st_mode
+    if stat.S_ISDIR(mode):
+        dst.mkdir(exist_ok=True)
+        for child in src.iterdir():
+            copy_regular_tree(child, dst / child.name)
+    elif stat.S_ISREG(mode):
+        shutil.copyfile(src, dst)
+
+
 def stop(sig):
     for pid in descendants():
         try:
@@ -392,7 +404,7 @@ def run(fixed, harness: Path, logs: Path, work: Path, bridge: Path, stdin):
             proxy.shutdown()
         write_record(logs, record)
     try:
-        shutil.copytree(work, logs / "workspace", symlinks=True)
+        copy_regular_tree(work, logs / "workspace")
     except (shutil.Error, OSError) as e:
         record["workspace_copy_error"] = str(e)[:1000]
     write_record(logs, record)

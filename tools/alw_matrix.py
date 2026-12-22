@@ -208,6 +208,7 @@ def _smoke_dev_container_2b(exp_root: Path, state_root: Path, url_env: str, key_
     import http.server
     import threading
     import urllib.error
+    import urllib.parse
     import urllib.request
 
     dev_scen = exp_root / "runs" / EXPERIMENTS["2b"]["slug"] / "dev-scenario"
@@ -217,6 +218,23 @@ def _smoke_dev_container_2b(exp_root: Path, state_root: Path, url_env: str, key_
     upstream_base = os.environ[url_env].rstrip("/")
     upstream_key = os.environ[key_env]
     seen_reqs = []
+
+    def join_upstream(base_url: str, req_path: str) -> str:
+        u = urllib.parse.urlsplit(base_url)
+        base_p = u.path.rstrip("/")
+        path_only, sep, query = req_path.partition("?")
+        if not path_only.startswith("/"):
+            path_only = "/" + path_only
+        a = [x for x in base_p.split("/") if x]
+        b = [x for x in path_only.split("/") if x]
+        joined = base_p + path_only
+        for i in range(min(len(a), len(b)), 0, -1):
+            if a[-i:] == b[:i]:
+                joined = base_p + ("/" + "/".join(b[i:]) if i < len(b) else "")
+                if path_only.endswith("/") and not joined.endswith("/"):
+                    joined += "/"
+                break
+        return f"{u.scheme}://{u.netloc}{joined}{sep}{query}"
 
     class RelayHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -235,18 +253,16 @@ def _smoke_dev_container_2b(exp_root: Path, state_root: Path, url_env: str, key_
                 })
             except ValueError:
                 pass
-            req = urllib.request.Request(
-                upstream_base + self.path,
-                data=body,
-                headers={
-                    "Content-Type": self.headers.get("Content-Type", "application/json"),
-                    "Accept": self.headers.get("Accept", "*/*"),
-                    "anthropic-version": self.headers.get("anthropic-version", "2023-06-01"),
-                    "x-api-key": upstream_key,
-                    "Authorization": f"Bearer {upstream_key}",
-                },
-                method="POST",
-            )
+            hdrs = {
+                "Content-Type": self.headers.get("Content-Type", "application/json"),
+                "Accept": self.headers.get("Accept", "*/*"),
+                "Accept-Encoding": "identity",
+                "anthropic-version": self.headers.get("anthropic-version", "2023-06-01"),
+                "x-api-key": upstream_key,
+            }
+            if self.headers.get("anthropic-beta"):
+                hdrs["anthropic-beta"] = self.headers["anthropic-beta"]
+            req = urllib.request.Request(join_upstream(upstream_base, self.path), data=body, headers=hdrs, method="POST")
             try:
                 with urllib.request.urlopen(req, timeout=120) as resp:
                     self.send_response(resp.status)

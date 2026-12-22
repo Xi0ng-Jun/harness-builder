@@ -250,11 +250,18 @@ jobs_dir = Path(cfg["jobs_dir"])
 overlay = json.loads((cfg_path.parent / "compose.yaml").read_text())
 vols = overlay["services"]["main"]["volumes"]
 bridge_dir = next(Path(v.split(":")[0]) for v in vols if ":/opt/hb-bridge:" in v)
+cred = (bridge_dir / "credential").read_text()
 
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 sock.settimeout(3.0)
 sock.connect(str(bridge_dir / "gateway.sock"))
-sock.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}")
+body = json.dumps({"model": "m", "output_config": {"effort": "max"}, "messages": [{"role": "user", "content": "hi"}]}).encode()
+req = (
+    b"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+    + f"x-api-key: {cred}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+    + body
+)
+sock.sendall(req)
 resp = b""
 while True:
     chunk = sock.recv(4096)
@@ -262,8 +269,12 @@ while True:
         break
     resp += chunk
 sock.close()
-if b"403 Forbidden" not in resp or b"HB_NO_MODEL=1" not in resp:
-    sys.stderr.write(f"expected 403 HB_NO_MODEL=1, got {resp!r}\n")
+if cred == "no-model":
+    if b"403 Forbidden" not in resp:
+        sys.stderr.write(f"expected 403 under HB_NO_MODEL=1, got {resp!r}\n")
+        sys.exit(2)
+elif b"200 OK" not in resp:
+    sys.stderr.write(f"expected 200 OK under real gateway, got {resp!r}\n")
     sys.exit(2)
 
 (cfg_path.parent / "isolation.json").write_text(json.dumps({
@@ -271,9 +282,15 @@ if b"403 Forbidden" not in resp or b"HB_NO_MODEL=1" not in resp:
     "required_mounts_readonly": True, "only_expected_mounts": True,
 }) + "\n")
 trial = jobs_dir / job_name / "trial-001" / "agent" / "hb"
-trial.mkdir(parents=True, exist_ok=True)
+ws = trial / "workspace"
+ws.mkdir(parents=True, exist_ok=True)
+# Simulate symlinks, FIFOs, and hardlinks left inside trial output that previously tripped Go seal()!
+(ws / "regular.txt").write_text("ok\n")
+os.link(ws / "regular.txt", ws / "hardlink.txt")
+os.symlink("/opt/analog-layout/pdks/sky130", ws / "pdk_link")
+os.mkfifo(ws / "eda.fifo")
 (trial / "run.json").write_text(json.dumps({
-    "started": True, "timed_out": False, "seconds": 0.1, "dsh_completed": False,
+    "started": True, "timed_out": False, "seconds": 0.1, "dsh_completed": True,
 }) + "\n")
 `)
 			if err := os.WriteFile(filepath.Join(alwRepo, "tasks/ota/task.toml"),
@@ -338,6 +355,92 @@ out.mkdir(parents=True, exist_ok=True)
 				metaRaw, _ := os.ReadFile(filepath.Join(stDir, "access-checks/c0001/run-out/meta.json"))
 				raw, _ := json.MarshalIndent(rec, "", "  ")
 				t.Fatalf("runAccessCheck failed for %s:\n%s\nmeta: %s\nstderr: %s", solver, raw, metaRaw, stderr)
+			}
+
+			// Now also run Go's full experiment baseline (including gateway param_checks + seal(dir)!)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":2}}`)
+			}))
+			defer upstream.Close()
+			t.Setenv("HB_TRUSTED_NATIVE", "1")
+			t.Setenv("ANTHROPIC_AUTH_TOKEN", "test-secret")
+			if err := os.MkdirAll(filepath.Join(scDir, "private/ref"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(scDir, "private/ref/ok"), []byte("1"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			writeExec(filepath.Join(scDir, "score.py"), `#!/usr/bin/env python3
+import json, os
+from pathlib import Path
+prod = Path(os.environ["HB_PRODUCT"])
+s = 0.3 if (prod / "ok").is_file() else 0.0
+out = Path(os.environ["HB_OUT"]) / "verify/verifier/evaluation"
+out.mkdir(parents=True, exist_ok=True)
+(out / "metrics.json").write_text(json.dumps({"score": s}) + "\n")
+`)
+			evalTOML := fmt.Sprintf("solver_product = %q\nrule = \"test\"\n[checks.ota]\nreference = \"private/ref\"\nscore = 0.3\nempty_score = 0.0\n", solver)
+			if err := os.WriteFile(filepath.Join(scDir, "evaluation.toml"), []byte(evalTOML), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			scenWithUpstream := fmt.Sprintf(`{
+  "tasks": [{"id": "ota", "files": "tasks/ota"}, {"id": "e1"}],
+  "split": {"practice": ["ota"], "exam": ["e1"]},
+  "commands": {
+    "run": ["python3", "-B", "run.py"],
+    "score": ["python3", "-B", "score.py"],
+    "enter": [%q]
+  },
+  "score": {"file": "verify/verifier/evaluation/metrics.json", "key": "score"},
+  "initial_harness": "harness",
+  "limits": {"run_seconds": 11700, "score_seconds": 30, "enter_seconds": 30, "run_budget": null, "dev_budget": null, "dev_seconds": 60, "parallel_runs": 1},
+  "models": {"solver": "m", "developer": "m", "upstream_url": %q, "upstream_key_env": "ANTHROPIC_AUTH_TOKEN"},
+  "developer": {"command": ["/bin/true"], "delivery_check": "static"},
+  "solver_settings": %s,
+  "exam": {"compare": {}, "repeats": 1, "aggregate": "mean", "failure_score": 0, "invalid_reruns": 0, "uses": 1}
+}`+"\n", filepath.Join(scDir, "enter.sh"), upstream.URL, settingsJSON)
+			if err := os.WriteFile(filepath.Join(scDir, "scenario.json"), []byte(scenWithUpstream), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			method, err := packagedMethod("default")
+			if err != nil {
+				t.Fatal(err)
+			}
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			expState := filepath.Join(tmp, "exp-state")
+			scope := plan.ScenarioScope{Target: "baseline", Repeats: 1}
+			pl, err := plan.ResolveScenario(scDir, expState, exe, method, scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := pl.TestScenario(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			pl, err = plan.ResolveScenario(scDir, expState, exe, method, scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			app, err := pl.ScenarioApproval("baseline")
+			if err != nil {
+				t.Fatal(err)
+			}
+			sess, err := experiment.OpenUntil(t.Context(), pl, app, "test", nil, "baseline")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { writableTree(sess.State) })
+			defer sess.Close()
+			rt, err := sess.Start(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rt.Stop()
+			if err := rt.Baseline(); err != nil {
+				t.Fatalf("rt.Baseline() (including seal()) failed for %s: %v", solver, err)
 			}
 		})
 	}
