@@ -2,11 +2,14 @@ package experiment
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,11 +19,46 @@ import (
 	"harness-builder/internal/window"
 )
 
+var studyToolPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
+
+var portableStudyTools = []string{"history", "score", "diff", "compare", "restore", "run-many", "wait", "save", "predictions", "researcher", "worker"}
+
+func validateStudyTool(p *plan.Plan, tool string) error {
+	if !studyToolPattern.MatchString(tool) {
+		return fmt.Errorf("invalid study tool name %q", tool)
+	}
+	if p != nil && p.Project != nil && p.Project.Developer.Product == "portable" {
+		if !slices.Contains(portableStudyTools, tool) {
+			return fmt.Errorf("portable developer does not declare study tool %q", tool)
+		}
+		return nil
+	}
+	if p != nil && p.Project != nil && p.Project.Station != nil {
+		if prod, ok := p.Project.Station.Products[p.Project.Developer.Product]; ok && prod.Adapter != "" && !strings.HasPrefix(prod.Adapter, "@builtin/") {
+			raw, err := os.ReadFile(filepath.Join(prod.Adapter, "product.json"))
+			if err != nil {
+				return errors.New("Invalid developer adapter product.json")
+			}
+			var desc struct {
+				StudyTools []string `json:"study_tools"`
+			}
+			if json.Unmarshal(raw, &desc) != nil {
+				return errors.New("Invalid developer adapter product.json")
+			}
+			if !slices.Contains(desc.StudyTools, tool) {
+				return errors.New("Adapter does not declare this study tool")
+			}
+			return nil
+		}
+	}
+	return errors.New("developer product does not declare study tools")
+}
+
 type StudyOptions struct {
-	Root, Action, Accept, Experience, Researcher, Version string
-	Pairs                                                 int
-	MinDelta, MaxRequests                                 any
-	Method                                                func(string) (Object, error)
+	Root, Action, Accept, Experience, Researcher, CompareTool, Version string
+	Pairs                                                              int
+	MinDelta, MaxRequests                                              any
+	Method                                                             func(string) (Object, error)
 }
 
 func sameStudy(a, b any) bool {
@@ -65,19 +103,24 @@ func studyLocation(p *plan.Plan, root string) error {
 	return nil
 }
 
-func (o StudyOptions) proposal(p *plan.Plan, prior Object) (Object, error) {
-	if p.Experiment != nil || p.Inputs["target"] != "deliver" || p.Session.Read().Reason != "" {
-		return nil, errors.New("validate a full project with plan --test before registration")
+func planStudyRounds(p *plan.Plan, o StudyOptions, prior Object) (rounds []any, transfer Object, compareTool string, err error) {
+	compareTool = o.CompareTool
+	if compareTool == "" {
+		compareTool, _ = prior["compare_tool"].(string)
 	}
-	if o.Pairs < 1 || o.Pairs > 499 {
-		return nil, errors.New("expected 1 to 499 pairs")
-	}
-	if maxRequests, ok := o.MaxRequests.(int); ok && maxRequests < 0 {
-		return nil, errors.New("expected a nonnegative request threshold")
-	}
-	transfer, err := studyTransfer(p, o.Root, o.Experience, o.Researcher, prior)
-	if err != nil {
-		return nil, err
+	if compareTool != "" {
+		if o.Experience != "" || o.Researcher != "" || prior["experience"] != nil || prior["researcher"] != nil {
+			return nil, nil, "", errors.New("--compare-tool cannot be combined with transfer inputs")
+		}
+		if err = validateStudyTool(p, compareTool); err != nil {
+			return nil, nil, "", err
+		}
+		transfer = Object{"compare_tool": compareTool}
+	} else {
+		transfer, err = studyTransfer(p, o.Root, o.Experience, o.Researcher, prior)
+		if err != nil {
+			return nil, nil, "", err
+		}
 	}
 	names := []string{"default", "research-v1"}
 	if len(transfer) > 0 {
@@ -88,23 +131,47 @@ func (o StudyOptions) proposal(p *plan.Plan, prior Object) (Object, error) {
 		if methods[name] == nil {
 			methods[name], err = o.Method(name)
 			if err != nil {
-				return nil, err
+				return nil, nil, "", err
 			}
 		}
 	}
-	rounds := make([]any, 0, 2*o.Pairs)
+	rounds = make([]any, 0, 2*o.Pairs)
 	for pair := 0; pair < o.Pairs; pair++ {
 		for i, name := range names {
 			spec := Object{"name": fmt.Sprintf("r%03d", len(rounds)+1), "method": name, "method_id": methods[name]["method_id"]}
-			if len(transfer) > 0 {
+			if compareTool != "" {
+				spec["pair"], spec["arm"], spec["tool"] = pair+1, []string{"without", "with"}[(pair+i)%2], compareTool
+			} else if len(transfer) > 0 {
 				spec["pair"], spec["arm"] = pair+1, []string{"fresh", "inherited"}[(pair+i)%2]
 			}
 			rounds = append(rounds, spec)
 		}
 	}
+	return rounds, transfer, compareTool, nil
+}
+
+func (o StudyOptions) proposal(p *plan.Plan, prior Object) (Object, error) {
+	if p.Experiment != nil || p.Inputs["target"] != "deliver" || p.Session.Read().Reason != "" {
+		return nil, errors.New("validate a full project with plan --test before registration")
+	}
+	if o.Pairs < 1 || o.Pairs > 499 {
+		return nil, errors.New("expected 1 to 499 pairs")
+	}
+	if maxRequests, ok := o.MaxRequests.(int); ok && maxRequests < 0 {
+		return nil, errors.New("expected a nonnegative request threshold")
+	}
+	rounds, transfer, _, err := planStudyRounds(p, o, prior)
+	if err != nil {
+		return nil, err
+	}
+	firstMethodName := rounds[0].(Object)["method"].(string)
+	firstMethod, err := o.Method(firstMethodName)
+	if err != nil {
+		return nil, err
+	}
 	budget := maps.Clone(p.Summary["budget"].(Object))
 	delete(budget, "exam")
-	first, err := p.StudyRound(methods[names[0]], rounds[0].(Object), "", "")
+	first, err := p.StudyRound(firstMethod, rounds[0].(Object), "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -211,8 +278,8 @@ func (o StudyOptions) stage(ctx context.Context, dest *Session, reg Object, mark
 }
 
 func Study(ctx context.Context, p *plan.Plan, o StudyOptions) (Object, error) {
-	if o.Action != "plan" && o.Action != "run" && (o.Experience != "" || o.Researcher != "") {
-		return nil, errors.New("transfer options apply only to study plan and run")
+	if o.Action != "plan" && o.Action != "run" && (o.Experience != "" || o.Researcher != "" || o.CompareTool != "") {
+		return nil, errors.New("transfer and compare-tool options apply only to study plan and run")
 	}
 	if err := studyLocation(p, o.Root); err != nil {
 		return nil, err

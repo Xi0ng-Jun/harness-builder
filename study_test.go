@@ -66,8 +66,10 @@ func TestParseStudyInvalid(t *testing.T) {
 		{"study", "plan", "--pairs", "1.5"},
 		{"study", "plan", "--min-delta", "x"},
 		{"study", "plan", "--max-requests", "1.5"},
-		{"study", "plan", "--compare-tool", "replay"},
-		{"study", "plan", "--compare-tool=replay"},
+		{"study", "plan", "--compare-tool"},
+		{"study", "plan", "--compare-tool", "score", "--experience", "a"},
+		{"study", "plan", "--compare-tool=score", "--researcher", "b"},
+		{"study", "plan", "--compare-tool", "score", "--compare-tool", "diff"},
 		{"study", "plan", "--sandbox", "docker"},
 		{"study", "plan", "--experience", "a", "--researcher", "b"},
 		{"study", "plan", "--pairs", "2", "--pairs", "3"},
@@ -99,7 +101,7 @@ func TestStudyCLIInvalidParsingJSON(t *testing.T) {
 	}
 	old := os.Stdout
 	os.Stdout = w
-	code, handled := studyCLI([]string{"study", "plan", "--compare-tool", "replay"}, "", true)
+	code, handled := studyCLI([]string{"study", "plan", "--compare-tool", "score", "--experience", "a"}, "", true)
 	w.Close()
 	os.Stdout = old
 	raw, err := io.ReadAll(r)

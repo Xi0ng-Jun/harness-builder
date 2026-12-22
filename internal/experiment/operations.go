@@ -8,6 +8,8 @@ import (
 	"io"
 	"path/filepath"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -15,12 +17,14 @@ type developer struct {
 	*Runtime
 	ctx                                  context.Context
 	id, dir, workspace, materials, brief string
-	researcher, guide                    string
+	researcher, guide, disabledTool      string
 	workerKey                            string
 	start                                time.Time
 	used, remaining                      float64
 	slots                                chan struct{}
+	batchesMu                            sync.Mutex
 	batches                              map[string]*practiceBatch
+	opSeq                                atomic.Int64
 }
 
 func (d *developer) status() (Object, error) {
@@ -75,12 +79,36 @@ func (d *developer) operate(op string, args Object) (Object, error) {
 	return d.request("", op, args)
 }
 
+func (d *developer) Handle(ctx context.Context, op string, args map[string]any) (map[string]any, error) {
+	_ = ctx
+	id := fmt.Sprintf("%s-%04d", d.id, d.opSeq.Add(1))
+	return d.request(id, op, args)
+}
+
+func (d *developer) waitBatches() error {
+	d.batchesMu.Lock()
+	pending := make([]*practiceBatch, 0, len(d.batches))
+	for _, b := range d.batches {
+		pending = append(pending, b)
+	}
+	d.batchesMu.Unlock()
+	var failure error
+	for _, b := range pending {
+		<-b.done
+		failure = errors.Join(failure, b.err)
+	}
+	return failure
+}
+
 func (d *developer) request(id, op string, args Object) (Object, error) {
 	if d.stopping.Err() != nil {
 		return nil, ErrStopped
 	}
 	if err := d.ctx.Err(); err != nil {
 		return nil, err
+	}
+	if d.disabledTool != "" && op == d.disabledTool {
+		return nil, fmt.Errorf("tool %q is disabled for this study arm", op)
 	}
 	if op == "status" && len(args) == 0 {
 		return d.status()
@@ -206,12 +234,11 @@ func (d *developer) request(id, op string, args Object) (Object, error) {
 // developer's gateway key, even on EOF, failed writes or a stopped agent.
 func (d *developer) serve(in io.Reader, out io.Writer) (failure error) {
 	d.slots = make(chan struct{}, d.Plan.Project.Limits.Parallel)
+	d.batchesMu.Lock()
 	d.batches = map[string]*practiceBatch{}
+	d.batchesMu.Unlock()
 	defer func() {
-		for _, b := range d.batches {
-			<-b.done
-			failure = errors.Join(failure, b.err)
-		}
+		failure = errors.Join(failure, d.waitBatches())
 	}()
 	dec, enc := json.NewDecoder(in), json.NewEncoder(out)
 	dec.UseNumber()

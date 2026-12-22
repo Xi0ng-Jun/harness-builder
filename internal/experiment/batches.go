@@ -31,7 +31,10 @@ func (d *developer) waitBatch(args Object) (Object, error) {
 	if id == "" || len(args) != 1 {
 		return nil, errors.New("expected a batch id")
 	}
-	if b := d.batches[id]; b != nil {
+	d.batchesMu.Lock()
+	b := d.batches[id]
+	d.batchesMu.Unlock()
+	if b != nil {
 		<-b.done
 		return b.result, b.err
 	}
@@ -52,7 +55,11 @@ func (d *developer) queueBatch(id string, args Object) (Object, error) {
 	version := practiceText(args, "version")
 	tasks, _ := args["tasks"].([]any)
 	async, valid := args["no_wait"].(bool)
-	if id == "" || d.batches == nil || d.batches[id] != nil || len(tasks) == 0 || !versionName.MatchString(version) || !(len(args) == 2 || len(args) == 3 && valid) {
+	d.batchesMu.Lock()
+	exists := d.batches != nil && d.batches[id] != nil
+	initialized := d.batches != nil
+	d.batchesMu.Unlock()
+	if id == "" || !initialized || exists || len(tasks) == 0 || !versionName.MatchString(version) || !(len(args) == 2 || len(args) == 3 && valid) {
 		return nil, errors.New("expected a saved version and distinct practice tasks")
 	}
 	seen := map[string]bool{}
@@ -74,7 +81,13 @@ func (d *developer) queueBatch(id string, args Object) (Object, error) {
 		return nil, err
 	}
 	b := &practiceBatch{done: make(chan struct{})}
+	d.batchesMu.Lock()
+	if d.batches[id] != nil {
+		d.batchesMu.Unlock()
+		return nil, errors.New("duplicate batch id")
+	}
 	d.batches[id] = b
+	d.batchesMu.Unlock()
 	go func() {
 		defer close(b.done)
 		b.result, b.err = d.runBatch(batch)

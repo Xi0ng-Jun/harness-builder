@@ -181,7 +181,9 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 	_, hasMode := data["mode"]
 	fileProgram := standalone && !hasMode && entry != "" && agent["command"] != nil
 	paired := data["mode"] == "paired" && (entry == "@portable" || standalone && filepath.Ext(entry) == ".py") && (strings.HasSuffix(rule, ".score.json") || python) && (standalone || tasks["table"] == nil)
-	if (!fileProgram && !paired) || dev["product"] != "portable" || !standalone && dev["method"] != nil && dev["method"] != "default" {
+	devProduct, _ := dev["product"].(string)
+	supportedDev := devProduct == "portable" || (standalone && (devProduct == "claude-code" || devProduct == "codex" || devProduct == "dsh"))
+	if (!fileProgram && !paired) || !supportedDev || !standalone && dev["method"] != nil && dev["method"] != "default" {
 		return nil, nil, nil
 	}
 	if _, ok := data["deadline"]; ok {
@@ -293,8 +295,18 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 	if err != nil {
 		return nil, nil, err
 	}
-	if !p.Station.Products["portable"].Builtin {
-		return nil, nil, nil
+	if p.Developer.Product == "portable" {
+		if !p.Station.Products["portable"].Builtin {
+			return nil, nil, nil
+		}
+	} else {
+		prod, ok := p.Station.Products[p.Developer.Product]
+		if !ok {
+			return nil, nil, fmt.Errorf("developer product %q is not configured in site.toml", p.Developer.Product)
+		}
+		if err = prod.Check(); err != nil {
+			return nil, nil, fmt.Errorf("developer product %q is not ready: %w", p.Developer.Product, err)
+		}
 	}
 	if _, reserved := p.Station.Products["hb-file-program"]; reserved {
 		return nil, nil, errors.New("hb-file-program is reserved for generated adapters")

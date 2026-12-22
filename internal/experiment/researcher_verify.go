@@ -77,7 +77,17 @@ func researcherTree(path string) (hash, guide string, err error) {
 			return errors.New("exclude credential files from researcher")
 		}
 		if rel == "start" {
-			return errors.New("Custom researcher start is not supported")
+			if os.Getenv("HB_TRUSTED_NATIVE") != "1" {
+				return errors.New("Custom researcher start is not supported")
+			}
+			sinfo, serr := entry.Info()
+			if serr != nil || sinfo.Mode()&os.ModeSymlink != 0 || !sinfo.Mode().IsRegular() || sinfo.Mode()&0o111 == 0 {
+				return errors.New("Custom researcher start must be an ordinary executable file")
+			}
+			if st, ok := sinfo.Sys().(*syscall.Stat_t); !ok || st.Nlink != 1 {
+				return errors.New("Custom researcher start must be an ordinary executable file without links")
+			}
+			return nil
 		}
 		info, err := entry.Info()
 		if err != nil {

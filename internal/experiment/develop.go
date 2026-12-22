@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"harness-builder/internal/configfile"
+	"harness-builder/internal/hbclient"
 	"harness-builder/internal/identity"
+	"harness-builder/internal/opsserver"
 	"harness-builder/internal/workflow"
 )
 
@@ -81,6 +83,35 @@ func (d *developer) prepare() error {
 	return configfile.Create(d.brief, []byte(rendered))
 }
 
+func (d *developer) hasCustomResearcherStart() bool {
+	if d.researcher == "" || d.Plan.Method["name"] != "research-v2" || os.Getenv("HB_TRUSTED_NATIVE") != "1" {
+		return false
+	}
+	info, err := os.Lstat(filepath.Join(d.researcherPath(d.researcher), "start"))
+	return err == nil && info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 && info.Mode()&0o111 != 0
+}
+
+func (d *developer) developerCommand() []string {
+	product := d.Plan.Project.Developer.Product
+	if product != "portable" {
+		argv := []string{d.Plan.Executable, "_develop-product", product}
+		if dev, ok := d.Plan.Project.Station.Raw["developer"].(Object); ok {
+			if raw, ok := dev["args"].([]any); ok {
+				for _, item := range raw {
+					if s, ok := item.(string); ok {
+						argv = append(argv, s)
+					}
+				}
+			}
+		}
+		return argv
+	}
+	if d.hasCustomResearcherStart() {
+		return []string{filepath.Join(d.researcherPath(d.researcher), "start")}
+	}
+	return []string{d.Plan.Executable, "_developer"}
+}
+
 func (d *developer) launch(key string) (int, error) {
 	d.workerKey = key
 	defer func() { d.workerKey = "" }()
@@ -95,10 +126,17 @@ func (d *developer) launch(key string) (int, error) {
 	defer cancel()
 	unhook := context.AfterFunc(d.stopping, cancel)
 	defer unhook()
+	if d.Plan.Project.Developer.Product != "portable" || d.hasCustomResearcherStart() {
+		return d.launchExternal(child, key, stderr)
+	}
 	cmd := exec.CommandContext(child, d.Plan.Executable, "_developer")
 	cmd.Dir, cmd.Stderr = d.workspace, stderr
-	cmd.Env = []string{"PATH=/no-tools", "HB_MODEL_KEY=" + key, "HB_MODEL_URL=" + d.url, "HB_MODEL=" + d.Plan.Project.Developer.Model,
+	env := []string{"PATH=/no-tools", "HB_MODEL_KEY=" + key, "HB_MODEL_URL=" + d.url, "HB_MODEL=" + d.Plan.Project.Developer.Model,
 		"HB_OPS=@stdio", "HB_BRIEF=" + d.brief, "HB_TASKS=" + filepath.Join(d.scene, "practice"), "HB_WORKSPACE=" + d.workspace, "HB_MATERIALS=" + d.materials}
+	if d.disabledTool != "" {
+		env = append(env, "HB_DISABLED_TOOL="+d.disabledTool)
+	}
+	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	send, err := cmd.StdinPipe()
@@ -126,12 +164,122 @@ func (d *developer) launch(key string) (int, error) {
 	return cmd.ProcessState.ExitCode(), err
 }
 
+func (d *developer) launchExternal(child context.Context, key string, stderr *os.File) (int, error) {
+	binDir := filepath.Join(d.dir, "bin")
+	if err := hbclient.Install(binDir, d.Plan.Executable); err != nil {
+		return -1, err
+	}
+	homeDir := filepath.Join(d.dir, "home")
+	if err := os.MkdirAll(homeDir, 0700); err != nil {
+		return -1, err
+	}
+	opsDir := filepath.Join(d.dir, "ops")
+	d.slots = make(chan struct{}, d.Plan.Project.Limits.Parallel)
+	d.batchesMu.Lock()
+	d.batches = map[string]*practiceBatch{}
+	d.batchesMu.Unlock()
+	var eventErrMu = make(chan error, 1)
+	recordEvent := func(ev opsserver.Event) {
+		var rec event
+		switch ev.Kind {
+		case "op_refused":
+			rec = event{"op_refused", Object{"id": ev.ID, "error": ev.Error}}
+		case "op_request":
+			args := ev.Args
+			if args == nil {
+				args = Object{}
+			}
+			rec = event{"op_request", Object{"id": ev.ID, "op": ev.Op, "args": args}}
+		case "op_done":
+			var problem any
+			if !ev.OK && ev.Error != "" {
+				problem = ev.Error
+			}
+			rec = event{"op_done", Object{"id": ev.ID, "op": ev.Op, "ok": ev.OK, "error": problem}}
+		default:
+			return
+		}
+		if err := d.append(rec); err != nil {
+			select {
+			case eventErrMu <- err:
+			default:
+			}
+		}
+	}
+	srv := opsserver.NewDirServer(opsDir, d, opsserver.WithPollInterval(25*time.Millisecond), opsserver.WithEventSink(recordEvent))
+	if err := srv.Start(child); err != nil {
+		return -1, err
+	}
+	argv := d.developerCommand()
+	cmd := exec.CommandContext(child, argv[0], argv[1:]...)
+	cmd.Dir, cmd.Stderr = d.workspace, stderr
+	env := []string{
+		"PATH=" + binDir + ":/usr/bin:/bin",
+		"HOME=" + homeDir,
+		"HB_OPS=" + opsDir,
+		"HB_MODEL_KEY=" + key,
+		"HB_MODEL_URL=" + d.url,
+		"HB_MODEL=" + d.Plan.Project.Developer.Model,
+		"HB_BRIEF=" + d.brief,
+		"HB_TASKS=" + filepath.Join(d.scene, "practice"),
+		"HB_WORKSPACE=" + d.workspace,
+		"HB_MATERIALS=" + d.materials,
+	}
+	product := d.Plan.Project.Developer.Product
+	if product != "portable" {
+		env = append(env, "HB_DEVELOPER_RUNTIME="+d.Plan.Project.Station.Products[product].Path)
+	}
+	if d.Plan.Method["name"] == "research-v2" {
+		env = append(env, "HB_RESEARCHERS="+filepath.Join(d.State, "researcher/versions"))
+	}
+	if d.researcher != "" {
+		env = append(env, "HB_RESEARCHER="+d.researcherPath(d.researcher))
+	}
+	if d.disabledTool != "" {
+		env = append(env, "HB_DISABLED_TOOL="+d.disabledTool)
+	}
+	cmd.Env = env
+	if product == "portable" {
+		briefFile, err := os.Open(d.brief)
+		if err != nil {
+			srv.Stop()
+			return -1, err
+		}
+		defer briefFile.Close()
+		cmd.Stdin = briefFile
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	startErr := cmd.Start()
+	var waitErr error
+	if startErr == nil {
+		waitErr = cmd.Wait()
+	}
+	srv.Stop()
+	batchErr := d.waitBatches()
+	var evErr error
+	select {
+	case evErr = <-eventErrMu:
+	default:
+	}
+	err := errors.Join(startErr, batchErr, evErr)
+	if startErr != nil || cmd.ProcessState == nil {
+		return -1, errors.Join(err, waitErr)
+	}
+	return cmd.ProcessState.ExitCode(), err
+}
+
 func (r *Runtime) develop() (workflow.Response, error) {
 	var reply workflow.Response
 	if err := r.recheck(); err != nil {
 		return reply, err
 	}
 	d := developer{Runtime: r}
+	if sr, ok := r.Plan.Inputs["study_round"].(Object); ok {
+		if tool, ok := sr["tool"].(string); ok && sr["arm"] == "without" {
+			d.disabledTool = tool
+		}
+	}
 	if r.Plan.Method["name"] != "default" {
 		if err := d.recoverBatches(); err != nil {
 			return reply, err
@@ -177,9 +325,16 @@ func (r *Runtime) develop() (workflow.Response, error) {
 	var cancel context.CancelFunc
 	d.ctx, cancel = context.WithTimeout(r.ctx, time.Duration(min(d.remaining, time.Until(r.Deadline).Seconds())*float64(time.Second)))
 	defer cancel()
-	started := Object{"session": d.id, "sandbox": "trusted-native", "brief_sha256": hash, "command": []string{r.Plan.Executable, "_developer"}, "model": model, "remaining_seconds": d.remaining}
+	started := Object{"session": d.id, "sandbox": "trusted-native", "brief_sha256": hash, "command": d.developerCommand(), "model": model, "remaining_seconds": d.remaining}
 	if d.researcher != "" {
 		started["researcher"] = d.researcher
+	}
+	if sr, ok := r.Plan.Inputs["study_round"].(Object); ok && sr["tool"] != nil {
+		if d.disabledTool != "" {
+			started["disabled_tool"] = d.disabledTool
+		} else {
+			started["disabled_tool"] = nil
+		}
 	}
 	if err = r.begin(event{"dev_session_started", started}); err != nil {
 		r.proxy.CloseKey(key, 0)

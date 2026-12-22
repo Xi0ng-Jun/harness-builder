@@ -43,6 +43,30 @@ func (s *Session) seedResearcher(source string) error {
 	return s.append(event{"researcher_selected", row})
 }
 
+func verifyToolCondition(h *studyStatusLog, marker Object) error {
+	tool, ok := marker["tool"].(string)
+	if !ok || tool == "" {
+		return nil
+	}
+	for _, e := range h.records {
+		if e.kind != "dev_session_started" {
+			continue
+		}
+		val, present := e.data["disabled_tool"]
+		if !present {
+			return errors.New("Developer tool condition changed")
+		}
+		if marker["arm"] == "without" {
+			if val != tool {
+				return errors.New("Developer tool condition changed")
+			}
+		} else if val != nil && val != "" {
+			return errors.New("Developer tool condition changed")
+		}
+	}
+	return nil
+}
+
 func (s *Session) checkRound(h *studyStatusLog, marker, reg Object) error {
 	start := h.records[0]
 	accepted := h.last["plan_accepted"]
@@ -55,6 +79,9 @@ func (s *Session) checkRound(h *studyStatusLog, marker, reg Object) error {
 	}
 	s.Deadline = time.Unix(int64(deadline), 0)
 	if err = s.verifySnapshot(); err != nil {
+		return err
+	}
+	if err = verifyToolCondition(h, marker); err != nil {
 		return err
 	}
 	if info, ok := reg["researcher"].(Object); ok && marker["arm"] == "inherited" {

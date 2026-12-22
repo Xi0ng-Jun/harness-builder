@@ -114,11 +114,8 @@ func parseStudy(args []string, given string) (studyInvocation, error) {
 			continue
 		}
 		key, value, inline := strings.Cut(arg, "=")
-		if key == "--compare-tool" {
-			return inv, errors.New("--compare-tool is not supported by trusted-native study")
-		}
 		switch key {
-		case "--sandbox", "--experience", "--researcher", "--pairs", "--min-delta", "--max-requests", "--accept-plan":
+		case "--sandbox", "--experience", "--researcher", "--compare-tool", "--pairs", "--min-delta", "--max-requests", "--accept-plan":
 		default:
 			return inv, fmt.Errorf("unknown study option %s", key)
 		}
@@ -139,6 +136,8 @@ func parseStudy(args []string, given string) (studyInvocation, error) {
 			inv.options.Experience = value
 		case "--researcher":
 			inv.options.Researcher = value
+		case "--compare-tool":
+			inv.options.CompareTool = value
 		case "--pairs":
 			n, err := strconv.Atoi(value)
 			if err != nil {
@@ -168,6 +167,9 @@ func parseStudy(args []string, given string) (studyInvocation, error) {
 	}
 	if inv.options.Experience != "" && inv.options.Researcher != "" {
 		return inv, errors.New("--experience and --researcher are mutually exclusive")
+	}
+	if inv.options.CompareTool != "" && (inv.options.Experience != "" || inv.options.Researcher != "") {
+		return inv, errors.New("--compare-tool cannot be combined with --experience or --researcher")
 	}
 	if state == "" {
 		root, err := os.Getwd()
