@@ -26,9 +26,16 @@ import (
 
 // A qualification worker and its version probe re-enter the real CLI.
 func TestMain(m *testing.M) {
-	if len(os.Args) > 1 && (os.Args[1] == "_worker" || os.Args[1] == "--version" || os.Args[1] == "_solver" || os.Args[1] == "_developer" || os.Args[1] == "_research-worker") {
+	if filepath.Base(os.Args[0]) == "hb" {
 		main()
 		return
+	}
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "_worker", "--version", "_solver", "_developer", "_research-worker", "_background", "_launch", "_develop-product":
+			main()
+			return
+		}
 	}
 	os.Exit(m.Run())
 }

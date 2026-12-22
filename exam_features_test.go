@@ -23,10 +23,10 @@ import (
 	"harness-builder/internal/site"
 )
 
-func setupRemoteExamEnv(t *testing.T, withoutModel bool, uses int, upstreamURL string) (ownerRoot, devDir, sockPath, tokFile string, store *examserver.Store, stop func()) {
+func setupRemoteExamEnv(t *testing.T, withoutModel bool, uses int, upstreamURL string) (string, string, string, string, *examserver.Store, func()) {
 	t.Helper()
 	ownerPlan := staticFixture(t)
-	ownerRoot = ownerPlan.Project.Root
+	ownerRoot := ownerPlan.Project.Root
 	t.Setenv("ANTHROPIC_BASE_URL", upstreamURL)
 	if withoutModel {
 		cfgPath := filepath.Join(ownerRoot, "project.toml")
@@ -54,7 +54,7 @@ func setupRemoteExamEnv(t *testing.T, withoutModel bool, uses int, upstreamURL s
 	}
 	storeDir := filepath.Join(t.TempDir(), "store")
 	t.Cleanup(func() { writableTree(storeDir) })
-	store, err = examserver.Init(storeDir)
+	store, err := examserver.Init(storeDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,20 +71,20 @@ func setupRemoteExamEnv(t *testing.T, withoutModel bool, uses int, upstreamURL s
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(sockDir) })
-	sockPath = filepath.Join(sockDir, "s.sock")
+	serverSock := filepath.Join(sockDir, "s.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	srv := &examserver.Server{Store: store, Resolve: func(root string) (*plan.Plan, error) { return resolveOwnerPlan(root, "") }}
 	done := make(chan error, 1)
-	go func() { done <- srv.ServeUnix(ctx, sockPath) }()
+	go func() { done <- srv.ServeUnix(ctx, serverSock) }()
 	for range 50 {
-		if _, err := os.Stat(sockPath); err == nil {
+		if _, err := os.Stat(serverSock); err == nil {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	devDir = filepath.Join(t.TempDir(), "dev")
+	devDir := filepath.Join(t.TempDir(), "dev")
 	t.Cleanup(func() { writableTree(devDir) })
-	tokFile = filepath.Join(t.TempDir(), "tok")
+	tokFile := filepath.Join(t.TempDir(), "tok")
 	if err := os.WriteFile(tokFile, []byte(token+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func setupRemoteExamEnv(t *testing.T, withoutModel bool, uses int, upstreamURL s
 			go func() {
 				defer wg.Done()
 				defer c.Close()
-				up, err := net.Dial("unix", sockPath)
+				up, err := net.Dial("unix", serverSock)
 				if err != nil {
 					return
 				}
@@ -152,7 +152,7 @@ func setupRemoteExamEnv(t *testing.T, withoutModel bool, uses int, upstreamURL s
 		cancel()
 		t.Fatal(err)
 	}
-	stop = func() {
+	stop := func() {
 		pln.Close()
 		cancel()
 		<-done
