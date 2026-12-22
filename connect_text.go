@@ -637,7 +637,12 @@ func describeConnect(row project.Object) string {
 		} else {
 			lines = append(lines, fmt.Sprintf("  python3 %s %s INPUT %s", entry, strings.Join(editable, " "), artifact))
 		}
-		lines = append(lines, fmt.Sprintf("  python3 %v LABEL %s -> JSON score", grade["rule"], artifact))
+		rule, _ := grade["rule"].(string)
+		if strings.HasSuffix(rule, ".score.json") {
+			lines = append(lines, "  Built-in scoring rule: "+rule)
+		} else {
+			lines = append(lines, fmt.Sprintf("  python3 %s LABEL %s -> JSON score", rule, artifact))
+		}
 		mapping := tasks["labels"]
 		if t, ok := tasks["table"]; ok && t != nil {
 			mapping = t

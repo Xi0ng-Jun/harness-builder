@@ -222,6 +222,9 @@ func TestConnectExtendedTextSummaryAndApply(t *testing.T) {
 	if !handled || code != 0 {
 		t.Fatalf("text summary failed: code=%d handled=%v out=%s", code, handled, out)
 	}
+	if !strings.Contains(out, "Built-in scoring rule: rubric.score.json") || strings.Contains(out, "python3") {
+		t.Fatalf("portable preview must describe native scoring: %s", out)
+	}
 	if !strings.Contains(out, "Paired cases (read only)") || !strings.Contains(out, "Practice (1): c1") || !strings.Contains(out, "Reserved (1): c2") {
 		t.Fatalf("unexpected text summary:\n%s", out)
 	}
