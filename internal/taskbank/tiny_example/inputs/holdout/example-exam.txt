@@ -1,0 +1,1 @@
+Sort the words cherry, apple and banana alphabetically. Return them comma-separated without spaces as JSON {"answer":"..."}.
