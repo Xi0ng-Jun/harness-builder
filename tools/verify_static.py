@@ -2063,11 +2063,45 @@ def extra_native_checks(cli, binary, env, root, draft):
         'exam': {'compare': {}, 'repeats': 1, 'aggregate': 'mean', 'failure_score': 0, 'invalid_reruns': 0, 'uses': 1},
     }))
     lstate = root / 'legacy-state'
-    assert cli('--scenario', str(scen), '--state', str(lstate), 'plan')['ready']
+    lplan = cli('--scenario', str(scen), '--state', str(lstate), 'plan')
+    assert lplan['ready'] and len(lplan['plan_id']) == 64, lplan
     assert cli('--scenario', str(scen), '--state', str(lstate), 'check', '--sandbox', 'none')['ok']
-    assert cli('--state', str(lstate), 'status')['records'] >= 2
+    assert 'PLAN_CHANGED' in str(cli('--scenario', str(scen), '--state', str(lstate), 'baseline', '--accept-plan', 'bad-id', code=1))
+    assert cli('--scenario', str(scen), '--state', str(lstate), 'baseline', '--accept-plan', lplan['plan_id'])['count'] == 1
+    assert cli('--state', str(lstate), 'status')['records'] >= 3
     assert cli('--state', str(lstate), 'verify')['ok']
-    print('PASS: tasks list/check, tiny example, connect --handoff, study --compare-tool, product install, prepare --pull-image refusal, and legacy --scenario/--state')
+
+    # 6. External solver product ([agent] product = "claude-code") + multi-task tasks check --run.
+    ext = root / 'ext-solver'
+    for d in ('cases/p1/input', 'cases/e1/input', 'grading', 'private/p1/ref', 'private/p1/wrong', 'private/e1/ref', 'private/e1/wrong'):
+        (ext / d).mkdir(parents=True)
+    (ext / 'guide.md').write_text('Initial guide.\n')
+    (ext / 'cases/p1/instruction.md').write_text('Write ok to answer.txt.\n')
+    (ext / 'cases/e1/instruction.md').write_text('Write ok to answer.txt (exam).\n')
+    (ext / 'grading/rule.md').write_text('Exact match against ok.\n')
+    gbin = ext / 'grading/grade'
+    gbin.write_text('#!/bin/sh\necho \'{"score":1}\'\n')
+    gbin.chmod(0o755)
+    for s in ('p1', 'e1'):
+        (ext / f'private/{s}/ref/answer.txt').write_text('ok')
+        (ext / f'private/{s}/wrong/answer.txt').write_text('no')
+    (ext / 'project.toml').write_text(
+        'format = 2\nname = "ext-solver"\n\n'
+        '[tasks]\npath = "cases"\npractice = ["p1"]\nexam = ["e1"]\n\n'
+        '[agent]\nproduct = "claude-code"\nmodel = "offline"\nhours_per_task = 0.05\neditable = ["guide.md"]\n\n'
+        '[evaluation]\nrule = "grading/rule.md"\ncommand = ["./grade"]\nartifact = "answer.txt"\n\n'
+        '[evaluation.checks.p1]\nreference = "private/p1/ref"\nwrong = "private/p1/wrong"\nscore = 1\nwrong_score = 0\nempty_score = 0\n\n'
+        '[evaluation.checks.e1]\nreference = "private/e1/ref"\nwrong = "private/e1/wrong"\nscore = 1\nwrong_score = 0\nempty_score = 0\n\n'
+        '[developer]\nproduct = "portable"\nmodel = "offline"\nhours = 0.05\nrequests = 10\n'
+    )
+    work = ext
+    cli('prepare', '--local', '--apply', '--model', 'offline')
+    st_file = ext / 'site.toml'
+    st_file.write_text(st_file.read_text() + f'\n[products.claude-code]\npath = "{inst_dest}"\n')
+    assert cli('tasks', 'check', '--run', 'p1', 'e1')['ready']
+    ext_plan = cli('plan')
+    assert ext_plan['solver'] == 'claude-code', ext_plan
+    print('PASS: tasks list/check --run, tiny example, connect --handoff, study --compare-tool, product install, prepare --pull-image refusal, external solver product, and legacy --scenario/--state --accept-plan')
 
 
 if __name__ == '__main__':

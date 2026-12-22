@@ -17,7 +17,7 @@ export PATH="$PWD/hb-0.6.0a4-linux-amd64-static:$PATH"
 hb-host system
 ```
 
-默认发行的单文件版应显示 `Standalone Go host`，不会调用同目录下的 `runtime/`。内置示例支持 `tiny` 和 `tickets-native`（以及带自备 Python 的 `tickets`）。普通文件项目、内置研究方法、成组对照（含 `--compare-tool`）、外部开发产品（`claude-code`、`codex`、`dsh`）、`product install`、`start --interactive`、`connect --handoff`/`--agent`、`tasks list/check`、独立 `exam-server` 盲考权限域以及旧版 `--scenario`/`--state` 工作流均已由单个静态 `hb-host` 原生实现；项目自带的 Python 代码仍需项目解释器。兼容包仅作历史过渡构建：
+默认发行的单文件版应显示 `Standalone Go host`，不会调用同目录下的 `runtime/`。已彻底移除 Python 兼容桥接分支；内置示例支持 `tiny` 和 `tickets-native`（以及带自备 Python 的 `tickets`）。普通文件项目、内置研究方法、成组对照（含 `--compare-tool`）、外部做题及开发产品（`claude-code`、`codex`、`dsh`）、`product install`、`start --interactive`、`connect --handoff`/`--agent`、`tasks list/check --run`、独立 `exam-server` 盲考权限域以及旧版 `--scenario`/`--state` 工作流（含 `plan_id`/`--accept-plan`）均已由单个静态 `hb-host` 原生实现；项目自带的 Python 代码仍需项目解释器。
 
 ```sh
 sha256sum -c hb-0.6.0a4-linux-amd64.tar.gz.sha256
