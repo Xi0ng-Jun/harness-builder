@@ -1,0 +1,2 @@
+#!/bin/sh
+exec "$HB_HOST" _launch dsh

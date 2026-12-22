@@ -1,0 +1,8 @@
+{
+  "name": "dsh",
+  "harness": "harness",
+  "developer": true,
+  "api": "messages",
+  "version_command": ["bin/dsh", "--version"],
+  "settings": {"reasoning_effort": {"values": ["high", "max"], "request_path": "output_config.effort"}}
+}
