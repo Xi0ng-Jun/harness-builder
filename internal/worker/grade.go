@@ -48,16 +48,37 @@ func collect(root string, parts []string, dst string) (bool, error) {
 	if info.Mode&syscall.S_IFMT != syscall.S_IFREG || info.Nlink != 1 {
 		return false, errors.New("unsafe file in submission")
 	}
-	if err = os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+	dir := filepath.Dir(dst)
+	if err = os.MkdirAll(dir, 0700); err != nil {
 		return false, err
 	}
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	// Publish a complete copy only after the source has been fully read; a
+	// failed copy must never leave a partial submission in place.
+	tmp, err := os.CreateTemp(dir, ".collect-*")
 	if err != nil {
 		return false, err
 	}
-	_, err = io.Copy(out, src)
-	err = errors.Join(err, out.Close())
-	return err == nil, err
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err = io.Copy(tmp, src); err != nil {
+		tmp.Close()
+		return false, err
+	}
+	if err = tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return false, err
+	}
+	if err = tmp.Close(); err != nil {
+		return false, err
+	}
+	if err = os.Link(tmpName, dst); err != nil {
+		return false, err
+	}
+	if err = os.Remove(tmpName); err != nil {
+		_ = os.Remove(dst)
+		return false, err
+	}
+	return true, nil
 }
 
 func parseScore(data []byte, field string) (json.Number, error) {

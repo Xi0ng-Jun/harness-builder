@@ -30,7 +30,18 @@ func CheckWaitShare(meta, usage map[string]any, share any) (string, error) {
 	if !ok || limit > 1 {
 		return "", errors.New("invalid gateway_wait_share_max")
 	}
-	if meta["timed_out"] != true {
+	// New native records carry collection_status. Their timed_out evidence must
+	// be present and boolean; legacy records without that marker keep the old
+	// rule that a missing timed_out is not a timeout.
+	if _, newRecord := meta["collection_status"]; newRecord {
+		timedOut, ok := meta["timed_out"].(bool)
+		if !ok {
+			return "missing or malformed gateway timing evidence", nil
+		}
+		if !timedOut {
+			return "", nil
+		}
+	} else if meta["timed_out"] != true {
 		return "", nil
 	}
 	elapsed, okElapsed := pyNumber(meta["elapsed_seconds"])
@@ -195,59 +206,130 @@ func Issue(meta, usage map[string]any, rules map[string]Setting, share any, noMo
 	return "", nil
 }
 
-func parseAdmissionEvidence(usage map[string]any) (admitted, settled, inFlight, succ, upErr, aux, checked *big.Int, ruleMap map[string]map[string]any, ok bool) {
+type admissionEvidence struct {
+	admitted, settled, inFlight, succ, upErr, aux, checked *big.Int
+	topRequests, topInFlight, topSucc, topUpErr            *big.Int
+	ruleMap                                                map[string]map[string]any
+}
+
+// parseAdmissionEvidence validates the complete new receipt format. Any
+// missing or contradictory counter rejects the whole receipt; only callers
+// that saw neither inference nor param_checks may use the legacy branch.
+func parseAdmissionEvidence(usage map[string]any) (*admissionEvidence, bool) {
 	infObj, ok1 := usage["inference"].(map[string]any)
 	pcObj, ok2 := usage["param_checks"].(map[string]any)
 	if !ok1 || !ok2 {
-		return nil, nil, nil, nil, nil, nil, nil, nil, false
+		return nil, false
 	}
 	nonNeg := func(obj map[string]any, key string) (*big.Int, bool) {
 		n, valid := pyInt(obj[key])
 		return n, valid && n.Sign() >= 0
 	}
-	var v1, v2, v3, v4, v5, v6, v7 bool
-	admitted, v1 = nonNeg(infObj, "admitted")
-	settled, v2 = nonNeg(infObj, "settled")
-	inFlight, v3 = nonNeg(infObj, "in_flight_at_close")
-	succ, v4 = nonNeg(infObj, "successful_responses")
-	upErr, v5 = nonNeg(infObj, "upstream_errors")
-	aux, v6 = nonNeg(infObj, "auxiliary_requests")
-	checked, v7 = nonNeg(pcObj, "checked")
-	if !v1 || !v2 || !v3 || !v4 || !v5 || !v6 || !v7 {
-		return nil, nil, nil, nil, nil, nil, nil, nil, false
+	ev := &admissionEvidence{}
+	var ok bool
+	if ev.topRequests, ok = nonNeg(usage, "requests"); !ok {
+		return nil, false
 	}
-	sum := new(big.Int).Add(settled, inFlight)
-	if admitted.Cmp(sum) != 0 || checked.Cmp(admitted) != 0 {
-		return nil, nil, nil, nil, nil, nil, nil, nil, false
+	if ev.topInFlight, ok = nonNeg(usage, "in_flight_at_close"); !ok {
+		return nil, false
+	}
+	if ev.topSucc, ok = nonNeg(usage, "successful_responses"); !ok {
+		return nil, false
+	}
+	if ev.topUpErr, ok = nonNeg(usage, "upstream_errors"); !ok {
+		return nil, false
+	}
+	if ev.admitted, ok = nonNeg(infObj, "admitted"); !ok {
+		return nil, false
+	}
+	if ev.settled, ok = nonNeg(infObj, "settled"); !ok {
+		return nil, false
+	}
+	if ev.inFlight, ok = nonNeg(infObj, "in_flight_at_close"); !ok {
+		return nil, false
+	}
+	if ev.succ, ok = nonNeg(infObj, "successful_responses"); !ok {
+		return nil, false
+	}
+	if ev.upErr, ok = nonNeg(infObj, "upstream_errors"); !ok {
+		return nil, false
+	}
+	if ev.aux, ok = nonNeg(infObj, "auxiliary_requests"); !ok {
+		return nil, false
+	}
+	if ev.checked, ok = nonNeg(pcObj, "checked"); !ok {
+		return nil, false
+	}
+	// inference.admitted = settled + in-flight = param_checks.checked.
+	sum := new(big.Int).Add(ev.settled, ev.inFlight)
+	if ev.admitted.Cmp(sum) != 0 || ev.checked.Cmp(ev.admitted) != 0 {
+		return nil, false
+	}
+	// top requests + top in-flight = inference admitted + auxiliary admitted.
+	total := new(big.Int).Add(ev.topRequests, ev.topInFlight)
+	parts := new(big.Int).Add(ev.admitted, ev.aux)
+	if total.Cmp(parts) != 0 {
+		return nil, false
+	}
+	// Inference components cannot exceed their top-level totals.
+	if ev.settled.Cmp(ev.topRequests) > 0 || ev.inFlight.Cmp(ev.topInFlight) > 0 {
+		return nil, false
+	}
+	if ev.succ.Cmp(ev.topSucc) > 0 || ev.upErr.Cmp(ev.topUpErr) > 0 {
+		return nil, false
+	}
+	// Successes and upstream errors are subsets of settled requests for both
+	// inference and auxiliary traffic.
+	if new(big.Int).Add(ev.succ, ev.upErr).Cmp(ev.settled) > 0 {
+		return nil, false
+	}
+	if new(big.Int).Add(ev.topSucc, ev.topUpErr).Cmp(ev.topRequests) > 0 {
+		return nil, false
+	}
+	auxSettled := new(big.Int).Sub(ev.topRequests, ev.settled)
+	auxOutcomes := new(big.Int).Add(new(big.Int).Sub(ev.topSucc, ev.succ), new(big.Int).Sub(ev.topUpErr, ev.upErr))
+	if auxOutcomes.Cmp(auxSettled) > 0 {
+		return nil, false
 	}
 	rawRules, isList := pcObj["rules"].([]any)
 	if !isList {
-		return nil, nil, nil, nil, nil, nil, nil, nil, false
+		return nil, false
 	}
-	ruleMap = make(map[string]map[string]any, len(rawRules))
+	ev.ruleMap = make(map[string]map[string]any, len(rawRules))
 	for _, item := range rawRules {
 		row, isObj := item.(map[string]any)
 		if !isObj {
-			return nil, nil, nil, nil, nil, nil, nil, nil, false
+			return nil, false
 		}
 		path, isStr := row["path"].(string)
 		if !isStr || path == "" {
-			return nil, nil, nil, nil, nil, nil, nil, nil, false
+			return nil, false
 		}
-		if _, dup := ruleMap[path]; dup {
-			return nil, nil, nil, nil, nil, nil, nil, nil, false
+		if _, dup := ev.ruleMap[path]; dup {
+			return nil, false
 		}
-		ruleMap[path] = row
+		if _, hasExpected := row["expected"]; !hasExpected {
+			return nil, false
+		}
+		missing, okM := pyInt(row["missing"])
+		mismatched, okX := pyInt(row["mismatched"])
+		if !okM || missing.Sign() < 0 || !okX || mismatched.Sign() < 0 {
+			return nil, false
+		}
+		if new(big.Int).Add(missing, mismatched).Cmp(ev.checked) > 0 {
+			return nil, false
+		}
+		ev.ruleMap[path] = row
 	}
-	return admitted, settled, inFlight, succ, upErr, aux, checked, ruleMap, true
+	return ev, true
 }
 
 func issueWithAdmissionEvidence(meta, usage map[string]any, rules map[string]Setting, share any) (string, error) {
-	admitted, settled, inFlight, succ, upErr, aux, _, ruleMap, ok := parseAdmissionEvidence(usage)
+	ev, ok := parseAdmissionEvidence(usage)
 	if !ok {
 		return "incomplete request accounting", nil
 	}
-	if admitted.Sign() == 0 {
+	if ev.admitted.Sign() == 0 {
 		return "no model requests recorded", nil
 	}
 	paths, expected, err := expectedParams(meta, rules)
@@ -255,32 +337,23 @@ func issueWithAdmissionEvidence(meta, usage map[string]any, rules map[string]Set
 		return "", err
 	}
 	for _, path := range paths {
-		if row, exists := ruleMap[path]; exists {
-			missing, okM := pyInt(row["missing"])
-			mismatched, okX := pyInt(row["mismatched"])
-			if !okM || missing.Sign() < 0 || !okX || mismatched.Sign() < 0 {
-				return "incomplete request accounting", nil
-			}
-			if !pyEqual(row["expected"], expected[path], true) {
-				return "insufficient parameter evidence for " + path, nil
-			}
-			if missing.Sign() > 0 || mismatched.Sign() > 0 {
-				return "gateway did not observe the configured " + path, nil
-			}
-			continue
-		}
-		if inFlight.Sign() > 0 || aux.Sign() > 0 {
+		row, exists := ev.ruleMap[path]
+		if !exists {
 			return "insufficient parameter evidence for " + path, nil
 		}
-		reason, err := checkLegacyPath(usage, admitted, path, expected[path])
-		if err != nil || reason != "" {
-			return reason, err
+		if !pyEqual(row["expected"], expected[path], true) {
+			return "insufficient parameter evidence for " + path, nil
+		}
+		missing, _ := pyInt(row["missing"])
+		mismatched, _ := pyInt(row["mismatched"])
+		if missing.Sign() > 0 || mismatched.Sign() > 0 {
+			return "gateway did not observe the configured " + path, nil
 		}
 	}
-	if succ.Sign() == 0 && upErr.Sign() > 0 {
+	if ev.succ.Sign() == 0 && ev.upErr.Sign() > 0 {
 		return "upstream errors and no successful model response", nil
 	}
-	if settled.Sign() == 0 {
+	if ev.settled.Sign() == 0 {
 		return "incomplete request accounting: no settled model response", nil
 	}
 	return CheckWaitShare(meta, usage, share)
@@ -299,23 +372,23 @@ func OrdinaryIssue(meta, usage map[string]any, share any) (string, error) {
 	_, hasInf := usage["inference"]
 	_, hasPC := usage["param_checks"]
 	if hasInf || hasPC {
-		admitted, _, _, succ, _, _, _, ruleMap, ok := parseAdmissionEvidence(usage)
-		if !ok || admitted.Sign() <= 0 {
+		ev, ok := parseAdmissionEvidence(usage)
+		if !ok || ev.admitted.Sign() <= 0 {
 			return "No successful response or inconsistent model accounting", nil
 		}
-		row, exists := ruleMap["model"]
+		row, exists := ev.ruleMap["model"]
 		if !exists {
 			return "Insufficient request parameter evidence", nil
 		}
-		missing, okM := pyInt(row["missing"])
-		mismatched, okX := pyInt(row["mismatched"])
-		if !okM || missing.Sign() < 0 || !okX || mismatched.Sign() < 0 {
+		if !pyEqual(row["expected"], model, true) {
 			return "No successful response or inconsistent model accounting", nil
 		}
-		if !pyEqual(row["expected"], model, true) || missing.Sign() > 0 || mismatched.Sign() > 0 {
+		missing, _ := pyInt(row["missing"])
+		mismatched, _ := pyInt(row["mismatched"])
+		if missing.Sign() > 0 || mismatched.Sign() > 0 {
 			return "No successful response or inconsistent model accounting", nil
 		}
-		if succ.Sign() <= 0 {
+		if ev.succ.Sign() <= 0 {
 			return "No successful response or inconsistent model accounting", nil
 		}
 		return CheckWaitShare(meta, usage, share)

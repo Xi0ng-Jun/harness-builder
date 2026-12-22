@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -229,6 +230,29 @@ func invalid() (int, error) {
 	if err != nil {
 		return 1, err
 	}
+	if raw, present := metaMap["collection_status"]; present {
+		status, ok := raw.(string)
+		if !ok {
+			fmt.Println("invalid submission collection status")
+			return 10, nil
+		}
+		switch status {
+		case "pending":
+			fmt.Println("submission collection was not finalized")
+			return 10, nil
+		case "failed":
+			msg, _ := metaMap["collection_error"].(string)
+			if msg == "" {
+				msg = "unknown error"
+			}
+			fmt.Println("submission collection failed: " + msg)
+			return 10, nil
+		case "not_started", "collected", "missing":
+		default:
+			fmt.Println("invalid submission collection status")
+			return 10, nil
+		}
+	}
 	if runRes, rerr := decodeObjectNum(filepath.Join(folder, "run_result.json")); rerr == nil {
 		if timedOut, ok := runRes["timed_out"]; ok {
 			metaMap["timed_out"] = timedOut
@@ -391,7 +415,7 @@ func (t task) execute(solve bool, argv []string) (int, error) {
 	metaPath := filepath.Join(t.out, "meta.json")
 	var initialMeta map[string]any
 	if solve {
-		initialMeta = map[string]any{"backend": "trusted-native", "isolation_passed": false, "agent_started": true, "model": os.Getenv("HB_MODEL"), "submitted": false}
+		initialMeta = map[string]any{"backend": "trusted-native", "isolation_passed": false, "agent_started": true, "model": os.Getenv("HB_MODEL"), "submitted": false, "collection_status": "pending"}
 		if t.ProductSettings != "" {
 			if fixed, ferr := decodeObjectNum(filepath.Join(t.sceneDir, t.ProductSettings)); ferr == nil {
 				if st, ok := fixed["settings"].(map[string]any); ok {
@@ -401,16 +425,20 @@ func (t task) execute(solve bool, argv []string) (int, error) {
 				}
 			}
 		}
-	}
-	if err = cmd.Start(); err != nil {
-		return 1, err
-	}
-	if solve {
+		// Record the start before the solver can run: a product launch failure
+		// writes its own marker during the run and must not be overwritten.
 		if derr := atomicDump(metaPath, initialMeta); derr != nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
 			return 1, derr
 		}
+	}
+	if err = cmd.Start(); err != nil {
+		if solve {
+			initialMeta["agent_started"] = false
+			initialMeta["start_error"] = err.Error()
+			initialMeta["collection_status"] = "not_started"
+			_ = atomicDump(metaPath, initialMeta)
+		}
+		return 1, err
 	}
 	code := 0
 	if err = cmd.Wait(); err != nil {
@@ -423,21 +451,57 @@ func (t task) execute(solve bool, argv []string) (int, error) {
 			code = -int(exit.Sys().(syscall.WaitStatus).Signal())
 		}
 	}
-	if solve {
-		present, err := collect(work, []string{t.artifact}, filepath.Join(t.out, "artifacts/work", t.artifact))
-		if err != nil {
-			return 1, err
-		}
-		meta := initialMeta
-		if existing, rerr := decodeObjectNum(metaPath); rerr == nil && existing["launch_failed"] == true {
-			meta["agent_started"] = false
-			meta["launch_failed"] = true
+	// Collection and the final metadata write belong to the parent-controlled
+	// finalize step so a timeout kill cannot lose an already written answer.
+	return code, nil
+}
+
+// finalize publishes the solver's declared artifact once, after the writer
+// process has stopped, and records an explicit collection outcome.
+func (t task) finalize(exitArg string) error {
+	metaPath := filepath.Join(t.out, "meta.json")
+	meta, err := decodeObjectNum(metaPath)
+	if errors.Is(err, os.ErrNotExist) {
+		meta = map[string]any{"backend": "trusted-native", "isolation_passed": false, "agent_started": false, "submitted": false}
+	} else if err != nil {
+		return err
+	}
+	if exitArg != "" {
+		code, perr := strconv.Atoi(exitArg)
+		if perr != nil {
+			return errors.New("invalid worker exit code")
 		}
 		meta["exit_code"] = code
-		meta["submitted"] = present
-		return code, atomicDump(metaPath, meta)
 	}
-	return code, nil
+	if meta["agent_started"] != true || meta["launch_failed"] == true {
+		meta["collection_status"] = "not_started"
+		meta["submitted"] = false
+		delete(meta, "collection_error")
+		return atomicDump(metaPath, meta)
+	}
+	present, cerr := collect(filepath.Join(t.out, "workdir"), []string{t.artifact}, filepath.Join(t.out, "artifacts/work", t.artifact))
+	switch {
+	case cerr != nil:
+		meta["collection_status"] = "failed"
+		meta["collection_error"] = cerr.Error()
+		meta["submitted"] = false
+		if werr := atomicDump(metaPath, meta); werr != nil {
+			return errors.Join(fmt.Errorf("submission collection failed: %w", cerr), fmt.Errorf("cannot record submission state: %w", werr))
+		}
+		return fmt.Errorf("submission collection failed: %w", cerr)
+	case present:
+		meta["collection_status"] = "collected"
+		meta["submitted"] = true
+		delete(meta, "collection_error")
+	default:
+		meta["collection_status"] = "missing"
+		meta["submitted"] = false
+		delete(meta, "collection_error")
+	}
+	if err = atomicDump(metaPath, meta); err != nil {
+		return fmt.Errorf("cannot record submission state: %w", err)
+	}
+	return nil
 }
 
 func Run(args []string) (int, error) {
@@ -457,6 +521,8 @@ func Run(args []string) (int, error) {
 	switch args[0] {
 	case "run":
 		return t.execute(true, nil)
+	case "finalize":
+		return 0, t.finalize(os.Getenv("HB_EXIT_CODE"))
 	case "score":
 		return t.privateScore()
 	case "qualify":

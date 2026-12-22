@@ -311,7 +311,7 @@ func examRow(state, area string, start Object, slot exam.Slot, n int, record Obj
 	switch {
 	case inv["verdict"] == "invalid":
 		outcome = "invalid"
-	case succeeded(scoring):
+	case (inv["verdict"] == "valid" || inv["verdict"] == "no_condition") && succeeded(scoring):
 		if value := scoreValue(filepath.Join(state, area, "runs", record["run"].(string))); value != nil {
 			outcome, score = "scored", value
 		}

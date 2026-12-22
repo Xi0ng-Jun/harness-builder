@@ -271,11 +271,9 @@ PY
 		runCase(t, script, "model wait exceeded configured share of solver time")
 	})
 
-	t.Run("launch_failure_marks_solver_not_started", func(t *testing.T) {
-		// Remove bin/dsh after qualification? Better: make _launch fail when run by checking site/fixed?
-		// Simulate _launch failure directly by replacing bin/dsh? No, plan checks runtime binary exists.
-		// Using an empty product runtime causes launch? No, CheckAdapter catches it.
-		// Use a real script that writes nothing and verify wait-share doesn't mask "no model requests recorded".
+	t.Run("solver_exits_without_model_request", func(t *testing.T) {
+		// A stand-in that starts and exits cleanly proves only that no model
+		// request was recorded; it is not a launch failure.
 		script := `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "0.2.2-rc.3"; exit 0; fi
 exit 0
@@ -283,7 +281,8 @@ exit 0
 		runCase(t, script, "no model requests recorded")
 	})
 
-	t.Run("launch_cli_failure_writes_agent_started_false", func(t *testing.T) {
+	t.Run("direct_launch_cli_failure_writes_agent_started_false", func(t *testing.T) {
+		// Invokes _launch directly, without the worker lifecycle.
 		bin := legacyTestBinary(t)
 		logs := t.TempDir()
 		metaPath := filepath.Join(logs, "meta.json")

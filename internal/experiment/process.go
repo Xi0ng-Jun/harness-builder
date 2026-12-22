@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -163,6 +164,70 @@ func (r *Runtime) workerWindow(ctx context.Context, dir, op, task string, second
 		result["timed_out"] = errors.Is(limit.Err(), context.DeadlineExceeded)
 	}
 	result["seconds"] = math.RoundToEven(end.Sub(start).Seconds()*1000) / 1000
+	// Collection is a separate trusted step controlled by this parent. It runs
+	// after the solver process group has stopped and after the wait window is
+	// frozen, so it never extends solver time or model wait.
+	if op == "run" && r.Plan.Scenario == nil && cmd.ProcessState != nil && ctx.Err() == nil {
+		if ferr := r.finalizeRun(ctx, dir, task, env, tmp, result["exit_code"]); ferr != nil {
+			return result, errors.Join(ctx.Err(), ferr)
+		}
+	}
 	// A per-run timeout is scored. Cancellation of the entire experiment is not.
 	return result, ctx.Err()
+}
+
+func tailText(path string, limit int) string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	if len(raw) > limit {
+		raw = raw[len(raw)-limit:]
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+func (r *Runtime) finalizeRun(ctx context.Context, dir, task string, env []string, tmp string, exit any) error {
+	seconds := r.Plan.Project.Limits.ScoreSeconds
+	if !(seconds > 0) {
+		seconds = 60
+	}
+	fctx, cancel := context.WithTimeout(ctx, time.Duration(seconds*float64(time.Second)))
+	defer cancel()
+	stdout, err := os.OpenFile(filepath.Join(dir, "finalize.stdout"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return fmt.Errorf("submission finalize: %w", err)
+	}
+	defer stdout.Close()
+	stderrPath := filepath.Join(dir, "finalize.stderr")
+	stderr, err := os.OpenFile(stderrPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return fmt.Errorf("submission finalize: %w", err)
+	}
+	defer stderr.Close()
+	code := 0
+	switch v := exit.(type) {
+	case int:
+		code = v
+	case int64:
+		code = int(v)
+	case json.Number:
+		if n, perr := v.Int64(); perr == nil {
+			code = int(n)
+		}
+	}
+	cmd := exec.CommandContext(fctx, r.Plan.Executable, "_worker", "finalize")
+	cmd.Dir = r.scene
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	cmd.Env = append([]string{"PATH=/no-tools", "TMPDIR=" + tmp, "HB_TASK=" + task, "HB_EXIT_CODE=" + strconv.Itoa(code)}, stripExamEnv(env)...)
+	if err = cmd.Run(); err != nil {
+		if fctx.Err() != nil {
+			return fmt.Errorf("submission finalize: %w", fctx.Err())
+		}
+		if msg := tailText(stderrPath, 4096); msg != "" {
+			return fmt.Errorf("submission finalize failed: %w: %s", err, msg)
+		}
+		return fmt.Errorf("submission finalize failed: %w", err)
+	}
+	return nil
 }

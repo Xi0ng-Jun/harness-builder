@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -131,6 +132,7 @@ cat "$1" > answer
 	if code != 0 {
 		t.Fatal(code)
 	}
+	must(t, job.finalize(strconv.Itoa(code)))
 	tests := filepath.Join(job.path, "tests")
 	file(t, filepath.Join(tests, "case/label"), "example")
 	file(t, filepath.Join(tests, "grading.json"), `{"artifact":"answer","command":["./judge"]}`)
