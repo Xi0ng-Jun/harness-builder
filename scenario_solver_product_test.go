@@ -446,3 +446,249 @@ out.mkdir(parents=True, exist_ok=True)
 	}
 }
 
+func TestALWMatrixDevContainerWithRealFreezeScenario(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"msg_dev","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":20,"output_tokens":5}}`)
+	}))
+	defer upstream.Close()
+
+	t.Setenv("HB_TRUSTED_NATIVE", "1")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "test-secret")
+
+	tmp := t.TempDir()
+	scDir := filepath.Join(tmp, "dev-scenario")
+	stDir := filepath.Join(tmp, "dev-state")
+	binDir := filepath.Join(tmp, "bin")
+	for _, d := range []string{
+		filepath.Join(scDir, "container"),
+		filepath.Join(scDir, "harness"),
+		filepath.Join(scDir, "tasks/ota"),
+		filepath.Join(scDir, "private/ref"),
+		binDir,
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	renderPy := fmt.Sprintf(`import sys
+sys.path.insert(0, "tools")
+from pathlib import Path
+from alw_matrix import templates_common, templates_developers
+
+sc = Path(%q)
+(sc / "common.py").write_text(templates_common.COMMON_PY)
+(sc / "container/forward.py").write_text(templates_common.FORWARD_PY)
+(sc / "dev_container.py").write_text(templates_developers.DEV_CONTAINER_PY)
+(sc / "dev_container.py").chmod(0o755)
+`, scDir)
+	runPythonInline(t, renderPy)
+
+	// Build an "hb" symlink to the test binary (or check hbclient via hb symlink if binary supports hb,
+	// here os.Executable() is harness-builder.test, so build a tiny hb-host binary once in tmp/bin/hb-host!).
+	hbHostBin := filepath.Join(binDir, "hb-host")
+	buildOut, err := exec.Command("/home/wabiwabi/.cache/hb-go-toolchain/go/bin/go", "build", "-o", hbHostBin, ".").CombinedOutput()
+	if err != nil {
+		t.Fatalf("go build hb-host failed: %v\n%s", err, buildOut)
+	}
+	fakeClaude := filepath.Join(binDir, "fake-claude")
+	writeExec := func(p, body string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeExec(fakeClaude, fmt.Sprintf(`#!/usr/bin/env python3
+import json, os, subprocess, sys, urllib.request
+from pathlib import Path
+
+# 1. Verify BRIEF.md and research-v2 {bin}/engineering.md are readable, and HB_MATERIALS exists!
+brief = Path(os.environ["HB_BRIEF"])
+assert brief.is_file(), f"missing brief {brief}"
+assert (brief.parent / "engineering.md").is_file(), "missing {bin}/engineering.md"
+assert Path(os.environ["HB_MATERIALS"]).is_dir(), f"HB_MATERIALS {os.environ['HB_MATERIALS']} not mounted as dir"
+
+# 2. Verifystock Claude default: CLAUDE_CODE_MAX_OUTPUT_TOKENS must NOT be set, effort must be max!
+assert "CLAUDE_CODE_MAX_OUTPUT_TOKENS" not in os.environ, "unexpected CLAUDE_CODE_MAX_OUTPUT_TOKENS override"
+assert os.environ.get("CLAUDE_CODE_EFFORT_LEVEL") == "max", "missing CLAUDE_CODE_EFFORT_LEVEL=max"
+assert "--effort" in sys.argv and sys.argv[sys.argv.index("--effort") + 1] == "max", f"missing --effort max in {sys.argv}"
+
+# 3. Call real Go hb client (invoked via argv[0] == 'hb') against live opsserver!
+hb_link = Path(os.environ["HB_WORKSPACE"]) / ".test-hb-bin/hb"
+hb_link.parent.mkdir(parents=True, exist_ok=True)
+if not hb_link.exists():
+    os.symlink(%q, hb_link)
+st = subprocess.check_output([str(hb_link), "status"], text=True)
+parsed_st = json.loads(st)
+assert parsed_st.get("ok") is True, f"hb status failed: {st}"
+
+# 4. Make a real model request through INNER_BOOT TCP proxy -> Unix socket bridge -> Go gateway!
+req = urllib.request.Request(
+    os.environ["ANTHROPIC_BASE_URL"] + "/v1/messages?beta=true",
+    data=json.dumps({
+        "model": os.environ["ANTHROPIC_MODEL"],
+        "max_tokens": 32000,
+        "output_config": {"effort": "max"},
+        "messages": [{"role": "user", "content": "probe"}],
+    }).encode(),
+    headers={"content-type": "application/json", "x-api-key": os.environ["ANTHROPIC_API_KEY"]},
+)
+resp = json.loads(urllib.request.urlopen(req, timeout=5).read())
+assert resp["id"] == "msg_dev"
+print(json.dumps({"type": "result", "ok": True}))
+`, hbHostBin))
+
+	// Stub docker verifies --entrypoint, all --mount source paths exist on disk, mount order of brief.parent vs ops/requests,
+	// and executes INNER_BOOT substituting container paths /opt/hb-container, /opt/hb-bridge, and /opt/claude-code/bin/claude.
+	writeExec(filepath.Join(binDir, "docker"), fmt.Sprintf(`#!/usr/bin/env python3
+import os, subprocess, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if args[:1] == ["rm"]:
+    sys.exit(0)
+assert args[:1] == ["run"], f"unexpected docker subcommand: {args}"
+assert "--entrypoint" in args, f"missing --entrypoint in docker run: {args}"
+ep = args[args.index("--entrypoint") + 1]
+assert ep == "/usr/bin/python3", f"unexpected entrypoint: {ep}"
+
+mounts = []
+envs = dict(os.environ)
+i = 0
+while i < len(args):
+    if args[i] == "--mount":
+        spec = dict(kv.split("=", 1) if "=" in kv else (kv, "true") for kv in args[i + 1].split(","))
+        src, dst, ro = Path(spec["src"]), spec["dst"], "readonly" in spec
+        assert src.exists(), f"docker bind mount source does not exist on host: {src} -> {dst}"
+        mounts.append((src, dst, ro))
+        i += 2
+    elif args[i] == "-e":
+        k, v = args[i + 1].split("=", 1)
+        envs[k] = v
+        i += 2
+    else:
+        i += 1
+
+# Verify brief.parent (ro) comes BEFORE ops/requests (rw)!
+brief_parent = Path(envs["HB_BRIEF"]).parent
+ops_req = Path(envs["HB_OPS"]) / "requests"
+idx_bp = next(idx for idx, (s, _, ro) in enumerate(mounts) if s == brief_parent and ro is True)
+idx_rq = next(idx for idx, (s, _, ro) in enumerate(mounts) if s == ops_req and ro is False)
+assert idx_bp < idx_rq, f"brief.parent ro mount ({idx_bp}) must precede ops/requests rw mount ({idx_rq})"
+
+bridge_src = next(str(s) for s, d, _ in mounts if d == "/opt/hb-bridge")
+cont_src = next(str(s) for s, d, _ in mounts if d == "/opt/hb-container")
+c_idx = args.index("-c")
+code = args[c_idx + 1]
+code = code.replace('"/opt/hb-container"', repr(cont_src))
+code = code.replace('"/opt/hb-bridge"', repr(bridge_src))
+code = code.replace('"/opt/claude-code/bin/claude"', repr(%q))
+sys.exit(subprocess.call([ep, "-B", "-c", code], env=envs))
+`, fakeClaude))
+
+	if err := os.WriteFile(filepath.Join(scDir, "tasks/ota/task.json"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scDir, "private/ref/ok"), []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scDir, "harness/MANIFEST.md"), []byte("# v0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeExec(filepath.Join(scDir, "harness/start"), "#!/bin/sh\nexit 0\n")
+	writeExec(filepath.Join(scDir, "run.py"), "#!/usr/bin/env python3\nimport os; open(os.path.join(os.environ['HB_OUT'],'ok'),'w').write('1')\n")
+	writeExec(filepath.Join(scDir, "score.py"), `#!/usr/bin/env python3
+import json, os
+from pathlib import Path
+s = 0.3 if (Path(os.environ["HB_PRODUCT"]) / "ok").is_file() else 0.0
+out = Path(os.environ["HB_OUT"]) / "verify/verifier/evaluation"
+out.mkdir(parents=True, exist_ok=True)
+(out / "metrics.json").write_text(json.dumps({"score": s}) + "\n")
+`)
+	writeExec(filepath.Join(scDir, "enter.sh"), "#!/bin/sh\nexit 0\n")
+
+	siteJSON := fmt.Sprintf(`{
+  "hb_host": %q,
+  "developer_container": {
+    "product": "claude-code",
+    "image": "hb-alw-dev-claude:test",
+    "python": "/usr/bin/python3",
+    "cpus": 4,
+    "memory": "16g",
+    "effort": "max",
+    "dsh_stock": %q
+  }
+}`+"\n", hbHostBin, filepath.Join(scDir, "harness"))
+	if err := os.WriteFile(filepath.Join(scDir, "site.json"), []byte(siteJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scDir, "evaluation.toml"), []byte(
+		"solver_product = \"dsh\"\nrule = \"test\"\n[checks.ota]\nreference = \"private/ref\"\nscore = 0.3\nempty_score = 0.0\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	scenJSON := fmt.Sprintf(`{
+  "tasks": [{"id": "ota", "files": "tasks/ota"}, {"id": "e1"}],
+  "split": {"practice": ["ota"], "exam": ["e1"]},
+  "commands": {
+    "run": ["python3", "-B", "run.py"],
+    "score": ["python3", "-B", "score.py"],
+    "enter": [%q]
+  },
+  "score": {"file": "verify/verifier/evaluation/metrics.json", "key": "score"},
+  "initial_harness": "harness",
+  "limits": {"run_seconds": 300, "score_seconds": 30, "enter_seconds": 30, "run_budget": null, "dev_budget": null, "dev_seconds": 120, "parallel_runs": 1},
+  "models": {"solver": "m", "developer": "m", "upstream_url": %q, "upstream_key_env": "ANTHROPIC_AUTH_TOKEN"},
+  "developer": {"command": ["python3", "-B", %q], "product": "claude-code", "method": "research-v2", "delivery_check": "static"},
+  "solver_settings": {"reasoning_effort": "max"},
+  "exam": {"compare": {}, "repeats": 1, "aggregate": "mean", "failure_score": 0, "invalid_reruns": 0, "uses": 1}
+}`+"\n", filepath.Join(scDir, "enter.sh"), upstream.URL, filepath.Join(scDir, "dev_container.py"))
+	if err := os.WriteFile(filepath.Join(scDir, "scenario.json"), []byte(scenJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	method, err := packagedMethod("research-v2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := plan.ScenarioScope{Target: "deliver", Repeats: 1}
+	pl, err := plan.ResolveScenario(scDir, stDir, hbHostBin, method, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pl.TestScenario(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	pl, err = plan.ResolveScenario(scDir, stDir, hbHostBin, method, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := pl.ScenarioApproval("deliver")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := experiment.OpenUntil(t.Context(), pl, app, "test", nil, "deliver")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { writableTree(sess.State) })
+	defer sess.Close()
+	rt, err := sess.Start(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Stop()
+	rec, err := rt.DevelopSession()
+	if err != nil {
+		stderr, _ := os.ReadFile(filepath.Join(stDir, "sessions/s0001/developer.stderr"))
+		t.Fatalf("rt.DevelopSession() failed: %v\nstderr: %s", err, stderr)
+	}
+	ag, _ := rec["agent_result"].(map[string]any)
+	if ag["exit_code"] != 0 && fmt.Sprint(ag["exit_code"]) != "0" {
+		stderr, _ := os.ReadFile(filepath.Join(stDir, "sessions/s0001/developer.stderr"))
+		t.Fatalf("developer container exited non-zero: %v\nstderr: %s", ag, stderr)
+	}
+}
+

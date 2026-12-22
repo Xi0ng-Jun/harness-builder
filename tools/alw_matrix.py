@@ -156,7 +156,7 @@ def cmd_smoke(args):
     practice_ids, exam_ids, groups = load_alw_split(REPO_ROOT)
     dsh_v0_src, ota_gds = locate_dsh_v0_and_ota_ref(alw_data)
     dsh_stock_shared = exp_root / "shared/dsh-v0-stock"
-    targets = ["claude-code", "dsh"] if args.solver == "both" else [args.solver]
+    targets = [] if args.dev_only else (["claude-code", "dsh"] if args.solver == "both" else [args.solver])
     smoke_run_sec = RESERVE_SECONDS + max(60, int(args.agent_seconds))
 
     for solver in targets:
@@ -200,118 +200,58 @@ def cmd_smoke(args):
 
     manifest_path = exp_root / "PREFLIGHT.json"
     if manifest_path.is_file() and "2b" in (json.loads(manifest_path.read_text()).get("experiments") or {}):
-        _smoke_dev_container_2b(exp_root, state_root, url_env, key_env, args.model)
+        _smoke_dev_container_2b(
+            exp_root=exp_root, state_root=state_root, hb_host=hb_host,
+            practice_ids=practice_ids, exam_ids=exam_ids, groups=groups,
+            alw_repo=alw_repo, harbor_bin=harbor_bin, alw_bin=alw_bin,
+            dsh_v0_src=dsh_v0_src, dsh_stock_shared=dsh_stock_shared, ota_gds=ota_gds,
+            url_env=url_env, key_env=key_env, model=args.model,
+        )
     print("\nALL SMOKE CHECKS PASSED. Safe to launch 2b.")
 
 
-def _smoke_dev_container_2b(exp_root: Path, state_root: Path, url_env: str, key_env: str, model: str) -> None:
-    import http.server
-    import threading
-    import urllib.error
-    import urllib.parse
-    import urllib.request
-
-    dev_scen = exp_root / "runs" / EXPERIMENTS["2b"]["slug"] / "dev-scenario"
-    if not (dev_scen / "dev_container.py").is_file():
+def _smoke_dev_container_2b(
+    *, exp_root: Path, state_root: Path, hb_host: Path,
+    practice_ids: list[str], exam_ids: list[str], groups: dict[str, str],
+    alw_repo: Path, harbor_bin: Path, alw_bin: Path,
+    dsh_v0_src: Path, dsh_stock_shared: Path, ota_gds: Path,
+    url_env: str, key_env: str, model: str,
+) -> None:
+    dev_scen_2b = exp_root / "runs" / EXPERIMENTS["2b"]["slug"] / "dev-scenario"
+    if not (dev_scen_2b / "site.json").is_file():
         return
-    print("\n=== Smoke Testing 2B Offline Claude Code Developer Container (1-turn probe) ===")
-    upstream_base = os.environ[url_env].rstrip("/")
-    upstream_key = os.environ[key_env]
-    seen_reqs = []
-
-    def join_upstream(base_url: str, req_path: str) -> str:
-        u = urllib.parse.urlsplit(base_url)
-        base_p = u.path.rstrip("/")
-        path_only, sep, query = req_path.partition("?")
-        if not path_only.startswith("/"):
-            path_only = "/" + path_only
-        a = [x for x in base_p.split("/") if x]
-        b = [x for x in path_only.split("/") if x]
-        joined = base_p + path_only
-        for i in range(min(len(a), len(b)), 0, -1):
-            if a[-i:] == b[:i]:
-                joined = base_p + ("/" + "/".join(b[i:]) if i < len(b) else "")
-                if path_only.endswith("/") and not joined.endswith("/"):
-                    joined += "/"
-                break
-        return f"{u.scheme}://{u.netloc}{joined}{sep}{query}"
-
-    class RelayHandler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, *a):
-            pass
-
-        def do_POST(self):
-            ln = int(self.headers.get("Content-Length", "0"))
-            body = self.rfile.read(ln)
-            try:
-                parsed = json.loads(body or b"{}")
-                seen_reqs.append({
-                    "path": self.path,
-                    "model": parsed.get("model"),
-                    "max_tokens": parsed.get("max_tokens"),
-                    "effort": (parsed.get("output_config") or {}).get("effort"),
-                })
-            except ValueError:
-                pass
-            hdrs = {
-                "Content-Type": self.headers.get("Content-Type", "application/json"),
-                "Accept": self.headers.get("Accept", "*/*"),
-                "Accept-Encoding": "identity",
-                "anthropic-version": self.headers.get("anthropic-version", "2023-06-01"),
-                "x-api-key": upstream_key,
-            }
-            if self.headers.get("anthropic-beta"):
-                hdrs["anthropic-beta"] = self.headers["anthropic-beta"]
-            req = urllib.request.Request(join_upstream(upstream_base, self.path), data=body, headers=hdrs, method="POST")
-            try:
-                with urllib.request.urlopen(req, timeout=120) as resp:
-                    self.send_response(resp.status)
-                    self.send_header("Content-Type", resp.headers.get("Content-Type", "application/json"))
-                    self.end_headers()
-                    while chunk := resp.read(16384):
-                        self.wfile.write(chunk)
-                        self.wfile.flush()
-            except urllib.error.HTTPError as e:
-                err_body = e.read()
-                self.send_response(e.code)
-                self.send_header("Content-Type", e.headers.get("Content-Type", "application/json"))
-                self.send_header("Content-Length", str(len(err_body)))
-                self.end_headers()
-                self.wfile.write(err_body)
-
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RelayHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    tmp_dir = state_root / "_smoke-2b-dev"
-    if tmp_dir.exists():
-        shutil.rmtree(tmp_dir)
-    for sub in ("ws", "ops/requests", "ops/responses", "brief", "tasks", "materials", "records", "versions"):
-        (tmp_dir / sub).mkdir(parents=True, exist_ok=True)
-    brief_file = tmp_dir / "brief/BRIEF.md"
-    brief_file.write_text("Run `/usr/local/bin/hb --version` via Bash and reply with one word: READY.\n")
-    env = dict(
-        os.environ,
-        HB_MODEL_URL=f"http://127.0.0.1:{srv.server_address[1]}",
-        HB_MODEL_KEY="smoke-local-key",
-        HB_MODEL=model,
-        HB_WORKSPACE=str(tmp_dir / "ws"),
-        HB_OPS=str(tmp_dir / "ops"),
-        HB_BRIEF=str(brief_file),
-        HB_TASKS=str(tmp_dir / "tasks"),
-        HB_MATERIALS=str(tmp_dir / "materials"),
-        HB_RECORDS=str(tmp_dir / "records"),
-        HB_VERSIONS=str(tmp_dir / "versions"),
+    site_2b = json.loads((dev_scen_2b / "site.json").read_text())
+    dev_img = site_2b["developer_container"]["image"]
+    print("\n=== Smoke Testing 2B Real Go `hb-host develop` + Offline Claude Code Container (120s cap) ===")
+    scen = exp_root / "runs/_smoke-2b-dev-scenario"
+    state = state_root / "_smoke-2b-dev-state"
+    if state.exists():
+        subprocess.run(["chmod", "-R", "u+w", str(state)], check=False)
+        shutil.rmtree(state)
+    assemble_scenario(
+        scen, solver="dsh", developer="claude-code",
+        practice_ids=[OTA_REF_TASK], exam_ids=[exam_ids[0]], groups=groups,
+        alw_repo=alw_repo, harbor_bin=harbor_bin, alw_bin=alw_bin,
+        hb_host=hb_host, dsh_v0_src=dsh_v0_src, dsh_stock_shared=dsh_stock_shared,
+        ota_gds=ota_gds, dev_images={"claude-code": dev_img}, model=model,
+        url_env=url_env, key_env=key_env, dev_seconds=120, copy_practice_files=True,
     )
-    try:
-        p = subprocess.run([sys.executable, "-B", str(dev_scen / "dev_container.py")],
-                           env=env, text=True, capture_output=True, timeout=180)
-    finally:
-        srv.shutdown()
-    if p.returncode != 0:
-        raise RuntimeError(f"2B developer container smoke failed (rc={p.returncode}): {p.stderr or p.stdout}")
-    inf_reqs = [r for r in seen_reqs if "count_tokens" not in r["path"]]
-    if not inf_reqs or any(r["effort"] != EFFORT or r["model"] != model for r in inf_reqs):
-        raise RuntimeError(f"2B developer container wire params unexpected: {seen_reqs}")
-    print(f"  [ok] offline Claude developer container rc=0, wire requests={inf_reqs}")
+    pid = qualify_and_plan_id(hb_host, scen, state, baseline_only=False)
+    res = hb_json(hb_host, "--scenario", str(scen), "--state", str(state), "develop", "--accept-plan", pid)
+    rec = json.loads((state / "sessions/s0001/record.json").read_text())
+    usage = rec.get("usage") or {}
+    ag = rec.get("agent_result") or {}
+    inf = usage.get("inference") or {}
+    reqs = inf.get("admitted", usage.get("requests", 0))
+    succ = inf.get("successful_responses", usage.get("successful_responses", 0))
+    op_events = 0
+    ledger_p = state / "ledger"
+    if ledger_p.is_file():
+        op_events = sum(1 for ln in ledger_p.read_text().splitlines() if '"op_request"' in ln)
+    print(f"  [ok] s0001 finished           : exit_code={ag.get('exit_code')}, timed_out={ag.get('timed_out')}, seconds={rec.get('seconds')}")
+    print(f"  [ok] developer gateway usage  : requests={reqs}, successful_responses={succ}, hb_op_calls={op_events}")
+    if int(reqs or 0) <= 0 or int(succ or 0) <= 0:
+        raise RuntimeError(f"2B developer smoke made no successful model request: {json.dumps(res, indent=2)}")
 
 
 def _spawn_detached(script_body: str, log_file: Path) -> int:
@@ -476,6 +416,7 @@ def main():
     p_prep.add_argument("--clean-state", action="store_true", help="Reset state dir of selected experiments before qualifying")
     p_smoke = sub.add_parser("smoke", help="Run 1-task real-model smoke check before 20h runs")
     p_smoke.add_argument("--solver", choices=("both", "claude-code", "dsh"), default="dsh")
+    p_smoke.add_argument("--dev-only", action="store_true", help="Skip solver smoke and only smoke-test 2B hb-host develop container")
     p_smoke.add_argument("--agent-seconds", type=int, default=SMOKE_RUN_SECONDS - RESERVE_SECONDS,
                          help="Real-model agent execution cap in seconds per solver (default: 180)")
     p_launch = sub.add_parser("launch", help="Launch an experiment (1c, 2b, 3a, 3b)")

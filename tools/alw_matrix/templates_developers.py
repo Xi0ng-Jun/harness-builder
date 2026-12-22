@@ -161,45 +161,57 @@ def main():
     versions = Path(c.need("HB_VERSIONS")).resolve()
     records.mkdir(parents=True, exist_ok=True)
     versions.mkdir(parents=True, exist_ok=True)
+    (ops / "requests").mkdir(parents=True, exist_ok=True)
+    (ops / "responses").mkdir(parents=True, exist_ok=True)
 
     hb_bin = Path(s["hb_host"]).resolve(strict=True)
     uid_gid = f"{os.getuid()}:{os.getgid()}"
     cname = f"hb-dev-{uuid4().hex[:16]}"
 
-    mounts = [
-        (ws, ws, "rw"),
-        (ops / "requests", ops / "requests", "rw"),
-        (ops / "responses", ops / "responses", "ro"),
-        (brief.parent, brief.parent, "ro"),
-        (tasks, tasks, "ro"),
-        (materials, materials, "ro"),
-        (records, records, "ro"),
-        (versions, versions, "ro"),
-        (hb_bin, Path("/usr/local/bin/hb"), "ro"),
-        (c.HERE / "container", Path("/opt/hb-container"), "ro"),
-    ]
-    if dev["product"] == "dsh":
-        stock = Path(dev["dsh_stock"]).resolve(strict=True)
-        mounts.append((stock, Path("/opt/hb-dsh-stock"), "ro"))
-    researchers = os.environ.get("HB_RESEARCHERS")
-    if researchers:
-        rpath = Path(researchers).resolve()
-        rpath.mkdir(parents=True, exist_ok=True)
-        mounts.append((rpath, rpath, "ro"))
-
-    proc = None
-
-    def on_stop(_sig, _frame):
-        subprocess.run(["docker", "rm", "-f", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-    signal.signal(signal.SIGTERM, on_stop)
-    signal.signal(signal.SIGINT, on_stop)
-
     with bridge_for(port, key) as bridge:
+        if materials.is_dir():
+            mat_src = materials
+        else:
+            mat_src = bridge / "empty-materials"
+            mat_src.mkdir(parents=True, exist_ok=True)
+
+        # IMPORTANT: brief.parent (sessions/sNNNN) is the parent of ops (sessions/sNNNN/ops),
+        # so brief.parent MUST be mounted ro BEFORE ops/requests is mounted rw on top of it!
+        mounts = [
+            (ws, ws, "rw"),
+            (brief.parent, brief.parent, "ro"),
+            (ops / "requests", ops / "requests", "rw"),
+            (ops / "responses", ops / "responses", "ro"),
+            (tasks, tasks, "ro"),
+            (mat_src, materials, "ro"),
+            (records, records, "ro"),
+            (versions, versions, "ro"),
+            (hb_bin, Path("/usr/local/bin/hb"), "ro"),
+            (c.HERE / "container", Path("/opt/hb-container"), "ro"),
+        ]
+        if hb_bin != Path("/usr/local/bin/hb"):
+            mounts.append((hb_bin, hb_bin, "ro"))
+        if dev["product"] == "dsh":
+            stock = Path(dev["dsh_stock"]).resolve(strict=True)
+            mounts.append((stock, Path("/opt/hb-dsh-stock"), "ro"))
+        researchers = os.environ.get("HB_RESEARCHERS")
+        if researchers:
+            rpath = Path(researchers).resolve()
+            rpath.mkdir(parents=True, exist_ok=True)
+            mounts.append((rpath, rpath, "ro"))
         all_mounts = [*mounts, (bridge, Path("/opt/hb-bridge"), "ro")]
+
+        proc = None
+
+        def on_stop(_sig, _frame):
+            subprocess.run(["docker", "rm", "-f", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        signal.signal(signal.SIGTERM, on_stop)
+        signal.signal(signal.SIGINT, on_stop)
+
         argv = ["docker", "run", "--rm", "--init", "--name", cname, "--network", "none",
                 "--user", uid_gid, "--cpus", str(dev["cpus"]), "--memory", str(dev["memory"]),
-                "-w", str(ws)]
+                "-w", str(ws), "--entrypoint", dev["python"]]
         for src, dst, mode in all_mounts:
             opt = f"type=bind,src={src},dst={dst}" + (",readonly" if mode == "ro" else "")
             argv += ["--mount", opt]
@@ -225,7 +237,7 @@ def main():
                 pass_env[opt_var] = os.environ[opt_var]
         for k, v in pass_env.items():
             argv += ["-e", f"{k}={v}"]
-        argv += [dev["image"], dev["python"], "-B", "-c", INNER_BOOT]
+        argv += [dev["image"], "-B", "-c", INNER_BOOT]
         try:
             proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, env=c.host_env())
             rc = proc.wait()
