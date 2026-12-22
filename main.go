@@ -324,6 +324,30 @@ func main() {
 	if code, handled := standaloneCLI(os.Args[1:]); handled {
 		os.Exit(code)
 	}
+	{
+		extArgs := os.Args[1:]
+		extJSON := false
+		extSite := ""
+		for len(extArgs) > 0 {
+			switch {
+			case extArgs[0] == "--json":
+				extJSON = true
+				extArgs = extArgs[1:]
+			case extArgs[0] == "--site" && len(extArgs) > 1:
+				extSite = extArgs[1]
+				extArgs = extArgs[2:]
+			case strings.HasPrefix(extArgs[0], "--site="):
+				extSite = strings.TrimPrefix(extArgs[0], "--site=")
+				extArgs = extArgs[1:]
+			default:
+				goto runConnectExt
+			}
+		}
+	runConnectExt:
+		if code, handled := connectExtendedCLI(extArgs, extSite, extJSON); handled {
+			os.Exit(code)
+		}
+	}
 	if code, handled := connectCLI(os.Args[1:]); handled {
 		os.Exit(code)
 	}

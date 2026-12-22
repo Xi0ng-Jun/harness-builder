@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"harness-builder/internal/intake"
 	"harness-builder/internal/project"
 	"harness-builder/internal/window"
 )
@@ -19,6 +20,7 @@ var operatorGuide string
 type startOptions struct {
 	project.Inspection
 	interactive, prepareOnly                        bool
+	requestsSet                                     bool
 	request, brief, model, solver, developer, limit string
 	requests                                        int
 }
@@ -69,6 +71,7 @@ func parseStart(args []string) (startOptions, error) {
 				return o, usage
 			}
 			o.requests = n
+			o.requestsSet = true
 		default:
 			if values[key] == nil {
 				return o, usage
@@ -115,7 +118,23 @@ func startCLI(args []string, given string, machine bool) int {
 			return fail("REQUEST_REFUSED", "Use --json start for read-only discovery.", 1)
 		}
 		if o.interactive {
-			return fail("REQUEST_REFUSED", "External interactive intake requires the complete distribution. Omit --interactive for guided intake.", 1)
+			reqs := o.requests
+			if !o.requestsSet {
+				reqs = 0
+			}
+			code, err := intake.RunInteractive(intake.Options{
+				Dir:          root,
+				Site:         given,
+				Model:        o.model,
+				Request:      o.request,
+				TimeLimit:    o.limit,
+				Requests:     reqs,
+				Instructions: operatorGuide,
+			})
+			if err != nil {
+				return fail(errorCode(err), err.Error(), code)
+			}
+			return code
 		}
 		if !terminalInput() {
 			return fail("REQUEST_REFUSED", "Use start in a terminal or --json start for read-only delegation.", 1)
