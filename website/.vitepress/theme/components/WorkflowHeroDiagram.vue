@@ -86,7 +86,7 @@ const STAGES: StageMeta[] = [
     heading: '检查环境，核对评分和题目划分',
     summary:
       '检查本地配置，用已知样例核对判卷结果。检查练习题和考试题的划分、模型与预算，确认计划后再开始正式运行。',
-    command: 'hb-host doctor && hb-host plan --test',
+    command: 'HB_TRUSTED_NATIVE=1 hb-host plan --test',
     activeNodes: ['input-product', 'input-tasks', 'loop-setup', 'loop-harness', 'guardrail'],
     activeFlows: ['in-to-loop'],
   },
@@ -95,8 +95,8 @@ const STAGES: StageMeta[] = [
     label: '③ 开发',
     heading: '开发 Agent 研究做题过程，尝试改进',
     summary:
-      '开发 Agent 可以看做题记录、读材料、试用工具，自己决定从哪里改。它选择一个做题版本交付。交付检查不要求提分。',
-    command: 'hb-host go --detach && hb-host status',
+      '开发 Agent 查看做题记录、阅读材料、试用工具，比较几种改法，选出一个版本交付。',
+    command: 'hb-host --json optimize',
     activeNodes: ['input-materials', 'loop-dev', 'loop-harness', 'loop-container', 'guardrail'],
     activeFlows: ['loop-cycle'],
   },
@@ -106,16 +106,16 @@ const STAGES: StageMeta[] = [
     heading: '获准后，用没见过的题验证',
     summary:
       '由独立账号或主机保管考试题。核对并授权考试计划后，让交付版和原版 v0 用同样的模型、设置和预算做同一批考试题。',
-    command: 'hb-host plan --exam',
+    command: 'hb-host --json exam',
     activeNodes: ['input-tasks', 'loop-harness', 'loop-container', 'loop-exam', 'guardrail', 'out-report'],
     activeFlows: ['loop-to-report'],
   },
   {
     id: 'export',
     label: '⑤ 导出',
-    heading: '把交付的外挂导出成一个文件夹',
+    heading: '把交付版本导出到新文件夹',
     summary:
-      'export 核对记录后，把交付的外挂复制成一个普通文件夹，附一份说明。可以先在公开案例上试用，也可以作为下一轮优化的起点。',
+      'export 核对记录后，导出通过检查的文件和使用说明。可以先在公开案例上试用，也可以作为下一轮优化的起点。',
     command: 'hb-host export ./out',
     activeNodes: ['loop-harness', 'out-export'],
     activeFlows: ['loop-to-export'],
@@ -205,7 +205,7 @@ onBeforeUnmount(() => {
             <span class="hb-node__dot" aria-hidden="true" />
             <span class="hb-node__title">要优化的程序</span>
           </div>
-          <p class="hb-node__meta">内置的 dsh、claude-code、codex，或你自己的程序</p>
+          <p class="hb-node__meta">内置做题 Agent 或你自己的程序</p>
         </div>
 
         <div :class="['hb-node', { 'is-active': isNodeActive('input-tasks') }]">
@@ -213,7 +213,7 @@ onBeforeUnmount(() => {
             <span class="hb-node__dot" aria-hidden="true" />
             <span class="hb-node__title">固定评分标准和题目</span>
           </div>
-          <p class="hb-node__meta">练习题给开发 agent 反复试；考试题它看不到</p>
+          <p class="hb-node__meta">用练习题反复试，盲考题交给判卷方保管</p>
         </div>
 
         <div :class="['hb-node', { 'is-active': isNodeActive('input-materials') }]">
@@ -272,13 +272,13 @@ onBeforeUnmount(() => {
 
       <div class="hb-wf__col hb-wf__col--loop">
         <div class="hb-wf__col-head">
-          <span class="hb-wf__col-tag">SANDBOX LOOP</span>
-          <span class="hb-wf__col-title">hb-host go 自动完成</span>
+          <span class="hb-wf__col-tag">EXPERIMENT</span>
+          <span class="hb-wf__col-title">一次实验</span>
         </div>
 
         <div :class="['hb-setup-pill', 'hb-node', { 'is-active': isNodeActive('loop-setup') }]">
           <span class="hb-node__dot" aria-hidden="true" />
-          <span class="hb-setup-pill__text">doctor 检查环境，setup 锁定划分</span>
+          <span class="hb-setup-pill__text">核对评分、分组和预算</span>
         </div>
 
         <div class="hb-loop-stage">
@@ -299,13 +299,13 @@ onBeforeUnmount(() => {
                 <span class="hb-node__dot" aria-hidden="true" />
                 <span class="hb-node__title">开发 Agent</span>
               </div>
-              <p class="hb-node__meta">读练习题的运行日志，修改外挂</p>
+              <p class="hb-node__meta">读练习记录，试验改法</p>
             </div>
 
             <div :class="['hb-node', { 'is-active': isNodeActive('loop-harness') }]">
               <div class="hb-node__head">
                 <span class="hb-node__dot" aria-hidden="true" />
-                <span class="hb-node__title">外挂版本 v0、v1、…</span>
+                <span class="hb-node__title">做题版本 v0、v1、…</span>
               </div>
               <p class="hb-node__meta">每次试跑存下一个版本，v0 是原版</p>
             </div>
@@ -379,13 +379,13 @@ onBeforeUnmount(() => {
             <span class="hb-node__dot" aria-hidden="true" />
             <span class="hb-node__title">对比报告和网页</span>
           </div>
-          <p class="hb-node__meta">交付版和原版在考试题上的分数、耗时和花费</p>
+          <p class="hb-node__meta">练习成绩、用量和交付情况，另列已完成的考试结果</p>
         </div>
 
         <div :class="['hb-node', { 'is-active': isNodeActive('out-export') }]">
           <div class="hb-node__head">
             <span class="hb-node__dot" aria-hidden="true" />
-            <span class="hb-node__title">导出的外挂</span>
+            <span class="hb-node__title">导出的交付版本</span>
           </div>
           <p class="hb-node__meta">一个普通文件夹，可直接使用或作为下一轮起点</p>
         </div>

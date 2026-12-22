@@ -10,3 +10,4 @@ website/.vitepress/cache/
 /.cc-history/
 /dist-release/
 /docs/field-notes/
+/benchmarks/latest-results.json
