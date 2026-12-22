@@ -30,14 +30,6 @@ jobs:
           tar -xzf dist-release/hb-*-static.tar.gz -C "$RUNNER_TEMP" --strip-components=1
           uv run --no-project --python 3.13.15 python -B tools/verify_static.py "$RUNNER_TEMP/hb-host"
           cp install.sh dist-release/
-      - name: Verify compatibility engine separately
-        run: |
-          python3 tools/build_native.py "$(dirname "$(dirname "$(uv python find --managed-python 3.13.15)")")" --output compat-release
-          uv run --no-project --python 3.13.15 python -B tools/verify_native.py compat-release/hb-*.tar.gz
-      - uses: actions/upload-artifact@v4
-        with:
-          name: harness-builder-linux-amd64-compat
-          path: compat-release/
       - uses: actions/upload-artifact@v4
         with:
           name: harness-builder-linux-amd64
