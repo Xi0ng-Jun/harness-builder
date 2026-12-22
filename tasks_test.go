@@ -44,17 +44,21 @@ func TestTasksCLIUnhandled(t *testing.T) {
 	}
 }
 
-func TestTasksCLISetupRetired(t *testing.T) {
+func TestTasksCLISetupUsageAndProjectRequired(t *testing.T) {
+	t.Chdir(t.TempDir())
 	var code int
 	var handled bool
 	out := captureStdout(t, func() {
 		code, handled = tasksCLI([]string{"setup"}, "", true)
 	})
-	if !handled || code != 2 {
-		t.Fatalf("got code=%d handled=%v, want 2 true", code, handled)
+	if !handled || code != 1 {
+		t.Fatalf("missing project.toml: got code=%d handled=%v out=%s, want 1 true", code, handled, out)
 	}
-	if !strings.Contains(out, "hb-host plan") || !strings.Contains(out, "hb-host optimize") {
-		t.Fatalf("unexpected setup message: %s", out)
+	badOut := captureStdout(t, func() {
+		code, handled = tasksCLI([]string{"setup", "--bad-flag"}, "", true)
+	})
+	if !handled || code != 2 || !strings.Contains(badOut, "USAGE_ERROR") {
+		t.Fatalf("bad flag: got code=%d handled=%v out=%s, want 2 true USAGE_ERROR", code, handled, badOut)
 	}
 }
 

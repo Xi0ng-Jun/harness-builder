@@ -176,6 +176,24 @@ requests = 10
 	if pl.Summary["solver"] != "claude-code" {
 		t.Fatalf("expected solver=claude-code, got %v", pl.Summary["solver"])
 	}
+	// tasks check --run writes standalone task-check/<UTC>/ results and must NOT
+	// bypass formal plan qualification (plan --test).
+	if s, err := experiment.Open(t.Context(), pl, pl.ID, "test", nil); err == nil {
+		s.Close()
+		t.Fatal("expected VALIDATION_REQUIRED before pl.Qualify")
+	} else if !strings.Contains(err.Error(), "VALIDATION_REQUIRED") {
+		t.Fatalf("expected VALIDATION_REQUIRED, got %v", err)
+	}
+	if _, err := pl.Qualify(t.Context(), "", nil); err != nil {
+		t.Fatal(err)
+	}
+	pl, err = resolveStatic("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pl.Configure("90s", "1m"); err != nil {
+		t.Fatal(err)
+	}
 	s, err := experiment.Open(t.Context(), pl, pl.ID, "test", nil)
 	if err != nil {
 		t.Fatal(err)
