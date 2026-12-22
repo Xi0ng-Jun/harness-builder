@@ -182,9 +182,11 @@ try_default_dir() {
 find_default_archive() {
     DEFAULT_ARCHIVE=""
     if [ -n "$SCRIPT_DIR" ]; then
+        try_default_dir "$SCRIPT_DIR/dist-release/static" && return 0
         try_default_dir "$SCRIPT_DIR/dist-release" && return 0
         try_default_dir "$SCRIPT_DIR" && return 0
     fi
+    try_default_dir "$CWD/dist-release/static" && return 0
     try_default_dir "$CWD/dist-release" && return 0
     try_default_dir "$CWD" && return 0
     return 1
@@ -192,7 +194,7 @@ find_default_archive() {
 
 resolve_archive() {
     if [ -z "$HB_ARCHIVE" ]; then
-        find_default_archive || die "未找到离线包。请用 --archive 指定 hb-*-linux-amd64.tar.gz。" 1
+        find_default_archive || die "未找到离线包。请用 --archive 指定 hb-*-linux-amd64-static.tar.gz。" 1
         HB_ARCHIVE="$DEFAULT_ARCHIVE"
     fi
     if [ ! -f "$HB_ARCHIVE" ]; then

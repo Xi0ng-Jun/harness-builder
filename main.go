@@ -38,17 +38,17 @@ var examples embed.FS
 const help = `hb-host [--json] COMMAND [OPTIONS]
 
   system                     Inspect the host and bundled engine
-  start [--prepare-only] [REQUEST]  Review a mapping and validate before launch
+  start [--prepare-only | --interactive] [REQUEST]  Guided or interactive setup
   --json start [--discover]  List project candidates without launching a model
   --json start --inspect-script FILE --inspect-table FILE  Inspect names only
   guide                      Read the embedded operator instructions
-  new NAME --example tickets Create a sample project without overwriting files
-  new NAME --example tickets-native  Use the built-in solver and weighted JSON rule
-  prepare --local --apply    Register this installation for the project
+  new NAME --example tiny|tickets|tickets-native  Create a sample project
+  prepare --local --apply [--install] [--product NAME] [--from-dir DIR]
+  product install claude-code|codex|dsh [--dest DIR] [--from-dir DIR]
   doctor [--model MODEL]     Check local settings; probe only with --model
   init [--rule FILE]         Create a draft or review differences without overwriting
-  tasks new ID [--tasks DIR] Create a case with separate public input and private label
-  connect                    Preview project inputs and grading rules
+  tasks list | new ID | check [TASK...] [--run]  Inspect or scaffold tasks
+  connect [--agent NAME] [--handoff DIR] [--apply]  Preview, export or create
   --json connect --table FILE --per-case [--reserved-table FILE]  Project CSV or JSONL rows
   --json connect --apply [--time-limit 30m]  Create from a confirmed draft on stdin
   plan [--test | --test-one ID]  Review a plan or check its samples offline
@@ -64,9 +64,12 @@ const help = `hb-host [--json] COMMAND [OPTIONS]
   archive-baseline NUMBER    Export verified practice runs to private/baseline
   view [--experiment NUMBER] [--out FILE]  Write an offline HTML snapshot
   experience [eN] [--experiment NUMBER]  List saved experience or verify a snapshot
-  [--state DIR] study plan | run | status | seal | results  Compare development rounds
-  study plan [--pairs N] [--experience DIR | --researcher DIR]
-  study run --accept-plan ID  Run or resume approved rounds; no blind exam
+  [--state DIR] study plan | run | status | seal | results | exam  Paired studies
+  study plan [--pairs N] [--experience DIR | --researcher DIR | --compare-tool TOOL]
+  study run --accept-plan ID  Run or resume approved rounds
+  exam-server pack | grant | serve | export  Independent blind exam domain
+  --scenario DIR --state DIR plan|check|limits|add-material|baseline|develop|deliver|go
+  --state DIR status|results|report|verify|export DEST|stop  Legacy state commands
   export DIR [--experiment NUMBER]  Export an accepted version
   results --list             List verified local experiments
   events ID [--from N] [--limit N]  Read verified event metadata

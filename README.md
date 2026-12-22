@@ -17,7 +17,7 @@ export PATH="$PWD/hb-0.6.0a4-linux-amd64-static:$PATH"
 hb-host system
 ```
 
-默认发行的单文件版应显示 `Standalone Go host`，不会调用同目录下的 `runtime/`。内置示例请使用 `tickets-native` 和下文 JSON 接入流程。普通文件项目、内置研究方法和成组对照也可用单文件版，项目自带的 Python 代码仍需项目解释器。旧场景和外部代理会话暂用单独的兼容包：
+默认发行的单文件版应显示 `Standalone Go host`，不会调用同目录下的 `runtime/`。内置示例支持 `tiny` 和 `tickets-native`（以及带自备 Python 的 `tickets`）。普通文件项目、内置研究方法、成组对照（含 `--compare-tool`）、外部开发产品（`claude-code`、`codex`、`dsh`）、`product install`、`start --interactive`、`connect --handoff`/`--agent`、`tasks list/check`、独立 `exam-server` 盲考权限域以及旧版 `--scenario`/`--state` 工作流均已由单个静态 `hb-host` 原生实现；项目自带的 Python 代码仍需项目解释器。兼容包仅作历史过渡构建：
 
 ```sh
 sha256sum -c hb-0.6.0a4-linux-amd64.tar.gz.sha256
@@ -47,7 +47,7 @@ hb-host connect --apply
 
 只读检查用 `hb-host --json start`。默认只列顶层候选名称和本机配置状态，不请求模型。`--discover` 有限递归发现目录；`--inspect-script route.py` 和 `--inspect-table cases.csv` 可分别查看 Python 参数与模型变量名、表格列名。`hb-host guide` 直接读取内嵌说明。
 
-已有 Python 做题程序和固定 Python 评分器的配对项目，可在终端运行 `HB_TRUSTED_NATIVE=1 hb-host start --prepare-only '沿用现有评分和划分'`。首次接入需先确认允许向开发模型服务发送目标、回复、顶层名称和说明文档（默认取存在的 `README.md`，可用 `--brief` 选择），默认最多两次请求。核对参数、分数和划分后再确认写入与验题。`--prepare-only` 不启动正式优化，但首次接入可能产生模型费用。已有 `project.toml` 时跳过接入，不覆盖配置。省略 `--prepare-only` 后仍须单独批准实验。外部代理会话 `start --interactive` 仍需完整发行包。
+已有 Python 做题程序和固定 Python 评分器的配对项目，可在终端运行 `HB_TRUSTED_NATIVE=1 hb-host start --prepare-only '沿用现有评分和划分'`。首次接入需先确认允许向开发模型服务发送目标、回复、顶层名称和说明文档（默认取存在的 `README.md`，可用 `--brief` 选择），默认最多两次请求。核对参数、分数和划分后再确认写入与验题。`--prepare-only` 不启动正式优化，但首次接入可能产生模型费用。已有 `project.toml` 时跳过接入，不覆盖配置。省略 `--prepare-only` 后仍须单独批准实验。也可使用 `hb-host start --interactive` 启动受限预算（默认 40 次请求）的原生交互接入会话。
 
 自动接入时，独立二进制用 `hb-host --json connect` 发现配对目录中的自备 Python 程序（如 `tickets`），或用 `hb-host --json connect --agent portable` 选择内置做题 Agent。取返回的 `draft` 对象，确认模型和 `evaluation.scores` 后，通过标准输入交给 `hb-host --json connect --check` 核对预算、分组与评分，再将同一份草稿交给 `hb-host --json connect --apply`。检查不写文件，创建不会覆盖 `project.toml`，两者都不会调用模型。仅一道公开题时只提示确认试跑，不授权正式实验。
 

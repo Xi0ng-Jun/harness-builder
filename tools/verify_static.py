@@ -1989,6 +1989,76 @@ def verify(binary, root, reference=None, *, study_only=False, baseline_only=Fals
         work = root / name
         cli('prepare', '--local', '--apply', '--model', 'offline')
         project_program(cli, env, work, reference, custom)
+    extra_native_checks(cli, binary, env, root, draft)
+
+
+def extra_native_checks(cli, binary, env, root, draft):
+    # 1. tasks list, new --example tiny, and tasks check.
+    work = root
+    assert cli('tasks', 'list')['ready']
+    cli('new', 'tiny-demo', '--example', 'tiny')
+    work = root / 'tiny-demo'
+    assert (work / 'project.toml').is_file()
+    checked = cli('tasks', 'check')
+    assert checked['ready'] and checked['tasks'], checked
+
+    # 2. connect --handoff exports restricted draft outside project.
+    work = root
+    cli('new', 'handoff-src', '--example', 'tickets-native')
+    work = root / 'handoff-src'
+    cli('prepare', '--local', '--apply', '--model', 'offline')
+    handoff_dir = root / 'handoff-out'
+    res = cli('connect', '--handoff', str(handoff_dir))
+    assert res['ready'] and (handoff_dir / 'draft.json').is_file(), res
+
+    # 3. study plan --compare-tool score emits paired without/with rounds.
+    cli('connect', '--apply', data=draft)
+    cli('plan', '--test')
+    tool_plan = cli('study', 'plan', '--pairs', '2', '--compare-tool', 'score')
+    assert tool_plan['compare_tool'] == 'score', tool_plan
+    assert [r['arm'] for r in tool_plan['rounds']] == ['without', 'with', 'with', 'without'], tool_plan
+
+    # 4. product install offline --from-dir and prepare --pull-image exit 2 refusal.
+    fake_rt = root / 'fake-claude'
+    (fake_rt / 'bin').mkdir(parents=True)
+    prog = fake_rt / 'bin' / 'claude'
+    prog.write_text('#!/bin/sh\necho 2.1.302\n')
+    prog.chmod(0o755)
+    inst_dest = root / 'installed-claude'
+    inst = cli('product', 'install', 'claude-code', '--dest', str(inst_dest), '--from-dir', str(fake_rt))
+    assert inst['ready'] and (inst_dest / 'product-install.json').is_file(), inst
+    assert cli('prepare', '--pull-image', code=2)['issues'][0]['code'] == 'USAGE_ERROR'
+
+    # 5. Legacy --scenario/--state plan, check, status, verify flow.
+    scen = root / 'legacy-scen'
+    (scen / 'harness').mkdir(parents=True)
+    for name, body in [
+        ('harness/start', '#!/bin/sh\necho ok > "$HB_OUT/out.txt"\n'),
+        ('run.sh', '#!/bin/sh\nmkdir -p "$HB_OUT"\n"$HB_HARNESS/start"\n'),
+        ('score.sh', '#!/bin/sh\nmkdir -p "$HB_OUT"\necho 1.0 > "$HB_OUT/score.txt"\n'),
+        ('enter.sh', '#!/bin/sh\nexec "$@"\n'),
+        ('dev.sh', '#!/bin/sh\nexit 0\n'),
+    ]:
+        p = scen / name
+        p.write_text(body)
+        p.chmod(0o755)
+    (scen / 'scenario.json').write_text(json.dumps({
+        'tasks': [{'id': 't1'}, {'id': 'e1'}],
+        'split': {'practice': ['t1'], 'exam': ['e1']},
+        'commands': {'run': [str(scen / 'run.sh')], 'score': [str(scen / 'score.sh')], 'enter': [str(scen / 'enter.sh')]},
+        'score': {'file': 'score.txt'},
+        'initial_harness': 'harness',
+        'limits': {'run_seconds': 30, 'score_seconds': 30, 'enter_seconds': 30, 'run_budget': {'requests': 5}, 'dev_budget': {'requests': 5}, 'dev_seconds': 60, 'parallel_runs': 1},
+        'models': {'solver': 'm', 'developer': 'm', 'upstream_url': 'http://127.0.0.1:1', 'upstream_key_env': 'HB_MISSING'},
+        'developer': {'command': [str(scen / 'dev.sh')], 'memory': '1g', 'cpus': 1},
+        'exam': {'compare': {}, 'repeats': 1, 'aggregate': 'mean', 'failure_score': 0, 'invalid_reruns': 0, 'uses': 1},
+    }))
+    lstate = root / 'legacy-state'
+    assert cli('--scenario', str(scen), '--state', str(lstate), 'plan')['ready']
+    assert cli('--scenario', str(scen), '--state', str(lstate), 'check', '--sandbox', 'none')['ok']
+    assert cli('--state', str(lstate), 'status')['records'] >= 2
+    assert cli('--state', str(lstate), 'verify')['ok']
+    print('PASS: tasks list/check, tiny example, connect --handoff, study --compare-tool, product install, prepare --pull-image refusal, and legacy --scenario/--state')
 
 
 if __name__ == '__main__':
