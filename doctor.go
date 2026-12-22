@@ -17,6 +17,7 @@ import (
 	"github.com/pelletier/go-toml/v2"
 	"harness-builder/internal/gateway"
 	"harness-builder/internal/plan"
+	"harness-builder/internal/products"
 	"harness-builder/internal/project"
 	"harness-builder/internal/site"
 	"harness-builder/internal/window"
@@ -741,13 +742,25 @@ func doctorPackageAdapter(adapter string) bool {
 func doctorProductRow(station *site.Site, name string, product site.Product) (doctorRow, doctorDescriptor, string) {
 	where := product.Adapter
 	suffix := ""
-	if !product.Builtin && product.Adapter != "" && !doctorPackageAdapter(product.Adapter) {
+	if !product.Builtin && product.Adapter != "" && !strings.HasPrefix(product.Adapter, products.AdapterPrefix) && !doctorPackageAdapter(product.Adapter) {
 		suffix = "; adapter " + product.Adapter
 	}
 	what := fmt.Sprintf("product %s (%s%s)", name, product.Path, suffix)
 	desc := doctorDescriptor{api: "messages"}
 	if product.Builtin {
 		return doctorRow{what: what}, desc, ""
+	}
+	if d, ok := products.FromAdapter(product.Adapter); ok {
+		api := d.API
+		if api == "" {
+			api = "messages"
+		}
+		desc = doctorDescriptor{program: d.Program, api: api}
+		problem := products.RuntimeProblem(product.Path, d)
+		if problem != "" {
+			problem = fmt.Sprintf("%s; correct [products.%s] path in %s", problem, name, station.Path)
+		}
+		return doctorRow{what: what, problem: problem}, desc, ""
 	}
 	checked, err := doctorReadDescriptor(where)
 	if err != nil {

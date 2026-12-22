@@ -154,6 +154,12 @@ func progress(args []string) (map[string]any, string, error) {
 }
 
 func run(args []string) error {
+	if code, handled := productCLI(args); handled {
+		if code != 0 {
+			os.Exit(code)
+		}
+		return nil
+	}
 	if len(args) == 1 && args[0] == "_paired-layout" {
 		if _, intake := os.LookupEnv("HB_INTAKE_DEADLINE"); intake {
 			return fmt.Errorf("staging unavailable during intake")
@@ -201,6 +207,17 @@ func run(args []string) error {
 	machine := len(cmd) > 0 && cmd[0] == "--json"
 	if machine {
 		cmd = cmd[1:]
+	}
+	given := ""
+	if len(cmd) > 1 && cmd[0] == "--site" {
+		given = cmd[1]
+		cmd = cmd[2:]
+	}
+	if code, handled := tasksCLI(cmd, given, machine); handled {
+		if code != 0 {
+			os.Exit(code)
+		}
+		return nil
 	}
 	output := func(data map[string]any, text string) error {
 		if machine {
@@ -287,6 +304,9 @@ func run(args []string) error {
 }
 
 func main() {
+	if code, handled := hbMain(); handled {
+		os.Exit(code)
+	}
 	// The reference CLI emits both orders. Normalize before intake checks.
 	if len(os.Args) >= 5 && os.Args[1] == "--site" && os.Args[3] == "--json" {
 		os.Args[1], os.Args[2], os.Args[3] = "--json", "--site", os.Args[2]

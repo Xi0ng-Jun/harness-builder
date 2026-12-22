@@ -17,6 +17,7 @@ import (
 	"syscall"
 
 	"github.com/pelletier/go-toml/v2"
+	builtinproducts "harness-builder/internal/products"
 )
 
 const Backend = "trusted-native"
@@ -342,15 +343,11 @@ func Parse(path string, raw []byte) (*Site, error) {
 				return nil, err
 			}
 		} else {
-			dir := map[string]string{"claude-code": "claude_code", "dsh": "dsh", "codex": "codex"}[name]
-			if dir == "" {
+			ref, ok := builtinproducts.AdapterRef(name)
+			if !ok {
 				return nil, fmt.Errorf("[products.%s]: missing adapter", name)
 			}
-			exe, err := os.Executable()
-			if err != nil {
-				return nil, err
-			}
-			p.Adapter = filepath.Join(filepath.Dir(exe), "runtime/lib/python3.13/site-packages/harness_builder/products", dir)
+			p.Adapter = ref
 		}
 		s.Products[name] = p
 	}
@@ -368,6 +365,9 @@ func Load(path string) (*Site, error) {
 func (p Product) Check() error {
 	if p.Builtin {
 		return nil
+	}
+	if strings.HasPrefix(p.Adapter, builtinproducts.AdapterPrefix) {
+		return builtinproducts.CheckAdapter(p.Adapter, p.Path)
 	}
 	raw, err := os.ReadFile(filepath.Join(p.Adapter, "product.json"))
 	if err != nil {
