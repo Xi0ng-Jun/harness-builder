@@ -17,6 +17,7 @@ import (
 type Options struct {
 	Local, Apply                bool
 	Site, Key, URL, Model, Auth string
+	ExtraProducts               map[string]string
 }
 
 func publish(path string, raw []byte) error {
@@ -40,8 +41,12 @@ func (o Options) draft() ([]byte, error) {
 	if !variable.MatchString(o.Key) || !variable.MatchString(o.URL) || o.Key == o.URL {
 		return nil, errors.New("Give distinct environment variable names, not credentials.")
 	}
+	products := table{"portable": table{"builtin": true}}
+	for name, p := range o.ExtraProducts {
+		products[name] = table{"path": p}
+	}
 	data := table{"backend": Backend, "reserve_seconds": 1, "stop_grace_seconds": 10,
-		"developer": table{"args": []string{}}, "products": table{"portable": table{"builtin": true}},
+		"developer": table{"args": []string{}}, "products": products,
 		"models": table{"upstream_url": "${" + o.URL + "}", "upstream_key_env": o.Key, "auth": o.Auth}}
 	if o.Model != "" {
 		data["default_model"] = o.Model

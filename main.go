@@ -354,6 +354,17 @@ func main() {
 	if opts, args, ok := prepareArgs(os.Args[1:]); ok {
 		os.Exit(prepareCLI(opts, args, slices.Contains(os.Args[1:], "--json")))
 	}
+	{
+		pArgs := os.Args[1:]
+		pJSON := false
+		if len(pArgs) > 0 && pArgs[0] == "--json" {
+			pJSON = true
+			pArgs = pArgs[1:]
+		}
+		if code, handled := productInstallCLI(pArgs, pJSON); handled {
+			os.Exit(code)
+		}
+	}
 	if len(os.Args) >= 3 && os.Args[1] == "_worker" {
 		code, err := worker.Run(os.Args[2:])
 		if err != nil {
