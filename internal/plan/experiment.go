@@ -53,7 +53,7 @@ func nextNumber(root string) (string, error) {
 // Experiment budgets are separate from the reusable project. Preview does not
 // create a directory, start the clock or consume the next experiment number.
 func (p *Plan) Configure(total, development string) error {
-	if len(p.Project.Tasks.Exam) == 0 {
+	if len(p.Project.ExamTasks()) == 0 {
 		return errors.New("SPLIT_REQUIRED: independent reserved cases are required. For one case use plan --test-one.")
 	}
 	if total == "" {
@@ -84,7 +84,7 @@ func (p *Plan) BindExperiment(exp Object) error {
 	id, _ := exp["id"].(string)
 	total, _ := exp["seconds"].(int)
 	dev, _ := exp["development_seconds"].(int)
-	if !experimentPattern.MatchString(id) || id == "000000" || total < 1 || total > 9999999*3600 || dev < 1 || dev > total || len(exp) != 3 || len(p.Project.Tasks.Exam) == 0 {
+	if !experimentPattern.MatchString(id) || id == "000000" || total < 1 || total > 9999999*3600 || dev < 1 || dev > total || len(exp) != 3 || len(p.Project.ExamTasks()) == 0 {
 		return errors.New("invalid experiment settings")
 	}
 	p.Experiment = exp

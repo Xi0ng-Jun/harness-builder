@@ -69,7 +69,7 @@ func (t Table) validate(source string) error {
 	return nil
 }
 
-func (t Table) read(root, source string) (*projection, error) {
+func (t Table) read(root, source string, remoteExam bool) (*projection, error) {
 	if err := t.validate(source); err != nil {
 		return nil, err
 	}
@@ -135,6 +135,15 @@ func (t Table) read(root, source string) (*projection, error) {
 		if err != nil {
 			return nil, err
 		}
+	}
+	if remoteExam {
+		if len(data.exam) > 0 {
+			return nil, errors.New("EXAM_EXPOSED: reserved rows must not be present in the development project")
+		}
+		if len(data.practice) == 0 {
+			return nil, errors.New("SPLIT_REQUIRED: supply at least one practice row.")
+		}
+		return data, nil
 	}
 	if len(data.practice) == 0 || len(data.exam) == 0 && len(data.practice) != 1 {
 		return nil, errors.New("SPLIT_REQUIRED: supply both groups, or one public trial row.")

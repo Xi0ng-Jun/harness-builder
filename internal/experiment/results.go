@@ -494,28 +494,52 @@ func Export(state, dest string) (Object, error) {
 }
 
 func (r *Runtime) Publish() (string, error) {
+	return PublishState(r.State)
+}
+
+// PublishState exports the accepted delivery directory and, once an exam ends,
+// writes exam-<seq>.json alongside report.json.
+func PublishState(state string) (string, error) {
 	var facts reportFacts
-	report, err := readResults(r.State, false, &facts)
+	report, err := readResults(state, false, &facts)
 	if err != nil {
 		return "", err
 	}
-	return r.publish(report, &facts)
+	return publishAt(state, report, &facts)
 }
 
-func (r *Runtime) publish(report Object, facts *reportFacts) (string, error) {
-	if report["stage"] != "delivered" {
+func publishAt(state string, report Object, facts *reportFacts) (string, error) {
+	delivery, _ := report["delivery"].(Object)
+	done, _ := delivery["delivered"].(Object)
+	if done == nil {
 		return "", errors.New("no accepted delivery")
 	}
-	if path, ok := report["output"].(string); ok {
-		return path, nil
+	writeExamReport := func(path string) error {
+		exams, _ := report["exams"].([]any)
+		if len(exams) == 0 {
+			return nil
+		}
+		last, _ := exams[len(exams)-1].(Object)
+		if last == nil || last["results_record"] == nil {
+			return nil
+		}
+		extra := filepath.Join(path, fmt.Sprintf("exam-%v.json", last["results_record"]))
+		if _, err := os.Lstat(extra); err == nil {
+			return nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return store(extra, facts.build(state, report))
 	}
-	done := report["delivery"].(Object)["delivered"].(Object)
+	if path, ok := report["output"].(string); ok {
+		return path, writeExamReport(path)
+	}
 	if done["folder_matches_hash"] != true || done["manifest_matches_hash"] != true {
 		return "", errors.New("delivery changed before publication")
 	}
 	version := done["version"].(string)
 	id := report["experiment"].(string)
-	parent, err := ensure(filepath.Dir(r.State), "output")
+	parent, err := ensure(filepath.Dir(state), "output")
 	if err != nil {
 		return "", err
 	}
@@ -528,18 +552,21 @@ func (r *Runtime) publish(report Object, facts *reportFacts) (string, error) {
 		return "", err
 	}
 	defer os.RemoveAll(stage)
-	if _, err = copyAccepted(r.State, stage, report, facts.program); err != nil {
+	if _, err = copyAccepted(state, stage, report, facts.program); err != nil {
 		return "", err
 	}
 	receipt := Object{"experiment": id, "hash": done["hash"], "version": version}
 	if err = store(filepath.Join(stage, "delivery.json"), receipt); err != nil {
 		return "", err
 	}
-	if err = store(filepath.Join(stage, "report.json"), facts.build(r.State, report)); err != nil {
+	if err = store(filepath.Join(stage, "report.json"), facts.build(state, report)); err != nil {
 		return "", err
 	}
 	if !matches(stage, receipt) {
 		return "", errors.New("published copy differs from accepted version")
 	}
-	return path, os.Rename(stage, path)
+	if err = os.Rename(stage, path); err != nil {
+		return "", err
+	}
+	return path, writeExamReport(path)
 }

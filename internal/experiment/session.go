@@ -344,6 +344,11 @@ func ApprovalID(p *plan.Plan, target string) (string, error) {
 		return p.ID, nil
 	case "baseline", "develop":
 		return identity.Digest(Object{"experiment_plan": p.ID, "until": target})
+	case "exam":
+		if p != nil && p.Project != nil && p.Project.RemoteExam() {
+			return identity.Digest(Object{"experiment_plan": p.ID, "until": "exam"})
+		}
+		return "", errors.New("Blind exams require an isolated backend; trusted-native cannot run exams.")
 	}
 	return "", errors.New("invalid workflow target")
 }

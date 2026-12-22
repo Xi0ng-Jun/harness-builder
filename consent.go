@@ -68,7 +68,11 @@ func describeApproval(p *plan.Plan, row plan.Object) {
 		fmt.Printf("%s (%d): %s\n", label, len(ids), text)
 	}
 	list("Practice", project.Tasks.Practice)
-	list("Reserved (no exam)", project.Tasks.Exam)
+	reservedLabel := "Reserved (no exam)"
+	if project.RemoteExam() {
+		reservedLabel = "Reserved (remote exam domain)"
+	}
+	list(reservedLabel, project.ExamTasks())
 	fmt.Printf("Scoring: %s | higher is better, mean, missing = %v\n", project.Evaluation.Rule, row["scoring"].(plan.Object)["failure_score"])
 	if project.Evaluation.Field != "" {
 		fmt.Println("Score field:", project.Evaluation.Field)

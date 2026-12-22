@@ -221,7 +221,7 @@ func Study(ctx context.Context, p *plan.Plan, o StudyOptions) (Object, error) {
 	case "status":
 		return StudyStatus(o.Root)
 	case "exam":
-		return nil, errors.New("EXAM_REFUSED: a blind exam requires an independently isolated judge")
+		return studyExam(ctx, p, o)
 	case "results":
 		h, err := studySession(nil, o.Root).studyLog()
 		if err != nil {
@@ -233,7 +233,7 @@ func Study(ctx context.Context, p *plan.Plan, o StudyOptions) (Object, error) {
 		}
 		var sitting Object
 		if h.last["exam_started"] != nil {
-			if !sameStudy(h.last["exam_started"], sealed["start"]) {
+			if !sameStudy(stripBackend(h.last["exam_started"]), sealed["start"]) {
 				return nil, changed
 			}
 			var history examHistory

@@ -25,7 +25,7 @@ func (p *Project) Budget() Object {
 	return Object{"check": Object{"runs": 1}, "baseline": attempts(len(p.Tasks.Practice)),
 		"developer": dev,
 		"per_run":   run, "parallel_runs": p.Limits.Parallel, "delivery_per_nomination": attempts(1),
-		"exam": attempts(2 * len(p.Tasks.Exam))}
+		"exam": p.examBudget()}
 }
 
 var existsError = errors.New("PROJECT_EXISTS: connect never overwrites project.toml. Review it with plan.")
@@ -96,7 +96,7 @@ func connect(ctx context.Context, root, given string, in io.Reader, apply bool, 
 	}
 	result["program"] = p.Program()
 	result["budget"] = p.Budget()
-	result["split"] = Object{"practice": p.Tasks.Practice, "exam": p.Tasks.Exam}
+	result["split"] = Object{"practice": p.Tasks.Practice, "exam": p.ExamTasks()}
 	result["scoring"] = p.Scoring()
 	result["next_action"], result["next_command"] = "confirm_inputs", append(prefix, "connect", "--apply")
 	if info != nil {

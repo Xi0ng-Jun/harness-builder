@@ -213,7 +213,7 @@ func (p *Project) validateFiles() error {
 				return err
 			}
 		}
-		table, err = tasks.Table.read(root, tasks.Path)
+		table, err = tasks.Table.read(root, tasks.Path, p.RemoteExam())
 		if err != nil {
 			return err
 		}
@@ -342,7 +342,7 @@ func (p *Project) pairedCases(inputs, answers string, table *projection, weights
 		side, name string
 		ids        []string
 	}{{"practice", tasks.PracticeDir, tasks.Practice}, {"exam", tasks.ExamDir, tasks.Exam}} {
-		if p.trial() && split.side == "exam" {
+		if (p.trial() || p.RemoteExam()) && split.side == "exam" {
 			continue
 		}
 		var public, private map[string]string

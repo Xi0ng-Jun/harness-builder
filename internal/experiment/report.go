@@ -298,6 +298,9 @@ func WriteReport(state string) (Object, error) {
 	for _, raw := range exams {
 		x := raw.(Object)
 		fmt.Fprintf(&b, "## Exam %v (%v)\n\n", x["exam"], x["status"])
+		if be, ok := x["backend"].(Object); ok && be["isolation"] == "same-user-test" {
+			b.WriteString("未隔离（同用户测试，非盲考） / Not isolated (same-user test, not a blind exam).\n\n")
+		}
 		for _, item := range x["comparison"].(Object)["rows"].([]any) {
 			r := item.(Object)
 			fmt.Fprintf(&b, "- %v: %v (delta %v, requests %v)\n", r["object"], r["aggregate"], r["delta_text"], r["requests"])

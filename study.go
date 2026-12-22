@@ -332,7 +332,7 @@ func studyCLI(args []string, given string, jsonMode bool) (int, bool) {
 	opts.Method = packagedMethod
 	var p *plan.Plan
 	switch opts.Action {
-	case "plan", "run", "seal":
+	case "plan", "run", "seal", "exam":
 		p, err = resolveStatic(inv.given)
 	}
 	if err != nil {

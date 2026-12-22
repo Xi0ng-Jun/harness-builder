@@ -6,10 +6,14 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
+	"syscall"
 
+	"harness-builder/internal/examproto"
 	"harness-builder/internal/identity"
 	"harness-builder/internal/knowledge"
 	"harness-builder/internal/project"
@@ -180,7 +184,7 @@ func resolveProject(p *project.Project, method Object) (*Plan, error) {
 		}
 		samples[id] = Object{"digest": digest, "expected": Object{"reference": check["score"], "wrong": check["wrong_score"], "nop": check["empty_score"]}}
 	}
-	split := Object{"practice": p.Tasks.Practice, "exam": p.Tasks.Exam}
+	split := Object{"practice": p.Tasks.Practice, "exam": p.ExamTasks()}
 	grading := Object{"aggregate": "mean", "failure_score": 0, "invalid_reruns": 1}
 	evaluation := Object{"rule": rule, "direction": "higher", "tasks": layout.Tasks, "options": Object{}, "split": split, "groups": groups, "catalog": nil, "adapter": adapter, "grading": grading, "score_seconds": p.Limits.ScoreSeconds, "engine": engine}
 	eid, err := identity.Digest(evaluation)
@@ -188,7 +192,7 @@ func resolveProject(p *project.Project, method Object) (*Plan, error) {
 		return nil, err
 	}
 	exam := maps.Clone(grading)
-	exam["repeats"], exam["uses"], exam["without_model"], exam["compare"] = 1, 1, false, Object{"baseline": "harness"}
+	exam["repeats"], exam["uses"], exam["without_model"], exam["compare"] = p.Exam.Repeats, p.Exam.Uses, p.Exam.WithoutModel, Object{"baseline": "harness"}
 	service, err := identity.Digest(p.Station.Models)
 	if err != nil {
 		return nil, err
@@ -219,11 +223,20 @@ func resolveProject(p *project.Project, method Object) (*Plan, error) {
 		limits["dev_budget"] = Object{"requests": n}
 	}
 	target := "deliver"
-	if len(p.Tasks.Exam) == 0 {
+	if len(p.ExamTasks()) == 0 {
 		target = "try"
 	}
 	scope := Object{"sandbox": site.Backend, "tasks": nil, "repeats": 1}
 	inputs := Object{"evaluation_id": eid, "products": Object{"solver": solver, "developer": developer}, "harness": initial, "method_id": method["method_id"], "materials": hashes, "settings": Object{}, "developer": p.Station.Raw["developer"], "limits": limits, "exam": exam, "target": target, "checks": layout.Checks, "new_verifier": true, "model_service": service, "scope": scope, "material_files": files, "registered": []any{}}
+	var examBackendSummary Object
+	if p.RemoteExam() {
+		eb, err := verifyRemoteExamDescriptor(p, inputs, evaluation)
+		if err != nil {
+			return nil, err
+		}
+		inputs["exam_backend"] = eb
+		examBackendSummary = eb
+	}
 	id, err := identity.Digest(inputs)
 	if err != nil {
 		return nil, err
@@ -232,11 +245,71 @@ func resolveProject(p *project.Project, method Object) (*Plan, error) {
 	session := qualification.Session{Resume: true, Request: qualification.Request{Root: filepath.Join(root, "task-check"), Binding: binding, Order: order, Tasks: all, Verifiers: verifiers, Sides: sides}}
 	scoring := p.Scoring()
 	scoring["field"] = "score.json:score"
-	summary := Object{"schema_version": 1, "stage": "evaluation", "name": p.Name, "target": target, "method": p.Developer.Method, "site": p.Station.Path, "launch_issues": p.Station.LaunchIssues(), "method_id": method["method_id"], "tasks": Object{"practice": len(p.Tasks.Practice), "exam": len(p.Tasks.Exam)}, "models": Object{"solver": p.Agent.Model, "developer": p.Developer.Model}, "solver": "hb-file-program", "developer": "portable", "isolation": false, "warning": site.Warning, "host": host, "budget": p.Budget(), "plan_id": id, "evaluation_id": eid, "scoring": scoring, "initial_harness": initial, "checks": order, "scope": scope, "materials": files, "check_samples": samples, "not_selected": []string{}, "program": p.Program(), "split": split}
+	summary := Object{"schema_version": 1, "stage": "evaluation", "name": p.Name, "target": target, "method": p.Developer.Method, "site": p.Station.Path, "launch_issues": p.Station.LaunchIssues(), "method_id": method["method_id"], "tasks": Object{"practice": len(p.Tasks.Practice), "exam": len(p.ExamTasks())}, "models": Object{"solver": p.Agent.Model, "developer": p.Developer.Model}, "solver": "hb-file-program", "developer": "portable", "isolation": false, "warning": site.Warning, "host": host, "budget": p.Budget(), "plan_id": id, "evaluation_id": eid, "scoring": scoring, "initial_harness": initial, "checks": order, "scope": scope, "materials": files, "check_samples": samples, "not_selected": []string{}, "program": p.Program(), "split": split}
 	summary["not_selected"] = skipped
+	if examBackendSummary != nil {
+		summary["exam_backend"] = examBackendSummary
+	}
 	resolved := &Plan{Project: p, Layout: layout, Session: session, Method: method, Evaluation: evaluation, Inputs: inputs, Summary: summary, ID: id, Executable: exe, editable: editable, runtime: runtime}
 	if err = resolved.bindBaseline(); err != nil {
 		return nil, err
 	}
 	return resolved, nil
+}
+
+func verifyRemoteExamDescriptor(p *project.Project, inputs, evaluation Object) (Object, error) {
+	descPath := filepath.Join(p.Root, p.Exam.Descriptor)
+	f, err := os.OpenFile(descPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, errors.New("PLAN_CHANGED: exam descriptor unreadable")
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+		return nil, errors.New("PLAN_CHANGED: invalid exam descriptor file")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, (1<<20)+1))
+	if err != nil || len(raw) > 1<<20 {
+		return nil, errors.New("PLAN_CHANGED: exam descriptor unreadable")
+	}
+	desc, err := examproto.VerifyDescriptor(raw, p.Exam.ServerKey)
+	if err != nil {
+		return nil, fmt.Errorf("PLAN_CHANGED: %w", err)
+	}
+	tmp := &Plan{Project: p, Evaluation: evaluation, Inputs: inputs}
+	localBinding, err := tmp.ExamBinding()
+	if err != nil {
+		return nil, err
+	}
+	if desc["binding"] != localBinding["digest"] {
+		return nil, errors.New("PLAN_CHANGED: project grading, practice cases or solver conditions differ from the signed exam descriptor")
+	}
+	packHash, ok1 := desc["pack"].(string)
+	sceneHash, ok2 := desc["scenario_hash"].(string)
+	if !ok1 || len(packHash) != 64 || !ok2 || len(sceneHash) != 64 {
+		return nil, errors.New("PLAN_CHANGED: exam descriptor missing pack or scenario_hash")
+	}
+	var descTasks []string
+	if list, ok := desc["tasks"].([]any); ok {
+		for _, item := range list {
+			s, ok := item.(string)
+			if !ok {
+				return nil, errors.New("PLAN_CHANGED: exam descriptor has invalid tasks")
+			}
+			descTasks = append(descTasks, s)
+		}
+	}
+	if !slices.Equal(descTasks, p.RemoteTasks) {
+		return nil, errors.New("PLAN_CHANGED: exam descriptor tasks mismatch")
+	}
+	sum := sha256.Sum256(raw)
+	return Object{
+		"backend":           p.Exam.Backend,
+		"server_key":        p.Exam.ServerKey,
+		"grant":             p.Exam.Grant,
+		"pack":              packHash,
+		"scenario_hash":     sceneHash,
+		"descriptor_sha256": fmt.Sprintf("%x", sum),
+		"tasks":             p.RemoteTasks,
+	}, nil
 }

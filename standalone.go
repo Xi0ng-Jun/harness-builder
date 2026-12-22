@@ -265,6 +265,12 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 		args = args[2:]
 	}
 	if !background && !prepareOnly && standalone() {
+		if code, handled := examServerCLI(args, given, jsonMode); handled {
+			return code, true
+		}
+		if code, handled := examCLI(args, given, jsonMode); handled {
+			return code, true
+		}
 		if len(args) > 0 && args[0] == "doctor" {
 			return doctorCLI(args, given, jsonMode)
 		}
@@ -447,8 +453,28 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 		}
 		return 0, true
 	}
+	// Only allow --exam when the project configures an independent exam domain.
 	if slices.Contains(args, "--exam") {
-		return problem("CONFIG_INVALID", "Blind exams require an isolated backend; trusted-native cannot run exams.", 1)
+		if p, err := resolveStatic(given); err != nil || !p.Project.RemoteExam() {
+			return problem("CONFIG_INVALID", "Blind exams require an isolated backend; trusted-native cannot run exams.", 1)
+		}
+		// Strip --exam for parseStatic and record target="exam" on the options.
+		filtered := make([]string, 0, len(args))
+		for _, a := range args {
+			if a != "--exam" {
+				filtered = append(filtered, a)
+			}
+		}
+		args = filtered
+		opts, err := parseStatic(args)
+		if err != nil {
+			return problem("USAGE_ERROR", err.Error(), 2)
+		}
+		if opts.target != "deliver" {
+			return problem("USAGE_ERROR", "Use either --exam or --until STAGE, not both.", 2)
+		}
+		opts.target = "exam"
+		return runStaticExam(args, given, jsonMode, background, prepareOnly, approved, reader, opts, problem)
 	}
 	opts, err := parseStatic(args)
 	opts.background = background
@@ -621,7 +647,7 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 		if optimize {
 			id = approval
 		}
-		fmt.Printf("%s\n%s | %d practice, %d reserved | %s\nPlan: %s\n", result["warning"], p.Project.Name, len(p.Project.Tasks.Practice), len(p.Project.Tasks.Exam), p.Project.Evaluation.Rule, id)
+		fmt.Printf("%s\n%s | %d practice, %d reserved | %s\nPlan: %s\n", result["warning"], p.Project.Name, len(p.Project.Tasks.Practice), len(p.Project.ExamTasks()), p.Project.Evaluation.Rule, id)
 		if optimize && opts.target != "deliver" {
 			fmt.Printf("Scope: stops after %s; continuing needs a separate approval.\n", opts.target)
 		}

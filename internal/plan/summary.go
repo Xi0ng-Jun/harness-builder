@@ -48,7 +48,7 @@ func (p *Plan) preview(given string, sample Object) (Object, int) {
 	} else if report.Report != nil {
 		result["validation"] = report.Report
 	}
-	trial := len(p.Project.Tasks.Exam) == 0
+	trial := len(p.Project.ExamTasks()) == 0
 	_, limited := os.LookupEnv("HB_INTAKE_DEADLINE")
 	if !trial && !limited && (p.Project.Deadline == 0 || p.Experiment != nil) {
 		result["optimization"] = Object{"default_seconds": 1800, "starts": "after_approval", "includes_preparation": false, "separate_plan_required": true}

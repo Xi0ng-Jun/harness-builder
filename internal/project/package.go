@@ -101,7 +101,7 @@ func (p *Project) packageCases(inputs string) error {
 		return err
 	}
 	t, g := p.Tasks, p.Evaluation
-	if len(t.Practice) == 0 || len(t.Exam) == 0 && !p.trial() {
+	if len(t.Practice) == 0 || len(t.Exam) == 0 && !p.trial() && !p.RemoteExam() {
 		return errors.New("SPLIT_REQUIRED: reserve independent cases or select one public trial")
 	}
 	ids := map[string]bool{}

@@ -1047,6 +1047,100 @@ def exam_history_cycle(cli, state):
     print('PASS: historical exam progress, accounting, aggregate and report parity; duplicate close refused')
 
 
+def exam_cycle(cli, env, work, draft):
+    from harness_builder.ledger import Ledger
+    stub = StubModel(key='private-canary').start()
+    env['ANTHROPIC_BASE_URL'] = stub.url
+    stub.reply_text = lambda body: (json.dumps(dict(files={'prompt.txt': 'Improved'}, reason='exam-test'))
+                                    if 'This is the portable file editor.' in body.get('system', '') else '{}')
+    sock_dir = tempfile.mkdtemp(prefix='hbe-')
+    proc = None
+    try:
+        (work / 'tickets/holdout/H01.txt').write_text('Secret EXAM_IN_CANARY_8877\n')
+        (work / 'answers/holdout/H01.json').write_text('{"queue":"EXAM_LBL_CANARY_5544","priority":"P1"}')
+        cli('connect', '--apply', data=draft)
+        cli('plan', '--test')
+        store = work.parent / 'exam-store'
+        init = cli('exam-server', 'init', '--store', str(store))
+        fp = init['fingerprint']
+        pack = cli('exam-server', 'pack', '--store', str(store), '--project', str(work))
+        grant = cli('exam-server', 'grant', '--store', str(store), '--pack', pack['pack'], '--uses', '1')
+        tok = work.parent / 'exam.token'
+        tok.write_text(grant['token'] + '\n')
+        tok.chmod(0o600)
+        sock = Path(sock_dir) / 'e.sock'
+        proc = subprocess.Popen([env['_BIN'], 'exam-server', 'serve', '--store', str(store), '--socket', str(sock)],
+                                cwd=work, env={k: v for k, v in env.items() if k != '_BIN'},
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(50):
+            if sock.exists():
+                break
+            time.sleep(0.05)
+        assert sock.exists()
+        dev = work.parent / 'exam-dev'
+        cli('exam-server', 'export-public', '--store', str(store), '--pack', pack['pack'],
+            '--out', str(dev), '--backend', f'unix:{sock}', '--grant', grant['grant'], '--token-file', str(tok))
+        saved_work = work
+        run_env = {k: v for k, v in env.items() if k != '_BIN'}
+        def dcli(*args, code=0):
+            r = subprocess.run([env['_BIN'], '--json', *args], cwd=dev, env=run_env, capture_output=True, timeout=30)
+            assert r.returncode == code, (args, r.returncode, r.stdout[:1500], r.stderr[:500])
+            return json.loads(r.stdout)
+        dcli('prepare', '--local', '--apply', '--model', 'offline')
+        dplan = dcli('optimize', '--test', '--exam')
+        assert dplan['target'] == 'exam' and dplan['ready'] and dplan['launch_ready']
+        # Same-user test must be refused without explicit test switch.
+        opt_only = dcli('optimize')
+        dcli('optimize', '--foreground', '--accept-plan', opt_only['plan_id'])
+        ref = dcli('exam', '--accept-plan', dcli('exam', code=1)['plan_id'], code=1)
+        assert 'EXAM_NOT_ISOLATED' in str(ref), ref
+        run_env['HB_EXAM_SAME_USER_TEST'] = '1'
+        preview = dcli('exam', code=1)
+        done = dcli('exam', '--accept-plan', preview['plan_id'])
+        assert done['ready'] and done['results']['delivered']['counted'] == 2
+        pub = Path(dcli('results')['output'])
+        assert list(pub.glob('exam-*.json'))
+        md = Path(done['report']['text']).read_text()
+        assert '未隔离（同用户测试，非盲考）' in md
+        for p in dev.rglob('*'):
+            if p.is_file():
+                b = p.read_bytes()
+                assert b'EXAM_IN_CANARY_8877' not in b and b'EXAM_LBL_CANARY_5544' not in b, p
+        # Uses exhausted on second exam attempt.
+        assert dcli('exam', '--accept-plan', preview['plan_id'], code=1)['issues'][0]['code'] == 'USES_EXHAUSTED'
+        # Development resume refused after exam started.
+        assert 'closed after an exam starts' in str(dcli('optimize', '--resume', '000001', code=1))
+        # Also verify study exam end-to-end on a fresh grant.
+        grant2 = cli('exam-server', 'grant', '--store', str(store), '--pack', pack['pack'], '--uses', '1')
+        tok2 = work.parent / 'exam2.token'
+        tok2.write_text(grant2['token'] + '\n')
+        tok2.chmod(0o600)
+        dev2 = work.parent / 'study-dev'
+        cli('exam-server', 'export-public', '--store', str(store), '--pack', pack['pack'],
+            '--out', str(dev2), '--backend', f'unix:{sock}', '--grant', grant2['grant'], '--token-file', str(tok2))
+        def scli(*args, code=0):
+            r = subprocess.run([env['_BIN'], '--json', *args], cwd=dev2, env=run_env, capture_output=True, timeout=30)
+            assert r.returncode == code, (args, r.returncode, r.stdout[:1500], r.stderr[:500])
+            return json.loads(r.stdout)
+        scli('prepare', '--local', '--apply', '--model', 'offline')
+        scli('plan', '--test')
+        sp = scli('study', 'plan')
+        scli('study', 'run', '--accept-plan', sp['plan_id'])
+        sealed = scli('study', 'seal')
+        assert sealed['plan_id'] and sealed['next_action'] == 'confirm_common_exam'
+        sexam = scli('study', 'exam', '--accept-plan', sealed['plan_id'])
+        assert sexam['ready'] and 'r001' in sexam['results'] and 'baseline' in sexam['results']
+        sres = scli('study', 'results')
+        assert sres['exam']['status'] == 'finished', sres
+        print('PASS: blind exam domain, zero canary leak, same-user refusal, unisolated marker, study exam and uses limit')
+    finally:
+        if proc:
+            proc.terminate()
+            proc.wait(timeout=5)
+        shutil.rmtree(sock_dir, ignore_errors=True)
+        stub.stop()
+
+
 def staged_cycle(cli, env, work, draft):
     from harness_builder.ledger import Ledger
     stub = StubModel(key='private-canary').start()
@@ -1634,14 +1728,14 @@ def research_methods(cli, env, work, draft):
         stub.stop()
 
 
-def verify(binary, root, reference=None, *, study_only=False, baseline_only=False, staged_only=False):
+def verify(binary, root, reference=None, *, study_only=False, baseline_only=False, staged_only=False, exam_only=False):
     binary = Path(shutil.copy2(binary, root / 'hb-host'))
     env = dict(PATH='/no-tools', HOME=str(root))
     work = root
 
     def cli(*args, data=None, code=0, exe=binary):
-        run = subprocess.run([exe, '--json', *args], cwd=work, env=env, capture_output=True,
-                             input=json.dumps(data).encode() if data else b'', timeout=15)
+        run = subprocess.run([exe, '--json', *args], cwd=work, env={k: v for k, v in env.items() if k != '_BIN'}, capture_output=True,
+                             input=json.dumps(data).encode() if data else b'', timeout=30)
         assert b'private-canary' not in run.stdout + run.stderr
         assert run.returncode == code, (args, run.returncode, run.stdout[:2200], run.stderr[:500])
         if args[0] == 'view' and not code:
@@ -1649,9 +1743,10 @@ def verify(binary, root, reference=None, *, study_only=False, baseline_only=Fals
         return json.loads(run.stdout)
 
     assert not cli('system')['runtime_present']
-    if study_only or baseline_only or staged_only:
-        env.update(HB_TRUSTED_NATIVE='1', ANTHROPIC_AUTH_TOKEN='private-canary')
-        checks = ([('staged-case', staged_cycle)] if staged_only else
+    if study_only or baseline_only or staged_only or exam_only:
+        env.update(HB_TRUSTED_NATIVE='1', ANTHROPIC_AUTH_TOKEN='private-canary', _BIN=str(binary))
+        checks = ([('exam-case', exam_cycle)] if exam_only else
+                  [('staged-case', staged_cycle)] if staged_only else
                   [('baseline-case', baseline_cycle)] if baseline_only else
                   [('researcher', researcher_cycle), ('study-case', study_cycle)])
         for name, check in checks:
@@ -1842,6 +1937,12 @@ def verify(binary, root, reference=None, *, study_only=False, baseline_only=Fals
     cli('prepare', '--local', '--apply', '--model', 'offline')
     staged_cycle(cli, env, work, draft)
     work = root
+    cli('new', 'exam-case', '--example', 'tickets-native')
+    work = root / 'exam-case'
+    cli('prepare', '--local', '--apply', '--model', 'offline')
+    env['_BIN'] = str(binary)
+    exam_cycle(cli, env, work, draft)
+    work = root
     cli('new', 'transfer', '--example', 'tickets-native')
     work = root / 'transfer'
     cli('prepare', '--local', '--apply', '--model', 'offline')
@@ -1893,4 +1994,5 @@ def verify(binary, root, reference=None, *, study_only=False, baseline_only=Fals
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='hb static ') as folder:
         verify(Path(sys.argv[1]).resolve(), Path(folder), study_only='--study-only' in sys.argv[2:],
-               baseline_only='--baseline-only' in sys.argv[2:], staged_only='--staged-only' in sys.argv[2:])
+               baseline_only='--baseline-only' in sys.argv[2:], staged_only='--staged-only' in sys.argv[2:],
+               exam_only='--exam-only' in sys.argv[2:])

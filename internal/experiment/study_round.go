@@ -329,11 +329,16 @@ func (s *Session) sealStudy(reg Object, sources []any, h *studyStatusLog) (Objec
 		}
 		objects = append(objects, Object{"name": name, "version": v, "hash": hash})
 	}
+	examTasks := p.Project.ExamTasks()
+	sceneHash := h.last["scenario"]["hash"]
+	if eb, ok := p.Inputs["exam_backend"].(Object); ok && eb["scenario_hash"] != nil {
+		sceneHash = eb["scenario_hash"]
+	}
 	settings := p.Inputs["exam"].(Object)
-	start := Object{"exam": "x0001", "objects": objects, "tasks": p.Project.Tasks.Exam, "settings": settings, "limits": p.Inputs["limits"], "solver_model": p.Project.Agent.Model, "solver_settings": p.Inputs["settings"], "scenario_hash": h.last["scenario"]["hash"]}
+	start := Object{"exam": "x0001", "objects": objects, "tasks": examTasks, "settings": settings, "limits": p.Inputs["limits"], "solver_model": p.Project.Agent.Model, "solver_settings": p.Inputs["settings"], "scenario_hash": sceneHash}
 	runs := 0
 	if len(objects) > 1 {
-		runs = len(objects) * len(p.Project.Tasks.Exam) * settings["repeats"].(int)
+		runs = len(objects) * len(examTasks) * settings["repeats"].(int)
 	}
 	data := Object{"registration": reg["plan_id"], "start": start, "rounds": sources, "runs": runs, "max_runs": runs * (1 + settings["invalid_reruns"].(int))}
 	if runs > 0 {

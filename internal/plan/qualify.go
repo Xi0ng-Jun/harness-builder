@@ -38,7 +38,7 @@ func (p *Plan) Qualify(ctx context.Context, only string, notify func(int, string
 	if os.Getenv("HB_TRUSTED_NATIVE") != "1" {
 		return nil, errors.New("Set HB_TRUSTED_NATIVE=1 explicitly to allow host execution.")
 	}
-	if only == "" && len(p.Project.Tasks.Exam) == 0 {
+	if only == "" && len(p.Project.ExamTasks()) == 0 {
 		return nil, errors.New("Use plan --test-one for a single public trial.")
 	}
 	run := &verifier{Plan: p, notify: notify}

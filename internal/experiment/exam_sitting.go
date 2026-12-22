@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"sync"
 	"sync/atomic"
 
@@ -15,7 +16,15 @@ import (
 	"harness-builder/internal/ledger"
 )
 
-const sittingArea = "exam/x0001"
+var examAreaID = regexp.MustCompile(`^x[0-9]{4}$`)
+
+func sittingAreaFor(start Object) (string, error) {
+	id, _ := start["exam"].(string)
+	if !examAreaID.MatchString(id) {
+		return "", errors.New("invalid exam sitting id")
+	}
+	return "exam/" + id, nil
+}
 
 // SlotResult is one settled attempt: the run receipt and its exam_run row,
 // committed together. Index orders results for idempotent mirroring.
@@ -107,6 +116,10 @@ func Disclosed(run Object) Object {
 // recorded by earlier invocations from index since on. A changed start or a
 // changed object is refused and recorded, as in the original exam.
 func (st *Sitting) Sit(start Object, objects map[string]string, since int, emit func(SlotResult) error) (Object, error) {
+	area, err := sittingAreaFor(start)
+	if err != nil {
+		return nil, err
+	}
 	state, err := st.read()
 	if err != nil {
 		return nil, err
@@ -181,9 +194,9 @@ func (st *Sitting) Sit(start Object, objects map[string]string, since int, emit 
 						break
 					}
 					var row Object
-					a := attempt{area: sittingArea, pool: "exam", task: slot.Task, version: v.version, harness: v.dir, hash: v.hash, noModel: v.noModel}
+					a := attempt{area: area, pool: "exam", task: slot.Task, version: v.version, harness: v.dir, hash: v.hash, noModel: v.noModel}
 					a.completion = func(record Object) event {
-						row = examRow(st.State, start, slot, n+1, record)
+						row = examRow(st.State, area, start, slot, n+1, record)
 						return event{"exam_run", row}
 					}
 					record, err := st.run(st.ctx, a)
@@ -274,7 +287,7 @@ func (st *Sitting) changed(versions map[string]objectVersion) []any {
 
 // The exam outcome follows the original rule: an invalid verdict, a valid
 // score, or no score (counted as the failure score).
-func examRow(state string, start Object, slot exam.Slot, n int, record Object) Object {
+func examRow(state, area string, start Object, slot exam.Slot, n int, record Object) Object {
 	outcome, score := "no_score", any(nil)
 	inv, _ := record["invalid"].(Object)
 	scoring, _ := record["score_result"].(Object)
@@ -282,12 +295,12 @@ func examRow(state string, start Object, slot exam.Slot, n int, record Object) O
 	case inv["verdict"] == "invalid":
 		outcome = "invalid"
 	case succeeded(scoring):
-		if value := scoreValue(filepath.Join(state, sittingArea, "runs", record["run"].(string))); value != nil {
+		if value := scoreValue(filepath.Join(state, area, "runs", record["run"].(string))); value != nil {
 			outcome, score = "scored", value
 		}
 	}
 	return Object{"exam": start["exam"], "object": slot.Object, "version": record["version"], "task": slot.Task, "repeat": slot.Repeat,
-		"attempt": n, "area": sittingArea, "run": record["run"], "outcome": outcome, "score": score}
+		"attempt": n, "area": area, "run": record["run"], "outcome": outcome, "score": score}
 }
 
 func intOf(v any) int {

@@ -11,7 +11,7 @@ import (
 // A resumed workflow reports only sessions and checks from this invocation.
 // The baseline, however, includes completed slots from earlier invocations.
 func (r *Runtime) steps(first int, actions map[string]bool) ([]any, error) {
-	var check, named, delivery any
+	var check, named, delivery, examEnd any
 	var task any
 	checks, sessions := []any{}, []any{}
 	baseline := map[string][]Object{}
@@ -44,6 +44,8 @@ func (r *Runtime) steps(first int, actions map[string]bool) ([]any, error) {
 			if seq >= first {
 				delivery = d
 			}
+		case "exam_finished", "exam_closed":
+			examEnd = d
 		}
 		return nil
 	})
@@ -80,6 +82,9 @@ func (r *Runtime) steps(first int, actions map[string]bool) ([]any, error) {
 		if r.target != "develop" {
 			steps = append(steps, Object{"step": "deliver", "skipped": delivery == nil, "result": delivery})
 		}
+	}
+	if actions["exam"] || actions["skip_exam"] {
+		steps = append(steps, Object{"step": "exam", "skipped": actions["skip_exam"], "result": examEnd})
 	}
 	return steps, nil
 }
@@ -143,6 +148,14 @@ func (r *Runtime) Optimize() (Object, error) {
 			outcome, err := r.delivery(action.Version)
 			accepted = err == nil && outcome == "passed"
 			return workflow.Response{Outcome: outcome}, err
+		case "publish":
+			_, err := r.Publish()
+			return reply, err
+		case "exam":
+			_, err := r.RunExam(r.ctx, nil, false)
+			return reply, err
+		case "skip_exam":
+			return reply, nil
 		case "reuse", "skip_check", "skip_baseline", "skip_development", "summarize", "rollback":
 			return reply, nil
 		case "finish":

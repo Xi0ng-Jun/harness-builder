@@ -149,7 +149,7 @@ func launchStatic(p *plan.Plan, saved *experiment.Session, opts staticOptions, a
 		out["issues"] = []any{issue}
 		return out, 1, nil
 	}
-	if opts.target != "deliver" {
+	if opts.target != "deliver" && opts.target != "exam" {
 		out["next_action"] = "resume"
 		return out, 0, nil
 	}

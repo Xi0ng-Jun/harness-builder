@@ -231,6 +231,9 @@ func (h *examHistory) exam(s *examSitting) Object {
 		}
 	}
 	row := Object{"exam": examReq(start, "exam"), "record": s.seq, "progress": Object{"finished": completed, "total": slotTotal, "attempts": len(s.runs)}, "time": s.time, "status": status, "objects": examReq(start, "objects"), "tasks": examReq(start, "tasks"), "settings": examReq(start, "settings"), "limits": examReq(start, "limits"), "solver_model": examReq(start, "solver_model"), "solver_settings": examReq(start, "solver_settings"), "scores": scores, "results": results, "results_record": resultsRecord, "changed_since_start": changed, "costs": costs, "upstream_errors": upstream, "request_params": requestParams}
+	if be, ok := start["backend"].(Object); ok {
+		row["backend"] = be
+	}
 	row["comparison"] = h.comparison(names, byName, tasks, resultsObj, stats, taskVals, aggKind, knownAgg)
 	return row
 }

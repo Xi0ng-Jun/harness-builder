@@ -243,7 +243,7 @@ func Discover(root, given string, options Discovery) (Object, error) {
 	var table *projection
 	protected := roots
 	if options.Table != nil {
-		table, err = options.Table.read(root, options.TablePath)
+		table, err = options.Table.read(root, options.TablePath, false)
 		if err != nil {
 			return nil, err
 		}

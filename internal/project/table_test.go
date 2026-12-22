@@ -74,12 +74,12 @@ func TestTableCSV(t *testing.T) {
 	root := t.TempDir()
 	const header = "id,split,input,label\r\n"
 	put(t, root, "data.CSV", "\ufeff"+header+"\r\np,dev,\"hello,\r\nworld\nnext\",\"a\r\nb\"\r\nq,test,hidden,beta\r\n")
-	p, err := tableSpec().read(root, "data.CSV")
+	p, err := tableSpec().read(root, "data.CSV", false)
 	if err != nil || !slices.Equal(p.practice, []string{"p"}) || !slices.Equal(p.exam, []string{"q"}) || p.rows["p"].input != "hello,\r\nworld\nnext" || p.rows["p"].label != "a\r\nb" {
 		t.Fatal(p, err)
 	}
 	put(t, root, "trial.csv", header+"p,dev,one,blue\n")
-	p, err = tableSpec().read(root, "trial.csv")
+	p, err = tableSpec().read(root, "trial.csv", false)
 	if err != nil || len(p.exam) != 0 || len(p.practice) != 1 {
 		t.Fatal(p, err)
 	}
@@ -88,7 +88,7 @@ func TestTableCSV(t *testing.T) {
 		header + "a,dev,x,\n", header + "a,dev,\xff,y\n", header + "a,dev,x,y,z\n", header + "a,dev,\"x,y\n", "id,split,input,label,id\na,dev,x,y,b\n",
 	} {
 		put(t, root, "bad.csv", bad)
-		if _, err = tableSpec().read(root, "bad.csv"); err == nil {
+		if _, err = tableSpec().read(root, "bad.csv", false); err == nil {
 			t.Fatalf("accepted %q", bad)
 		}
 	}
@@ -105,7 +105,7 @@ func TestTableRejectsAmbiguousRows(t *testing.T) {
 		`{"id":1,"split":"dev","input":"x","label":1e9999}`, `[1]`, "\n",
 	} {
 		put(t, root, "bad.jsonl", bad)
-		if _, err := tableSpec().read(root, "bad.jsonl"); err == nil {
+		if _, err := tableSpec().read(root, "bad.jsonl", false); err == nil {
 			t.Fatalf("accepted %q", bad)
 		}
 	}

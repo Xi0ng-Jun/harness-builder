@@ -129,7 +129,7 @@ func (r *Runtime) worker(ctx context.Context, dir, op, task string, seconds floa
 	defer cancel()
 	cmd := exec.CommandContext(limit, r.Plan.Executable, append([]string{"_worker", op}, args...)...)
 	cmd.Dir, cmd.Stdout, cmd.Stderr = r.scene, out, stderr
-	cmd.Env = append([]string{"PATH=/no-tools", "TMPDIR=" + tmp, "HB_TASK=" + task}, env...)
+	cmd.Env = append([]string{"PATH=/no-tools", "TMPDIR=" + tmp, "HB_TASK=" + task}, stripExamEnv(env)...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	start := time.Now()

@@ -1,0 +1,176 @@
+package examserver
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+
+	"harness-builder/internal/examproto"
+	"harness-builder/internal/experiment"
+	"harness-builder/internal/identity"
+	"harness-builder/internal/plan"
+)
+
+// PackMeta stores the owner-side metadata for a registered exam pack.
+type PackMeta struct {
+	ID            string                 `json:"id"`
+	ProjectRoot   string                 `json:"project_root"`
+	PlanID        string                 `json:"plan_id"`
+	Binding       string                 `json:"binding"`
+	ScenarioHash  string                 `json:"scenario_hash"`
+	Aliases       []string               `json:"aliases"`
+	AliasToReal   map[string]string      `json:"alias_to_real"`
+	RealToAlias   map[string]string      `json:"real_to_alias"`
+	Descriptor    examproto.SignedRecord `json:"descriptor"`
+	Settings      map[string]any         `json:"settings"`
+	Limits        map[string]any         `json:"limits"`
+	SolverModel   string                 `json:"solver_model"`
+	SolverSetting map[string]any         `json:"solver_settings"`
+	InitialHash   string                 `json:"initial_hash"`
+}
+
+// AddPack validates a complete owner project (must have local reserved tasks
+// and a clean qualification report), freezes it into the store, assigns
+// opaque aliases (E01, E02, ...), and signs the public exam descriptor.
+func (s *Store) AddPack(ctx context.Context, p *plan.Plan, version string) (PackMeta, error) {
+	if p == nil || p.Project == nil {
+		return PackMeta{}, errors.New("missing owner project plan")
+	}
+	if p.Project.RemoteExam() {
+		return PackMeta{}, errors.New("cannot pack a development project that already points to a remote exam")
+	}
+	if len(p.Project.Tasks.Exam) == 0 {
+		return PackMeta{}, errors.New("owner project has no reserved exam tasks")
+	}
+	if r := p.Session.Read(); r.Reason != "" {
+		return PackMeta{}, fmt.Errorf("owner project must pass full qualification before packing: %s", r.Reason)
+	}
+	binding, err := p.ExamBinding()
+	if err != nil {
+		return PackMeta{}, err
+	}
+	realTasks := slices.Clone(p.Project.Tasks.Exam)
+	slices.Sort(realTasks)
+	aliases := make([]string, len(realTasks))
+	a2r := make(map[string]string, len(realTasks))
+	r2a := make(map[string]string, len(realTasks))
+	for i, tid := range realTasks {
+		alias := fmt.Sprintf("E%02d", i+1)
+		aliases[i] = alias
+		a2r[alias] = tid
+		r2a[tid] = alias
+	}
+	packID, err := identity.Digest(map[string]any{
+		"plan_id": p.ID,
+		"binding": binding["digest"],
+		"tasks":   realTasks,
+	})
+	if err != nil {
+		return PackMeta{}, err
+	}
+	dest := s.packDir(packID)
+	dataDir := filepath.Join(dest, "data")
+	if _, err := os.Lstat(dest); err == nil {
+		return s.LoadPack(packID)
+	}
+	if err := os.Mkdir(dest, 0o700); err != nil {
+		return PackMeta{}, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			makeWritable(dest)
+			os.RemoveAll(dest)
+		}
+	}()
+	pk, err := experiment.CreatePack(ctx, p, dataDir, version)
+	if err != nil {
+		return PackMeta{}, err
+	}
+	sceneHash, err := pk.ScenarioHash()
+	if err != nil {
+		return PackMeta{}, err
+	}
+	examSettings := maps.Clone(p.Inputs["exam"].(map[string]any))
+	rawLimits := p.Inputs["limits"].(map[string]any)
+	limits := map[string]any{
+		"run_seconds":   rawLimits["run_seconds"],
+		"run_budget":    rawLimits["run_budget"],
+		"score_seconds": rawLimits["score_seconds"],
+		"parallel_runs": rawLimits["parallel_runs"],
+	}
+	descRec := map[string]any{
+		"kind":          "exam_descriptor",
+		"protocol":      examproto.Protocol,
+		"server_key":    examproto.EncodePublicKey(s.Pub),
+		"fingerprint":   s.Fingerprint,
+		"pack":          packID,
+		"scenario_hash": sceneHash,
+		"tasks":         aliases,
+		"binding":       binding["digest"],
+		"settings":      examSettings,
+		"limits":        limits,
+	}
+	desc, err := examproto.Sign(s.Key, descRec)
+	if err != nil {
+		return PackMeta{}, err
+	}
+	meta := PackMeta{
+		ID:            packID,
+		ProjectRoot:   p.Project.Root,
+		PlanID:        p.ID,
+		Binding:       binding["digest"].(string),
+		ScenarioHash:  sceneHash,
+		Aliases:       aliases,
+		AliasToReal:   a2r,
+		RealToAlias:   r2a,
+		Descriptor:    desc,
+		Settings:      examSettings,
+		Limits:        limits,
+		SolverModel:   p.Project.Agent.Model,
+		SolverSetting: maps.Clone(p.Inputs["settings"].(map[string]any)),
+		InitialHash:   p.Inputs["harness"].(string),
+	}
+	if err := writeJSONAtomic(filepath.Join(dest, "meta.json"), meta); err != nil {
+		return PackMeta{}, err
+	}
+	if err := writeJSONAtomic(filepath.Join(dest, "alias-map.json"), a2r); err != nil {
+		return PackMeta{}, err
+	}
+	if err := writeJSONAtomic(filepath.Join(dest, "exam-descriptor.json"), desc); err != nil {
+		return PackMeta{}, err
+	}
+	if _, err := s.SignRecord("pack_added", map[string]any{
+		"pack":          packID,
+		"binding":       binding["digest"],
+		"scenario_hash": sceneHash,
+		"tasks":         aliases,
+	}); err != nil {
+		return PackMeta{}, err
+	}
+	ok = true
+	return meta, nil
+}
+
+// LoadPack reads a pack's metadata.
+func (s *Store) LoadPack(packID string) (PackMeta, error) {
+	if len(packID) != 64 {
+		return PackMeta{}, errors.New("invalid pack id")
+	}
+	var meta PackMeta
+	if err := readJSONFile(filepath.Join(s.packDir(packID), "meta.json"), &meta); err != nil {
+		return PackMeta{}, fmt.Errorf("pack %s: %w", packID, err)
+	}
+	return meta, nil
+}
+
+// OpenOwnerPlan resolves the stored pack against its original owner project
+// descriptor; the pack's frozen scenario directory itself provides everything
+// needed for execution once opened.
+func (s *Store) openPackHandle(meta PackMeta, ownerPlan *plan.Plan) (*experiment.Pack, error) {
+	return experiment.OpenPack(ownerPlan, filepath.Join(s.packDir(meta.ID), "data"))
+}

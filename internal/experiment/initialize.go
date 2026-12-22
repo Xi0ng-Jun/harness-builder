@@ -13,11 +13,22 @@ import (
 
 func (s *Session) split() Object {
 	tasks := s.Plan.Project.Tasks
+	examTasks := s.Plan.Project.ExamTasks()
 	groups := map[string]string{}
+	evGroups, _ := s.Plan.Evaluation["groups"].(Object)
 	for _, id := range s.Plan.Session.Tasks {
-		groups[id] = s.Plan.Evaluation["groups"].(Object)[id].(string)
+		groups[id] = evGroups[id].(string)
 	}
-	return identity.SplitLock(tasks.Practice, tasks.Exam, groups)
+	for _, id := range examTasks {
+		if groups[id] == "" {
+			if g, ok := evGroups[id].(string); ok && g != "" {
+				groups[id] = g
+			} else {
+				groups[id] = id
+			}
+		}
+	}
+	return identity.SplitLock(tasks.Practice, examTasks, groups)
 }
 
 func (s *Session) verifyInitial() error {

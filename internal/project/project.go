@@ -73,7 +73,22 @@ type Project struct {
 	Materials struct {
 		Paths []string `json:"paths"`
 	} `json:"materials"`
-	Limits struct {
+	// Exam holds exam-only settings and, for a blind exam, the independent
+	// exam domain that keeps the reserved tasks. Without a backend the local
+	// reserved split is never examined natively.
+	Exam struct {
+		Repeats      int    `json:"repeats"`
+		Uses         int    `json:"uses"`
+		WithoutModel bool   `json:"without_model"`
+		Backend      string `json:"backend"`
+		ServerKey    string `json:"server_key"`
+		Descriptor   string `json:"descriptor"`
+		Grant        string `json:"grant"`
+		TokenFile    string `json:"token_file"`
+	} `json:"exam"`
+	// RemoteTasks are the reserved task aliases published by the exam domain.
+	RemoteTasks []string `json:"-"`
+	Limits      struct {
 		ScoreSeconds float64          `json:"score_seconds"`
 		EnterSeconds float64          `json:"enter_seconds"`
 		Parallel     int64            `json:"parallel_runs"`
@@ -173,6 +188,10 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 		return nil, nil, errors.New("Do not set deadline in the draft. Use --time-limit on connect --apply.")
 	}
 	topFields, taskFields := "format name mode tasks agent evaluation developer", "path labels practice_dir exam_dir practice exam"
+	examSec, _ := data["exam"].(Object)
+	if be, _ := examSec["backend"].(string); be != "" && tasks["table"] == nil && !fileProgram {
+		taskFields = "path labels practice_dir practice exam"
+	}
 	programFields, programOptions := "runtime model editable env", "hours_per_task files args"
 	gradeFields, gradeOptions := "rule artifact wrong scores", "args field"
 	if fileProgram {
@@ -198,14 +217,15 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 		}
 	}
 	for _, s := range []struct{ name, required, optional string }{
-		{"", topFields, "materials limits"},
+		{"", topFields, "materials limits exam"},
 		{"tasks", taskFields, "groups"},
 		{"agent", programFields, programOptions},
 		{"evaluation", gradeFields, gradeOptions},
 		{"developer", "product model hours", "method requests"},
 		{"materials", "paths", ""}, {"limits", "", "score_seconds enter_seconds parallel_runs run_budget"},
+		{"exam", "", "repeats uses without_model backend server_key descriptor grant token_file"},
 	} {
-		if _, ok := data[s.name]; !ok && (s.name == "materials" || s.name == "limits") {
+		if _, ok := data[s.name]; !ok && (s.name == "materials" || s.name == "limits" || s.name == "exam") {
 			continue
 		}
 		if err = fields(data, s.name, s.required, s.optional); err != nil {
@@ -219,6 +239,7 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 	p.Agent.HoursPerTask = 2
 	p.Limits.ScoreSeconds, p.Limits.EnterSeconds, p.Limits.Parallel = 1800, 600, 1
 	p.Developer.Method = "default"
+	p.Exam.Repeats, p.Exam.Uses = 1, 1
 	if err = json.Unmarshal(raw, p); err != nil {
 		return nil, nil, fmt.Errorf("invalid draft field: %w", err)
 	}
@@ -281,6 +302,9 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 	if err = p.validate(); err != nil {
 		return nil, nil, err
 	}
+	if err = p.validateExam(); err != nil {
+		return nil, nil, err
+	}
 	if deadline != 0 {
 		data["deadline"] = deadline
 	}
@@ -295,7 +319,12 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 	return p, text, nil
 }
 
-func (p *Project) trial() bool { return len(p.Tasks.Practice) == 1 && len(p.Tasks.Exam) == 0 }
+func (p *Project) trial() bool {
+	return len(p.Tasks.Practice) == 1 && len(p.Tasks.Exam) == 0 && !p.RemoteExam()
+}
+
+// RemoteExam reports whether reserved tasks live in an independent exam domain.
+func (p *Project) RemoteExam() bool { return p.Exam.Backend != "" }
 
 func (p *Project) FileProgram() bool { return p.Agent.Command != nil }
 
@@ -318,7 +347,7 @@ func (p *Project) validatePairedOptions() error {
 	if err := p.programOptions(); err != nil {
 		return err
 	}
-	if !p.trial() && (len(p.Tasks.Exam) == 0 || p.Tasks.Table == nil && strings.TrimSpace(p.Tasks.ExamDir) == "") {
+	if !p.trial() && !p.RemoteExam() && (len(p.Tasks.Exam) == 0 || p.Tasks.Table == nil && strings.TrimSpace(p.Tasks.ExamDir) == "") {
 		return errors.New("SPLIT_REQUIRED: reserve independent cases or select one public trial")
 	}
 	paths := []string{p.Agent.Editable[0], p.Tasks.Path}

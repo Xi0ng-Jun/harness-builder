@@ -3304,6 +3304,9 @@ func viewExams(sittings *viewSittings) string {
 		}
 		b.WriteString(fmt.Sprintf(`<h3>%s · %s</h3><p class="hint">汇总方式 %s，每题重复 %s 次；每题的条形是该对象在该题上各次分数按同一方式汇总的结果。</p>`,
 			viewEscape(sitting.id), sitting.status, viewEscape(aggregate), viewEscape(repeats)))
+		if be := viewMap(start["backend"]); be != nil && be["isolation"] == "same-user-test" {
+			b.WriteString(`<p class="warn">未隔离（同用户测试，非盲考）</p>`)
+		}
 		b.WriteString(viewExamCards(sitting))
 		cells := map[string][]string{}
 		tasks := viewStringList(start["tasks"])

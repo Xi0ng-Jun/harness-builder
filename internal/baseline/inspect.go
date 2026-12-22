@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -194,13 +195,17 @@ func Inspect(folder, expected string, spec Spec) (out Object, err error) {
 	}
 	var models any
 	prev := ""
-	for task, value := range runs {
-		rid, ok := value.(string)
+	orderedTasks := slices.Sorted(maps.Keys(runs))
+	for _, task := range orderedTasks {
+		rid, ok := runs[task].(string)
 		must(ok, errInvalid)
 		must(practice[task], errRuns)
 		must(!seen[rid], errRuns)
 		seen[rid] = true
 		must(runID.MatchString(rid), errRunID)
+	}
+	for _, task := range orderedTasks {
+		rid := runs[task].(string)
 		dir := filepath.Join(folder, rid)
 		row := object(readValue(filepath.Join(dir, "record.json")))
 		usage := object(item(row, "usage"))
