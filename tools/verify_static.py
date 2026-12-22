@@ -1993,11 +1993,21 @@ def verify(binary, root, reference=None, *, study_only=False, baseline_only=Fals
 
 
 def extra_native_checks(cli, binary, env, root, draft):
-    # 1. tasks list, new --example tiny, and tasks check.
+    # 1. tasks list (with task_bank in site.toml), new --example tiny, and tasks check.
     work = root
-    assert cli('tasks', 'list')['ready']
+    bank = root / 'task-bank'
+    bank.mkdir(parents=True, exist_ok=True)
+    site_toml = work / 'site.toml'
+    if not site_toml.exists():
+        cli('prepare', '--local', '--apply', '--model', 'offline')
+    site_toml.write_text(f'task_bank = "{bank}"\n' + site_toml.read_text())
+    assert cli('--site', str(site_toml), 'tasks', 'list')['ready']
     cli('new', 'tiny-demo', '--example', 'tiny')
     work = root / 'tiny-demo'
+    cli('prepare', '--local', '--apply', '--model', 'offline')
+    tiny_draft = cli('connect', '--agent', 'portable')['draft']
+    tiny_draft['evaluation']['scores'] = [1, 0, 0]
+    cli('connect', '--apply', data=tiny_draft)
     assert (work / 'project.toml').is_file()
     checked = cli('tasks', 'check')
     assert checked['ready'] and checked['tasks'], checked
@@ -2007,9 +2017,8 @@ def extra_native_checks(cli, binary, env, root, draft):
     cli('new', 'handoff-src', '--example', 'tickets-native')
     work = root / 'handoff-src'
     cli('prepare', '--local', '--apply', '--model', 'offline')
-    handoff_dir = root / 'handoff-out'
-    res = cli('connect', '--handoff', str(handoff_dir))
-    assert res['ready'] and (handoff_dir / 'draft.json').is_file(), res
+    res = cli('connect', '--handoff', str(ho_dir := root / 'handoff-out'))
+    assert res['next_action'] == 'review_returned_draft' and (ho_dir / 'draft.json').is_file(), res
 
     # 3. study plan --compare-tool score emits paired without/with rounds.
     cli('connect', '--apply', data=draft)
