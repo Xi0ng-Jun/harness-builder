@@ -1,0 +1,19 @@
+#!/bin/sh
+# Stand-in for a solving agent. Reads task.json and settings.json next to this
+# script and writes answer.json according to the selected mode.
+here=$(dirname "$0")
+settings="$here/settings.json"
+answer=$(sed -n 's/.*"answer"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$settings" | head -n 1)
+[ -n "$answer" ] || answer=correct
+fields=$(sed -n 's/^[[:space:]]*"fields"[[:space:]]*:[[:space:]]*//p' task.json | head -n 1)
+printf 'solver: mode=%s model=%s\n' "$answer" "${HB_MODEL:-}"
+case $answer in
+  correct) printf '%s\n' "$fields" > answer.json ;;
+  wrong) printf '{}\n' > answer.json ;;
+  none) ;;
+  crash) echo 'solver: crashing on purpose' >&2; exit 3 ;;
+  break_scorer) printf '{"break_scorer": true}\n' > answer.json ;;
+  unreachable) echo 'solver: model unreachable' >&2; exit 5 ;;
+  hang) sleep 3600 ;;
+  *) printf 'solver: unknown mode %s\n' "$answer" >&2; exit 4 ;;
+esac
