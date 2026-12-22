@@ -1989,41 +1989,50 @@ def verify(binary, root, reference=None, *, study_only=False, baseline_only=Fals
         work = root / name
         cli('prepare', '--local', '--apply', '--model', 'offline')
         project_program(cli, env, work, reference, custom)
-    extra_native_checks(cli, binary, env, root, draft)
+    extra_native_checks(binary, env, root, draft)
 
 
-def extra_native_checks(cli, binary, env, root, draft):
+def extra_native_checks(binary, env, root, draft):
+    cur = [root]
+    def rcli(*args, code=0, data=None):
+        cmd = [str(binary), '--json', *args]
+        run = subprocess.run(cmd, cwd=cur[0], env=dict(env, PATH='/usr/bin:/bin', HB_TRUSTED_NATIVE='1'),
+                             input=None if data is None else json.dumps(data).encode(), capture_output=True)
+        assert run.returncode == code, (args, run.returncode, run.stdout[:1200], run.stderr[:600])
+        return json.loads(run.stdout)
+
     # 1. tasks list (with task_bank in site.toml), new --example tiny, and tasks check.
-    work = root
     bank = root / 'task-bank'
     bank.mkdir(parents=True, exist_ok=True)
-    site_toml = work / 'site.toml'
-    if not site_toml.exists():
-        cli('prepare', '--local', '--apply', '--model', 'offline')
+    site_toml = root / 'site.toml'
+    rcli('prepare', '--local', '--apply', '--model', 'offline')
     site_toml.write_text(f'task_bank = "{bank}"\n' + site_toml.read_text())
-    assert cli('--site', str(site_toml), 'tasks', 'list')['ready']
-    cli('new', 'tiny-demo', '--example', 'tiny')
-    work = root / 'tiny-demo'
-    cli('prepare', '--local', '--apply', '--model', 'offline')
-    tiny_draft = cli('connect', '--agent', 'portable')['draft']
+    assert rcli('--site', str(site_toml), 'tasks', 'list')['ready']
+    rcli('new', 'tiny-demo', '--example', 'tiny')
+    cur[0] = root / 'tiny-demo'
+    rcli('prepare', '--local', '--apply', '--model', 'offline')
+    tiny_draft = rcli('connect', '--agent', 'portable')['draft']
     tiny_draft['evaluation']['scores'] = [1, 0, 0]
-    cli('connect', '--apply', data=tiny_draft)
-    assert (work / 'project.toml').is_file()
-    checked = cli('tasks', 'check')
+    rcli('connect', '--apply', data=tiny_draft)
+    assert (cur[0] / 'project.toml').is_file()
+    checked = rcli('tasks', 'check')
     assert checked['ready'] and checked['tasks'], checked
 
     # 2. connect --handoff exports restricted draft outside project.
-    work = root
-    cli('new', 'handoff-src', '--example', 'tickets-native')
-    work = root / 'handoff-src'
-    cli('prepare', '--local', '--apply', '--model', 'offline')
-    res = cli('connect', '--handoff', str(ho_dir := root / 'handoff-out'))
+    cur[0] = root
+    rcli('new', 'handoff-src', '--example', 'tickets-native')
+    cur[0] = root / 'handoff-src'
+    rcli('prepare', '--local', '--apply', '--model', 'offline')
+    ho_dir = root / 'handoff-out'
+    res = rcli('connect', '--handoff', str(ho_dir))
     assert res['next_action'] == 'review_returned_draft' and (ho_dir / 'draft.json').is_file(), res
 
     # 3. study plan --compare-tool score emits paired without/with rounds.
-    cli('connect', '--apply', data=draft)
-    cli('plan', '--test')
-    tool_plan = cli('study', 'plan', '--pairs', '2', '--compare-tool', 'score')
+    local_draft = rcli('connect', '--agent', 'portable')['draft']
+    local_draft['evaluation']['scores'] = [1, 0, 0]
+    rcli('connect', '--apply', data=local_draft)
+    rcli('plan', '--test')
+    tool_plan = rcli('study', 'plan', '--pairs', '2', '--compare-tool', 'score')
     assert tool_plan['compare_tool'] == 'score', tool_plan
     assert [r['arm'] for r in tool_plan['rounds']] == ['without', 'with', 'with', 'without'], tool_plan
 
@@ -2034,11 +2043,11 @@ def extra_native_checks(cli, binary, env, root, draft):
     prog.write_text('#!/bin/sh\necho 2.1.302\n')
     prog.chmod(0o755)
     inst_dest = root / 'installed-claude'
-    inst = cli('product', 'install', 'claude-code', '--dest', str(inst_dest), '--from-dir', str(fake_rt))
+    inst = rcli('product', 'install', 'claude-code', '--dest', str(inst_dest), '--from-dir', str(fake_rt))
     assert inst['ready'] and (inst_dest / 'product-install.json').is_file(), inst
-    assert cli('prepare', '--pull-image', code=2)['issues'][0]['code'] == 'USAGE_ERROR'
+    assert rcli('prepare', '--pull-image', code=2)['issues'][0]['code'] == 'USAGE_ERROR'
 
-    # 5. Legacy --scenario/--state plan, check, status, verify flow.
+    # 5. Legacy --scenario/--state plan_id, check, --accept-plan, status, verify flow.
     scen = root / 'legacy-scen'
     (scen / 'harness').mkdir(parents=True)
     for name, body in [
@@ -2063,13 +2072,13 @@ def extra_native_checks(cli, binary, env, root, draft):
         'exam': {'compare': {}, 'repeats': 1, 'aggregate': 'mean', 'failure_score': 0, 'invalid_reruns': 0, 'uses': 1},
     }))
     lstate = root / 'legacy-state'
-    lplan = cli('--scenario', str(scen), '--state', str(lstate), 'plan')
+    lplan = rcli('--scenario', str(scen), '--state', str(lstate), 'plan')
     assert lplan['ready'] and len(lplan['plan_id']) == 64, lplan
-    assert cli('--scenario', str(scen), '--state', str(lstate), 'check', '--sandbox', 'none')['ok']
-    assert 'PLAN_CHANGED' in str(cli('--scenario', str(scen), '--state', str(lstate), 'baseline', '--accept-plan', 'bad-id', code=1))
-    assert cli('--scenario', str(scen), '--state', str(lstate), 'baseline', '--accept-plan', lplan['plan_id'])['count'] == 1
-    assert cli('--state', str(lstate), 'status')['records'] >= 3
-    assert cli('--state', str(lstate), 'verify')['ok']
+    assert rcli('--scenario', str(scen), '--state', str(lstate), 'check', '--sandbox', 'none')['ok']
+    assert 'PLAN_CHANGED' in str(rcli('--scenario', str(scen), '--state', str(lstate), 'baseline', '--accept-plan', 'bad-id', code=1))
+    assert rcli('--scenario', str(scen), '--state', str(lstate), 'baseline', '--accept-plan', lplan['plan_id'])['count'] == 1
+    assert rcli('--state', str(lstate), 'status')['records'] >= 3
+    assert rcli('--state', str(lstate), 'verify')['ok']
 
     # 6. External solver product ([agent] product = "claude-code") + multi-task tasks check --run.
     ext = root / 'ext-solver'
@@ -2080,7 +2089,7 @@ def extra_native_checks(cli, binary, env, root, draft):
     (ext / 'cases/e1/instruction.md').write_text('Write ok to answer.txt (exam).\n')
     (ext / 'grading/rule.md').write_text('Exact match against ok.\n')
     gbin = ext / 'grading/grade'
-    gbin.write_text('#!/bin/sh\necho \'{"score":1}\'\n')
+    gbin.write_text('#!/bin/sh\nif [ -f "$HB_SUBMISSION_DIR/answer.txt" ] && [ "$(cat "$HB_SUBMISSION_DIR/answer.txt")" = "ok" ]; then echo \'{"score":1}\'; else echo \'{"score":0}\'; fi\n')
     gbin.chmod(0o755)
     for s in ('p1', 'e1'):
         (ext / f'private/{s}/ref/answer.txt').write_text('ok')
@@ -2094,12 +2103,12 @@ def extra_native_checks(cli, binary, env, root, draft):
         '[evaluation.checks.e1]\nreference = "private/e1/ref"\nwrong = "private/e1/wrong"\nscore = 1\nwrong_score = 0\nempty_score = 0\n\n'
         '[developer]\nproduct = "portable"\nmodel = "offline"\nhours = 0.05\nrequests = 10\n'
     )
-    work = ext
-    cli('prepare', '--local', '--apply', '--model', 'offline')
+    cur[0] = ext
+    rcli('prepare', '--local', '--apply', '--model', 'offline')
     st_file = ext / 'site.toml'
     st_file.write_text(st_file.read_text() + f'\n[products.claude-code]\npath = "{inst_dest}"\n')
-    assert cli('tasks', 'check', '--run', 'p1', 'e1')['ready']
-    ext_plan = cli('plan')
+    assert rcli('tasks', 'check', '--run', 'p1', 'e1')['ready']
+    ext_plan = rcli('plan')
     assert ext_plan['solver'] == 'claude-code', ext_plan
     print('PASS: tasks list/check --run, tiny example, connect --handoff, study --compare-tool, product install, prepare --pull-image refusal, external solver product, and legacy --scenario/--state --accept-plan')
 
