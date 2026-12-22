@@ -3,7 +3,7 @@
 ## 1. 交付概要
 
 - **开发分支**：`codex/portable-native`（审查基准 `3e38227`，原版只读参考 `8b9c05f`）
-- **核心代码提交**：`fd6e1bf3d4b4dd926e10f623c750241f17`（前序主重构提交 `fd35475`，合计相对 `3e38227` 变更 `97` 个文件，待本报告与 `benchmarks/latest-results.json` 单独文档提交）
+- **核心代码提交**：`fd6e1bf`（前序主重构提交 `fd35475`，报告和 `benchmarks/latest-results.json` 见 `c2fdd54`）
 - **静态发行归档**：`dist-release/static/hb-0.6.0a4-linux-amd64-static.tar.gz`（`5,020,786` 字节 ≈ `4.79 MiB`）
 - **归档校验文件**：`dist-release/static/hb-0.6.0a4-linux-amd64-static.tar.gz.sha256`
 - **归档 SHA-256**：`7b9d1dfd85870359a75fcac562ce2761086429b3096bbd0bb85cdb3a0ae546d3`
@@ -17,7 +17,7 @@
 
 ```sh
 # 校验与脚本安装（普通用户，无需 root，完全离线，不覆盖已有安装）
-sha256sum -c dist-release/static/hb-0.6.0a4-linux-amd64-static.tar.gz.sha256
+(cd dist-release/static && sha256sum -c hb-0.6.0a4-linux-amd64-static.tar.gz.sha256)
 sh install.sh --archive dist-release/static/hb-0.6.0a4-linux-amd64-static.tar.gz
 # 卸载 / 回退（保留用户文件）
 sh install.sh --uninstall

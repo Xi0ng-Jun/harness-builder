@@ -53,7 +53,7 @@ const STAGES: StageMeta[] = [
     label: '全部',
     heading: '从评分标准开始',
     summary:
-      '你确定什么算好。开发 Agent 用练习题研究怎样改进做题 Agent。交付后，可以在没见过的题上验证效果。图中以包含考试的 Harbor 项目为例。',
+      '你确定什么算好。开发 Agent 用练习题研究怎样改进做题 Agent。图中展示了配置独立判卷服务后，如何用未见过的题验证交付效果。',
     command: 'hb-host plan',
     activeNodes: [
       'input-product',
@@ -105,7 +105,7 @@ const STAGES: StageMeta[] = [
     label: '④ 考试',
     heading: '获准后，用没见过的题验证',
     summary:
-      '考试题从未进过开发沙盒。要判断是否提分，就让交付版和原版 v0 用同样的模型、设置和预算做同一批考试题。先核对考试计划，确认后再开考。',
+      '由独立账号或主机保管考试题。核对并授权考试计划后，让交付版和原版 v0 用同样的模型、设置和预算做同一批考试题。',
     command: 'hb-host plan --exam',
     activeNodes: ['input-tasks', 'loop-harness', 'loop-container', 'loop-exam', 'guardrail', 'out-report'],
     activeFlows: ['loop-to-report'],
@@ -297,7 +297,7 @@ onBeforeUnmount(() => {
             <div :class="['hb-node', { 'is-active': isNodeActive('loop-dev') }]">
               <div class="hb-node__head">
                 <span class="hb-node__dot" aria-hidden="true" />
-                <span class="hb-node__title">开发 agent（断网沙盒）</span>
+                <span class="hb-node__title">开发 Agent</span>
               </div>
               <p class="hb-node__meta">读练习题的运行日志，修改外挂</p>
             </div>
@@ -313,7 +313,7 @@ onBeforeUnmount(() => {
             <div :class="['hb-node', { 'is-active': isNodeActive('loop-container') }]">
               <div class="hb-node__head">
                 <span class="hb-node__dot" aria-hidden="true" />
-                <span class="hb-node__title">题目容器（断网）</span>
+                <span class="hb-node__title">本机练习与评分</span>
               </div>
               <p class="hb-node__meta">做题并判卷；模型请求经本机出口计数和限额</p>
             </div>
@@ -331,7 +331,7 @@ onBeforeUnmount(() => {
         <div :class="['hb-guardrail', 'hb-node', { 'is-active': isNodeActive('guardrail') }]">
           <span class="hb-guardrail__icon" aria-hidden="true">🔒</span>
           <span class="hb-guardrail__text">
-            考试题不进开发沙盒；沙盒和题目容器都不能上网；每一步都记进账本
+            本机进程使用当前账号权限；盲考需要独立判卷账号或主机
           </span>
         </div>
       </div>

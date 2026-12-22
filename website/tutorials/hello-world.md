@@ -1,5 +1,7 @@
 # 教程 2：接入自己的程序
 
+> **Python 旧版教程**。当前 Go 版请看[接入已有程序](/tutorials/connect)，无需部署旧版容器环境。
+
 你有一个自己写的、会调用大模型的脚本，想让 `hb-host` 来优化它的外挂。这一篇用一个 35 行的脚本做例子，题目直接用[教程 1](/tutorials/quickstart) 里的两道示例题，所以只需要关心“怎么接入”这一件事。
 
 - **前提**：已完成[安装和配置](/guide/installation)，装了 `claude-code` 运行包（用它做开发 agent），当前终端里有模型密钥的环境变量。模型服务要支持 Anthropic 的 `/v1/messages` 接口。

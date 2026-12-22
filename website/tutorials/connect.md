@@ -1,5 +1,7 @@
 # 直接接入已有文件程序
 
+本页使用 [Go 版](/guide/installation)。程序和评分器直接以当前账号运行。下文涉及验题、试跑和正式运行的命令，仅在审阅并信任项目后加 `HB_TRUSTED_NATIVE=1` 前缀。模型请求需另外批准。
+
 ## 先选谁来接入
 
 你只需先确定**什么结果算好、按什么标准打分**。没有现成评分器时，可委托 Agent 按规则实现，并用已知案例核对；不得让它自己选择指标或根据实测分数反推规则。没有独立留出题时可以先检查一个公开案例，不能据此宣称有泛化效果。
@@ -9,8 +11,8 @@
 | 已有能操作终端的 Agent | 让它读 `hb-host guide`，执行 `hb-host --json start` 只读盘点、检查站点和缺项。它可以协助安装和配置，不需再启动 Agent |
 | 已配置模型服务，希望工具带我接入 | 在可信目录用 `hb-host start --time-limit 30m '保留已有评分和分组，只修改提示词'`。仅准备和验题时加 `--prepare-only` |
 | 想手动操作、不调用接入模型 | 直接使用下面的 `connect` 流程 |
-| 已有 `project.toml` | 文件程序直接用 `hb-host optimize`，Harbor 项目用 `hb-host plan`。同名文件若不是本工具配置，请在独立目录工作 |
-| 只有案例与判卷，没有程序 | `hb-host connect --agent claude-code`，可改用已登记的 `dsh`，不用自己封装题目 |
+| 已有 `project.toml` | 用 `hb-host plan` 核对现有项目。旧版镜像任务请保留原件，在独立目录重新接入 |
+| 只有案例与判卷，没有程序 | `hb-host connect --agent portable` 使用内置做题 Agent |
 
 ## 无 README 或非标准布局
 
@@ -25,11 +27,11 @@ hb-host --json connect --inputs data/raw --labels data/answer-key \
 
 ## 没有业务程序
 
-在已有配对文件、固定 Python 评分器和有效错例的目录中，选择站点已登记的内置产品。`--agent` 也可以与上面的目录参数、下文的 `--table ... --per-case` 合用。模型、授权和验题要求不变。
+在已有配对文件、固定评分规则和有效错例的目录中，选择内置 `portable`。`--agent` 也可以与上面的目录参数、下文的 `--table ... --per-case` 合用。模型、授权和验题要求不变。
 
 ```sh
-hb-host connect --agent claude-code --apply
-hb-host plan --test
+hb-host connect --agent portable --apply
+HB_TRUSTED_NATIVE=1 hb-host plan --test
 ```
 
 产品从 `input.txt` 读任务，写一个声明的提交文件，默认 `result.json`。已有唯一提示词时核对它是否允许修改。没有提示词时 `@task` 仅在隔离副本生成 `task.md`，要求输入本身写清任务和答案格式；若输入只有数据，先补一份公开任务说明 `prompt.txt`。`@claude-code` 和 `@dsh` 是生成适配器的标识，不是可执行路径。验题只验证评分和产品版本入口，不能证明模型能做对题。
@@ -58,7 +60,7 @@ hb-host --json plan --test
 
 1. 进入业务目录。适合已有 Python 命令、固定 Python 判卷、输入与标签、同格式错例的项目。支持下文的成对文件和逐行独立评分的表格。说明里列出程序和判卷的原始命令、分组、可改文件、经验资料、预期分数和计分单位。无需预先生成配置。
 2. 运行 `hb-host start`。核对服务、模型和将发送的顶层文件名。确认后发送需求、补答和项目说明（默认 `README.md`，可用 `--brief 说明.md` 改为顶层 UTF-8 文本或 Markdown，最多 32 KiB）。确保这些内容没有凭据或答案。工具不自动上传表格、程序源码或案例内容。接入默认最多 2 次请求，模型只返回配置建议或待确认问题，无终端权限。已有配置时跳过模型接入。
-3. 核对命令、材料、列映射、分组、评分与可改范围。确认后创建 `project.toml`，在容器里核验样例，不调用开发和做题模型。此时退出不会丢失已完成的整题检查。
+3. 核对命令、材料、列映射、分组、评分与可改范围。确认后创建 `project.toml`，在本机核验样例，不调用开发和做题模型。此时退出不会丢失已完成的整题检查。
 4. 核对正式计划，再次确认才开始后台优化并计时。拒绝或 `--prepare-only` 都不会启动正式实验。准备好后运行 `hb-host optimize`。只提供一条公开案例时止于单题验题。
 
 复杂工程可委托现有操作 Agent，或在可信目录显式运行 `hb-host start --interactive` 打开原来的 Claude Code 主机会话。后者可能等待工具授权，默认最多 40 次接入请求，创建的文件项目继承会话时限，不能批准正式运行。详见[安装和配置](../guide/installation)。
@@ -104,7 +106,7 @@ hb-host optimize --time-limit 30m
 
 示例填站点模型名，回车选择 `wrong.json`，输入 `1 0 0` 表示正确、错误、缺交的预期分数，再核对确认。真实项目用自己的分数和**格式有效、内容错误**的提交。可给一个通用错例，也可按题号存为 `wrong/D01.json`、`wrong/H01.json` 等，把错例路径设为 `wrong/`。各题预期分数不同则用下方通用布局。
 
-新配对模板默认使用 Claude Code，与原程序同模型，开发请求上限 40 次。原有 `go` 流程只用模板中的开发上限（新模板 30 分钟，旧项目保持原值），不代表整轮限时。工具从原件生成隔离工作区。模型变量映射只填变量名；示例 `SUPPORT_*` 在容器内自动映射，不用再配一套密钥。
+新配对模板默认使用内置开发 Agent。以预览中的时间和请求上限为准。模型变量映射只填变量名；示例 `SUPPORT_*` 在运行时映射，不用再配一套密钥。
 
 用 `hb-host results` 查看进度和交付目录。程序仍使用原始调用方式，仅把提示词参数换成导出目录中的 `harness/prompt.txt`，恢复原参数即可回退。
 
@@ -137,7 +139,7 @@ hb-host connect --table train.jsonl --reserved-table test.jsonl --per-case \
 
 假设你的程序从标准输入读题，从工作目录读数据，最后在工作目录写出 `signoff.json`。你已经有固定的判分规则，希望开发 Agent 只改配置和插件。这里不需要手写 `project.toml`、容器启动脚本或 Harbor 题目。
 
-本流程使用当前源码的 `hb-host connect`。已有 `project.toml` 就用 `hb-host plan` 检查原项目。已有标准 Harbor 题库或需要多个输出、自定义容器时，见[准备题目](../modules/tasks)。
+已有 `project.toml` 就用 `hb-host plan` 检查原项目。旧版镜像任务请查看[迁移对照表](https://github.com/Xi0ng-Jun/harness-builder/blob/main/docs/cli-comparison.md)。
 
 ## 从目录开始
 
@@ -161,7 +163,7 @@ private/good/signoff.json     已知正确的样例
 private/bad/signoff.json      已知错误的样例
 ```
 
-程序及其依赖要能在站点固定的 Python 镜像中运行。判卷脚本从 `HB_CASE_DIR` 读题目私有资料，从 `HB_SUBMISSION_DIR` 读提交；空提交时目录里没有输出文件。标准输出只写一个 JSON 对象，例如 `{"score": 0.75}`。分数越高越好，先检查边界值和失败计分是否与原规则一致。
+程序及其依赖要能在目标主机上直接运行。判卷脚本从 `HB_CASE_DIR` 读题目私有资料，从 `HB_SUBMISSION_DIR` 读提交；空提交时目录里没有输出文件。标准输出只写一个 JSON 对象，例如 `{"score": 0.75}`。分数越高越好，先检查边界值和失败计分是否与原规则一致。
 
 ## 检查和创建
 
@@ -199,7 +201,7 @@ hb-host connect --apply
 hb-host plan --test
 ```
 
-这会在隔离环境执行验题并留下证据，不调用模型。每题分别检查空提交、正确样例重放、错误样例和程序启动。对照 `expected` 和实测分数，查看 `untested`。不同的判卷内容需要分别覆盖。验题通过只说明样例符合预期，不代表评分标准本身正确。只想验证接入，到这里就可以停。
+这会在本机执行验题并留下证据，不调用模型。每题分别检查空提交、正确样例重放、错误样例和程序启动。对照 `expected` 和实测分数，查看 `untested`。不同的判卷内容需要分别覆盖。验题通过只说明样例符合预期，不代表评分标准本身正确。只想验证接入，到这里就可以停。
 
 验题时终端显示题号和总数。等待期间或中断后，可在相同的项目和站点环境下用 `hb-host plan` 查看已有报告数和最后到达的步骤。报告数不代表通过数。确认原进程已停且仍有时间后，再次运行 `hb-host plan --test`。文件程序会复核已通过的整题记录，只在验证输入一致、记录完整时续验；未完整跑完的题仍需重做。旧版残缺记录不能用于续验。不要删除 `task-check/`。
 

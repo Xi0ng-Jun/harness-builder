@@ -6,8 +6,8 @@ hero:
   tagline: 你确定评分标准，开发 Agent 研究做题 Agent 遇到的问题，尝试让它下次做得更好。没有自己的 Agent，也可以从内置产品开始。
   actions:
     - theme: brand
-      text: 接入我的程序
-      link: /tutorials/connect
+      text: 安装 Go 版
+      link: /guide/installation
     - theme: alt
       text: 我们为什么做这个项目
       link: /guide/core
@@ -15,7 +15,7 @@ features:
   - title: 让 Agent 自己找办法
     details: 开发 Agent 可以研究练习记录、查阅领域资料、编写工具，再试试做题 Agent 能否用上这些改进。
   - title: 用没见过的题验证
-    details: 开发 Agent 看不到考试题。你可以授权考试，把交付版和原版放在同样的条件下比较，看新题上是否也有进步。
+    details: 使用独立判卷账号或主机保存考试题。授权后，把交付版和原版放在同样的条件下比较，看新题上是否也有进步。
   - title: 结果能带走
     details: 导出的是一个普通文件夹。保留原件，按交付说明切换、试用或回退。
 ---
@@ -36,20 +36,25 @@ features:
 
 ## 自己安装
 
-已有 Python 程序时，在 Linux（或 WSL2）上准备 Python 3.12+、Docker、Compose 和模型环境变量，见[安装和配置](/guide/installation)。以下命令允许联网下载，不调用模型。
+Linux x86_64 和 WSL2 可以直接运行静态 Go 程序 `hb-host`。内置示例不需要 Docker、Python 或 Node.js。已有离线包请见[安装和配置](/guide/installation)。从源码构建需要 Go 1.24+，首次构建可能下载依赖。
 
 ```sh
 git clone --depth 1 https://github.com/Xi0ng-Jun/harness-builder.git
-./harness-builder/install.sh --program
-export PATH="$HOME/.local/bin:$PATH"
+cd harness-builder
+mkdir -p dist-release
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -trimpath -o dist-release/hb-host .
+export PATH="$PWD/dist-release:$PATH"
+hb-host system
 ```
 
-有操作 Agent 时，让它先读 `hb-host guide`，按[你确认的固定评分规则](/tutorials/connect)接入。也可以用 `hb-host start --prepare-only` 让工具带你验题，或用 `hb-host connect` 手动接入。没有业务程序可选 `hb-host connect --agent claude-code`。正式优化单独授权。
+在独立目录[跑通示例](/tutorials/quickstart)，或[接入已有程序](/tutorials/connect)。本机程序使用当前账号的文件和网络权限，只运行可信代码。正式优化和盲考分别授权。
 
 ## 从哪里开始
 
 <ModuleCards group="tutorials" />
 
-## 使用指南
+## 旧版使用指南
+
+以下资料保留供 Python 版实验查阅。Go 版请查阅[当前命令和迁移对照表](https://github.com/Xi0ng-Jun/harness-builder/blob/main/docs/cli-comparison.md)。
 
 <ModuleCards group="modules" />

@@ -13,8 +13,8 @@ export default defineConfig({
     nav: [
       { text: '开始', link: '/guide/core', activeMatch: '^/guide/' },
       { text: '教程', link: '/tutorials/quickstart', activeMatch: '^/tutorials/' },
-      { text: '使用指南', link: '/modules/tasks', activeMatch: '^/modules/' },
-      { text: '参考', link: '/reference/cli', activeMatch: '^/reference/' }
+      { text: 'Go 命令参考', link: 'https://github.com/Xi0ng-Jun/harness-builder/blob/main/docs/cli-comparison.md' },
+      { text: '旧版资料', link: '/reference/cli', activeMatch: '^/(reference|modules)/' }
     ],
     sidebar: [
       {
@@ -32,12 +32,12 @@ export default defineConfig({
         items: [
           { text: '教程 1：跑通示例项目', link: '/tutorials/quickstart' },
           { text: '直接接入已有文件程序', link: '/tutorials/connect' },
-          { text: '教程 2：接入自己的程序', link: '/tutorials/hello-world' },
-          { text: '教程 3：完整案例 signoff-bot', link: '/tutorials/custom-app' }
+          { text: '旧版：接入自己的程序', link: '/tutorials/hello-world' },
+          { text: '旧版：signoff-bot', link: '/tutorials/custom-app' }
         ]
       },
       {
-        text: '使用指南',
+        text: '旧版使用指南',
         collapsed: false,
         items: [
           { text: '准备题目', link: '/modules/tasks' },
@@ -47,7 +47,7 @@ export default defineConfig({
         ]
       },
       {
-        text: '参考',
+        text: '旧版参考',
         collapsed: false,
         items: [
           { text: '命令和配置', link: '/reference/cli' },
@@ -109,7 +109,7 @@ export default defineConfig({
     ],
     footer: {
       message: 'harness-builder 文档',
-      copyright: 'Python 3.12+ 标准库，无第三方依赖'
+      copyright: 'Go 单文件版 · Linux x86_64'
     }
   }
 })

@@ -1,4 +1,15 @@
-# Harness Builder · Native 预览版
+# Harness Builder
+
+`main` 现在以 Go 版为开发主线。Python 旧版已归档在标签 `archive/python-final`（`8b9c05f`），仓库中的 Python 实现保留用于行为对照。已有实验请保留原目录和对应版本。参阅[迁移说明](docs/cli-comparison.md)和[验收范围](docs/native-acceptance-report.md)。
+
+从源码构建（Go 1.24+，在仓库根目录执行）：
+
+```sh
+mkdir -p dist-release
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -trimpath -o dist-release/hb-host .
+export PATH="$PWD/dist-release:$PATH"
+hb-host system
+```
 
 用固定评分规则和练习案例优化程序的提示词或配置，保留原始文件、预算、实验记录和交付版本。支持已有 Python 程序、原生可执行文件以及内置的 Messages 客户端。
 
@@ -28,15 +39,15 @@ hb-host system
 ## 试用工单示例
 
 ```sh
-hb-host new demo --example tickets
+hb-host new demo --example tickets-native
 cd demo
 hb-host prepare --local --apply --model YOUR_MODEL
-hb-host connect --apply
+hb-host connect --agent portable --apply
 ```
 
 将 `YOUR_MODEL` 换成服务支持的模型名。交互确认示例的正确、错误、缺交分数为 `1 0 0`。真实项目必须按自己的评分规则确认。没有自备做题程序时，可以用 `hb-host connect --agent portable --apply`。在当前终端设置 `ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN`，不要写入项目文件。`prepare` 仅记录变量名，不联网。
 
-本分支源码构建的新版可改用 `hb-host new demo --example tickets-native`。新示例不含 Python 程序，使用内置做题 Agent 和 `weights.score.json`。完整发行包支持交互式 `hb-host connect --agent portable --apply`；单文件版使用下方的 JSON 接入流程，可独立完成从验题到交付的优化。
+`tickets-native` 使用内置做题 Agent 和 `weights.score.json`，不需要 Python。要测试自备 Python 程序的接入，可以改用 `--example tickets` 并执行 `hb-host connect --apply`。
 
 只读检查用 `hb-host --json start`。默认只列顶层候选名称和本机配置状态，不请求模型。`--discover` 有限递归发现目录；`--inspect-script route.py` 和 `--inspect-table cases.csv` 可分别查看 Python 参数与模型变量名、表格列名。`hb-host guide` 直接读取内嵌说明。
 

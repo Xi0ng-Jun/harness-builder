@@ -1,5 +1,7 @@
 # 命令和配置
 
+> **Python 旧版参考**。请使用 `hb-host --help` 或查阅 [Go 版命令和迁移对照表](https://github.com/Xi0ng-Jun/harness-builder/blob/main/docs/cli-comparison.md)。
+
 查阅用。按步骤学习请看[教程](/tutorials/quickstart)。
 
 ## 通用约定

@@ -1,5 +1,7 @@
 # 排障
 
+> **Python 旧版参考**。Go 版无需 Docker 或 Harbor。运行 `hb-host doctor` 检查配置，详见[安装和配置](/guide/installation)。
+
 按现象查。找不到对应的现象时，先看[日志在哪](#logs)，多数问题的原因都写在对应的日志文件里。
 
 ## 环境和安装

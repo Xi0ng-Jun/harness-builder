@@ -1,5 +1,7 @@
 # 教程 3：完整案例 signoff-bot
 
+> **Python 旧版案例**。当前 Go 版请看[接入已有程序](/tutorials/connect)，旧版容器配置不能直接使用。
+
 [教程 2](/tutorials/hello-world) 里的程序只有一轮对话，题目也是借来的。这一篇走一个更接近真实工作的例子：一个带工具扩展口的自研程序 `signoff-bot`，加上 5 道自己出的芯片签核题。程序和题目都已经写好放在仓库的一个分支上，你只需要拉下来照着做。
 
 - **前提**：已完成[安装和配置](/guide/installation)，装了 `claude-code` 运行包，当前终端里有模型密钥的环境变量。模型服务要支持 Anthropic 的 `/v1/messages` 接口。
