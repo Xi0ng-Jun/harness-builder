@@ -16,7 +16,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"syscall"
 
 	"harness-builder/internal/distribution"
 	"harness-builder/internal/gateway"
@@ -259,25 +258,15 @@ func run(args []string) error {
 		switch cmd[0] {
 		case "--version", "-V":
 			return output(map[string]any{"version": version}, "hb-host "+version)
-		case "--help", "-h":
+		case "--help", "-h", "help":
 			return output(map[string]any{"help": help}, help)
-		case "help":
-			if python == "" || os.IsNotExist(syscall.Access(python, 1)) {
-				return output(map[string]any{"help": help}, help)
-			}
-			args = []string{"--help"}
 		case "system":
 			kernel, _ := os.ReadFile("/proc/sys/kernel/osrelease")
 			release := strings.TrimSpace(string(kernel))
-			ready := python != "" && syscall.Access(python, 1) == nil
-			engine := "Standalone Go host"
-			if python != "" {
-				engine = fmt.Sprintf("Compatibility engine present: %t (%s)", ready, python)
-			}
 			data := map[string]any{"stage": "system", "version": version, "arch": runtime.GOARCH,
-				"os": runtime.GOOS, "kernel": release, "runtime": python, "runtime_present": ready,
+				"os": runtime.GOOS, "kernel": release, "runtime": "", "runtime_present": false,
 				"isolation": false, "backend": "trusted-native", "glibc_target": "2.17"}
-			return output(data, fmt.Sprintf("%s/%s %s | glibc target 2.17 | no isolation\n%s", runtime.GOOS, runtime.GOARCH, release, engine))
+			return output(data, fmt.Sprintf("%s/%s %s | glibc target 2.17 | no isolation\nStandalone Go host", runtime.GOOS, runtime.GOARCH, release))
 		}
 	}
 	if (len(cmd) == 2 && !strings.HasPrefix(cmd[1], "-") || len(cmd) == 4 && cmd[2] == "--example" && (cmd[3] == "tickets" || cmd[3] == "tickets-native")) && cmd[0] == "new" {
@@ -295,15 +284,8 @@ func run(args []string) error {
 		}
 		return output(map[string]any{"stage": "new", "created": true, "cwd": dir, "ready": false, "issues": []string{}, "next_action": "connect", "next_command": next}, "Created "+dir+". Next: cd "+cmd[1]+" && hb-host prepare --local --apply")
 	}
-	if python == "" || os.IsNotExist(syscall.Access(python, 1)) {
-		return fmt.Errorf("this command or project requires the complete distribution; see hb-host --help for standalone commands")
-	}
-	os.Setenv("PATH", filepath.Dir(python)+":"+os.Getenv("PATH"))
-	os.Unsetenv("PYTHONHOME")
-	os.Unsetenv("PYTHONPATH")
-	os.Setenv("PYTHONNOUSERSITE", "1")
-	os.Setenv("PYTHONDONTWRITEBYTECODE", "1")
-	return syscall.Exec(python, append([]string{python, "-I", "-B", "-X", "utf8", "-m", "harness_builder"}, args...), os.Environ())
+	_ = python
+	return fmt.Errorf("unknown command or unsupported project configuration; see hb-host --help")
 }
 
 func main() {
@@ -394,26 +376,6 @@ func main() {
 	}
 }
 
-// Replay a non-native draft through the existing exec path, including when
-// stdin was a pipe. Unlink before writing so a failed exec leaves no draft.
-func replayDraft(raw []byte) error {
-	f, err := os.CreateTemp("", "hb-draft-")
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if err = os.Remove(f.Name()); err != nil {
-		return err
-	}
-	if _, err = f.Write(raw); err != nil {
-		return err
-	}
-	if _, err = f.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	return syscall.Dup2(int(f.Fd()), int(os.Stdin.Fd()))
-}
-
 func connectCLI(args []string) (int, bool) {
 	if len(args) == 0 || args[0] != "--json" {
 		return 0, false
@@ -456,20 +418,15 @@ func connectCLI(args []string) (int, bool) {
 		if terminalInput() {
 			err = fmt.Errorf("Pass the confirmed draft as a JSON object on stdin.")
 		} else {
-			var fallback []byte
 			ctx, cancel := window.Bound(context.Background(), end)
 			defer cancel()
 			if single {
-				result, fallback, err = project.ConnectUntil(ctx, root, given, os.Stdin, apply, end)
+				result, _, err = project.ConnectUntil(ctx, root, given, os.Stdin, apply, end)
 			} else {
-				result, fallback, err = project.Connect(root, given, os.Stdin, apply)
+				result, _, err = project.Connect(root, given, os.Stdin, apply)
 			}
 			if err == nil && result == nil {
-				if single {
-					err = errors.New("This draft requires the complete distribution.")
-				} else {
-					err = replayDraft(fallback)
-				}
+				err = errors.New("unsupported draft configuration; check project.toml fields against hb-host guide")
 			}
 		}
 	}

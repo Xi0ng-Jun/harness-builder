@@ -112,6 +112,22 @@ func TestLegacyEndToEndFlow(t *testing.T) {
 	}
 	defer s.Close()
 
+	// Verify deterministic plan_id and RequirePlan enforcement.
+	p, err := Plan(s)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	pid, _ := p["plan_id"].(string)
+	if len(pid) != 64 {
+		t.Fatalf("expected 64-char plan_id, got %q", pid)
+	}
+	if err := RequirePlan(s, pid); err != nil {
+		t.Fatalf("RequirePlan matching id failed: %v", err)
+	}
+	if err := RequirePlan(s, "bad-plan-id"); err == nil || !strings.Contains(err.Error(), "PLAN_CHANGED") {
+		t.Fatalf("expected PLAN_CHANGED refusal, got %v", err)
+	}
+
 	// Refuse container sandbox and local blind exam.
 	if _, err := Check(context.Background(), s, CheckOptions{Sandbox: "container"}); err == nil || !strings.Contains(err.Error(), "Docker") {
 		t.Fatalf("expected Docker refusal, got %v", err)

@@ -161,12 +161,13 @@ func runLegacyWriteCmd(ctx context.Context, s *legacystate.State, cmd string, ta
 	emit func(map[string]any, string, int) int, fail func(error, int) int) int {
 	switch cmd {
 	case "plan":
-		hash, err := s.Scenario.Hash()
+		res, err := legacy.Plan(s)
 		if err != nil {
 			return fail(err, 1)
 		}
-		return emit(map[string]any{"scenario": s.Scenario.Root, "hash": hash, "practice": s.Scenario.Practice, "limits": s.Scenario.Limits, "ready": true},
-			fmt.Sprintf("scenario=%s hash=%s practice=%v", s.Scenario.Root, hash[:12], s.Scenario.Practice), 0)
+		hash, _ := res["hash"].(string)
+		pid, _ := res["plan_id"].(string)
+		return emit(res, fmt.Sprintf("scenario=%s hash=%s plan_id=%s practice=%v", s.Scenario.Root, hash[:12], pid[:12], s.Scenario.Practice), 0)
 	case "limits":
 		res, err := legacy.Limits(s, tail)
 		if err != nil {
@@ -228,6 +229,7 @@ func runLegacyWriteCmd(ctx context.Context, s *legacystate.State, cmd string, ta
 	case "baseline":
 		var tasks []string
 		repeats := 1
+		accept := ""
 		for i := 0; i < len(tail); i++ {
 			switch tail[i] {
 			case "--task":
@@ -240,9 +242,17 @@ func runLegacyWriteCmd(ctx context.Context, s *legacystate.State, cmd string, ta
 					repeats, _ = strconv.Atoi(tail[i+1])
 					i++
 				}
+			case "--accept-plan":
+				if i+1 < len(tail) {
+					accept = tail[i+1]
+					i++
+				}
 			default:
 				return fail(fmt.Errorf("unknown baseline option %s", tail[i]), 2)
 			}
+		}
+		if err := legacy.RequirePlan(s, accept); err != nil {
+			return fail(err, 1)
 		}
 		res, err := legacy.Baseline(ctx, s, tasks, repeats)
 		if err != nil {
@@ -251,6 +261,7 @@ func runLegacyWriteCmd(ctx context.Context, s *legacystate.State, cmd string, ta
 		return emit(res, fmt.Sprintf("baseline completed %v run(s)", res["count"]), 0)
 	case "develop":
 		var opts legacy.DevelopOptions
+		accept := ""
 		for i := 0; i < len(tail); i++ {
 			switch tail[i] {
 			case "--sandbox":
@@ -263,9 +274,17 @@ func runLegacyWriteCmd(ctx context.Context, s *legacystate.State, cmd string, ta
 					opts.Materials = append(opts.Materials, tail[i+1])
 					i++
 				}
+			case "--accept-plan":
+				if i+1 < len(tail) {
+					accept = tail[i+1]
+					i++
+				}
 			default:
 				return fail(fmt.Errorf("unknown develop option %s", tail[i]), 2)
 			}
+		}
+		if err := legacy.RequirePlan(s, accept); err != nil {
+			return fail(err, 1)
 		}
 		res, err := legacy.Develop(ctx, s, opts)
 		if err != nil {
@@ -274,13 +293,25 @@ func runLegacyWriteCmd(ctx context.Context, s *legacystate.State, cmd string, ta
 		return emit(res, fmt.Sprintf("develop session %v exit=%v", res["session"], res["exit_code"]), 0)
 	case "deliver":
 		task := ""
+		accept := ""
 		for i := 0; i < len(tail); i++ {
-			if tail[i] == "--task" && i+1 < len(tail) {
-				task = tail[i+1]
-				i++
-			} else {
+			switch tail[i] {
+			case "--task":
+				if i+1 < len(tail) {
+					task = tail[i+1]
+					i++
+				}
+			case "--accept-plan":
+				if i+1 < len(tail) {
+					accept = tail[i+1]
+					i++
+				}
+			default:
 				return fail(fmt.Errorf("unknown deliver option %s", tail[i]), 2)
 			}
+		}
+		if err := legacy.RequirePlan(s, accept); err != nil {
+			return fail(err, 1)
 		}
 		res, err := legacy.Deliver(ctx, s, task)
 		if err != nil {
@@ -293,6 +324,7 @@ func runLegacyWriteCmd(ctx context.Context, s *legacystate.State, cmd string, ta
 		return emit(res, fmt.Sprintf("deliver %v: %v", res["version"], res["outcome"]), code)
 	case "go":
 		var opts legacy.GoOptions
+		accept := ""
 		for i := 0; i < len(tail); i++ {
 			switch tail[i] {
 			case "--until":
@@ -312,9 +344,17 @@ func runLegacyWriteCmd(ctx context.Context, s *legacystate.State, cmd string, ta
 					opts.Materials = append(opts.Materials, tail[i+1])
 					i++
 				}
+			case "--accept-plan":
+				if i+1 < len(tail) {
+					accept = tail[i+1]
+					i++
+				}
 			default:
 				return fail(fmt.Errorf("unknown go option %s", tail[i]), 2)
 			}
+		}
+		if err := legacy.RequirePlan(s, accept); err != nil {
+			return fail(err, 1)
 		}
 		res, err := legacy.Go(ctx, s, opts)
 		if err != nil {

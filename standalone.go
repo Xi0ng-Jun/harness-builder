@@ -44,7 +44,7 @@ func staticProject(root, given string) (*project.Project, plan.Object, error) {
 		return nil, nil, err
 	}
 	if p == nil {
-		return nil, nil, errors.New("project needs the compatibility engine")
+		return nil, nil, errors.New("unsupported project configuration; see hb-host guide")
 	}
 	method, err := packagedMethod(p.Developer.Method)
 	return p, method, err

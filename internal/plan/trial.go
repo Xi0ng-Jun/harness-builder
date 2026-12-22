@@ -26,7 +26,7 @@ func ResolveTrial(root, given string, method Object, task string) (*Trial, error
 		return nil, err
 	}
 	if p == nil {
-		return nil, errors.New("project needs the compatibility engine")
+		return nil, errors.New("unsupported project configuration; see hb-host guide")
 	}
 	return TrialDraft(p, method, task)
 }

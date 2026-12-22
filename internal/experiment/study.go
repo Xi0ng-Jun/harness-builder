@@ -16,6 +16,7 @@ import (
 	"harness-builder/internal/identity"
 	"harness-builder/internal/ledger"
 	"harness-builder/internal/plan"
+	"harness-builder/internal/products"
 	"harness-builder/internal/window"
 )
 
@@ -27,9 +28,9 @@ func validateStudyTool(p *plan.Plan, tool string) error {
 	if !studyToolPattern.MatchString(tool) {
 		return fmt.Errorf("invalid study tool name %q", tool)
 	}
-	if p != nil && p.Project != nil && p.Project.Developer.Product == "portable" {
+	if p != nil && p.Project != nil && (p.Project.Developer.Product == "portable" || products.Builtin(p.Project.Developer.Product)) {
 		if !slices.Contains(portableStudyTools, tool) {
-			return fmt.Errorf("portable developer does not declare study tool %q", tool)
+			return fmt.Errorf("developer product %s does not declare study tool %q", p.Project.Developer.Product, tool)
 		}
 		return nil
 	}

@@ -196,7 +196,7 @@ func GuidedDraft(root, given, solver, developer string, seconds int, choice Obje
 	}
 	p, text, err := parseProject(root, given, data, 0, true)
 	if err == nil && (p == nil || len(bytes.TrimSpace(text)) == 0) {
-		err = errors.New("This mapping requires the complete distribution.")
+		err = errors.New("Unsupported mapping configuration; check project.toml fields against hb-host guide.")
 	}
 	return p, text, err
 }

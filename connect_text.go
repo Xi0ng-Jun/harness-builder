@@ -765,7 +765,7 @@ func runConnectApplyText(root, given string, row project.Object, deadline int64)
 		return emitConnectErr(false, err)
 	}
 	if preview == nil {
-		return emitConnectErr(false, errors.New("This draft requires the complete distribution."))
+		return emitConnectErr(false, errors.New("Unsupported project draft configuration; check project.toml fields against hb-host guide."))
 	}
 	fmt.Println(string(raw))
 	if deadline != 0 {
@@ -784,7 +784,7 @@ func runConnectApplyText(root, given string, row project.Object, deadline int64)
 		return emitConnectErr(false, err)
 	}
 	if res == nil {
-		return emitConnectErr(false, errors.New("This draft requires the complete distribution."))
+		return emitConnectErr(false, errors.New("Unsupported project draft configuration; check project.toml fields against hb-host guide."))
 	}
 	fmt.Println("Created project.toml. No task or model has run.")
 	return 0
