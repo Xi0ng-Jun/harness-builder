@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"harness-builder/internal/identity"
+	"harness-builder/internal/products"
 	"harness-builder/internal/project"
 	"harness-builder/internal/qualification"
 	"harness-builder/internal/scenario"
@@ -165,6 +166,37 @@ func ResolveScenario(dir, state, exe string, method Object, scope ScenarioScope)
 	if err != nil {
 		return nil, err
 	}
+	solverProduct := ""
+	if rawSP, present := raw["solver_product"]; present {
+		sp, ok := rawSP.(string)
+		if !ok || !products.Builtin(sp) {
+			return nil, fmt.Errorf("evaluation.toml: unsupported solver_product %v", rawSP)
+		}
+		desc, err := products.Lookup(sp)
+		if err != nil {
+			return nil, err
+		}
+		settingsObj, _ := settings.(Object)
+		solverModel, _ := sc.Models["solver"].(string)
+		if _, _, _, err := products.ExpectedRules(solverModel, settingsObj, desc.Settings); err != nil {
+			return nil, fmt.Errorf("solver_settings for %s: %w", sp, err)
+		}
+		for k, v := range sc.SolverSettings {
+			rule, ok := desc.Settings[k]
+			if !ok {
+				return nil, fmt.Errorf("solver_settings: unknown setting %q for product %s", k, sp)
+			}
+			if rule.Type == "positive_integer" {
+				n := intValue(json.Number(v))
+				if fmt.Sprint(n) != v || n <= 0 {
+					return nil, fmt.Errorf("solver_settings: %q for product %s must be a positive integer", k, sp)
+				}
+			} else if !slices.Contains(rule.Values, v) {
+				return nil, fmt.Errorf("solver_settings: invalid value %q for product %s setting %q", v, sp, k)
+			}
+		}
+		solverProduct = sp
+	}
 	hashes, materialFiles, folders, err := scenarioMaterials(sc, state, scope.Materials)
 	if err != nil {
 		return nil, err
@@ -190,11 +222,15 @@ func ResolveScenario(dir, state, exe string, method Object, scope ScenarioScope)
 	if db, ok := lim["dev_budget"].(Object); ok && len(db) == 0 {
 		runtimeLimits["dev_budget"] = nil
 	}
+	solverLabel := "scenario"
+	if solverProduct != "" {
+		solverLabel = solverProduct
+	}
 	inputs := Object{"evaluation_id": eid, "method_id": method["method_id"], "target": "deliver", "checks": samples,
 		"harness": harness, "developer": config["developer"], "settings": settings, "limits": runtimeLimits,
 		"exam": exam, "models": modelDigest, "scenario_files": scenarioFiles, "materials": hashes,
 		"material_files": materialFiles, "source": root,
-		"products": Object{"solver": Object{"product": "scenario", "model": sc.Models["solver"]}}}
+		"products": Object{"solver": Object{"product": solverLabel, "model": sc.Models["solver"]}}}
 	id, err := identity.Digest(inputs)
 	if err != nil {
 		return nil, err
@@ -202,7 +238,7 @@ func ResolveScenario(dir, state, exe string, method Object, scope ScenarioScope)
 	p := &Plan{Scenario: sc, StateDir: state, ScenarioScope: scope, Method: method, Evaluation: grading,
 		Inputs: inputs, ID: id, Executable: exe, scenarioFolders: folders}
 	p.Session = qualification.Session{Request: qualification.Request{Root: ScenarioQualification(root), Tasks: all, Sides: sides}}
-	p.Project = scenarioProject(sc, lim, exam)
+	p.Project = scenarioProject(sc, lim, exam, solverProduct)
 	p.Experiment = Object{"id": ScenarioExperimentID, "seconds": scenarioSeconds, "development_seconds": scenarioSeconds}
 	if err = p.scenarioSummary(raw, samples, materialFiles); err != nil {
 		return nil, err
@@ -210,9 +246,10 @@ func ResolveScenario(dir, state, exe string, method Object, scope ScenarioScope)
 	return p, nil
 }
 
-func scenarioProject(sc *scenario.Scenario, lim Object, exam Object) *project.Project {
+func scenarioProject(sc *scenario.Scenario, lim Object, exam Object, solverProduct string) *project.Project {
 	p := &project.Project{Root: filepath.Dir(sc.Root), Name: filepath.Base(sc.Root), Format: 0}
 	p.Tasks.Practice, p.Tasks.Exam = sc.Practice, sc.Exam
+	p.Agent.Product = solverProduct
 	p.Agent.Model, _ = sc.Models["solver"].(string)
 	p.Developer.Model, _ = sc.Models["developer"].(string)
 	p.Developer.Product, _ = sc.Developer["product"].(string)

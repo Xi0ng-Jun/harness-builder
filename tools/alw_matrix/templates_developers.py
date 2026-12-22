@@ -1,0 +1,236 @@
+"""Offline Docker developer container wrapper for Go hb-host --scenario runs (Claude Code & DSH)."""
+
+DEV_CONTAINER_PY = '''#!/usr/bin/env python3
+"""Run one Go hb-host developer session inside an offline SKY130 container as host uid:gid."""
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+from uuid import uuid4
+
+import common as c
+from container.forward import pump
+
+MODEL_SLOTS = ("ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+               "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+               "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_AUTO_MODE_MODEL",
+               "CLAUDE_CODE_BG_CLASSIFIER_MODEL")
+EDA_PATH = "/opt/analog-layout/python/bin:/opt/analog-layout/tools/bin:/opt/analog-layout/agent/bin"
+
+
+def gateway_port(url: str) -> int:
+    m = re.fullmatch(r"http://(?:127\\.0\\.0\\.1|localhost|host\\.docker\\.internal):(\\d{1,5})/?", url)
+    if not m or not 1 <= int(m[1]) <= 65535:
+        raise ValueError(f"expected local HB gateway URL, got {url!r}")
+    return int(m[1])
+
+
+@contextmanager
+def bridge_for(port: int, key: str):
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            with socket.create_connection(("127.0.0.1", port), timeout=10) as upstream:
+                upstream.settimeout(None)
+                reader = threading.Thread(target=pump, args=(upstream, self.request), daemon=True)
+                reader.start()
+                pump(self.request, upstream)
+                reader.join()
+
+    class Relay(socketserver.ThreadingUnixStreamServer):
+        daemon_threads = True
+
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="hb-alw-dev-") as directory:
+        path = Path(directory)
+        cred = path / "credential"
+        cred.touch(mode=0o600)
+        cred.write_text(key)
+        with Relay(str(path / "gateway.sock"), Handler) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                yield path
+            finally:
+                server.shutdown()
+
+
+INNER_BOOT = r"""
+import json, os, re, socket, subprocess, sys, tempfile, threading, time
+from pathlib import Path
+sys.path.insert(0, "/opt/hb-container")
+from forward import Server, Handler
+
+bridge = Path("/opt/hb-bridge")
+key = (bridge / "credential").read_text()
+proxy = Server(("127.0.0.1", 0), Handler)
+proxy.target = str(bridge / "gateway.sock")
+threading.Thread(target=proxy.serve_forever, daemon=True).start()
+local_url = f"http://127.0.0.1:{proxy.server_address[1]}"
+
+ws = Path(os.environ["HB_WORKSPACE"])
+(ws / ".home").mkdir(parents=True, exist_ok=True)
+(ws / "sessions").mkdir(parents=True, exist_ok=True)
+stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+product = os.environ["HB_DEV_PRODUCT"]
+model = os.environ["HB_MODEL"]
+effort = os.environ["HB_DEV_EFFORT"]
+env = dict(os.environ, HOME=str(ws / ".home"), HB_MODEL_URL=local_url, HB_MODEL_KEY=key,
+           NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost")
+
+if product == "claude-code":
+    cfg_dir = ws / ".home/.claude"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    for slot in __MODEL_SLOTS__:
+        env[slot] = model
+    env.update(
+        CLAUDE_CONFIG_DIR=str(cfg_dir),
+        ANTHROPIC_BASE_URL=local_url,
+        ANTHROPIC_API_KEY=key,
+        CLAUDE_CODE_EFFORT_LEVEL=effort,
+        CLAUDE_CODE_MAX_OUTPUT_TOKENS=os.environ["HB_DEV_MAX_OUTPUT_TOKENS"],
+        DISABLE_NON_ESSENTIAL_MODEL_CALLS="1",
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
+        CLAUDE_CODE_TWO_STAGE_CLASSIFIER="false",
+        API_TIMEOUT_MS="3000000",
+    )
+    env.pop("ANTHROPIC_AUTH_TOKEN", None)
+    argv = ["/opt/claude-code/bin/claude", "--print", "--verbose", "--output-format", "stream-json",
+            "--model", model, "--permission-mode", "bypassPermissions", "--effort", effort]
+    out_path = ws / "sessions" / f"{stamp}-claude.jsonl"
+elif product == "dsh":
+    dsh_home = ws / ".home/.dsh"
+    dsh_home.mkdir(parents=True, exist_ok=True)
+    overlay = dsh_home / f"route-{stamp}.yml"
+    overlay.write_text(json.dumps([
+        {"id": "session-title-llm", "disabled": True},
+        {"id": "session-log-deepseek", "disabled": True},
+        {"id": "plugin-package-inventory-deepseek", "disabled": True},
+        {"id": "agent-default-model", "config": {
+            "provider": "deepseek-official", "model": model, "reasoningEffort": effort}},
+        {"id": "llm-deepseek", "config": {
+            "baseURL": local_url, "apiKeyEnv": "HB_MODEL_KEY", "reasoningEffort": effort}},
+    ]), encoding="utf-8")
+    for k in list(env):
+        if k.startswith(("DSH_", "DEEPSEEK_")):
+            env.pop(k, None)
+    env.update(DSH_HOME=str(dsh_home), DSH_TELEMETRY_DISABLED="1", DEEPSEEK_BASE_URL=local_url)
+    plugins = []
+    source = "/opt/hb-dsh-stock"
+    if env.get("HB_RESEARCHER"):
+        rdir = Path(env["HB_RESEARCHER"])
+        patch = rdir / "plugins/cordis.patch.json"
+        if patch.is_file():
+            plugins = ["--patch", str(patch)]
+        if (rdir / "product").is_dir():
+            source = str(rdir)
+    env["HB_HARNESS"] = source
+    argv = ["/opt/hb-dsh/bin/dsh-from-snapshot", "headless", *plugins, "--patch", str(overlay),
+            "--json", "--permission-mode", "danger-full-access", "--approval-policy", "never", "-"]
+    out_path = ws / "sessions" / f"{stamp}-dsh.ndjson"
+else:
+    sys.exit(f"unsupported developer product: {product}")
+
+try:
+    with open(os.environ["HB_BRIEF"], "rb") as brief, out_path.open("wb") as out:
+        rc = subprocess.run(argv, cwd=str(ws), env=env, stdin=brief, stdout=out).returncode
+finally:
+    proxy.shutdown()
+sys.exit(rc)
+""".replace("__MODEL_SLOTS__", repr(MODEL_SLOTS))
+
+
+def main():
+    s = c.site()
+    dev = s["developer_container"]
+    port = gateway_port(c.need("HB_MODEL_URL"))
+    key = c.need("HB_MODEL_KEY")
+    ws = Path(c.need("HB_WORKSPACE")).resolve()
+    ops = Path(c.need("HB_OPS")).resolve()
+    brief = Path(c.need("HB_BRIEF")).resolve()
+    tasks = Path(c.need("HB_TASKS")).resolve()
+    materials = Path(c.need("HB_MATERIALS")).resolve()
+    records = Path(c.need("HB_RECORDS")).resolve()
+    versions = Path(c.need("HB_VERSIONS")).resolve()
+    records.mkdir(parents=True, exist_ok=True)
+    versions.mkdir(parents=True, exist_ok=True)
+
+    hb_bin = Path(s["hb_host"]).resolve(strict=True)
+    uid_gid = f"{os.getuid()}:{os.getgid()}"
+    cname = f"hb-dev-{uuid4().hex[:16]}"
+
+    mounts = [
+        (ws, ws, "rw"),
+        (ops / "requests", ops / "requests", "rw"),
+        (ops / "responses", ops / "responses", "ro"),
+        (brief.parent, brief.parent, "ro"),
+        (tasks, tasks, "ro"),
+        (materials, materials, "ro"),
+        (records, records, "ro"),
+        (versions, versions, "ro"),
+        (hb_bin, Path("/usr/local/bin/hb"), "ro"),
+        (c.HERE / "container", Path("/opt/hb-container"), "ro"),
+    ]
+    if dev["product"] == "dsh":
+        stock = Path(dev["dsh_stock"]).resolve(strict=True)
+        mounts.append((stock, Path("/opt/hb-dsh-stock"), "ro"))
+    researchers = os.environ.get("HB_RESEARCHERS")
+    if researchers:
+        rpath = Path(researchers).resolve()
+        rpath.mkdir(parents=True, exist_ok=True)
+        mounts.append((rpath, rpath, "ro"))
+
+    proc = None
+
+    def on_stop(_sig, _frame):
+        subprocess.run(["docker", "rm", "-f", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    signal.signal(signal.SIGTERM, on_stop)
+    signal.signal(signal.SIGINT, on_stop)
+
+    with bridge_for(port, key) as bridge:
+        all_mounts = [*mounts, (bridge, Path("/opt/hb-bridge"), "ro")]
+        argv = ["docker", "run", "--rm", "--init", "--name", cname, "--network", "none",
+                "--user", uid_gid, "--cpus", str(dev["cpus"]), "--memory", str(dev["memory"]),
+                "-w", str(ws)]
+        for src, dst, mode in all_mounts:
+            opt = f"type=bind,src={src},dst={dst}" + (",readonly" if mode == "ro" else "")
+            argv += ["--mount", opt]
+        pass_env = {
+            "PATH": f"/usr/local/bin:/usr/bin:/bin:{EDA_PATH}",
+            "PYTHONPATH": "/opt/analog-layout/pdks/sky130/python",
+            "HB_DEV_PRODUCT": dev["product"],
+            "HB_DEV_EFFORT": dev["effort"],
+            "HB_DEV_MAX_OUTPUT_TOKENS": str(dev.get("max_output_tokens", "65536")),
+            "HB_MODEL": c.need("HB_MODEL"),
+            "HB_OPS": str(ops),
+            "HB_BRIEF": str(brief),
+            "HB_WORKSPACE": str(ws),
+            "HB_TASKS": str(tasks),
+            "HB_MATERIALS": str(materials),
+            "HB_RECORDS": str(records),
+            "HB_VERSIONS": str(versions),
+            "HB_SANDBOX": "container",
+        }
+        for opt_var in ("HB_RESEARCHERS", "HB_RESEARCHER", "HB_DISABLED_TOOL"):
+            if os.environ.get(opt_var):
+                pass_env[opt_var] = os.environ[opt_var]
+        for k, v in pass_env.items():
+            argv += ["-e", f"{k}={v}"]
+        argv += [dev["image"], dev["python"], "-B", "-c", INNER_BOOT]
+        try:
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, env=c.host_env())
+            rc = proc.wait()
+        finally:
+            subprocess.run(["docker", "rm", "-f", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()
+'''
