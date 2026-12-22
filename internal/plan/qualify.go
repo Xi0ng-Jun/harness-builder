@@ -13,6 +13,7 @@ import (
 
 	"harness-builder/internal/configfile"
 	"harness-builder/internal/identity"
+	"harness-builder/internal/products"
 	"harness-builder/internal/window"
 )
 
@@ -67,7 +68,28 @@ func (v *verifier) Prepare(ctx context.Context, dest string) error {
 	}
 	settings := Object{"backend": "trusted-native", "tasks_dir": "tasks", "native_artifacts": artifacts, "product_runtime": filepath.Dir(v.Executable)}
 	entry := filepath.Base(v.Executable)
-	if v.runtime != nil {
+	product := Object{"version_command": []string{"/opt/hb/product/" + entry, "--version"}}
+	if sp := v.Project.SolverProduct(); sp != "" {
+		prod := v.Project.Station.Products[sp]
+		desc, err := products.Lookup(sp)
+		if err != nil {
+			return err
+		}
+		fixed := Object{"model": v.Project.Agent.Model, "settings": v.Inputs["settings"]}
+		rawFixed, err := json.Marshal(fixed)
+		if err != nil {
+			return err
+		}
+		if err = configfile.Create(filepath.Join(v.scene, "fixed.json"), rawFixed); err != nil {
+			return err
+		}
+		settings["product_runtime"] = prod.Path
+		settings["product_name"] = sp
+		settings["host_executable"] = v.Executable
+		settings["product_settings"] = "fixed.json"
+		verCmd := append([]string{"/opt/hb/product/" + desc.Program}, desc.Version[1:]...)
+		product = Object{"version_command": verCmd}
+	} else if v.runtime != nil {
 		if err = v.runtime.stage(filepath.Join(v.scene, "runtime")); err != nil {
 			return err
 		}
@@ -77,10 +99,10 @@ func (v *verifier) Prepare(ctx context.Context, dest string) error {
 		} else {
 			settings["paired_program"] = v.pairedProgram()
 		}
+		product = Object{"version_command": []string{"/opt/hb/product/" + entry, "--version"}}
 	} else {
 		settings["native_solver"] = []string{v.Executable, "_solver", filepath.Clean(v.Project.Program()["editable"].([]string)[0])}
 	}
-	product := Object{"version_command": []string{"/opt/hb/product/" + entry, "--version"}}
 	for name, data := range map[string]Object{"site.json": settings, "product.json": product} {
 		raw, err := json.Marshal(data)
 		if err != nil {

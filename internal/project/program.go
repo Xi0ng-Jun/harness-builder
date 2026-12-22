@@ -28,7 +28,7 @@ func (p *Project) ProgramArgs() []string {
 
 func (p *Project) programOptions() error {
 	a := p.Agent
-	if a.Runtime == "@portable" {
+	if a.Runtime == "@portable" || p.SolverProduct() != "" {
 		if len(a.Editable) != 1 || strings.HasSuffix(a.Editable[0], "/") || a.Args != nil || len(a.Env)+len(a.Files) != 0 {
 			return errors.New("An installed product accepts one editable prompt, not Python arguments, files or env.")
 		}

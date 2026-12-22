@@ -16,6 +16,7 @@ import (
 	"github.com/pelletier/go-toml/v2"
 	"harness-builder/internal/identity"
 	"harness-builder/internal/knowledge"
+	"harness-builder/internal/products"
 	"harness-builder/internal/site"
 	"harness-builder/internal/window"
 	"harness-builder/internal/worker"
@@ -43,6 +44,7 @@ type Project struct {
 		Groups      map[string]string `json:"groups"`
 	} `json:"tasks"`
 	Agent struct {
+		Product      string   `json:"product,omitempty"`
 		Command      []string `json:"command"`
 		Runtime      string   `json:"runtime"`
 		Model        string   `json:"model"`
@@ -50,6 +52,7 @@ type Project struct {
 		Args         []string `json:"args"`
 		Files        []string `json:"files"`
 		Env          Object   `json:"env"`
+		Settings     Object   `json:"settings,omitempty"`
 		HoursPerTask float64  `json:"hours_per_task"`
 	} `json:"agent"`
 	Evaluation struct {
@@ -178,12 +181,15 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 	// existing adapters. Never reinterpret a user-supplied program as built in.
 	python := standalone && filepath.Ext(rule) == ".py"
 	entry, _ := agent["runtime"].(string)
+	prodName, _ := agent["product"].(string)
 	_, hasMode := data["mode"]
 	fileProgram := standalone && !hasMode && entry != "" && agent["command"] != nil
-	paired := data["mode"] == "paired" && (entry == "@portable" || standalone && filepath.Ext(entry) == ".py") && (strings.HasSuffix(rule, ".score.json") || python) && (standalone || tasks["table"] == nil)
+	productPkg := standalone && !hasMode && prodName != "" && products.Builtin(prodName)
+	pairedExternal := standalone && (entry == "@claude-code" || entry == "@codex" || entry == "@dsh")
+	paired := data["mode"] == "paired" && (entry == "@portable" || pairedExternal || standalone && filepath.Ext(entry) == ".py") && (strings.HasSuffix(rule, ".score.json") || python) && (standalone || tasks["table"] == nil)
 	devProduct, _ := dev["product"].(string)
-	supportedDev := devProduct == "portable" || (standalone && (devProduct == "claude-code" || devProduct == "codex" || devProduct == "dsh"))
-	if (!fileProgram && !paired) || !supportedDev || !standalone && dev["method"] != nil && dev["method"] != "default" {
+	supportedDev := devProduct == "portable" || (standalone && products.Builtin(devProduct))
+	if (!fileProgram && !productPkg && !paired) || !supportedDev || !standalone && dev["method"] != nil && dev["method"] != "default" {
 		return nil, nil, nil
 	}
 	if _, ok := data["deadline"]; ok {
@@ -191,14 +197,21 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 	}
 	topFields, taskFields := "format name mode tasks agent evaluation developer", "path labels practice_dir exam_dir practice exam"
 	examSec, _ := data["exam"].(Object)
-	if be, _ := examSec["backend"].(string); be != "" && tasks["table"] == nil && !fileProgram {
+	if be, _ := examSec["backend"].(string); be != "" && tasks["table"] == nil && !fileProgram && !productPkg {
 		taskFields = "path labels practice_dir practice exam"
 	}
 	programFields, programOptions := "runtime model editable env", "hours_per_task files args"
+	if pairedExternal {
+		programOptions += " settings"
+	}
 	gradeFields, gradeOptions := "rule artifact wrong scores", "args field"
 	if fileProgram {
 		topFields, taskFields = "format name tasks agent evaluation developer", "path practice exam"
 		programFields, programOptions = "runtime model editable command", "hours_per_task"
+		gradeFields, gradeOptions = "rule command artifact checks", ""
+	} else if productPkg {
+		topFields, taskFields = "format name tasks agent evaluation developer", "path practice exam"
+		programFields, programOptions = "product model", "hours_per_task settings editable"
 		gradeFields, gradeOptions = "rule command artifact checks", ""
 	} else if tasks["table"] != nil {
 		taskFields = "path table practice exam"
@@ -255,13 +268,24 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 	} else if supplied && p.Developer.Requests <= 0 {
 		return nil, nil, errors.New("LIMIT_INVALID: expected positive developer requests")
 	}
-	if fileProgram {
+	if fileProgram || productPkg {
+		if productPkg && len(p.Agent.Editable) == 0 {
+			p.Agent.Editable = []string{"start"}
+		}
+		if productPkg {
+			p.Agent.Settings, _ = agent["settings"].(Object)
+		}
 		p.Evaluation.Checks, _ = grade["checks"].(Object)
 		if err = p.packageOptions(); err != nil {
 			return nil, nil, err
 		}
-	} else if err = p.scorerOptions(); err != nil {
-		return nil, nil, err
+	} else {
+		if pairedExternal {
+			p.Agent.Settings, _ = agent["settings"].(Object)
+		}
+		if err = p.scorerOptions(); err != nil {
+			return nil, nil, err
+		}
 	}
 	if _, ok := grade["field"]; ok && strings.TrimSpace(p.Evaluation.Field) == "" {
 		return nil, nil, errors.New("expected a nonempty score field")
@@ -308,6 +332,18 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 			return nil, nil, fmt.Errorf("developer product %q is not ready: %w", p.Developer.Product, err)
 		}
 	}
+	if sp := p.SolverProduct(); sp != "" {
+		prod, ok := p.Station.Products[sp]
+		if !ok {
+			return nil, nil, fmt.Errorf("solver product %q is not configured in site.toml", sp)
+		}
+		if err = prod.Check(); err != nil {
+			return nil, nil, fmt.Errorf("solver product %q is not ready: %w", sp, err)
+		}
+		if err = validateProductSettings(sp, p.Agent.Settings); err != nil {
+			return nil, nil, err
+		}
+	}
 	if _, reserved := p.Station.Products["hb-file-program"]; reserved {
 		return nil, nil, errors.New("hb-file-program is reserved for generated adapters")
 	}
@@ -340,11 +376,66 @@ func (p *Project) RemoteExam() bool { return p.Exam.Backend != "" }
 
 func (p *Project) FileProgram() bool { return p.Agent.Command != nil }
 
+// SolverProduct returns the built-in external solver product name when configured
+// via agent.product or paired agent.runtime ("@claude-code", "@codex", "@dsh").
+func (p *Project) SolverProduct() string {
+	if p.Agent.Product != "" {
+		return p.Agent.Product
+	}
+	if name, ok := strings.CutPrefix(p.Agent.Runtime, "@"); ok && products.Builtin(name) {
+		return name
+	}
+	return ""
+}
+
+// PackageProject reports whether the project uses the task-directory/grading package layout.
+func (p *Project) PackageProject() bool { return p.FileProgram() || p.Agent.Product != "" }
+
+func validateProductSettings(name string, settings Object) error {
+	if len(settings) == 0 {
+		return nil
+	}
+	desc, err := products.Lookup(name)
+	if err != nil {
+		return err
+	}
+	for k, v := range settings {
+		rule, ok := desc.Settings[k]
+		if !ok {
+			return fmt.Errorf("unknown setting %q for product %s", k, name)
+		}
+		if rule.Type == "positive_integer" {
+			valid := false
+			switch x := v.(type) {
+			case int64:
+				valid = x > 0
+			case int:
+				valid = x > 0
+			case json.Number:
+				if n, err := x.Int64(); err == nil && n > 0 {
+					valid = true
+				}
+			case float64:
+				valid = x > 0 && math.Trunc(x) == x && !math.IsInf(x, 0)
+			}
+			if !valid {
+				return fmt.Errorf("setting %q for product %s must be a positive integer", k, name)
+			}
+			continue
+		}
+		s, ok := v.(string)
+		if !ok || !slices.Contains(rule.Values, s) {
+			return fmt.Errorf("invalid value %v for product %s setting %q", v, name, k)
+		}
+	}
+	return nil
+}
+
 func (p *Project) validate() error {
-	if p.Format != 2 || !identifier.MatchString(p.Name) || len(p.Agent.Editable) == 0 || !artifactName.MatchString(p.Evaluation.Artifact) || !p.FileProgram() && p.Evaluation.Artifact == "input.txt" {
+	if p.Format != 2 || !identifier.MatchString(p.Name) || len(p.Agent.Editable) == 0 || !artifactName.MatchString(p.Evaluation.Artifact) || !p.PackageProject() && p.Evaluation.Artifact == "input.txt" {
 		return errors.New("Use format 2, editable paths and a single output filename.")
 	}
-	if !p.FileProgram() {
+	if !p.PackageProject() {
 		if err := p.validatePairedOptions(); err != nil {
 			return err
 		}

@@ -16,6 +16,7 @@ import (
 	"harness-builder/internal/examproto"
 	"harness-builder/internal/identity"
 	"harness-builder/internal/knowledge"
+	"harness-builder/internal/products"
 	"harness-builder/internal/project"
 	"harness-builder/internal/qualification"
 	"harness-builder/internal/site"
@@ -198,8 +199,25 @@ func resolveProject(p *project.Project, method Object) (*Plan, error) {
 		return nil, err
 	}
 	solver := Object{"product": "hb-file-program", "runtime": binary, "adapter": initial, "model": p.Agent.Model}
+	solverName := "hb-file-program"
+	settings := Object{}
 	var runtime *projection
-	if p.FileProgram() || p.Agent.Runtime != "@portable" {
+	if sp := p.SolverProduct(); sp != "" {
+		prod := p.Station.Products[sp]
+		desc, err := products.Lookup(sp)
+		if err != nil {
+			return nil, err
+		}
+		progHash, err := identity.File(filepath.Join(prod.Path, filepath.FromSlash(desc.Program)))
+		if err != nil {
+			return nil, err
+		}
+		solver = Object{"product": sp, "runtime": progHash, "adapter": initial, "model": p.Agent.Model}
+		solverName = sp
+		if len(p.Agent.Settings) > 0 {
+			settings = maps.Clone(p.Agent.Settings)
+		}
+	} else if p.FileProgram() || p.Agent.Runtime != "@portable" {
 		runtime, err = projectFiles(p, true)
 		if err != nil {
 			return nil, err
@@ -214,6 +232,20 @@ func resolveProject(p *project.Project, method Object) (*Plan, error) {
 		}
 	}
 	developer := Object{"product": "portable", "runtime": binary, "adapter": binary, "model": p.Developer.Model}
+	devName := "portable"
+	if p.Developer.Product != "portable" {
+		dprod := p.Station.Products[p.Developer.Product]
+		ddesc, err := products.Lookup(p.Developer.Product)
+		if err != nil {
+			return nil, err
+		}
+		dprogHash, err := identity.File(filepath.Join(dprod.Path, filepath.FromSlash(ddesc.Program)))
+		if err != nil {
+			return nil, err
+		}
+		developer = Object{"product": p.Developer.Product, "runtime": dprogHash, "adapter": binary, "model": p.Developer.Model}
+		devName = p.Developer.Product
+	}
 	budget := Object{}
 	for key, n := range p.Limits.RunBudget {
 		budget[key] = n
@@ -227,7 +259,7 @@ func resolveProject(p *project.Project, method Object) (*Plan, error) {
 		target = "try"
 	}
 	scope := Object{"sandbox": site.Backend, "tasks": nil, "repeats": 1}
-	inputs := Object{"evaluation_id": eid, "products": Object{"solver": solver, "developer": developer}, "harness": initial, "method_id": method["method_id"], "materials": hashes, "settings": Object{}, "developer": p.Station.Raw["developer"], "limits": limits, "exam": exam, "target": target, "checks": layout.Checks, "new_verifier": true, "model_service": service, "scope": scope, "material_files": files, "registered": []any{}}
+	inputs := Object{"evaluation_id": eid, "products": Object{"solver": solver, "developer": developer}, "harness": initial, "method_id": method["method_id"], "materials": hashes, "settings": settings, "developer": p.Station.Raw["developer"], "limits": limits, "exam": exam, "target": target, "checks": layout.Checks, "new_verifier": true, "model_service": service, "scope": scope, "material_files": files, "registered": []any{}}
 	var examBackendSummary Object
 	if p.RemoteExam() {
 		eb, err := verifyRemoteExamDescriptor(p, inputs, evaluation)
@@ -245,7 +277,7 @@ func resolveProject(p *project.Project, method Object) (*Plan, error) {
 	session := qualification.Session{Resume: true, Request: qualification.Request{Root: filepath.Join(root, "task-check"), Binding: binding, Order: order, Tasks: all, Verifiers: verifiers, Sides: sides}}
 	scoring := p.Scoring()
 	scoring["field"] = "score.json:score"
-	summary := Object{"schema_version": 1, "stage": "evaluation", "name": p.Name, "target": target, "method": p.Developer.Method, "site": p.Station.Path, "launch_issues": p.Station.LaunchIssues(), "method_id": method["method_id"], "tasks": Object{"practice": len(p.Tasks.Practice), "exam": len(p.ExamTasks())}, "models": Object{"solver": p.Agent.Model, "developer": p.Developer.Model}, "solver": "hb-file-program", "developer": "portable", "isolation": false, "warning": site.Warning, "host": host, "budget": p.Budget(), "plan_id": id, "evaluation_id": eid, "scoring": scoring, "initial_harness": initial, "checks": order, "scope": scope, "materials": files, "check_samples": samples, "not_selected": []string{}, "program": p.Program(), "split": split}
+	summary := Object{"schema_version": 1, "stage": "evaluation", "name": p.Name, "target": target, "method": p.Developer.Method, "site": p.Station.Path, "launch_issues": p.Station.LaunchIssues(), "method_id": method["method_id"], "tasks": Object{"practice": len(p.Tasks.Practice), "exam": len(p.ExamTasks())}, "models": Object{"solver": p.Agent.Model, "developer": p.Developer.Model}, "solver": solverName, "developer": devName, "isolation": false, "warning": site.Warning, "host": host, "budget": p.Budget(), "plan_id": id, "evaluation_id": eid, "scoring": scoring, "initial_harness": initial, "checks": order, "scope": scope, "materials": files, "check_samples": samples, "not_selected": []string{}, "program": p.Program(), "split": split}
 	summary["not_selected"] = skipped
 	if examBackendSummary != nil {
 		summary["exam_backend"] = examBackendSummary

@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,21 +15,25 @@ import (
 	"time"
 
 	"harness-builder/internal/distribution"
+	"harness-builder/internal/products"
 )
 
 type site struct {
-	Backend   string            `json:"backend"`
-	Tasks     string            `json:"tasks_dir"`
-	Artifacts map[string]string `json:"native_artifacts"`
-	Runtime   string            `json:"product_runtime"`
-	Solver    []string          `json:"native_solver"`
-	Command   []string          `json:"file_command"`
-	Program   *PairedProgram    `json:"paired_program"`
+	Backend         string            `json:"backend"`
+	Tasks           string            `json:"tasks_dir"`
+	Artifacts       map[string]string `json:"native_artifacts"`
+	Runtime         string            `json:"product_runtime"`
+	ProductName     string            `json:"product_name"`
+	HostExe         string            `json:"host_executable"`
+	ProductSettings string            `json:"product_settings"`
+	Solver          []string          `json:"native_solver"`
+	Command         []string          `json:"file_command"`
+	Program         *PairedProgram    `json:"paired_program"`
 }
 
 type task struct {
 	site
-	path, artifact, python, out string
+	path, artifact, python, out, sceneDir string
 }
 
 func read(path string, v any) error {
@@ -68,6 +73,7 @@ func load() (task, error) {
 	if p, err := filepath.EvalSymlinks(t.path); err != nil || p != t.path {
 		return t, errors.New("unexpected task directory")
 	}
+	t.sceneDir = here
 	t.python = distribution.Python()
 	t.out = os.Getenv("HB_OUT")
 	return t, nil
@@ -160,8 +166,60 @@ func (t task) privateScore() (int, error) {
 	return 0, nil
 }
 
+func decodeObjectNum(path string) (map[string]any, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var out map[string]any
+	if err := dec.Decode(&out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func invalid() (int, error) {
+	var s site
+	_ = read("site.json", &s)
 	folder := os.Getenv("HB_RUN")
+	if s.ProductName != "" {
+		metaMap, err := decodeObjectNum(filepath.Join(folder, "out/meta.json"))
+		if errors.Is(err, os.ErrNotExist) {
+			fmt.Println("Missing native execution or gateway receipt")
+			return 10, nil
+		}
+		if err != nil {
+			return 1, err
+		}
+		metaMap["isolation_passed"] = true
+		var usageMap map[string]any
+		noModel := os.Getenv("HB_NO_MODEL") == "1"
+		if !noModel {
+			usageMap, err = decodeObjectNum(filepath.Join(folder, "usage.json"))
+			if errors.Is(err, os.ErrNotExist) {
+				fmt.Println("Missing native execution or gateway receipt")
+				return 10, nil
+			}
+			if err != nil {
+				return 1, err
+			}
+		}
+		desc, err := products.Lookup(s.ProductName)
+		if err != nil {
+			return 1, err
+		}
+		reason, err := products.Issue(metaMap, usageMap, desc.Settings, nil, noModel)
+		if err != nil {
+			return 1, err
+		}
+		if reason != "" {
+			fmt.Println(reason)
+			return 10, nil
+		}
+		return 0, nil
+	}
 	var meta struct{ Model string }
 	var usage struct {
 		Success  int `json:"successful_responses"`
@@ -240,6 +298,9 @@ func (t task) execute(solve bool, argv []string) (int, error) {
 			}
 		} else if len(t.Command) > 0 {
 			env = append(env, "PATH=/bin:/usr/bin", "HB_PRODUCT_RUNTIME="+t.Runtime)
+		} else if t.HostExe != "" {
+			env = append(env, "PATH=/usr/bin:/bin", "HB_HOST="+t.HostExe, "HB_PRODUCT_RUNTIME="+t.Runtime,
+				"HB_PRODUCT_SETTINGS="+filepath.Join(t.sceneDir, t.ProductSettings))
 		} else {
 			env = append(env, "HB_PYTHON="+t.python, "HB_LAUNCHER="+filepath.Join(filepath.Dir(filepath.Dir(t.path)), "launch.py"), "HB_PRODUCT_RUNTIME="+t.Runtime)
 		}
@@ -294,7 +355,17 @@ func (t task) execute(solve bool, argv []string) (int, error) {
 		if err != nil {
 			return 1, err
 		}
-		return code, dump(filepath.Join(t.out, "meta.json"), map[string]any{"backend": "trusted-native", "isolation_passed": false, "agent_started": true, "model": os.Getenv("HB_MODEL"), "exit_code": code, "submitted": present})
+		meta := map[string]any{"backend": "trusted-native", "isolation_passed": false, "agent_started": true, "model": os.Getenv("HB_MODEL"), "exit_code": code, "submitted": present}
+		if t.ProductSettings != "" {
+			if fixed, ferr := decodeObjectNum(filepath.Join(t.sceneDir, t.ProductSettings)); ferr == nil {
+				if st, ok := fixed["settings"].(map[string]any); ok {
+					meta["settings"] = st
+				} else {
+					meta["settings"] = map[string]any{}
+				}
+			}
+		}
+		return code, dump(filepath.Join(t.out, "meta.json"), meta)
 	}
 	return code, nil
 }

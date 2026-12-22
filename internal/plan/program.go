@@ -2,6 +2,7 @@ package plan
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,6 +11,7 @@ import (
 
 	"harness-builder/internal/configfile"
 	"harness-builder/internal/identity"
+	"harness-builder/internal/products"
 	"harness-builder/internal/project"
 	"harness-builder/internal/worker"
 )
@@ -18,16 +20,49 @@ import (
 type projection struct {
 	sources   map[string]string
 	generated map[string]string
+	execFiles map[string]bool
 	dirs      []string
 	hash      string
 }
 
 func projectFiles(p *project.Project, runtime bool) (*projection, error) {
-	x := &projection{sources: map[string]string{}, generated: map[string]string{}}
+	x := &projection{sources: map[string]string{}, generated: map[string]string{}, execFiles: map[string]bool{}}
 	files := map[string]identity.FileEntry{}
 	paths := p.Agent.Editable
 	if runtime {
 		paths = append([]string{p.Agent.Runtime}, p.Agent.Files...)
+	} else if sp := p.SolverProduct(); sp != "" {
+		hfs, err := products.HarnessFS(sp)
+		if err != nil {
+			return nil, err
+		}
+		if err := fs.WalkDir(hfs, ".", func(rel string, e fs.DirEntry, werr error) error {
+			if werr != nil || rel == "." {
+				return werr
+			}
+			dst := filepath.FromSlash(rel)
+			if e.IsDir() {
+				x.dirs = append(x.dirs, dst)
+				return nil
+			}
+			data, err := fs.ReadFile(hfs, rel)
+			if err != nil {
+				return err
+			}
+			x.generated[dst] = string(data)
+			if rel == "start" {
+				x.execFiles[dst] = true
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		if p.Agent.Product != "" && slices.Equal(paths, []string{"start"}) {
+			paths = nil
+		} else if !p.PackageProject() && len(paths) > 0 && paths[0] == "@task" {
+			x.generated["task.md"] = TaskPrompt
+			paths = nil
+		}
 	} else {
 		names := p.Program()["editable"].([]string)
 		x.generated["MANIFEST.md"] = Manifest(strings.Join(names, ", "))
@@ -37,7 +72,7 @@ func projectFiles(p *project.Project, runtime bool) (*projection, error) {
 		}
 	}
 	for name, text := range x.generated {
-		files[name] = identity.FileEntry{Digest: textHash(text)}
+		files[name] = identity.FileEntry{Digest: textHash(text), Executable: x.execFiles[name]}
 	}
 	for _, name := range paths {
 		target := filepath.Clean(name)
@@ -117,7 +152,25 @@ func (x *projection) stage(dir string) error {
 		}
 	}
 	for name, text := range x.generated {
-		if err := configfile.Create(filepath.Join(dir, name), []byte(text)); err != nil {
+		dest := filepath.Join(dir, name)
+		if x.execFiles[name] {
+			if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
+				return err
+			}
+			f, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0700)
+			if err != nil {
+				return err
+			}
+			_, err = f.WriteString(text)
+			if cerr := f.Close(); err == nil {
+				err = cerr
+			}
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		if err := configfile.Create(dest, []byte(text)); err != nil {
 			return err
 		}
 	}

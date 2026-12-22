@@ -16,12 +16,16 @@ import (
 
 func (p *Project) packageOptions() error {
 	a, g := p.Agent, p.Evaluation
-	for _, cmd := range [][]string{a.Command, g.Command} {
+	cmds := [][]string{g.Command}
+	if p.FileProgram() {
+		cmds = append([][]string{a.Command}, cmds...)
+	}
+	for _, cmd := range cmds {
 		if len(cmd) == 0 || slices.ContainsFunc(cmd, func(s string) bool { return strings.TrimSpace(s) == "" }) {
 			return errors.New("command must be a nonempty array of arguments")
 		}
 	}
-	if !slices.ContainsFunc(a.Command[1:], func(arg string) bool { return strings.Contains(arg, "{harness}") }) {
+	if p.FileProgram() && !slices.ContainsFunc(a.Command[1:], func(arg string) bool { return strings.Contains(arg, "{harness}") }) {
 		return errors.New("Include {harness} in agent.command where the program reads its configuration.")
 	}
 	if !strings.HasPrefix(filepath.Clean(g.Rule), "grading/") {
@@ -53,9 +57,11 @@ func (p *Project) packageOptions() error {
 
 func (p *Project) packageCommands() error {
 	a, g := p.Agent, p.Evaluation
-	entry, err := safePath(filepath.Join(p.Root, a.Runtime), a.Command[0], false, true)
-	if err != nil || syscall.Access(entry, 1) != nil {
-		return errors.New("The agent program must be executable inside its runtime.")
+	if p.FileProgram() {
+		entry, err := safePath(filepath.Join(p.Root, a.Runtime), a.Command[0], false, true)
+		if err != nil || syscall.Access(entry, 1) != nil {
+			return errors.New("The agent program must be executable inside its runtime.")
+		}
 	}
 	rule, err := safePath(p.Root, g.Rule, false, false)
 	if err != nil {

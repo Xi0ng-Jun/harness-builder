@@ -107,7 +107,7 @@ func (p *Project) Layout() (*TaskLayout, error) {
 	common := map[string]stagedFile{}
 	var commonDirs []string
 	var settings Object
-	if p.FileProgram() {
+	if p.PackageProject() {
 		if err = projectDir(filepath.Join(p.Root, "grading"), "grading", common, &commonDirs); err != nil {
 			return nil, err
 		}
@@ -145,7 +145,7 @@ func (p *Project) Layout() (*TaskLayout, error) {
 		testDirs := append([]string{}, commonDirs...)
 		files := map[string]stagedFile{"task.toml": spec}
 		var dirs []string
-		if p.FileProgram() {
+		if p.PackageProject() {
 			base := filepath.Join(p.Root, item.Source)
 			files["instruction.md"] = item.input
 			if err = projectDir(filepath.Join(base, "input"), "environment", files, &dirs); err != nil {
@@ -184,7 +184,7 @@ func (p *Project) Layout() (*TaskLayout, error) {
 			return nil, err
 		}
 		manifest := Object{"tree": tree, "effective": effective, "verifier": verifier}
-		if p.FileProgram() {
+		if p.PackageProject() {
 			// The staged prompt normalizes newlines and the input omits caches.
 			// Preserve the original identity for renamed cases in later trials.
 			manifest["source_digest"] = item.Digest
@@ -192,7 +192,7 @@ func (p *Project) Layout() (*TaskLayout, error) {
 		l.Tasks[item.ID] = manifest
 		var check Object
 		samples := map[string]stagedFile{}
-		if p.FileProgram() {
+		if p.PackageProject() {
 			sample, ok := p.Evaluation.Checks[item.ID].(Object)
 			if !ok {
 				continue

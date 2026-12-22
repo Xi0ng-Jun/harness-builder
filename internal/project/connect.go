@@ -136,7 +136,11 @@ func (p *Project) Program() Object {
 		}
 		return Object{"entry": filepath.Join(p.Agent.Runtime, p.Agent.Command[0]), "editable": editable, "artifact": p.Evaluation.Artifact, "harness_args": positions}
 	}
-	if editable[0] == "@task" && p.Agent.Runtime == "@portable" {
+	if p.Agent.Product != "" {
+		return Object{"product": p.Agent.Product, "editable": editable, "artifact": p.Evaluation.Artifact, "harness_args": []any{}}
+	}
+	sp := p.SolverProduct()
+	if editable[0] == "@task" && (p.Agent.Runtime == "@portable" || sp != "") {
 		editable = []string{"task.md"}
 	}
 	field := p.Evaluation.Field
@@ -146,6 +150,8 @@ func (p *Project) Program() Object {
 	row := Object{"entry": p.Agent.Runtime, "editable": editable, "artifact": p.Evaluation.Artifact, "harness_args": []any{}, "mode": p.Mode, "dependencies": append([]string{}, p.Agent.Files...), "score_field": field}
 	if p.Agent.Runtime == "@portable" {
 		row["product"] = "portable"
+	} else if sp != "" {
+		row["product"] = sp
 	} else {
 		positions := []any{}
 		for i, arg := range p.ProgramArgs() {
@@ -163,7 +169,7 @@ func (p *Project) Program() Object {
 
 func (p *Project) Scoring() Object {
 	grader := p.Evaluation.Rule
-	if p.FileProgram() {
+	if p.PackageProject() {
 		grader = p.Evaluation.Command[0]
 		if grader == "python3" {
 			grader = p.Evaluation.Command[1]

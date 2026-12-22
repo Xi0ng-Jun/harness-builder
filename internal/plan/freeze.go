@@ -141,7 +141,7 @@ func (p *Plan) scenario(ctx context.Context, scene string) error {
 		"tasks": rows, "split": p.Evaluation["split"], "commands": commands,
 		"score": Object{"file": "score.json", "key": "score"}, "initial_harness": "harness",
 		"limits": p.Inputs["limits"], "models": p.Summary["models"], "exam": p.Inputs["exam"],
-		"developer":       Object{"command": []string{p.Executable, "_developer"}, "product": "portable", "method": p.Project.Developer.Method, "method_id": p.Inputs["method_id"], "backend": "trusted-native"},
+		"developer":       Object{"command": []string{p.Executable, "_developer"}, "product": p.Project.Developer.Product, "method": p.Project.Developer.Method, "method_id": p.Inputs["method_id"], "backend": "trusted-native"},
 		"solver_settings": p.Inputs["settings"],
 	}
 	return writeRecord(filepath.Join(scene, "scenario.json"), cfg)

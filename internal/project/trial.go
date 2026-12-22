@@ -33,7 +33,7 @@ func (p *Project) SelectTrial(id string) (Object, int, error) {
 		group = item.Group
 	}
 	candidate := Object{"source": item.Source, "group": group, "digest": item.Digest, "mode": "paired"}
-	if p.FileProgram() {
+	if p.PackageProject() {
 		delete(candidate, "mode")
 		if p.Evaluation.Checks[id] == nil {
 			return nil, 0, errors.New("Supply a reference and wrong sample for the selected trial case.")
@@ -140,7 +140,7 @@ func (p *Project) checkTrialLock(state string, item Case, legacy bool) error {
 			if err != nil || json.Unmarshal(data, &evaluation) != nil || evaluation.Tasks == nil {
 				return invalid
 			}
-		} else if p.FileProgram() || !errors.Is(err, os.ErrNotExist) {
+		} else if p.PackageProject() || !errors.Is(err, os.ErrNotExist) {
 			return invalid
 		}
 	}
@@ -166,7 +166,7 @@ func (p *Project) checkTrialLock(state string, item Case, legacy bool) error {
 		dir := filepath.Join(state, "frozen/scenario/tasks", id)
 		if evaluation.Tasks != nil {
 			entry, ok := evaluation.Tasks[id]
-			if !ok || (entry.SourceDigest != "") != p.FileProgram() {
+			if !ok || (entry.SourceDigest != "") != p.PackageProject() {
 				return invalid
 			}
 			if entry.SourceDigest == item.Digest {
@@ -174,14 +174,14 @@ func (p *Project) checkTrialLock(state string, item Case, legacy bool) error {
 			}
 		}
 		source := filepath.Join(dir, "environment/input.txt")
-		if p.FileProgram() {
+		if p.PackageProject() {
 			source = filepath.Join(dir, "environment")
 		}
 		if real, err := filepath.EvalSymlinks(source); err != nil || real != source {
 			return invalid
 		}
 		var hash string
-		if p.FileProgram() {
+		if p.PackageProject() {
 			hash, err = packageDigest(filepath.Join(dir, "instruction.md"), source)
 		} else {
 			hash, err = identity.File(source)

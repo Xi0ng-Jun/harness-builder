@@ -73,7 +73,7 @@ func (s *Store) ExportPublic(p *project.Project, opts ExportOptions) error {
 		}
 	}
 	// Scorer rule, grading dir (file program), wrong sample and materials.
-	if p.FileProgram() {
+	if p.PackageProject() {
 		if err := copyRel("grading"); err != nil {
 			return err
 		}
@@ -113,7 +113,7 @@ func (s *Store) ExportPublic(p *project.Project, opts ExportOptions) error {
 		}
 	}
 	// Practice tasks and practice labels ONLY.
-	if p.FileProgram() {
+	if p.PackageProject() {
 		for _, id := range p.Tasks.Practice {
 			if err := copyRel(filepath.Join(p.Tasks.Path, id)); err != nil {
 				return err
@@ -174,7 +174,7 @@ func (s *Store) ExportPublic(p *project.Project, opts ExportOptions) error {
 	}
 	// Verify zero reserved task IDs leaked into filenames under outAbs.
 	for _, rid := range p.Tasks.Exam {
-		if !p.FileProgram() && p.Tasks.Table == nil {
+		if !p.PackageProject() && p.Tasks.Table == nil {
 			if _, err := os.Lstat(filepath.Join(outAbs, p.Tasks.Path, p.Tasks.ExamDir)); err == nil {
 				return errors.New("reserved task directory leaked into export")
 			}

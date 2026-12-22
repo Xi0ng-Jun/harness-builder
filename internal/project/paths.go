@@ -116,7 +116,7 @@ func (p *Project) checkExposures() error {
 		if err != nil || source == "" || digest == "" || !hasGroup || row["time"] == nil || row["plan_id"] == nil {
 			return errors.New("Exposure log is incomplete; restore it before continuing")
 		}
-		if (row["mode"] == "paired") == p.FileProgram() {
+		if (row["mode"] == "paired") == p.PackageProject() {
 			return errors.New("EXAM_EXPOSED: cannot establish independent cases across different input layouts.")
 		}
 		p.prior++
@@ -193,9 +193,11 @@ func (p *Project) validateFiles() error {
 	if err != nil {
 		return err
 	}
-	if p.FileProgram() {
-		if _, err = add(p.Agent.Runtime, true, true); err != nil {
-			return err
+	if p.PackageProject() {
+		if p.FileProgram() {
+			if _, err = add(p.Agent.Runtime, true, true); err != nil {
+				return err
+			}
 		}
 		if _, err = add("grading", true, false); err != nil {
 			return err
@@ -260,7 +262,7 @@ func (p *Project) validateFiles() error {
 			return err
 		}
 	}
-	if p.Agent.Runtime != "@portable" {
+	if p.Agent.Runtime != "@portable" && p.SolverProduct() == "" {
 		if _, err := add(p.Agent.Runtime, false, true); err != nil {
 			return err
 		}
@@ -282,7 +284,10 @@ func (p *Project) validateFiles() error {
 func (p *Project) validatePublic(add func(string, bool, bool) (string, error), fixed *[]string) error {
 	root := p.Root
 	for _, name := range p.Agent.Editable {
-		if !p.FileProgram() && name == "@task" && p.Agent.Runtime == "@portable" {
+		if !p.PackageProject() && name == "@task" && (p.Agent.Runtime == "@portable" || p.SolverProduct() != "") {
+			continue
+		}
+		if p.Agent.Product != "" && len(p.Agent.Editable) == 1 && name == "start" {
 			continue
 		}
 		if first := strings.Split(filepath.Clean(name), "/")[0]; first == "start" || first == "MANIFEST.md" {

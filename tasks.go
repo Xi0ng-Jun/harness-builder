@@ -226,7 +226,7 @@ func tasksCheckRun(root, given string, taskNames []string, jsonMode bool) int {
 		return tasksError("tasks_check", "CONFIG_INVALID", err.Error(), 1, jsonMode, "resolve_issues", nil)
 	}
 	if p == nil {
-		return tasksError("tasks_check", "REQUEST_REFUSED", "project needs the compatibility engine", 1, jsonMode, "resolve_issues", nil)
+		return tasksError("tasks_check", "REQUEST_REFUSED", "project format is not supported by native tasks check --run", 1, jsonMode, "resolve_issues", nil)
 	}
 	method, err := packagedMethod(p.Developer.Method)
 	if err != nil {
@@ -236,20 +236,56 @@ func tasksCheckRun(root, given string, taskNames []string, jsonMode bool) int {
 	if err != nil {
 		return tasksError("tasks_check", "PLAN_INVALID", err.Error(), 1, jsonMode, "resolve_issues", nil)
 	}
-	only := ""
-	if len(taskNames) == 1 {
-		only = taskNames[0]
-	} else if len(taskNames) > 1 {
-		return tasksError("tasks_check", "USAGE_ERROR", "tasks check --run supports all tasks or a single TASK in native mode", 2, jsonMode, "check_usage", nil)
+	var targets []string
+	allPractice := true
+	if len(taskNames) == 0 {
+		targets = []string{""}
+	} else {
+		known := map[string]bool{}
+		for _, id := range pl.Session.Order {
+			known[id] = true
+		}
+		for _, id := range taskNames {
+			if !known[id] {
+				return tasksError("tasks_check", "CONFIG_INVALID", fmt.Sprintf("task %q has no check samples configured in project.toml", id), 1, jsonMode, "resolve_issues", nil)
+			}
+			if pl.Session.Sides[id] != "practice" {
+				allPractice = false
+			}
+			targets = append(targets, id)
+		}
+		if !allPractice {
+			// Single-task qualification is restricted to public practice cases;
+			// run the full qualification set when exam tasks are requested.
+			targets = []string{""}
+		}
 	}
 	notify := func(index int, id string) {
 		if !jsonMode {
 			fmt.Printf("Checking %s (%d/%d)...\n", id, index+1, len(pl.Session.Order))
 		}
 	}
-	result, err := pl.Qualify(context.Background(), only, notify)
-	if err != nil {
-		return tasksError("tasks_check", "QUALIFY_FAILED", err.Error(), 1, jsonMode, "resolve_issues", nil)
+	var result project.Object
+	allReady := true
+	for _, only := range targets {
+		res, qerr := pl.Qualify(context.Background(), only, notify)
+		if qerr != nil {
+			return tasksError("tasks_check", "QUALIFY_FAILED", qerr.Error(), 1, jsonMode, "resolve_issues", nil)
+		}
+		if res == nil {
+			res = project.Object{"ready": true}
+		}
+		result = res
+		if ready, ok := res["ready"].(bool); ok && !ready {
+			allReady = false
+		}
+	}
+	if result == nil {
+		result = project.Object{"ready": allReady}
+	}
+	if len(targets) > 1 {
+		result["checked_tasks"] = targets
+		result["ready"] = allReady
 	}
 	if jsonMode {
 		result["schema_version"] = 1
@@ -259,12 +295,15 @@ func tasksCheckRun(root, given string, taskNames []string, jsonMode bool) int {
 		}
 		_ = json.NewEncoder(os.Stdout).Encode(result)
 	} else {
-		fmt.Printf("Qualified %d task(s).\n", len(pl.Session.Order))
-		if only != "" {
-			fmt.Printf("ok  %s\n", only)
+		if len(taskNames) == 0 {
+			fmt.Printf("Qualified %d task(s).\n", len(pl.Session.Order))
+		} else {
+			for _, id := range targets {
+				fmt.Printf("ok  %s\n", id)
+			}
 		}
 	}
-	if ready, ok := result["ready"].(bool); ok && !ready {
+	if !allReady {
 		return 1
 	}
 	return 0
