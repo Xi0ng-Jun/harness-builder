@@ -179,8 +179,8 @@ name = f"hb-enter-{os.getpid()}"
 argv = ["docker", "run", "--rm", "--init", "--name", name, "--network", "none",
         "--label", f"hb.enter={name}", "-v", f"{work}:/alb-workspace/hb", "-w", "/alb-workspace/hb"]
 hb_host = s.get("hb_host")
-if hb_host and Path(hb_host).is_file() and command[0] == hb_host:
-    argv += ["-v", f"{Path(hb_host).resolve()}:{hb_host}:ro"]
+if hb_host and Path(hb_host).is_file() and Path(command[0]).exists() and Path(command[0]).resolve() == Path(hb_host).resolve():
+    argv += ["-v", f"{Path(hb_host).resolve()}:{command[0]}:ro"]
 if environment.get("cpus"):
     argv += ["--cpus", str(environment["cpus"])]
 if environment.get("memory_mb"):

@@ -36,9 +36,34 @@ def gateway_port(url: str) -> int:
 
 
 @contextmanager
-def bridge_for(port: int, key: str):
+def bridge_for(port: int | None, key: str):
+    no_model_body = b'{"type":"error","error":{"type":"permission_error","message":"HB_NO_MODEL=1"}}'
+    no_model_resp = (
+        b"HTTP/1.1 403 Forbidden\\r\\n"
+        b"Content-Type: application/json\\r\\n"
+        + f"Content-Length: {len(no_model_body)}\\r\\n".encode("ascii")
+        + b"Connection: close\\r\\n\\r\\n"
+        + no_model_body
+    )
+
     class Handler(socketserver.BaseRequestHandler):
         def handle(self):
+            if port is None:
+                self.request.settimeout(2.0)
+                buf = b""
+                try:
+                    while b"\\r\\n\\r\\n" not in buf and len(buf) < 65536:
+                        chunk = self.request.recv(16384)
+                        if not chunk:
+                            break
+                        buf += chunk
+                except OSError:
+                    pass
+                try:
+                    self.request.sendall(no_model_resp)
+                except OSError:
+                    pass
+                return
             with socket.create_connection(("127.0.0.1", port), timeout=10) as upstream:
                 upstream.settimeout(None)
                 reader = threading.Thread(target=pump, args=(upstream, self.request), daemon=True)
@@ -136,11 +161,20 @@ def main():
     s, task = c.site(), c.need("HB_TASK")
     out = Path(c.need("HB_OUT")).resolve()
     harness = Path(c.need("HB_HARNESS")).resolve()
-    model = c.need("HB_MODEL")
-    port = gateway_port(c.need("HB_MODEL_URL"))
+    no_model_offline = os.environ.get("HB_NO_MODEL") == "1" and not os.environ.get("HB_MODEL_URL")
+    if no_model_offline:
+        model = os.environ.get("HB_MODEL") or "no-model"
+        port = None
+        model_key = os.environ.get("HB_MODEL_KEY") or "no-model"
+    else:
+        model = c.need("HB_MODEL")
+        port = gateway_port(c.need("HB_MODEL_URL"))
+        model_key = c.need("HB_MODEL_KEY")
     settings = {k.removeprefix("HB_SETTING_"): v for k, v in os.environ.items() if k.startswith("HB_SETTING_")}
-    if settings.get("reasoning_effort") != "max" or not settings.get("max_output_tokens", "").isdigit():
-        c.die(f"Claude solver requires reasoning_effort=max and integer max_output_tokens; got {settings}")
+    if settings.get("reasoning_effort") != "max":
+        c.die(f"Claude solver requires reasoning_effort=max; got {settings}")
+    if "max_output_tokens" in settings and not settings["max_output_tokens"].isdigit():
+        c.die(f"Claude solver max_output_tokens must be integer digits; got {settings}")
     task_seconds = float(c.task_toml(s, task)["agent"]["timeout_sec"])
     limit = float(os.environ["HB_SECONDS"]) if "HB_SECONDS" in os.environ else None
     if limit is not None and not math.isfinite(limit):
@@ -170,7 +204,7 @@ def main():
     signal.signal(signal.SIGINT, on_signal)
     rc = None
     try:
-        with bridge_for(port, c.need("HB_MODEL_KEY")) as bridge:
+        with bridge_for(port, model_key) as bridge:
             cfg = configure(s, task, harness, out, bridge, meta, name)
             env = c.host_env({"HARBOR_TELEMETRY": "0", "PYTHONPATH": str(c.HERE), "PYTHONDONTWRITEBYTECODE": "1"})
             proc = subprocess.Popen([s["harbor"], "run", "--config", str(cfg)], env=env, stdin=subprocess.DEVNULL)
@@ -387,7 +421,7 @@ def main():
     model = fixed["model"]
     settings = fixed.get("settings") or {}
     effort = settings["reasoning_effort"]
-    max_tok = str(settings["max_output_tokens"])
+    max_tok = settings.get("max_output_tokens")
 
     kept, skip = [], False
     for a in sys.argv[1:]:
@@ -402,8 +436,10 @@ def main():
 
     env = dict(os.environ)
     env.pop("ANTHROPIC_AUTH_TOKEN", None)
+    env.pop("CLAUDE_CODE_MAX_OUTPUT_TOKENS", None)
     env["CLAUDE_CODE_EFFORT_LEVEL"] = effort
-    env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = max_tok
+    if max_tok:
+        env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(max_tok)
     env["IS_SANDBOX"] = "1"
     try:
         d = env.get("HB_LOG_DIR", "/logs/agent/hb")

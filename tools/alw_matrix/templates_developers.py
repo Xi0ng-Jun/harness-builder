@@ -93,13 +93,15 @@ if product == "claude-code":
         ANTHROPIC_BASE_URL=local_url,
         ANTHROPIC_API_KEY=key,
         CLAUDE_CODE_EFFORT_LEVEL=effort,
-        CLAUDE_CODE_MAX_OUTPUT_TOKENS=os.environ["HB_DEV_MAX_OUTPUT_TOKENS"],
         DISABLE_NON_ESSENTIAL_MODEL_CALLS="1",
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
         CLAUDE_CODE_TWO_STAGE_CLASSIFIER="false",
         API_TIMEOUT_MS="3000000",
     )
     env.pop("ANTHROPIC_AUTH_TOKEN", None)
+    env.pop("CLAUDE_CODE_MAX_OUTPUT_TOKENS", None)
+    if os.environ.get("HB_DEV_MAX_OUTPUT_TOKENS"):
+        env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = os.environ["HB_DEV_MAX_OUTPUT_TOKENS"]
     argv = ["/opt/claude-code/bin/claude", "--print", "--verbose", "--output-format", "stream-json",
             "--model", model, "--permission-mode", "bypassPermissions", "--effort", effort]
     out_path = ws / "sessions" / f"{stamp}-claude.jsonl"
@@ -206,7 +208,6 @@ def main():
             "PYTHONPATH": "/opt/analog-layout/pdks/sky130/python",
             "HB_DEV_PRODUCT": dev["product"],
             "HB_DEV_EFFORT": dev["effort"],
-            "HB_DEV_MAX_OUTPUT_TOKENS": str(dev.get("max_output_tokens", "65536")),
             "HB_MODEL": c.need("HB_MODEL"),
             "HB_OPS": str(ops),
             "HB_BRIEF": str(brief),
@@ -217,6 +218,8 @@ def main():
             "HB_VERSIONS": str(versions),
             "HB_SANDBOX": "container",
         }
+        if dev.get("max_output_tokens"):
+            pass_env["HB_DEV_MAX_OUTPUT_TOKENS"] = str(dev["max_output_tokens"])
         for opt_var in ("HB_RESEARCHERS", "HB_RESEARCHER", "HB_DISABLED_TOOL"):
             if os.environ.get(opt_var):
                 pass_env[opt_var] = os.environ[opt_var]

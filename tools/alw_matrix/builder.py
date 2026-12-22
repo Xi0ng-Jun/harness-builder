@@ -177,6 +177,9 @@ def assemble_scenario(
 ) -> None:
     if dest.exists():
         shutil.rmtree(dest)
+    qual_dir = dest.parent / f".{dest.name}-qualification"
+    if qual_dir.exists():
+        shutil.rmtree(qual_dir)
     dest.mkdir(parents=True, mode=0o755)
 
     _write(dest / "common.py", COMMON_PY, 0o644)
@@ -211,8 +214,12 @@ def assemble_scenario(
             _write(dest / "harness/bin/.keep", "", 0o644)
         agent_image = CLAUDE_IMAGE
         enter_prefix = "hb-alw-go-cc-env:"
-        expected_rules = ["max_tokens", "model", "output_config.effort"]
-        solver_settings = {"reasoning_effort": EFFORT, "max_output_tokens": CLAUDE_MAX_OUTPUT_TOKENS}
+        if CLAUDE_MAX_OUTPUT_TOKENS:
+            expected_rules = ["max_tokens", "model", "output_config.effort"]
+            solver_settings = {"reasoning_effort": EFFORT, "max_output_tokens": str(CLAUDE_MAX_OUTPUT_TOKENS)}
+        else:
+            expected_rules = ["model", "output_config.effort"]
+            solver_settings = {"reasoning_effort": EFFORT}
     else:
         raise ValueError(f"Unsupported solver: {solver}")
 
@@ -263,16 +270,18 @@ def assemble_scenario(
     }
     if developer is not None:
         _write(dest / "dev_container.py", DEV_CONTAINER_PY, 0o755)
-        site_data["developer_container"] = {
+        dev_box = {
             "product": developer,
             "image": dev_images[developer],
             "python": "/opt/analog-layout/python/bin/python3.12",
             "cpus": 4,
             "memory": "16g",
             "effort": EFFORT,
-            "max_output_tokens": CLAUDE_MAX_OUTPUT_TOKENS,
             "dsh_stock": str(dsh_stock_shared),
         }
+        if CLAUDE_MAX_OUTPUT_TOKENS:
+            dev_box["max_output_tokens"] = str(CLAUDE_MAX_OUTPUT_TOKENS)
+        site_data["developer_container"] = dev_box
         dev_cfg = {
             "command": ["python3", "-B", str(dest / "dev_container.py")],
             "product": developer,

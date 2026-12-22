@@ -12,18 +12,18 @@ OTA_REF_TASK = "sky130-adb-ota-5t-gain40-pm60-noise50uv-pvt-layout"
 OTA_REF_SCORE = 0.3
 OTA_EMPTY_SCORE = 0.0
 
-# 6-Rule Pre-Flight Charter (locked across all 4 experiments)
+# Pre-Flight Charter (stock product defaults + dual-side effort=max)
 EFFORT = "max"
-CLAUDE_MAX_OUTPUT_TOKENS = "65536"
-DEV_SECONDS = 72000          # 20 hours wall-clock
-RUN_SECONDS = 11700          # 10800s agent + 900s Harbor reserve
+CLAUDE_MAX_OUTPUT_TOKENS = None  # None = stock Claude Code default (32000), matching historical 01/04/05
+DEV_SECONDS = 72000              # 20 hours wall-clock
+RUN_SECONDS = 11700              # 10800s agent + 900s Harbor reserve
 RESERVE_SECONDS = 900
 STOP_GRACE_SECONDS = 300
 SCORE_SECONDS = 3900
 ENTER_SECONDS = 1800
 PARALLEL_RUNS = 4
-GATEWAY_WAIT_SHARE_MAX = 0.5  # Checked ONLY when timed_out == True using wait_wall_seconds
-SMOKE_RUN_SECONDS = 1260      # 900s reserve + 360s (6 min) real-model agent execution
+GATEWAY_WAIT_SHARE_MAX = 0.5     # Checked ONLY when timed_out == True using wait_wall_seconds
+SMOKE_RUN_SECONDS = 1080         # 900s reserve + 180s (3 min) real-model agent execution
 
 EXPERIMENTS = {
     "1c": {
