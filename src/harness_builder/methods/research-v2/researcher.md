@@ -10,8 +10,8 @@ The draft persists and is never overwritten on switch. Move any edits you intend
 to save back into the draft. r0 is the unmodified developer.
 
 `hb worker --brief FILE [--researcher draft|rN] [--timeout SECONDS]` starts a new
-instance synchronously inside your sandbox, using the active revision by default.
-Use subprocesses for parallel jobs, for example (Python):
+developer instance synchronously with the configured developer product and the
+active revision by default. Use subprocesses for parallel jobs, for example (Python):
 
     jobs = [subprocess.Popen(['hb','worker','--brief',p], stdout=subprocess.PIPE)
             for p in ['investigate.md', 'review.md']]
@@ -20,21 +20,28 @@ Use subprocesses for parallel jobs, for example (Python):
 Each job has its own cwd, HOME, brief, stdout, stderr and optional result.md in
 the returned directory. Check both the receipt and findings. Coordinate writes:
 jobs share your permissions, files, time, gateway and model, not separate security
-boundaries. Keep concurrency within available resources. Join before exit.
-Use `hb worker` for delegation from shell tools. The sandbox launcher starts
-each worker with the same model route; no key is needed by the shell tool.
-Custom start programs receive HB_MODEL_URL, HB_MODEL_KEY and HB_MODEL. Use
-the configured product's protocol. Never print or persist keys.
+boundaries. Workers may use the sandbox tools but cannot nominate, switch the
+active researcher or share experience. Keep concurrency within available
+resources. Join before exit. Use `hb worker` for delegation from shell tools.
+The sandbox launcher starts each worker with the same model route; no key is
+needed by the shell tool. Custom start programs receive HB_MODEL_URL,
+HB_MODEL_KEY and HB_MODEL. Use the configured product's protocol. Never print
+or persist keys.
 
 Optional executable `start` is invoked inside the sandbox with HB_BRIEF pointing
 to the assignment, HB_RESEARCHER to the selected revision, HB_WORKSPACE to the
 shared workspace and HB_BIN to trusted commands. `exec hb-base` runs the original
 developer adapter with this assignment; do not recursively call your own start.
+The selected revision applies to every developer product: Claude Code reads
+`.claude/` (merged into its config directory), `skills/`, `CLAUDE.md` (appended
+to the system prompt) and `settings.json`; Codex reads `codex-home/` (merged
+into its home); DSH reads `product/` and `plugins/cordis.patch.json`.
 DSH: put source under researcher/product/ (copy the complete stock tree from
 the DSH runtime's source/ when provided, or $HB_VERSIONS/v0/product for matching
 DSH snapshots). A partial source tree cannot load. Plugins: plugins/cordis.patch.json
-under researcher/ contains a list of insert patches; see $HB_BIN/developer/launch.py
-for the accepted schema. The gateway route is applied last.
+under researcher/ contains a list of insert patches; each row names a unique
+`hb-local-...` id, a `./name.mjs` plugin file under plugins/ and optional config.
+The gateway route is applied last.
 
 Test in a worker before switching. `hb researcher use rN` selects the next main
 session. Leave a short handoff and exit without final solver nomination. The next

@@ -563,7 +563,7 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 				return problem("PLAN_CHANGED", err.Error(), 1)
 			}
 		}
-		result, code = p.Optimization(given, opts.total, opts.dev)
+		result, code = p.Optimization(given, opts.total, opts.dev, opts.target)
 		if saved != nil {
 			result["resume_until"] = saved.Deadline.UTC().Format("2006-01-02T15:04:05-07:00")
 			cmd := []string{"hb-host"}

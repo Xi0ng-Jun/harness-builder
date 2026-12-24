@@ -33,9 +33,28 @@ func (r *Runtime) practiceDir() string {
 	return filepath.Join(r.scene, "practice")
 }
 
+func (r *Runtime) scorePath(dir string) string {
+	file := "score.json"
+	if r.Plan.Scenario != nil {
+		sc, err := r.frozenScenario()
+		if err != nil {
+			return ""
+		}
+		spec, _ := sc.Config["score"].(Object)
+		file, _ = spec["file"].(string)
+		if !filepath.IsLocal(file) {
+			return ""
+		}
+	}
+	return filepath.Join(dir, "score", file)
+}
+
 // scored reads a run's numeric score using the scenario's declared score
 // file and key; the built-in worker always writes score/score.json:score.
 func (r *Runtime) scored(dir string) any {
+	if !regularScoreFile(r.scorePath(dir)) {
+		return nil
+	}
 	if r.Plan.Scenario == nil {
 		return scoreValue(dir)
 	}

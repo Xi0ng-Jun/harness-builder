@@ -22,7 +22,7 @@ func (p *Project) Budget() Object {
 	if n := p.Developer.Requests; n > 0 {
 		dev["requests"] = n
 	}
-	return Object{"check": Object{"runs": 1}, "baseline": attempts(len(p.Tasks.Practice)),
+	return Object{"check": Object{"runs": 1}, "baseline": attempts(0),
 		"developer": dev,
 		"per_run":   run, "parallel_runs": p.Limits.Parallel, "delivery_per_nomination": attempts(1),
 		"exam": p.examBudget()}

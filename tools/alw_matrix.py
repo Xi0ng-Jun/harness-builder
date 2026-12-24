@@ -59,14 +59,21 @@ def hb_json(hb_host: Path, *argv: str) -> dict:
     return data
 
 
-def qualify_and_plan_id(hb_host: Path, scen: Path, state: Path, *, baseline_only: bool = False) -> str:
+def preview_plan_id(hb_host: Path, scen: Path, state: Path, *, baseline_only: bool) -> str:
     extra = ("--until", "baseline") if baseline_only else ()
-    hb_json(hb_host, "--scenario", str(scen), "--state", str(state), "plan", "--test", *extra)
     prev = hb_json(hb_host, "--scenario", str(scen), "--state", str(state), "plan", *extra)
     pid = prev.get("plan_id")
     if not pid or not prev.get("launch_ready"):
         raise RuntimeError(f"Scenario {scen} not launch_ready: {json.dumps(prev, indent=2)}")
+    if not baseline_only and prev.get("budget", {}).get("baseline", {}).get("max_runs") != 0:
+        raise RuntimeError(f"{scen}: expected no practice pre-run; check the hb-host binary before launch")
     return pid
+
+
+def qualify_and_plan_id(hb_host: Path, scen: Path, state: Path, *, baseline_only: bool = False) -> str:
+    extra = ("--until", "baseline") if baseline_only else ()
+    hb_json(hb_host, "--scenario", str(scen), "--state", str(state), "plan", "--test", *extra)
+    return preview_plan_id(hb_host, scen, state, baseline_only=baseline_only)
 
 
 def cmd_prepare(args):
@@ -129,7 +136,7 @@ def cmd_prepare(args):
                           practice_ids=practice_ids, exam_ids=exam_ids, copy_practice_files=True, **common_kw)
         pid = qualify_and_plan_id(hb_host, rdir / "dev-scenario", sdir / "dev-state", baseline_only=False)
         manifest["experiments"][key] = {
-            "cold_start_no_baseline": spec["cold_start_no_baseline"],
+            "cold_start_no_baseline": True,
             "dev": {"scenario": str(rdir / "dev-scenario"), "state": str(sdir / "dev-state"), "plan_id": pid},
             "exam28_dir": str(rdir / "exam28-scenario"),
             "exam28_state": str(sdir / "exam28-state"),
@@ -147,7 +154,8 @@ def cmd_prepare(args):
     print(f"  3. Time-only budgets          : dev_seconds={DEV_SECONDS}s (20h), run_seconds={RUN_SECONDS}s (3h+900s), dev_budget=None, run_budget=None, parallel={PARALLEL_RUNS}")
     print(f"  4. Gateway wait share rule    : {GATEWAY_WAIT_SHARE_MAX} (checked ONLY on timed_out==True against wait_wall_seconds union)")
     print("  5. Stock agent behavior       : unmodified stock Claude Code 2.1.302 & DSH 0.2.2-rc.3 compaction/tools; offline network_mode=none")
-    print(f"  6. Saved manifest             : {out_file} (prepared={list(selected)}; run `smoke` next before `launch`)")
+    print("  6. Development practice       : no pre-run; v0 on demand within the development budget")
+    print(f"  7. Saved manifest             : {out_file} (prepared={list(selected)}; run `smoke` next before `launch`)")
 
 
 def cmd_smoke(args):
@@ -199,41 +207,48 @@ def cmd_smoke(args):
             raise RuntimeError(f"Smoke test did not produce a clean valid run for {solver}!")
 
     manifest_path = exp_root / "PREFLIGHT.json"
-    if manifest_path.is_file() and "2b" in (json.loads(manifest_path.read_text()).get("experiments") or {}):
-        _smoke_dev_container_2b(
-            exp_root=exp_root, state_root=state_root, hb_host=hb_host,
+    prepared_exps = []
+    if manifest_path.is_file():
+        prepared_exps = [k for k in ("2b", "3a", "3b")
+                         if k in (json.loads(manifest_path.read_text()).get("experiments") or {})]
+    for exp_key in prepared_exps:
+        _smoke_dev_container(
+            exp_key=exp_key, exp_root=exp_root, state_root=state_root, hb_host=hb_host,
             practice_ids=practice_ids, exam_ids=exam_ids, groups=groups,
             alw_repo=alw_repo, harbor_bin=harbor_bin, alw_bin=alw_bin,
             dsh_v0_src=dsh_v0_src, dsh_stock_shared=dsh_stock_shared, ota_gds=ota_gds,
             url_env=url_env, key_env=key_env, model=args.model,
         )
-    print("\nALL SMOKE CHECKS PASSED. Safe to launch 2b.")
+    ready_msg = ", ".join(prepared_exps) if prepared_exps else "experiments"
+    print(f"\nALL SMOKE CHECKS PASSED. Safe to launch {ready_msg}.")
 
 
-def _smoke_dev_container_2b(
-    *, exp_root: Path, state_root: Path, hb_host: Path,
+def _smoke_dev_container(
+    *, exp_key: str, exp_root: Path, state_root: Path, hb_host: Path,
     practice_ids: list[str], exam_ids: list[str], groups: dict[str, str],
     alw_repo: Path, harbor_bin: Path, alw_bin: Path,
     dsh_v0_src: Path, dsh_stock_shared: Path, ota_gds: Path,
     url_env: str, key_env: str, model: str,
 ) -> None:
-    dev_scen_2b = exp_root / "runs" / EXPERIMENTS["2b"]["slug"] / "dev-scenario"
-    if not (dev_scen_2b / "site.json").is_file():
+    spec = EXPERIMENTS[exp_key]
+    dev_scen = exp_root / "runs" / spec["slug"] / "dev-scenario"
+    if not (dev_scen / "site.json").is_file():
         return
-    site_2b = json.loads((dev_scen_2b / "site.json").read_text())
-    dev_img = site_2b["developer_container"]["image"]
-    print("\n=== Smoke Testing 2B Real Go `hb-host develop` + Offline Claude Code Container (120s cap) ===")
-    scen = exp_root / "runs/_smoke-2b-dev-scenario"
-    state = state_root / "_smoke-2b-dev-state"
+    site_cfg = json.loads((dev_scen / "site.json").read_text())
+    dev_prod = spec["developer"]
+    dev_img = site_cfg["developer_container"]["image"]
+    print(f"\n=== Smoke Testing {exp_key.upper()} Real Go `hb-host develop` + Offline {dev_prod} Container (120s cap) ===")
+    scen = exp_root / f"runs/_smoke-{exp_key}-dev-scenario"
+    state = state_root / f"_smoke-{exp_key}-dev-state"
     if state.exists():
         subprocess.run(["chmod", "-R", "u+w", str(state)], check=False)
         shutil.rmtree(state)
     assemble_scenario(
-        scen, solver="dsh", developer="claude-code",
+        scen, solver=spec["solver"], developer=dev_prod,
         practice_ids=[OTA_REF_TASK], exam_ids=[exam_ids[0]], groups=groups,
         alw_repo=alw_repo, harbor_bin=harbor_bin, alw_bin=alw_bin,
         hb_host=hb_host, dsh_v0_src=dsh_v0_src, dsh_stock_shared=dsh_stock_shared,
-        ota_gds=ota_gds, dev_images={"claude-code": dev_img}, model=model,
+        ota_gds=ota_gds, dev_images={dev_prod: dev_img}, model=model,
         url_env=url_env, key_env=key_env, dev_seconds=120, copy_practice_files=True,
     )
     pid = qualify_and_plan_id(hb_host, scen, state, baseline_only=False)
@@ -245,13 +260,15 @@ def _smoke_dev_container_2b(
     reqs = inf.get("admitted", usage.get("requests", 0))
     succ = inf.get("successful_responses", usage.get("successful_responses", 0))
     op_events = 0
-    ledger_p = state / "ledger"
+    ledger_p = state / "ledger/ledger.jsonl"
+    if not ledger_p.is_file():
+        ledger_p = state / "ledger"
     if ledger_p.is_file():
         op_events = sum(1 for ln in ledger_p.read_text().splitlines() if '"op_request"' in ln)
     print(f"  [ok] s0001 finished           : exit_code={ag.get('exit_code')}, timed_out={ag.get('timed_out')}, seconds={rec.get('seconds')}")
     print(f"  [ok] developer gateway usage  : requests={reqs}, successful_responses={succ}, hb_op_calls={op_events}")
     if int(reqs or 0) <= 0 or int(succ or 0) <= 0:
-        raise RuntimeError(f"2B developer smoke made no successful model request: {json.dumps(res, indent=2)}")
+        raise RuntimeError(f"{exp_key.upper()} developer smoke made no successful model request: {json.dumps(res, indent=2)}")
 
 
 def _spawn_detached(script_body: str, log_file: Path) -> int:
@@ -288,26 +305,30 @@ def cmd_launch(args):
     dev = entry["dev"]
     slug = EXPERIMENTS[args.exp]["slug"]
     log_path = logs_dir / f"{slug}-dev.log"
-    if entry.get("cold_start_no_baseline"):
-        # True cold-start (2B): run offline access check, then start session s0001 via `develop`
-        # (so zero DSH v0 baseline runs exist in state/dev/runs/), then `go` to finish remaining
-        # 20h window + fallback + delivery, and optionally auto-chain exam28 (+ practice12-eval).
+    current = preview_plan_id(hb_host, Path(dev["scenario"]), Path(dev["state"]), baseline_only=False)
+    if not entry.get("cold_start_no_baseline") or current != dev["plan_id"]:
+        sys.exit("Development plan changed; review a new preflight and run smoke before launch.")
+    if args.exp in ("2b", "3a", "3b"):
+        label = args.exp.upper()
+        # True cold-start R1 pipeline: run offline access check, then start session s0001 via `develop`
+        # (zero pre-run baseline records in state/dev/runs/), then `go` to finish remaining 20h window
+        # + fallback + delivery, and optionally auto-chain exam28 (+ practice12-eval).
         exam_cmd = ""
         if args.auto_exam:
             self_py = f'"{sys.executable}" -B "{Path(__file__).resolve()}" --exp-root "{exp_root}"'
             p12_flag = " --with-practice12" if args.with_practice12 else ""
             exam_cmd = (
-                f'\necho "=== [$(date -u +%FT%TZ)] Starting 2B Export + Exam28{p12_flag} ==="\n'
+                f'\necho "=== [$(date -u +%FT%TZ)] Starting {label} Export + Exam28{p12_flag} ==="\n'
                 f'{self_py} launch-exam {args.exp} --foreground{p12_flag}\n'
-                f'echo "=== [$(date -u +%FT%TZ)] 2B Full Pipeline Completed ==="\n'
+                f'echo "=== [$(date -u +%FT%TZ)] {label} Full Pipeline Completed ==="\n'
             )
         script = (
-            f'echo "=== [$(date -u +%FT%TZ)] 2B Stage 1: Offline Access Check ==="\n'
+            f'echo "=== [$(date -u +%FT%TZ)] {label} Stage 1: Offline Access Check ==="\n'
             f'{hb_host} --json --scenario "{dev["scenario"]}" --state "{dev["state"]}" check --task "{OTA_REF_TASK}" --seconds 1020\n'
-            f'echo "=== [$(date -u +%FT%TZ)] 2B Stage 2: Cold-Start 20h Developer Session s0001 ==="\n'
+            f'echo "=== [$(date -u +%FT%TZ)] {label} Stage 2: Cold-Start 20h Developer Session s0001 ==="\n'
             f'{hb_host} --json --scenario "{dev["scenario"]}" --state "{dev["state"]}" '
             f'develop --accept-plan "{dev["plan_id"]}"\n'
-            f'echo "=== [$(date -u +%FT%TZ)] 2B Stage 3: Finalize Delivery / Fallback ==="\n'
+            f'echo "=== [$(date -u +%FT%TZ)] {label} Stage 3: Finalize Delivery / Fallback ==="\n'
             f'{hb_host} --json --scenario "{dev["scenario"]}" --state "{dev["state"]}" '
             f'go --accept-plan "{dev["plan_id"]}"'
             f'{exam_cmd}\n'
@@ -416,7 +437,7 @@ def main():
     p_prep.add_argument("--clean-state", action="store_true", help="Reset state dir of selected experiments before qualifying")
     p_smoke = sub.add_parser("smoke", help="Run 1-task real-model smoke check before 20h runs")
     p_smoke.add_argument("--solver", choices=("both", "claude-code", "dsh"), default="dsh")
-    p_smoke.add_argument("--dev-only", action="store_true", help="Skip solver smoke and only smoke-test 2B hb-host develop container")
+    p_smoke.add_argument("--dev-only", action="store_true", help="Skip solver smoke and only smoke-test prepared hb-host develop container(s)")
     p_smoke.add_argument("--agent-seconds", type=int, default=SMOKE_RUN_SECONDS - RESERVE_SECONDS,
                          help="Real-model agent execution cap in seconds per solver (default: 180)")
     p_launch = sub.add_parser("launch", help="Launch an experiment (1c, 2b, 3a, 3b)")

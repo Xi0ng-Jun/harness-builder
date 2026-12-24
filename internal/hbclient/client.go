@@ -4,13 +4,16 @@ import (
 	"bufio"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -283,9 +286,9 @@ func printReply(raw []byte, stdout, stderr io.Writer) int {
 	return 1
 }
 
-// Install places an hb symlink pointing to exe inside binDir. It is idempotent
-// when hb already links to exe, and refuses to overwrite foreign files or
-// symlinks pointing elsewhere.
+// Install places hb and hb-base symlinks pointing to exe inside binDir. It is
+// idempotent when they already link to exe, and refuses to overwrite foreign
+// files or symlinks pointing elsewhere.
 func Install(binDir, exe string) error {
 	if binDir == "" {
 		return errors.New("bin directory is empty")
@@ -301,28 +304,60 @@ func Install(binDir, exe string) error {
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		return err
 	}
-	dst := filepath.Join(binDir, "hb")
-	info, err := os.Lstat(dst)
-	if errors.Is(err, os.ErrNotExist) {
-		return os.Symlink(absExe, dst)
-	}
-	if err != nil {
-		return err
-	}
-	if info.Mode()&os.ModeSymlink == 0 {
-		return fmt.Errorf("refusing to overwrite existing non-symlink %s", dst)
-	}
-	target, err := os.Readlink(dst)
-	if err != nil {
-		return err
-	}
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(binDir, target)
-	}
-	if filepath.Clean(target) != absExe {
-		return fmt.Errorf("refusing to overwrite symlink %s pointing to %s", dst, target)
+	for _, name := range []string{"hb", "hb-base"} {
+		dst := filepath.Join(binDir, name)
+		info, err := os.Lstat(dst)
+		if errors.Is(err, os.ErrNotExist) {
+			if err := os.Symlink(absExe, dst); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return fmt.Errorf("refusing to overwrite existing non-symlink %s", dst)
+		}
+		target, err := os.Readlink(dst)
+		if err != nil {
+			return err
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(binDir, target)
+		}
+		if filepath.Clean(target) != absExe {
+			return fmt.Errorf("refusing to overwrite symlink %s pointing to %s", dst, target)
+		}
 	}
 	return nil
+}
+
+// Base execs the original developer command recorded in $HB_BIN/base.json.
+// The path lookup follows Python's os.execvp: a bare program name is resolved
+// on PATH before the process is replaced.
+func Base(env []string) error {
+	binDir := parseEnv(env)["HB_BIN"]
+	if binDir == "" {
+		return errors.New("HB_BIN is not set")
+	}
+	raw, err := os.ReadFile(filepath.Join(binDir, "base.json"))
+	if err != nil {
+		return fmt.Errorf("cannot read base command: %w", err)
+	}
+	var argv []string
+	if err := json.Unmarshal(raw, &argv); err != nil || len(argv) == 0 {
+		return errors.New("invalid base command")
+	}
+	program := argv[0]
+	if !strings.ContainsRune(program, '/') {
+		resolved, err := exec.LookPath(program)
+		if err != nil {
+			return err
+		}
+		program = resolved
+	}
+	return syscall.Exec(program, argv, env)
 }
 
 func unixSocketPath(ops string) (string, bool) {

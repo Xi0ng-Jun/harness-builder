@@ -122,3 +122,27 @@ func TestSolver(t *testing.T) {
 		t.Fatal(string(b))
 	}
 }
+
+func TestWorkerCannotNominateSwitchShareOrFallback(t *testing.T) {
+	cases := map[string]string{
+		"deliver":  `{"op":"deliver","args":{"version":"v0"}}`,
+		"use":      `{"op":"researcher","args":{"action":"use","version":"r1"}}`,
+		"share":    `{"files":{},"reason":"why","share":{"note":"n","scope":"s","recheck":"r"}}`,
+		"fallback": `{"files":{},"reason":"why","test":"p1","fallback":"v0"}`,
+	}
+	for name, reply := range cases {
+		t.Run(name, func(t *testing.T) {
+			setup(t)
+			t.Setenv("HB_WORKER", "worker-1")
+			err := develop(func(string, string) (string, error) { return reply, nil }, func(op string, args object) (object, error) {
+				if op != "status" {
+					t.Fatalf("worker invoked %s", op)
+				}
+				return object{"fallback": object{}, "method": "research-v2"}, nil
+			})
+			if err == nil || !strings.Contains(err.Error(), "Leave researcher selection") {
+				t.Fatalf("expected worker refusal, got %v", err)
+			}
+		})
+	}
+}

@@ -258,3 +258,52 @@ func TestClaudeDeveloperPlan(t *testing.T) {
 		t.Fatal("Develop should be side-effect free")
 	}
 }
+
+func TestClaudeDeveloperResearcherOverlay(t *testing.T) {
+	tmp := t.TempDir()
+	rt := fakeRuntime(t, filepath.Join(tmp, "rt"))
+	home := filepath.Join(tmp, "home")
+	brief := filepath.Join(tmp, "BRIEF.md")
+	write(t, brief, "brief\n", 0o600)
+	researcher := filepath.Join(tmp, "researcher")
+	write(t, filepath.Join(researcher, ".claude/commands/check.md"), "command\n", 0o644)
+	write(t, filepath.Join(researcher, "skills/review/SKILL.md"), "skill\n", 0o644)
+	write(t, filepath.Join(researcher, "CLAUDE.md"), "researcher claude prompt\n", 0o644)
+	write(t, filepath.Join(researcher, "settings.json"), `{"hooks":{}}`+"\n", 0o644)
+	env := []string{
+		"HOME=" + home,
+		"HB_BRIEF=" + brief,
+		"HB_MODEL_URL=http://127.0.0.1:23456",
+		"HB_MODEL_KEY=dev-key",
+		"HB_MODEL=dev-model",
+		"HB_DEVELOPER_RUNTIME=" + rt,
+		"HB_RESEARCHER=" + researcher,
+	}
+	plan, err := Develop("claude-code", nil, env)
+	if err != nil {
+		t.Fatalf("Develop: %v", err)
+	}
+	if got := value(t, plan.Argv[1:], "--append-system-prompt"); got != "researcher claude prompt\n" {
+		t.Fatalf("append-system-prompt = %q", got)
+	}
+	if got := value(t, plan.Argv[1:], "--settings"); got != filepath.Join(researcher, "settings.json") {
+		t.Fatalf("--settings = %q", got)
+	}
+	if err := plan.Prepare(); err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	config := filepath.Join(home, ".claude")
+	if raw, err := os.ReadFile(filepath.Join(config, "commands/check.md")); err != nil || string(raw) != "command\n" {
+		t.Fatalf("merged .claude file = %q err=%v", raw, err)
+	}
+	if raw, err := os.ReadFile(filepath.Join(config, "skills/review/SKILL.md")); err != nil || string(raw) != "skill\n" {
+		t.Fatalf("merged skill = %q err=%v", raw, err)
+	}
+	// A symlink in the researcher folder is refused before execution.
+	if err := os.Symlink(filepath.Join(tmp, "elsewhere"), filepath.Join(researcher, ".claude/link")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Develop("claude-code", nil, env); err == nil {
+		t.Fatal("accepted symlink in .claude")
+	}
+}

@@ -211,7 +211,7 @@ def assemble_scenario(
             _write(dest / "harness/CLAUDE.md", "", 0o644)
             _write(dest / "harness/settings.json", "", 0o644)
             _write(dest / "harness/start", CLAUDE_V0_START, 0o755)
-            _write(dest / "harness/bin/.keep", "", 0o644)
+            _write(dest / "harness/bin/.gitkeep", "", 0o644)
         agent_image = CLAUDE_IMAGE
         enter_prefix = "hb-alw-go-cc-env:"
         if CLAUDE_MAX_OUTPUT_TOKENS:

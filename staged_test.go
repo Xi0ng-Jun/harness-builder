@@ -97,7 +97,13 @@ func TestStagedPreview(t *testing.T) {
 		t.Fatal(code, full["plan_id"], full["target"], full["next_command"])
 	}
 	narrow, _ := experiment.ApprovalID(p, "baseline")
+	if b := full["budget"].(plan.Object)["baseline"].(plan.Object); b["runs"] != float64(0) || b["max_runs"] != float64(0) {
+		t.Fatal("unexpected automatic baseline budget", b)
+	}
 	code, row := captureCLI(t, append(slices.Clone(limits), "--until", "baseline")...)
+	if b := row["budget"].(plan.Object)["baseline"].(plan.Object); b["runs"] != float64(2) || b["max_runs"] != float64(4) {
+		t.Fatal("incorrect explicit baseline budget", b)
+	}
 	if code != 0 || row["plan_id"] != narrow || row["target"] != "baseline" || row["next_action"] != "confirm_plan" {
 		t.Fatal(code, row["plan_id"], row["target"], row["next_action"])
 	}

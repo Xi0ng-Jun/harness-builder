@@ -245,3 +245,41 @@ func TestCodexDeveloperAndInvalidArgs(t *testing.T) {
 		wantError(t, err, "codex developer supports")
 	}
 }
+
+func TestCodexDeveloperResearcherHome(t *testing.T) {
+	tmp := t.TempDir()
+	rt := fakeRuntime(t, filepath.Join(tmp, "rt"))
+	home := filepath.Join(tmp, "home")
+	brief := filepath.Join(tmp, "BRIEF.md")
+	write(t, brief, "codex brief\n", 0o600)
+	researcher := filepath.Join(tmp, "researcher")
+	write(t, filepath.Join(researcher, "codex-home/AGENTS.md"), "researcher agents\n", 0o644)
+	write(t, filepath.Join(researcher, "codex-home/skills/tip.md"), "researcher tip\n", 0o644)
+	env := []string{
+		"HOME=" + home,
+		"HB_BRIEF=" + brief,
+		"HB_MODEL_URL=http://127.0.0.1:23456",
+		"HB_MODEL_KEY=dev-key",
+		"HB_MODEL=dev-codex",
+		"HB_DEVELOPER_RUNTIME=" + rt,
+		"HB_RESEARCHER=" + researcher,
+	}
+	plan, err := Develop("codex", nil, env)
+	if err != nil {
+		t.Fatalf("Develop: %v", err)
+	}
+	if err := plan.Prepare(); err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	target := filepath.Join(home, ".codex")
+	if raw, err := os.ReadFile(filepath.Join(target, "AGENTS.md")); err != nil || string(raw) != "researcher agents\n" {
+		t.Fatalf("AGENTS.md = %q err=%v", raw, err)
+	}
+	if raw, err := os.ReadFile(filepath.Join(target, "skills/tip.md")); err != nil || string(raw) != "researcher tip\n" {
+		t.Fatalf("skill = %q err=%v", raw, err)
+	}
+	write(t, filepath.Join(researcher, "codex-home/auth.json"), "{}", 0o600)
+	if _, err := Develop("codex", nil, env); err == nil || !strings.Contains(err.Error(), "auth.json") {
+		t.Fatalf("expected auth.json refusal, got %v", err)
+	}
+}

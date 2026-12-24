@@ -16,7 +16,7 @@ CGO_ENABLED=0 go test -count=1 -run '^TestNativeOptimization$' .
 
 ## 从哪里读代码
 
-以工单为例：`connect` 记录哪份提示词可改，`plan --test` 用已知答案检查评分。用户确认计划后，原版先做练习，开发 Agent 再试验不同版本。结果来自保存的运行记录，不采用 Agent 自报的成绩。
+以工单为例：`connect` 记录哪份提示词可改，`plan --test` 用已知答案检查评分。用户确认计划并通过接入检查后，开发 Agent 直接试验不同版本，按需试跑原版。只有显式指定 `--until baseline` 才预跑整套练习。结果来自保存的运行记录，不采用 Agent 自报的成绩。
 
 | 要改什么 | 入口 | 需要守住的行为 |
 | --- | --- | --- |

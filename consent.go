@@ -89,11 +89,19 @@ func describeApproval(p *plan.Plan, row plan.Object) {
 	if resume, ok := row["resume_until"].(string); ok {
 		fmt.Printf("Resume until %s (UTC); no extra time or requests.\n", resume)
 	} else {
-		fmt.Printf("New experiment. Total after approval: %d s (includes setup, access check, baseline, development and delivery).\n", p.Experiment["seconds"])
+		fmt.Printf("New experiment. Total after approval: %d s (includes setup, access check, optional baseline, development and delivery).\n", p.Experiment["seconds"])
 	}
 	budget := row["budget"].(plan.Object)
 	fmt.Printf("Development cap: %v | per run: %v | parallel runs: %v\n", budget["developer"], budget["per_run"], budget["parallel_runs"])
-	fmt.Printf("Access check: 1 run; baseline up to %v runs; delivery up to %v per nomination.\nPlan: %s\n", budget["baseline"].(plan.Object)["max_runs"], budget["delivery_per_nomination"].(plan.Object)["max_runs"], row["plan_id"])
+	baseline := budget["baseline"].(plan.Object)
+	if reused, ok := baseline["reused"]; ok {
+		fmt.Printf("Practice baseline: reuse %v verified runs.\n", reused)
+	} else if row["target"] == "baseline" {
+		fmt.Printf("Practice baseline: up to %v runs.\n", baseline["max_runs"])
+	} else {
+		fmt.Println("No practice pre-run. On-demand v0 runs use the development budget.")
+	}
+	fmt.Printf("Access check: 1 run; delivery up to %v per nomination.\nPlan: %s\n", budget["delivery_per_nomination"].(plan.Object)["max_runs"], row["plan_id"])
 	if target, _ := row["target"].(string); target != "" && target != "deliver" {
 		fmt.Printf("Scope: stops after %s. The same clock keeps running; delivery needs a separate approval.\n", target)
 	}

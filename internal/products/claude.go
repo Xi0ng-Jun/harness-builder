@@ -2,6 +2,7 @@ package products
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -144,6 +145,56 @@ func parseClaudeDeveloperEffort(argv []string) (string, error) {
 	return effort, nil
 }
 
+// claudeResearcherOverlay applies a researcher revision to a Claude Code
+// developer: .claude/ and skills/ are merged into the config dir, CLAUDE.md is
+// appended to the system prompt and settings.json is passed to --settings.
+func claudeResearcherOverlay(researcher, config string, argv []string) ([]string, []Tree, error) {
+	info, err := os.Stat(researcher)
+	if err != nil || !info.IsDir() || isLink(researcher) {
+		return nil, nil, errors.New("researcher folder must be a real directory")
+	}
+	trees := []Tree{}
+	if src := filepath.Join(researcher, ".claude"); lexists(src) {
+		if isLink(src) || !isDir(src) {
+			return nil, nil, errors.New("researcher .claude must be a directory")
+		}
+		if err := checkTree(src); err != nil {
+			return nil, nil, errors.New("researcher .claude " + err.Error())
+		}
+		trees = append(trees, Tree{From: src, To: config})
+	}
+	if src := filepath.Join(researcher, "skills"); lexists(src) {
+		if isLink(src) || !isDir(src) {
+			return nil, nil, errors.New("researcher skills must be a directory")
+		}
+		if err := checkTree(src); err != nil {
+			return nil, nil, errors.New("researcher skills " + err.Error())
+		}
+		trees = append(trees, Tree{From: src, To: filepath.Join(config, "skills")})
+	}
+	if prompt := filepath.Join(researcher, "CLAUDE.md"); lexists(prompt) {
+		info, err := os.Lstat(prompt)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return nil, nil, errors.New("researcher CLAUDE.md must be an ordinary file")
+		}
+		raw, err := os.ReadFile(prompt)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(raw) > 0 {
+			argv = append(argv, "--append-system-prompt", string(raw))
+		}
+	}
+	if settings := filepath.Join(researcher, "settings.json"); lexists(settings) {
+		info, err := os.Lstat(settings)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return nil, nil, errors.New("researcher settings.json must be an ordinary file")
+		}
+		argv = append(argv, "--settings", settings)
+	}
+	return argv, trees, nil
+}
+
 func claudeDeveloper(args []string, e environ) (Plan, error) {
 	effort, err := parseClaudeDeveloperEffort(args)
 	if err != nil {
@@ -166,6 +217,13 @@ func claudeDeveloper(args []string, e environ) (Plan, error) {
 		env["CLAUDE_CODE_EFFORT_LEVEL"] = effort
 	}
 	binary := program(runtime, "claude")
-	return Plan{Argv: append([]string{binary}, claudeArguments(args, model, effort)...), Env: env.list(),
-		Stdin: e["HB_BRIEF"], Dirs: []string{sessions}}, nil
+	argv := append([]string{binary}, claudeArguments(args, model, effort)...)
+	var trees []Tree
+	if researcher, ok := e["HB_RESEARCHER"]; ok && researcher != "" {
+		argv, trees, err = claudeResearcherOverlay(researcher, sessions, argv)
+		if err != nil {
+			return Plan{}, err
+		}
+	}
+	return Plan{Argv: argv, Env: env.list(), Stdin: e["HB_BRIEF"], Dirs: []string{sessions}, Trees: trees}, nil
 }

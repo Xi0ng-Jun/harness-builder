@@ -77,7 +77,7 @@ func runStaticExam(args []string, given string, jsonMode, background, prepareOnl
 			return problem("PLAN_CHANGED", err.Error(), 1)
 		}
 	}
-	result, code := p.Optimization(given, opts.total, opts.dev)
+	result, code := p.Optimization(given, opts.total, opts.dev, "exam")
 	result["target"], result["plan_id"] = "exam", approval
 	if cmd, ok := result["next_command"].([]string); ok {
 		result["next_command"] = append(cmd, "--exam")

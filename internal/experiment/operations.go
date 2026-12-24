@@ -19,6 +19,8 @@ type developer struct {
 	id, dir, workspace, materials, brief string
 	researcher, guide, disabledTool      string
 	workerKey                            string
+	workerBaseEnv                        []string
+	workerOps                            string
 	start                                time.Time
 	used, remaining                      float64
 	slots                                chan struct{}
@@ -226,7 +228,7 @@ func (d *developer) request(id, op string, args Object) (Object, error) {
 		return nil, err
 	}
 	dir := filepath.Join(d.State, "dev/runs", record["run"].(string))
-	row, err := practiceResponse(record, dir, "run_dir")
+	row, err := d.practiceResponse(record, dir, "run_dir")
 	if err != nil {
 		return nil, err
 	}

@@ -343,8 +343,8 @@ def stop_and_resume(cli, env, work, draft):
     try:
         assert cli('stop', code=1)['issues'][0]['code'] == 'NO_EXPERIMENT'
         assert cli('stop', '../other', code=2)['issues']
-        preview = cli('optimize', '--test')
-        launch = cli('optimize', '--accept-plan', preview['plan_id'])
+        preview = cli('optimize', '--test', '--until', 'baseline')
+        launch = cli('optimize', '--until', 'baseline', '--accept-plan', preview['plan_id'])
         assert entered.wait(8)
         status = cli('status')
         assert status['go'] == dict(pid=launch['pid'], what='go'), status
@@ -369,11 +369,11 @@ def stop_and_resume(cli, env, work, draft):
         result = cli('optimize', '--resume', '000001', '--accept-plan', resume['plan_id'], '--foreground')
         assert result['reached'] and result['deadline'] == launch['deadline']
         costs = cli('results')['costs']
-        assert costs['baseline']['requests'] == 2 and costs['access_checks']['requests'] == 1
+        assert costs['baseline']['requests'] == 1 and costs['access_checks']['requests'] == 1
         assert not any(cli('verify').values())
         entered.clear()
         release.clear()
-        pause_at = len(stub.received) + 5
+        pause_at = len(stub.received) + 3
         preview = cli('optimize')
         launch = cli('optimize', '--accept-plan', preview['plan_id'])
         assert entered.wait(8) and cli('status')['in_use']['what'] == 'delivery'
@@ -460,7 +460,7 @@ print(json.dumps({'exact': value, 'detail': 'private detail'}))
         assert not stub.received and not (work / '.hb/experiments').exists()
         trial = cli('try', 'D01', code=1)
         assert cli('try', 'D01', '--accept-plan', trial['plan_id'])['score'] == 7
-        done = cli(*launch)
+        done = precompute_then_deliver(cli)
         assert done['reached'] and len(stub.received) == 6
         state = work / '.hb/experiments/000001/state'
         scene = state / 'frozen/scenario'
@@ -666,7 +666,7 @@ print(Path('output').read_text())
         trial = cli('try', 'D01', code=1)
         assert cli('try', 'D01', '--accept-plan', trial['plan_id'])['score'] == 1
         done = cli(*launch)
-        assert done['reached'] and len(stub.received) == 6, done
+        assert done['reached'] and len(stub.received) == 4, done
         state = work / '.hb/experiments/000001/state'
         assert not (state / 'frozen/scenario/runtime/run').exists()
         assert (work / 'prompt.txt').read_bytes() == original and changed.read_bytes() == source
@@ -759,7 +759,7 @@ def table_project(cli, env, work, reference, separate):
         expected = trial._cases(work, tasks)(first)
         assert expected.items() <= trial.read(work)[0].items()
         done = cli(*launch)
-        assert done['reached'] and len(seen) == 6 and all('canary' not in body for body in seen)
+        assert done['reached'] and len(seen) == 4 and all('canary' not in body for body in seen)
         state = work / '.hb/experiments/000001/state'
         scene = state / 'frozen/scenario'
         question = rows[0]['question']
@@ -835,17 +835,17 @@ def deliveries(cli, env, work, flags):
             else:
                 assert launch['reached'] and launch['output']
             assert [s['step'] for s in launch['steps']] == ['check', 'baseline', 'develop', 'deliver']
-            assert all(not s['skipped'] for s in launch['steps'])
-            assert len(launch['steps'][1]['result']['runs']) == 2
+            assert [s['skipped'] for s in launch['steps']] == [False, True, False, False]
+            assert launch['steps'][1]['result'] is None
             assert launch['steps'][3]['result']['outcome'] == 'passed'
             result = cli('results', number)
             assert result['stage'] == 'delivered' and result['candidate'] == 'v2', result
             assert result['outcome']['deadline'] == launch['deadline'] and not result['exams']
-            assert result['baseline']['covered'] == 2 and result['development_runs'] == 1
+            assert result['baseline']['covered'] == 0 and result['development_runs'] == 1
             assert result['practice']['common'] == 0 and result['practice']['delta'] is None
             assert result['practice']['unverified'] == ['D01', 'D02']
             costs = result['costs']
-            assert costs['access_checks']['requests'] == 1 and costs['baseline']['requests'] == 2
+            assert costs['access_checks']['requests'] == 1 and costs['baseline']['requests'] == 0
             assert costs['development']['total']['requests'] == 3 and costs['delivery_trials']['requests'] == 1
             assert result['remaining_after_settled_usage']['requests'] == 37
             output = Path(result['output'])
@@ -863,7 +863,7 @@ def deliveries(cli, env, work, flags):
             assert edits[-1]['feedback']['task'] == 'D01' and edits[-1]['files']['prompt.txt'] == 'Candidate'
             assert all({k.split('/')[0] for k in edit['practice']} == {'D01', 'D02'} for edit in edits)
             assert cli('optimize', '--resume', number, code=1)['issues'][0]['code'] == 'ALREADY_DELIVERED'
-            assert len(stub.received) - before == 7
+            assert len(stub.received) - before == 5
             (output / 'harness/prompt.txt').write_text('changed')
             assert cli('results')['output'] is None
             exported = work / f'export-{number}'
@@ -886,7 +886,7 @@ def deliveries(cli, env, work, flags):
             meta.write_text('{}')
             assert cli('verify', code=1)['harness_versions']
             assert cli('export', str(work / 'broken'), code=1)['issues'][0]['code'] == 'EXPORT_REFUSED'
-            assert not (work / 'broken').exists() and len(stub.received) - before == 7
+            assert not (work / 'broken').exists() and len(stub.received) - before == 5
         stub.fail_status = 503
         plan = cli(*flags)
         failed = cli(*flags, '--foreground', '--accept-plan', plan['plan_id'], code=1)
@@ -1232,6 +1232,14 @@ def staged_cycle(cli, env, work, draft):
         stub.stop()
 
 
+def precompute_then_deliver(cli):
+    plan = cli('optimize', '--test', '--until', 'baseline')
+    first = cli('optimize', '--until', 'baseline', '--foreground', '--accept-plan', plan['plan_id'])
+    assert first['reached']
+    resume = ('optimize', '--resume', plan['experiment']['id'])
+    return cli(*resume, '--foreground', '--accept-plan', cli(*resume)['plan_id'])
+
+
 def baseline_cycle(cli, env, work, draft):
     from harness_builder import baseline_import
     from harness_builder.ledger import Ledger
@@ -1242,8 +1250,7 @@ def baseline_cycle(cli, env, work, draft):
     try:
         cli('connect', '--apply', data=draft)
         assert cli('doctor')['ready'] and not stub.received
-        plan = cli('optimize', '--test')
-        first = cli('optimize', '--foreground', '--accept-plan', plan['plan_id'])
+        first = precompute_then_deliver(cli)
         assert first['reached']
         page = Path(cli('view', '--experiment', '000001'))
         assert page.stat().st_mode & 0o777 == 0o600 and 'private-canary' not in page.read_text()
@@ -1474,7 +1481,9 @@ def batch_cycle(cli, env, work, draft):
         assert requests[4]['observation']['result'] == first
         assert [entry['data'] for entry in ledger.entries('batch_done')] == [first, second]
         assert [child['task'] for child in first['children']] == tasks
-        assert first['practice_review']['common'] == 2 and len(second['children']) == 1
+        review = first['practice_review']
+        assert review['common'] == 0 and review['delta'] is None
+        assert review['gaps']['missing_left'] == 2 and len(second['children']) == 1
         children = first['children'] + second['children']
         assert all(row['status'] == 'finished' and row['score'] == 0 for row in children)
         assert len({row['run'] for row in children}) == 3
@@ -1548,7 +1557,7 @@ def prediction_cycle(cli, env, work, draft):
     revision = dict(why='private revision', min=0, max=0, revises='s0001')
     replies = [dict(op='score', args=dict(task='D01', submission='{}', expect=expect)),
                dict(files={'prompt.txt': 'Test'}, reason='test', test='D01', expect=revision),
-               dict(op='history', args=dict(task='D01', offset=1, limit=1)),
+               dict(op='history', args=dict(task='D01', offset=0, limit=1)),
                dict(op='predictions', args=dict(task='D01', limit=1)),
                dict(op='predictions', args=dict(offset=1)),
                dict(files={}, reason='test')]
@@ -1568,7 +1577,7 @@ def prediction_cycle(cli, env, work, draft):
         assert probe['id'] == 's0001' and probe['prediction'] == dict(expect=expect, actual=0, outcome='missed', matches=[1])
         tested = requests[2]['feedback']
         assert tested['prediction'] == dict(expect=revision, actual=0, outcome='met')
-        assert tested['practice_review']['common'] == 1 and 'misses_without_rerun' not in tested['practice_review']
+        assert tested['practice_review']['common'] == 0 and 'misses_without_rerun' not in tested['practice_review']
         run = tested['run']
         history = requests[3]['observation']['result']
         assert history['rows'][0]['run'] == run and history['next_offset'] is None
@@ -1731,8 +1740,8 @@ def research_methods(cli, env, work, draft):
             brief = (state / 'sessions/s0001/BRIEF.md').read_text()
             assert '{snapshot}' not in brief and '{bin}' not in brief and brief in requests[0]['system']
             snapshot = json.loads(next(line for line in brief.splitlines() if line.startswith('{"baseline_gaps"')))
-            assert snapshot['baseline_gaps'] == [] and snapshot['workspace_version'] == 'v0'
-            assert len(snapshot['recent_runs']) == 2 and snapshot['prior_sessions'] == 0
+            assert snapshot['baseline_gaps'] == ['D01', 'D02'] and snapshot['workspace_version'] == 'v0'
+            assert snapshot['recent_runs'] == [] and snapshot['prior_sessions'] == 0
             if mode != 'v1':
                 assert '{{"why"' not in brief and (state / 'sessions/s0001/engineering.md').is_file()
             summary = cli('results')
@@ -1745,7 +1754,7 @@ def research_methods(cli, env, work, draft):
                 resumed = (state / 'sessions/s0002/BRIEF.md').read_text()
                 handoff = json.loads(next(line for line in resumed.splitlines() if line.startswith('{"baseline_gaps"')))
                 assert handoff['prior_sessions'] == 1 and handoff['used_seconds'] > 0
-                assert handoff['workspace_version'] == 'v1' and handoff['practice_reviews']['v1']['common'] == 1
+                assert handoff['workspace_version'] == 'v1' and handoff['practice_reviews']['v1']['common'] == 0
         print('PASS: frozen research methods, practice snapshots, time-only budget and explicit fallback')
     finally:
         stub.stop()

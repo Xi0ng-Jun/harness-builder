@@ -1,4 +1,4 @@
-"""Offline Harbor Claude Code solver templates (network_mode=none + loopback Unix socket bridge + 64k max_output_tokens)."""
+"""Offline Harbor Claude Code solver templates (network_mode=none + loopback Unix socket bridge + stock defaults)."""
 
 CLAUDE_RUN_PY = '''#!/usr/bin/env python3
 """One official ALW Harbor task, run by Claude Code inside an offline container via Unix socket bridge."""
@@ -417,7 +417,7 @@ if __name__ == "__main__":
 '''
 
 CLAUDE_GUARD_PY = '''#!/usr/bin/env python3
-"""Enforce fixed model, effort=max, and max_output_tokens=65536 on Claude Code launches."""
+"""Enforce fixed model, effort=max, and optional max_output_tokens on Claude Code launches."""
 import json
 import os
 import sys
@@ -467,16 +467,24 @@ if __name__ == "__main__":
     main()
 '''
 
-CLAUDE_V0_MANIFEST = """# Claude Code ALW Harness (v0)
+CLAUDE_V0_MANIFEST = """# What is in this folder
 
-Editable files in this directory:
-- `CLAUDE.md`: optional instructions appended via `--append-system-prompt` when non-empty.
-- `settings.json`: optional Claude Code settings passed via `--settings` when non-empty.
-- `bin/`: optional helper tools added to `PATH`.
-- `start`: executable entry script invoked in `/alb-workspace` with the task prompt on `stdin`; launches Claude Code through `$HB_CLAUDE`.
+Nothing is added yet: this is the general agent (Claude Code) as it is.
+
+- `start`: launches Claude Code with the arguments and the task instruction it is given.
+  It also wires three places into the launch; all three are empty, so they change nothing.
+  - `CLAUDE.md`: appended to the system prompt when not empty.
+  - `settings.json`: passed as Claude Code settings when not empty.
+  - `bin/`: put on the agent's PATH.
 """
 
 CLAUDE_V0_START = """#!/bin/sh
+# Starting point: Claude Code as it is. The three places below are empty.
+#   CLAUDE.md      text added to the system prompt, when not empty
+#   settings.json  Claude Code settings (hooks and so on), when not empty
+#   bin/           programs on the agent's PATH
+# The arguments and stdin (the task instruction) come from the run command; $HB_CLAUDE
+# launches Claude Code; $HB_AGENT_SECONDS is the time this script has.
 D=$(cd "$(dirname "$0")" && pwd)
 PATH="$D/bin:$PATH"; export PATH
 [ -s "$D/CLAUDE.md" ] && set -- "$@" --append-system-prompt "$(cat "$D/CLAUDE.md")"

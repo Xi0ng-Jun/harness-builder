@@ -14,7 +14,7 @@ import (
 
 // Only the fixed scorer's public JSON can supply a measurement. In particular
 // the failure penalty used in aggregate comparisons is not an observation.
-func observePrediction(dir string, record, expect Object) Object {
+func observePrediction(path string, record, expect Object) Object {
 	_, run := record["run"]
 	if run {
 		invalid, _ := record["invalid"].(Object)
@@ -31,13 +31,9 @@ func observePrediction(dir string, record, expect Object) Object {
 		return measuredPrediction(expect, record["score"])
 	}
 	if !custom {
-		metric = "score"
+		return measuredPrediction(expect, record["score_value"])
 	}
-	path := filepath.Join(dir, "score/score.json")
-	if real, err := filepath.EvalSymlinks(path); err != nil || real != path {
-		return unknownPrediction(expect, "no_measurement")
-	}
-	if st, err := os.Lstat(path); err != nil || !st.Mode().IsRegular() {
+	if !regularScoreFile(path) {
 		return unknownPrediction(expect, "no_measurement")
 	}
 	raw, err := os.ReadFile(path)
@@ -53,6 +49,14 @@ func observePrediction(dir string, record, expect Object) Object {
 		value = obj[part]
 	}
 	return measuredPrediction(expect, value)
+}
+
+func regularScoreFile(path string) bool {
+	if real, err := filepath.EvalSymlinks(path); err != nil || real != path {
+		return false
+	}
+	st, err := os.Lstat(path)
+	return err == nil && st.Mode().IsRegular()
 }
 
 type predictionEntry struct {

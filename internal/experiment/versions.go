@@ -3,6 +3,7 @@ package experiment
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -44,11 +45,18 @@ func scenarioCandidate(path string) (string, error) {
 	if real, err := filepath.EvalSymlinks(path); err != nil || real != path {
 		return "", errors.New("invalid harness directory")
 	}
-	err := filepath.WalkDir(path, func(file string, e os.DirEntry, err error) error {
+	if err := validateCandidateFiles(os.DirFS(path)); err != nil {
+		return "", err
+	}
+	return identity.Tree(path)
+}
+
+func validateCandidateFiles(tree fs.FS) error {
+	return fs.WalkDir(tree, ".", func(file string, e os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if file == path {
+		if file == "." {
 			return nil
 		}
 		if e.Name() == "__pycache__" || e.Name() == ".git" {
@@ -62,14 +70,10 @@ func scenarioCandidate(path string) (string, error) {
 			return err
 		}
 		if !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 {
-			return errors.New("harness may contain only regular files and directories")
+			return errors.New("candidate may contain only regular files and directories")
 		}
 		return nil
 	})
-	if err != nil {
-		return "", err
-	}
-	return identity.Tree(path)
 }
 
 // A trailing slash authorizes a subtree. A file, or the parent of an

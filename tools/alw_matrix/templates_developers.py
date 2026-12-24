@@ -61,10 +61,22 @@ def bridge_for(port: int, key: str):
 
 
 INNER_BOOT = r"""
-import json, os, re, socket, subprocess, sys, tempfile, threading, time
+import json, os, re, shutil, socket, stat, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 sys.path.insert(0, "/opt/hb-container")
 from forward import Server, Handler
+
+def copy_checked_tree(src: Path, dst: Path) -> None:
+    if src.is_symlink() or not src.is_dir():
+        sys.exit(f"researcher overlay {src} must be a real directory")
+    for root, dirs, files in os.walk(src, followlinks=False):
+        rp = Path(root)
+        for name in [*dirs, *files]:
+            p = rp / name
+            st = p.lstat()
+            if stat.S_ISLNK(st.st_mode) or (not stat.S_ISDIR(st.st_mode) and not stat.S_ISREG(st.st_mode)):
+                sys.exit(f"unsafe link or special file in researcher overlay: {p}")
+    shutil.copytree(src, dst, dirs_exist_ok=True, symlinks=False)
 
 bridge = Path("/opt/hb-bridge")
 key = (bridge / "credential").read_text()
@@ -74,17 +86,21 @@ threading.Thread(target=proxy.serve_forever, daemon=True).start()
 local_url = f"http://127.0.0.1:{proxy.server_address[1]}"
 
 ws = Path(os.environ["HB_WORKSPACE"])
-(ws / ".home").mkdir(parents=True, exist_ok=True)
+run_cwd = Path.cwd()
+is_worker = bool(os.environ.get("HB_WORKER"))
+home_root = (run_cwd / "home") if is_worker else (ws / ".home")
+home_root.mkdir(parents=True, exist_ok=True)
 (ws / "sessions").mkdir(parents=True, exist_ok=True)
 stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
 product = os.environ["HB_DEV_PRODUCT"]
 model = os.environ["HB_MODEL"]
 effort = os.environ["HB_DEV_EFFORT"]
-env = dict(os.environ, HOME=str(ws / ".home"), HB_MODEL_URL=local_url, HB_MODEL_KEY=key,
+rdir = Path(os.environ["HB_RESEARCHER"]) if os.environ.get("HB_RESEARCHER") else None
+env = dict(os.environ, HOME=str(home_root), HB_MODEL_URL=local_url, HB_MODEL_KEY=key,
            NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost")
 
 if product == "claude-code":
-    cfg_dir = ws / ".home/.claude"
+    cfg_dir = home_root / ".claude"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     for slot in __MODEL_SLOTS__:
         env[slot] = model
@@ -104,9 +120,26 @@ if product == "claude-code":
         env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = os.environ["HB_DEV_MAX_OUTPUT_TOKENS"]
     argv = ["/opt/claude-code/bin/claude", "--print", "--verbose", "--output-format", "stream-json",
             "--model", model, "--permission-mode", "bypassPermissions", "--effort", effort]
-    out_path = ws / "sessions" / f"{stamp}-claude.jsonl"
+    if rdir and rdir.is_dir():
+        if (rdir / ".claude").exists():
+            copy_checked_tree(rdir / ".claude", cfg_dir)
+        if (rdir / "skills").exists():
+            copy_checked_tree(rdir / "skills", cfg_dir / "skills")
+        cmd_md = rdir / "CLAUDE.md"
+        if cmd_md.exists():
+            if cmd_md.is_symlink() or not cmd_md.is_file():
+                sys.exit("researcher CLAUDE.md must be an ordinary file")
+            txt = cmd_md.read_text(encoding="utf-8")
+            if txt:
+                argv += ["--append-system-prompt", txt]
+        settings_json = rdir / "settings.json"
+        if settings_json.exists():
+            if settings_json.is_symlink() or not settings_json.is_file():
+                sys.exit("researcher settings.json must be an ordinary file")
+            argv += ["--settings", str(settings_json)]
+    out_path = (run_cwd / "claude-worker.jsonl") if is_worker else (ws / "sessions" / f"{stamp}-claude.jsonl")
 elif product == "dsh":
-    dsh_home = ws / ".home/.dsh"
+    dsh_home = home_root / ".dsh"
     dsh_home.mkdir(parents=True, exist_ok=True)
     overlay = dsh_home / f"route-{stamp}.yml"
     overlay.write_text(json.dumps([
@@ -124,8 +157,7 @@ elif product == "dsh":
     env.update(DSH_HOME=str(dsh_home), DSH_TELEMETRY_DISABLED="1", DEEPSEEK_BASE_URL=local_url)
     plugins = []
     source = "/opt/hb-dsh-stock"
-    if env.get("HB_RESEARCHER"):
-        rdir = Path(env["HB_RESEARCHER"])
+    if rdir and rdir.is_dir():
         patch = rdir / "plugins/cordis.patch.json"
         if patch.is_file():
             plugins = ["--patch", str(patch)]
@@ -134,13 +166,25 @@ elif product == "dsh":
     env["HB_HARNESS"] = source
     argv = ["/opt/hb-dsh/bin/dsh-from-snapshot", "headless", *plugins, "--patch", str(overlay),
             "--json", "--permission-mode", "danger-full-access", "--approval-policy", "never", "-"]
-    out_path = ws / "sessions" / f"{stamp}-dsh.ndjson"
+    out_path = (run_cwd / "dsh-worker.ndjson") if is_worker else (ws / "sessions" / f"{stamp}-dsh.ndjson")
 else:
     sys.exit(f"unsupported developer product: {product}")
 
+custom_start = None
+if rdir and (rdir / "start").exists():
+    st_path = rdir / "start"
+    st_mode = st_path.lstat().st_mode
+    if not stat.S_ISLNK(st_mode) and stat.S_ISREG(st_mode) and (st_mode & 0o111):
+        custom_start = st_path
+
 try:
-    with open(os.environ["HB_BRIEF"], "rb") as brief, out_path.open("wb") as out:
-        rc = subprocess.run(argv, cwd=str(ws), env=env, stdin=brief, stdout=out).returncode
+    with tempfile.TemporaryDirectory(prefix="hb-inner-bin-") as inner_bin:
+        ibin = Path(inner_bin)
+        (ibin / "base.json").write_text(json.dumps(argv), encoding="utf-8")
+        env["HB_BIN"] = str(ibin)
+        launch_argv = [str(custom_start)] if custom_start else argv
+        with open(os.environ["HB_BRIEF"], "rb") as brief, out_path.open("wb") as out:
+            rc = subprocess.run(launch_argv, cwd=str(run_cwd), env=env, stdin=brief, stdout=out).returncode
 finally:
     proxy.shutdown()
 sys.exit(rc)
@@ -175,11 +219,22 @@ def main():
             mat_src = bridge / "empty-materials"
             mat_src.mkdir(parents=True, exist_ok=True)
 
-        # IMPORTANT: brief.parent (sessions/sNNNN) is the parent of ops (sessions/sNNNN/ops),
-        # so brief.parent MUST be mounted ro BEFORE ops/requests is mounted rw on top of it!
-        mounts = [
-            (ws, ws, "rw"),
-            (brief.parent, brief.parent, "ro"),
+        # For main sessions brief.parent is sessions/sNNNN (outside ws) and must be
+        # mounted ro BEFORE ops/requests is mounted rw on top of it. For `hb worker`,
+        # brief.parent is ws/research/workers/worker-XXXX (already inside rw ws), so
+        # we must NOT mount brief.parent ro or the worker could not write result.md.
+        run_cwd = Path.cwd().resolve()
+        mounts = [(ws, ws, "rw")]
+        if not brief.parent.is_relative_to(ws):
+            mounts.append((brief.parent, brief.parent, "ro"))
+        root_brief = os.environ.get("HB_ROOT_BRIEF")
+        if root_brief:
+            rb_path = Path(root_brief).resolve()
+            if rb_path.is_file() and not rb_path.is_relative_to(ws) and (
+                brief.parent.is_relative_to(ws) or not rb_path.is_relative_to(brief.parent)
+            ):
+                mounts.append((rb_path, rb_path, "ro"))
+        mounts += [
             (ops / "requests", ops / "requests", "rw"),
             (ops / "responses", ops / "responses", "ro"),
             (tasks, tasks, "ro"),
@@ -187,6 +242,7 @@ def main():
             (records, records, "ro"),
             (versions, versions, "ro"),
             (hb_bin, Path("/usr/local/bin/hb"), "ro"),
+            (hb_bin, Path("/usr/local/bin/hb-base"), "ro"),
             (c.HERE / "container", Path("/opt/hb-container"), "ro"),
         ]
         if hb_bin != Path("/usr/local/bin/hb"):
@@ -211,7 +267,7 @@ def main():
 
         argv = ["docker", "run", "--rm", "--init", "--name", cname, "--network", "none",
                 "--user", uid_gid, "--cpus", str(dev["cpus"]), "--memory", str(dev["memory"]),
-                "-w", str(ws), "--entrypoint", dev["python"]]
+                "-w", str(run_cwd), "--entrypoint", dev["python"]]
         for src, dst, mode in all_mounts:
             opt = f"type=bind,src={src},dst={dst}" + (",readonly" if mode == "ro" else "")
             argv += ["--mount", opt]
@@ -232,7 +288,7 @@ def main():
         }
         if dev.get("max_output_tokens"):
             pass_env["HB_DEV_MAX_OUTPUT_TOKENS"] = str(dev["max_output_tokens"])
-        for opt_var in ("HB_RESEARCHERS", "HB_RESEARCHER", "HB_DISABLED_TOOL"):
+        for opt_var in ("HB_RESEARCHERS", "HB_RESEARCHER", "HB_DISABLED_TOOL", "HB_WORKER", "HB_ROOT_BRIEF"):
             if os.environ.get(opt_var):
                 pass_env[opt_var] = os.environ[opt_var]
         for k, v in pass_env.items():

@@ -106,7 +106,9 @@ reply = json.loads(result.stdout)
 
 用户给的是**正式优化时间**时，创建项目不附加 `--time-limit`。时间口径不明确先问；如用户要求从委托起总共 30 分钟，走下节共享时限流程，不要改成另算 30 分钟。本机文件项目不能盲考。`preview_optimization` 表示需另行预览，`next_command` 已含 `--json` 时不要重复插入。只做接入时不要继续。
 
-1. 用 `hb-host --json optimize --time-limit 30m` 预览。验证证据缺失时会返回 1；获准在当前账户下验题后加 `--test`，不调用模型。确认 `launch_ready=true`、原判卷和预期一致、分组和材料正确，向用户报告实际验证结果、未覆盖项、两端模型、预算、`experiment.id` 和 `plan_id`。正式总时间包含冻结、接入检查、基线、开发和交付。默认用总时间替代 `developer.hours`，保留开发请求数和单次限制；有更短开发上限时预览和启动都传 `--development-time 10m`。
+默认通过接入检查后直接开发，不预跑整套练习。开发 Agent 按需用 `hb run TASK --version v0` 试跑原版，占开发预算。需要完整预跑时，预览和批准都加 `--until baseline`，再用 `--resume` 重新预览并批准开发。`practice.common=0` 且 `delta=null` 表示没有可比证据，不报告为零提升。
+
+1. 用 `hb-host --json optimize --time-limit 30m` 预览。验证证据缺失时会返回 1；获准在当前账户下验题后加 `--test`，不调用模型。确认 `launch_ready=true`、原判卷和预期一致、分组和材料正确，向用户报告实际验证结果、未覆盖项、两端模型、预算、`experiment.id` 和 `plan_id`。正式总时间包含冻结、接入检查、可选基线预跑、开发和交付。默认用总时间替代 `developer.hours`，保留开发请求数和单次限制；有更短开发上限时预览和启动都传 `--development-time 10m`。
 2. 获得对本轮具体计划的批准后才运行 `hb-host --json optimize --time-limit 30m --accept-plan ID`，ID 必须是同选项预览的 `plan_id`。默认后台运行，不开考。输入、实验编号或预算变化时重新核对并取得新批准，不可沿用 `plan` 或旧实验编号。
 3. 用 `hb-host --json results 编号` 跟踪。`results --list` 列出编号实验。记录 `baseline` 的覆盖和均分、`development_runs`、`scorings`、候选与可比成绩、`outcome` 原因、`output` 和考试状态。单独判卷不等于完成了一次开发试跑；未交付就保留原版，不声称提分。
 4. 已中断且仍有预算时，`hb-host --json optimize --resume 编号` 预览，确认许可后同命令加 `--accept-plan ID`。不追加时间或请求。到期先汇报，不擅自新开实验。原有 `go` 实验用 `hb-host --state state --json results`，不要混用两种状态。

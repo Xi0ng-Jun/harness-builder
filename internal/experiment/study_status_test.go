@@ -78,6 +78,29 @@ func studyStatusTestBaselineEvents(t *testing.T, score any, run string) []ledger
 	}
 }
 
+func TestStudyStatusCheckDoesNotImplyBaseline(t *testing.T) {
+	root := t.TempDir()
+	spec := Object{"name": "r001", "method": "research-v2"}
+	reg := Object{"plan_id": "plan-1", "rounds": []any{spec}}
+	studyStatusTestAppend(t, filepath.Join(root, "ledger"), studyStatusTestEntry(t, "study_registered", reg))
+	dir := filepath.Join(root, "rounds/r001/ledger")
+	studyStatusTestAppend(t, dir, studyStatusTestEntry(t, "study_round", studyStatusTestMarker(spec)),
+		studyStatusTestEntry(t, "check_finished", Object{"ok": true}))
+	check := func(want string) {
+		t.Helper()
+		status, err := StudyStatus(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := status["rounds"].([]any)[0].(Object)["phase"]; got != want {
+			t.Fatalf("phase = %v, want %s", got, want)
+		}
+	}
+	check("setup")
+	studyStatusTestAppend(t, dir, studyStatusTestEntry(t, "run_started", Object{"area": "dev", "pool": "baseline"}))
+	check("baseline")
+}
+
 func TestStudyStatusDevelopmentBaselineAndBusy(t *testing.T) {
 	root := t.TempDir()
 	spec1 := Object{"name": "r001", "method": "research-v2", "arm": "fresh", "pair": 1}

@@ -14,7 +14,8 @@ hb-host --json results 000001
 
 再看看其他工单。原来分对的那些还对吗？每张工单用了多少次模型请求？
 
-- 在 `baseline` 里看原版做过哪些题，挑两版都做过的题逐一比较。
+- `baseline` 只统计显式预跑或导入的原版记录。开发时按需试跑的 `v0` 计入 `development_runs`，同样可以参与比较。
+- `practice.common` 是同条件下原版和候选版可配对的题数。没有可配对的题时，`common` 为 0，`delta` 为 `null`，不能据此判断是否提分。
 - `outcome` 为 `passed` 时，`output` 指向交付目录。
 - 想看看换一批工单表现如何，可以让两版参加同一场[盲考](../reference/architecture.md)。
 

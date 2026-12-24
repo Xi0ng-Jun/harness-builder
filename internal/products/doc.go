@@ -41,6 +41,8 @@
 //	HB_BRIEF             file placed on the product's stdin
 //	HB_MODEL, HB_MODEL_URL, HB_MODEL_KEY
 //	HOME                 product home parent (codex falls back to HB_WORKSPACE)
-//	HB_RESEARCHER        dsh only: researcher folder with plugins/ and product/
+//	HB_RESEARCHER        researcher folder: claude-code reads .claude/, skills/,
+//	                     CLAUDE.md and settings.json; codex reads codex-home/;
+//	                     dsh reads plugins/ and product/
 //	HB_DSH_STOCK         dsh only: stock source used when HB_RESEARCHER has no product/
 package products

@@ -172,15 +172,9 @@ func (d *developer) prepare() error {
 	return configfile.Create(d.brief, []byte(rendered))
 }
 
-func (d *developer) hasCustomResearcherStart() bool {
-	if d.researcher == "" || d.Plan.Method["name"] != "research-v2" || os.Getenv("HB_TRUSTED_NATIVE") != "1" {
-		return false
-	}
-	info, err := os.Lstat(filepath.Join(d.researcherPath(d.researcher), "start"))
-	return err == nil && info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 && info.Mode()&0o111 != 0
-}
-
-func (d *developer) developerCommand() []string {
+// baseDeveloperCommand is the developer adapter without a researcher start
+// override. hb-base runs it from base.json.
+func (d *developer) baseDeveloperCommand() []string {
 	if d.Plan.Scenario != nil {
 		return d.Plan.DeveloperCommand()
 	}
@@ -198,10 +192,128 @@ func (d *developer) developerCommand() []string {
 		}
 		return argv
 	}
-	if d.hasCustomResearcherStart() {
-		return []string{filepath.Join(d.researcherPath(d.researcher), "start")}
-	}
 	return []string{d.Plan.Executable, "_developer"}
+}
+
+// customStart returns the executable researcher start for version ("draft"
+// uses the workspace draft), or "" when there is none.
+func (d *developer) customStart(version string) string {
+	if d.Plan.Method["name"] != "research-v2" || os.Getenv("HB_TRUSTED_NATIVE") != "1" {
+		return ""
+	}
+	folder := ""
+	switch version {
+	case "":
+		return ""
+	case "draft":
+		folder = filepath.Join(d.workspace, "researcher")
+	default:
+		folder = d.researcherPath(version)
+	}
+	info, err := os.Lstat(filepath.Join(folder, "start"))
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
+		return ""
+	}
+	return filepath.Join(folder, "start")
+}
+
+func (d *developer) hasCustomResearcherStart() bool {
+	return d.researcher != "" && d.customStart(d.researcher) != ""
+}
+
+func (d *developer) developerCommand() []string {
+	if start := d.customStart(d.researcher); start != "" {
+		return []string{start}
+	}
+	return d.baseDeveloperCommand()
+}
+
+// writeBaseConfig records the original adapter in binDir/base.json so
+// hb-base can restart it from a custom researcher start or worker.
+func (d *developer) writeBaseConfig(binDir string) error {
+	raw, err := json.Marshal(d.baseDeveloperCommand())
+	if err != nil {
+		return err
+	}
+	return configfile.Create(filepath.Join(binDir, "base.json"), append(raw, '\n'))
+}
+
+// prepareTools installs hb and hb-base and records base.json once per session.
+func (d *developer) prepareTools() error {
+	binDir := filepath.Join(d.dir, "bin")
+	if err := hbclient.Install(binDir, d.Plan.Executable); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(filepath.Join(binDir, "base.json")); errors.Is(err, os.ErrNotExist) {
+		return d.writeBaseConfig(binDir)
+	} else if err != nil {
+		return err
+	}
+	return nil
+}
+
+// workerEnvironment derives one delegated worker's environment from the main
+// session: same gateway, ops, workspace and product settings, with a private
+// HOME, brief and researcher revision.
+func (d *developer) workerEnvironment(home, brief, folder, name, ops string) []string {
+	skip := map[string]bool{"PATH": true, "HOME": true, "HB_BRIEF": true, "HB_WORKER": true,
+		"HB_RESEARCHER": true, "HB_OPS": true, "HB_MODEL_KEY": true, "HB_ROOT_BRIEF": true, "HB_BIN": true}
+	binDir := filepath.Join(d.dir, "bin")
+	path := ""
+	out := make([]string, 0, len(d.workerBaseEnv)+9)
+	for _, kv := range d.workerBaseEnv {
+		k, v, _ := strings.Cut(kv, "=")
+		if skip[k] {
+			if k == "PATH" {
+				path = v
+			}
+			continue
+		}
+		out = append(out, kv)
+	}
+	if path == "" || path == "/no-tools" {
+		path = binDir + ":/usr/bin:/bin"
+	} else if !strings.HasPrefix(path+":", binDir+":") {
+		path = binDir + ":" + path
+	}
+	out = append(out, "PATH="+path, "HOME="+home, "HB_BRIEF="+brief,
+		"HB_WORKER="+name, "HB_RESEARCHER="+folder, "HB_OPS="+ops, "HB_MODEL_KEY="+d.workerKey,
+		"HB_BIN="+binDir)
+	if d.Plan.Method["name"] == "research-v2" {
+		out = append(out, "HB_ROOT_BRIEF="+filepath.Join(d.dir, "rules.md"))
+	}
+	return out
+}
+
+// opEventSink records operations-server traffic into the session ledger.
+func (d *developer) opEventSink(errCh chan<- error) func(opsserver.Event) {
+	return func(ev opsserver.Event) {
+		var rec event
+		switch ev.Kind {
+		case "op_refused":
+			rec = event{"op_refused", Object{"id": ev.ID, "error": ev.Error}}
+		case "op_request":
+			args := ev.Args
+			if args == nil {
+				args = Object{}
+			}
+			rec = event{"op_request", Object{"id": ev.ID, "op": ev.Op, "args": args}}
+		case "op_done":
+			var problem any
+			if !ev.OK && ev.Error != "" {
+				problem = ev.Error
+			}
+			rec = event{"op_done", Object{"id": ev.ID, "op": ev.Op, "ok": ev.OK, "error": problem}}
+		default:
+			return
+		}
+		if err := d.append(rec); err != nil && errCh != nil {
+			select {
+			case errCh <- err:
+			default:
+			}
+		}
+	}
 }
 
 func (d *developer) launch(key string) (int, error) {
@@ -221,13 +333,24 @@ func (d *developer) launch(key string) (int, error) {
 	if d.Plan.Project.Developer.Product != "portable" || d.hasCustomResearcherStart() {
 		return d.launchExternal(child, key, stderr)
 	}
+	binDir := filepath.Join(d.dir, "bin")
 	cmd := exec.CommandContext(child, d.Plan.Executable, "_developer")
 	cmd.Dir, cmd.Stderr = d.workspace, stderr
 	env := []string{"PATH=/no-tools", "HB_MODEL_KEY=" + key, "HB_MODEL_URL=" + d.url, "HB_MODEL=" + d.Plan.Project.Developer.Model,
-		"HB_OPS=@stdio", "HB_BRIEF=" + d.brief, "HB_TASKS=" + d.practiceDir(), "HB_WORKSPACE=" + d.workspace, "HB_MATERIALS=" + d.materials}
+		"HB_OPS=@stdio", "HB_BRIEF=" + d.brief, "HB_TASKS=" + d.practiceDir(), "HB_WORKSPACE=" + d.workspace, "HB_MATERIALS=" + d.materials,
+		"HB_BIN=" + binDir}
+	if d.Plan.Method["name"] == "research-v2" {
+		env = append(env, "HB_RESEARCHERS="+filepath.Join(d.State, "researcher/versions"),
+			"HB_ROOT_BRIEF="+filepath.Join(d.dir, "rules.md"))
+	}
+	if d.researcher != "" {
+		env = append(env, "HB_RESEARCHER="+d.researcherPath(d.researcher))
+	}
 	if d.disabledTool != "" {
 		env = append(env, "HB_DISABLED_TOOL="+d.disabledTool)
 	}
+	d.workerBaseEnv = slices.Clone(env)
+	d.workerOps = ""
 	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
@@ -261,6 +384,9 @@ func (d *developer) launchExternal(child context.Context, key string, stderr *os
 	if err := hbclient.Install(binDir, d.Plan.Executable); err != nil {
 		return -1, err
 	}
+	if err := d.writeBaseConfig(binDir); err != nil {
+		return -1, err
+	}
 	homeDir := filepath.Join(d.dir, "home")
 	if err := os.MkdirAll(homeDir, 0700); err != nil {
 		return -1, err
@@ -270,34 +396,8 @@ func (d *developer) launchExternal(child context.Context, key string, stderr *os
 	d.batchesMu.Lock()
 	d.batches = map[string]*practiceBatch{}
 	d.batchesMu.Unlock()
-	var eventErrMu = make(chan error, 1)
-	recordEvent := func(ev opsserver.Event) {
-		var rec event
-		switch ev.Kind {
-		case "op_refused":
-			rec = event{"op_refused", Object{"id": ev.ID, "error": ev.Error}}
-		case "op_request":
-			args := ev.Args
-			if args == nil {
-				args = Object{}
-			}
-			rec = event{"op_request", Object{"id": ev.ID, "op": ev.Op, "args": args}}
-		case "op_done":
-			var problem any
-			if !ev.OK && ev.Error != "" {
-				problem = ev.Error
-			}
-			rec = event{"op_done", Object{"id": ev.ID, "op": ev.Op, "ok": ev.OK, "error": problem}}
-		default:
-			return
-		}
-		if err := d.append(rec); err != nil {
-			select {
-			case eventErrMu <- err:
-			default:
-			}
-		}
-	}
+	eventErrMu := make(chan error, 1)
+	recordEvent := d.opEventSink(eventErrMu)
 	srv := opsserver.NewDirServer(opsDir, d, opsserver.WithPollInterval(25*time.Millisecond), opsserver.WithEventSink(recordEvent))
 	if err := srv.Start(child); err != nil {
 		return -1, err
@@ -316,16 +416,18 @@ func (d *developer) launchExternal(child context.Context, key string, stderr *os
 		"HB_TASKS=" + d.practiceDir(),
 		"HB_WORKSPACE=" + d.workspace,
 		"HB_MATERIALS=" + d.materials,
+		"HB_BIN=" + binDir,
 	}
 	product := d.Plan.Project.Developer.Product
 	if d.Plan.Scenario != nil {
 		env = scenarioDeveloperEnv(env, binDir, d.Plan.Scenario.Models)
-		env = append(env, "HB_RECORDS="+filepath.Join(d.State, "dev"), "HB_VERSIONS="+d.versionPath(""), "HB_BIN="+binDir, "HB_SANDBOX=local")
+		env = append(env, "HB_RECORDS="+filepath.Join(d.State, "dev"), "HB_VERSIONS="+d.versionPath(""), "HB_SANDBOX=local")
 	} else if product != "portable" {
 		env = append(env, "HB_DEVELOPER_RUNTIME="+d.Plan.Project.Station.Products[product].Path)
 	}
 	if d.Plan.Method["name"] == "research-v2" {
-		env = append(env, "HB_RESEARCHERS="+filepath.Join(d.State, "researcher/versions"))
+		env = append(env, "HB_RESEARCHERS="+filepath.Join(d.State, "researcher/versions"),
+			"HB_ROOT_BRIEF="+filepath.Join(d.dir, "rules.md"))
 	}
 	if d.researcher != "" {
 		env = append(env, "HB_RESEARCHER="+d.researcherPath(d.researcher))
@@ -333,6 +435,8 @@ func (d *developer) launchExternal(child context.Context, key string, stderr *os
 	if d.disabledTool != "" {
 		env = append(env, "HB_DISABLED_TOOL="+d.disabledTool)
 	}
+	d.workerBaseEnv = slices.Clone(env)
+	d.workerOps = opsDir
 	cmd.Env = env
 	if product == "portable" {
 		briefFile, err := os.Open(d.brief)

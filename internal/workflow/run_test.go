@@ -16,6 +16,27 @@ func record(t *testing.T, c Config, kind, raw string) {
 	}
 }
 
+func TestPracticeBaselineIsExplicit(t *testing.T) {
+	for _, target := range []string{"develop", "deliver", "exam", "baseline"} {
+		t.Run(target, func(t *testing.T) {
+			c := Config{Ledger: t.TempDir(), Target: target, Bounded: true}
+			record(t, c, "scenario", `{}`)
+			var steps []string
+			err := Run(c, func(a Action) (Response, error) {
+				steps = append(steps, a.Op)
+				return Response{OK: true, Exhausted: "budget"}, nil
+			})
+			want := "check skip_baseline materials develop summarize finish"
+			if target == "baseline" {
+				want = "check baseline finish"
+			}
+			if err != nil || strings.Join(steps, " ") != want {
+				t.Fatal(steps, err)
+			}
+		})
+	}
+}
+
 func TestResumeExam(t *testing.T) {
 	for _, open := range []bool{true, false} {
 		c := Config{Ledger: t.TempDir(), Target: "exam"}

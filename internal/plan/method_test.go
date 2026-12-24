@@ -41,8 +41,8 @@ func TestLoadMethodResourcesParity(t *testing.T) {
 			templates: []string{"brief.md", "progress.md"},
 		},
 		"research-v2": {
-			id:        "bfb929bea70eae4a49ec4e0f6f33384d8a8063b5960d2c76d1a5660e35ec9be7",
-			tools:     []string{"run", "score", "enter", "deliver", "status", "history", "compare", "diff", "restore", "run-many", "save", "fallback", "researcher", "predictions"},
+			id:        "b7a412a015407fc6fd094abbfebf3cb8a2ba0cdb938027276ce72e290b4b1e91",
+			tools:     []string{"run", "score", "enter", "deliver", "status", "history", "compare", "diff", "restore", "run-many", "save", "fallback", "researcher", "predictions", "worker"},
 			templates: []string{"brief.md", "progress.md", "engineering.md", "researcher.md"},
 		},
 	}

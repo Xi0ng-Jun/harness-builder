@@ -638,7 +638,7 @@ func studyStatusRound(root string, registration Object, spec Object, name, head 
 		if err != nil {
 			return nil, errors.New("invalid check record")
 		}
-		if studyStatusTruthy(value) {
+		if studyStatusTruthy(value) && (log.last["baseline_run"] != nil || log.last["run_started"]["pool"] == "baseline") {
 			row["phase"] = "baseline"
 		} else {
 			row["phase"] = "setup"

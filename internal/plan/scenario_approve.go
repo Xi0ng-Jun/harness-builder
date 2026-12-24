@@ -52,8 +52,11 @@ func (p *Plan) scenarioSummary(raw, samples Object, materials []any) error {
 	limits := p.Inputs["limits"].(Object)
 	reruns := exam["invalid_reruns"].(int)
 	attempts := func(n int) Object { return Object{"runs": n, "max_runs": n * (1 + reruns)} }
-	tasks, repeats := p.BaselineSlots()
-	runs := len(tasks) * repeats
+	runs := 0
+	if p.ScenarioScope.Target == "baseline" {
+		tasks, repeats := p.BaselineSlots()
+		runs = len(tasks) * repeats
+	}
 	developer := Object{"seconds": limits["dev_seconds"]}
 	if budget, ok := limits["dev_budget"].(Object); ok {
 		for k, v := range budget {

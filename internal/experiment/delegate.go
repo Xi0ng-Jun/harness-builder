@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"harness-builder/internal/configfile"
+	"harness-builder/internal/opsserver"
 )
 
 type researchJob struct {
@@ -72,6 +73,9 @@ func (d *developer) delegate(args Object) (Object, error) {
 		}
 		jobs[i] = job
 	}
+	if err := d.prepareTools(); err != nil {
+		return nil, err
+	}
 	results := make([]any, len(jobs))
 	failures := make([]error, len(jobs))
 	var wg sync.WaitGroup
@@ -92,11 +96,16 @@ func (d *developer) delegate(args Object) (Object, error) {
 	return Object{"jobs": results}, nil
 }
 
-func (d *developer) runResearchJob(job researchJob) (Object, error) {
-	if err := d.takeSlot(); err != nil {
-		return nil, err
+const delegatedBrief = "You are a delegated developer in a shared sandbox. Follow the fixed rules in $HB_ROOT_BRIEF. Do not nominate, change the active researcher, or overwrite other work. Write your findings to result.md in the current directory.\n"
+
+func (d *developer) researcherFolder(version string) string {
+	if version == "draft" {
+		return filepath.Join(d.workspace, "researcher")
 	}
-	defer func() { <-d.slots }()
+	return d.researcherPath(version)
+}
+
+func (d *developer) runResearchJob(job researchJob) (Object, error) {
 	parent, err := ensure(d.workspace, "research/workers")
 	if err != nil {
 		return nil, err
@@ -110,7 +119,7 @@ func (d *developer) runResearchJob(job researchJob) (Object, error) {
 		return nil, err
 	}
 	brief := filepath.Join(root, "brief.md")
-	if err := configfile.Create(brief, []byte(job.brief)); err != nil {
+	if err := configfile.Create(brief, []byte(delegatedBrief+job.brief)); err != nil {
 		return nil, err
 	}
 	log := func(name string) (*os.File, error) {
@@ -135,12 +144,26 @@ func (d *developer) runResearchJob(job researchJob) (Object, error) {
 		ctx, stop = context.WithTimeout(ctx, job.timeout)
 		defer stop()
 	}
-	cmd := exec.CommandContext(ctx, d.Plan.Executable, "_research-worker")
+	opsDir := d.workerOps
+	var opsServer *opsserver.DirServer
+	if opsDir == "" {
+		opsDir = filepath.Join(root, "ops")
+		opsServer = opsserver.NewDirServer(opsDir, d, opsserver.WithPollInterval(25*time.Millisecond),
+			opsserver.WithEventSink(d.opEventSink(nil)))
+		if err := opsServer.Start(ctx); err != nil {
+			return nil, err
+		}
+		defer opsServer.Stop()
+	}
+	argv := d.baseDeveloperCommand()
+	if start := d.customStart(job.version); start != "" {
+		argv = []string{start}
+	}
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir, cmd.Stdout, cmd.Stderr = root, out, stderr
-	cmd.Env = []string{"PATH=/no-tools", "HOME=" + home, "HB_WORKER=" + filepath.Base(root), "HB_ROOT_BRIEF=" + filepath.Join(d.dir, "rules.md"), "HB_BRIEF=" + brief,
-		"HB_WORKSPACE=" + d.workspace, "HB_TASKS=" + d.practiceDir(), "HB_MATERIALS=" + d.materials,
-		"HB_MODEL=" + d.Plan.Project.Developer.Model, "HB_MODEL_URL=" + d.url, "HB_MODEL_KEY=" + d.workerKey}
+	cmd.Env = d.workerEnvironment(home, brief, d.researcherFolder(job.version), filepath.Base(root), opsDir)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	start := time.Now()
 	info := Object{"directory": root, "researcher": job.version, "started": float64(start.UnixNano()) / 1e9}
 	if err := store(filepath.Join(root, "request.json"), info); err != nil {
@@ -150,8 +173,18 @@ func (d *developer) runResearchJob(job researchJob) (Object, error) {
 		return nil, err
 	}
 	err = cmd.Run()
+	if opsServer != nil {
+		opsServer.Stop()
+	}
 	info["seconds"] = time.Since(start).Seconds()
-	info["ok"], info["timed_out"], info["exit_code"] = err == nil, errors.Is(ctx.Err(), context.DeadlineExceeded), cmd.ProcessState.ExitCode()
+	exit := -1
+	if cmd.ProcessState != nil {
+		exit = cmd.ProcessState.ExitCode()
+		if exit < 0 {
+			exit = -int(cmd.ProcessState.Sys().(syscall.WaitStatus).Signal())
+		}
+	}
+	info["ok"], info["timed_out"], info["exit_code"] = err == nil, errors.Is(ctx.Err(), context.DeadlineExceeded), exit
 	if err := store(filepath.Join(root, "receipt.json"), info); err != nil {
 		return nil, err
 	}
@@ -159,11 +192,11 @@ func (d *developer) runResearchJob(job researchJob) (Object, error) {
 		return nil, err
 	}
 	if info["ok"] == true {
-		answer, err := os.ReadFile(filepath.Join(root, "result.md"))
-		if err != nil {
+		if answer, err := os.ReadFile(filepath.Join(root, "result.md")); err == nil {
+			info["result"] = string(answer)
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
-		info["result"] = string(answer)
 	}
 	return info, nil
 }

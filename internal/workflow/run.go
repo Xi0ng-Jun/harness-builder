@@ -74,8 +74,10 @@ func Run(c Config, execute Execute) error {
 		err = do("skip_baseline")
 	case h.imported != nil:
 		_, err = execute(Action{Op: "reuse", Reused: *h.imported})
-	default:
+	case c.Target == "baseline":
 		err = do("baseline")
+	default:
+		err = do("skip_baseline")
 	}
 	if err != nil {
 		return err

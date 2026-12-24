@@ -42,7 +42,8 @@ func (p *Plan) StudyRound(method, marker Object, experiencePath, hash string) (*
 		q.Inputs["material_files"] = append(slices.Clone(p.Inputs["material_files"].([]any)), Object{"name": "experience", "hash": hash})
 	}
 	// The development budget stays exact, including fractional seconds. The
-	// experiment envelope additionally allows setup, baseline and delivery.
+	// historical envelope is part of the round identity. Keep it stable for
+	// resume even though new rounds no longer pre-run the practice split.
 	limits := q.Inputs["limits"].(Object)
 	dev := math.Ceil(limits["dev_seconds"].(float64))
 	attempt := limits["run_seconds"].(float64) + 2*project.Limits.ScoreSeconds

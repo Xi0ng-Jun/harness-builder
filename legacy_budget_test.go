@@ -189,6 +189,46 @@ hb deliver > "$HB_WORKSPACE/del.out"
 	}
 }
 
+func TestScenarioOnDemandPractice(t *testing.T) {
+	t.Setenv("HB_TRUSTED_NATIVE", "1")
+	t.Setenv("STUB_UPSTREAM_KEY", "test-secret")
+	var calls atomic.Int64
+	t.Setenv("STUB_UPSTREAM_URL", startAnthropicStub(t, &calls, nil).URL)
+	sc := copyStubScenario(t, func(cfg map[string]any, dir string) {
+		dev := cfg["developer"].(map[string]any)
+		dev["method"], dev["delivery_check"] = "research-v2", "static"
+		writeFile(t, filepath.Join(dir, "dev.sh"), `hb run p1 --version v0 || exit 1
+printf '{"answer":"correct"}\n' > "$HB_WORKSPACE/harness/settings.json"
+hb run p1 || exit 1
+hb run p2 || exit 1
+hb deliver
+`)
+		dev["command"] = []string{"sh", filepath.Join(dir, "dev.sh")}
+	})
+	state := filepath.Join(t.TempDir(), "state")
+	cleanStateDir(t, state)
+	base := []string{"--scenario", sc, "--state", state}
+	code, preview := runLegacyJSON(t, append(base, "plan", "--test")...)
+	if code != 0 || preview["budget"].(map[string]any)["baseline"].(map[string]any)["max_runs"] != float64(0) {
+		t.Fatal(code, preview)
+	}
+	id := preview["plan_id"].(string)
+	if code, _ := runLegacyJSON(t, append(base, "baseline", "--accept-plan", id)...); code != 1 || calls.Load() != 0 {
+		t.Fatal("a zero-baseline approval must not authorize a full baseline")
+	}
+	if code, run := runLegacyJSON(t, append(base, "go", "--accept-plan", id)...); code != 0 || run["reached"] != true || calls.Load() != 4 {
+		t.Fatal(code, run, calls.Load())
+	}
+	code, result := runLegacyJSON(t, append(base, "results")...)
+	if code != 0 || result["development_runs"] != float64(3) || result["baseline"].(map[string]any)["covered"] != float64(0) {
+		t.Fatal(code, result)
+	}
+	pair := result["practice"].(map[string]any)
+	if pair["common"] != float64(1) || pair["delta"] != float64(1) || pair["tasks"].(map[string]any)["p1"] == nil {
+		t.Fatal(pair)
+	}
+}
+
 func TestLegacyBaselineGapsAndHistoricalReadOnly(t *testing.T) {
 	t.Setenv("HB_TRUSTED_NATIVE", "1")
 	t.Setenv("STUB_UPSTREAM_KEY", "test-secret")

@@ -26,7 +26,7 @@ import (
 
 // A qualification worker and its version probe re-enter the real CLI.
 func TestMain(m *testing.M) {
-	if base := filepath.Base(os.Args[0]); base == "hb" || base == "hb-host" {
+	if base := filepath.Base(os.Args[0]); base == "hb" || base == "hb-host" || base == "hb-base" {
 		main()
 		return
 	}
@@ -639,7 +639,7 @@ func TestNativeOptimization(t *testing.T) {
 			}
 		} else {
 			n := solves.Add(1)
-			if n == 4 && !strings.HasPrefix(body.System, "Candidate\n\n") || n == 5 && !strings.HasPrefix(body.System, "Revised\n\n") {
+			if n == 2 && !strings.HasPrefix(body.System, "Candidate\n\n") || n == 3 && !strings.HasPrefix(body.System, "Revised\n\n") {
 				t.Error("wrong version", n)
 			}
 		}
@@ -648,8 +648,11 @@ func TestNativeOptimization(t *testing.T) {
 	defer server.Close()
 	r := approvedRuntime(t, t.Context(), server.URL)
 	result, err := r.Optimize()
-	if err != nil || result["reached"] != true || edits.Load() != 2 || solves.Load() != 5 {
+	if err != nil || result["reached"] != true || edits.Load() != 2 || solves.Load() != 3 {
 		t.Fatal(result, err, edits.Load(), solves.Load())
+	}
+	if step := result["steps"].([]any)[1].(plan.Object); step["step"] != "baseline" || step["skipped"] != true || step["result"] != nil {
+		t.Fatal(step)
 	}
 	for name, expected := range map[string]string{"v1": "Candidate", "v2": "Revised"} {
 		raw, err := os.ReadFile(filepath.Join(r.State, "harness/versions", name, "prompt.txt"))
@@ -675,7 +678,7 @@ func TestNativeOptimization(t *testing.T) {
 		}
 		counts[row.Pool] += row.Requests
 	}
-	if len(counts) != 4 || counts["check"] != 1 || counts["baseline"] != 2 || counts["dev"] != 3 || counts["delivery"] != 1 {
+	if len(counts) != 3 || counts["check"] != 1 || counts["baseline"] != 0 || counts["dev"] != 3 || counts["delivery"] != 1 {
 		t.Fatal(counts)
 	}
 }

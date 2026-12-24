@@ -116,34 +116,75 @@ func (d *developer) historyPage(op string, args Object) (Object, error) {
 	return Object{"rows": rows[start:end], "next_offset": next}, nil
 }
 
+func (d *developer) openProduct(rel string) (*os.Root, error) {
+	if !filepath.IsLocal(rel) || d.workspace == "" {
+		return nil, errors.New("product must be relative to the workspace")
+	}
+	path := filepath.Join(d.workspace, rel)
+	if real, err := filepath.EvalSymlinks(path); err != nil || real != path {
+		return nil, errors.New("expected an unlinked product directory")
+	}
+	workspace, err := os.OpenRoot(d.workspace)
+	if err != nil {
+		return nil, err
+	}
+	defer workspace.Close()
+	root, err := workspace.OpenRoot(filepath.Clean(rel))
+	if err != nil {
+		return nil, err
+	}
+	if err := validateCandidateFiles(root.FS()); err != nil {
+		root.Close()
+		return nil, err
+	}
+	return root, nil
+}
+
 // A product probe uses the exact same grading contract, but never executes a
 // solver or contributes a run to version comparisons.
 func (d *developer) probe(args Object) (Object, error) {
 	for key := range args {
-		if !slices.Contains([]string{"task", "submission", "expect"}, key) {
+		if !slices.Contains([]string{"task", "submission", "product", "expect"}, key) {
 			return nil, errors.New("unexpected scoring option")
 		}
 	}
 	task := practiceText(args, "task")
-	text, ok := args["submission"].(string)
-	if !ok || d.Plan.Session.Sides[task] != "practice" {
-		return nil, errors.New("expected a practice task and submission text")
+	_, inline := args["submission"]
+	_, directory := args["product"]
+	text, textOK := args["submission"].(string)
+	rel, pathOK := args["product"].(string)
+	if d.Plan.Session.Sides[task] != "practice" || inline == directory || !(textOK || pathOK) {
+		return nil, errors.New("expected a practice task and either submission text or a product directory")
 	}
 	expect, err := d.expectation(args)
 	if err != nil {
 		return nil, err
+	}
+	var source *os.Root
+	if directory {
+		source, err = d.openProduct(rel)
+		if err != nil {
+			return nil, err
+		}
+		defer source.Close()
 	}
 	dir, err := allocate(d.State, "dev/scores", "s")
 	if err != nil {
 		return nil, err
 	}
 	product := filepath.Join(dir, "product")
-	work, err := ensure(dir, "product/artifacts/work")
-	if err != nil {
-		return nil, err
-	}
-	if err = configfile.Create(filepath.Join(work, d.Plan.Project.Evaluation.Artifact), []byte(text)); err != nil {
-		return nil, err
+	if directory {
+		if err = os.CopyFS(product, source.FS()); err != nil {
+			return nil, err
+		}
+	} else {
+		work, err := ensure(dir, "product/artifacts/work")
+		if err != nil {
+			return nil, err
+		}
+		if err = configfile.Create(filepath.Join(work, d.Plan.Project.Evaluation.Artifact), []byte(text)); err != nil {
+			return nil, err
+		}
 	}
 	hash, err := identity.Tree(product)
 	if err != nil {
@@ -163,8 +204,12 @@ func (d *developer) probe(args Object) (Object, error) {
 	}
 	record := maps.Clone(base)
 	record["score_result"] = result
+	// The ledger uses "score" for the probe ID, unlike a solver run.
+	if succeeded(result) {
+		record["score_value"] = d.scored(dir)
+	}
 	if expect != nil {
-		record["prediction"] = observePrediction(dir, record, expect)
+		record["prediction"] = observePrediction(d.scorePath(dir), record, expect)
 	}
 	if err = store(filepath.Join(dir, "record.json"), record); err != nil {
 		return nil, err
@@ -175,14 +220,19 @@ func (d *developer) probe(args Object) (Object, error) {
 	if err = d.append(event{"score_finished", record}); err != nil {
 		return nil, err
 	}
-	return practiceResponse(record, dir, "score_dir")
+	return d.practiceResponse(record, dir, "score_dir")
 }
 
-func practiceResponse(record Object, dir, key string) (Object, error) {
+func (d *developer) practiceResponse(record Object, dir, key string) (Object, error) {
 	scores := Object{}
-	raw, err := os.ReadFile(filepath.Join(dir, "score/score.json"))
+	path := d.scorePath(dir)
+	raw, err := os.ReadFile(path)
 	if err == nil {
-		scores["score.json"] = string(raw)
+		rel, err := filepath.Rel(filepath.Join(dir, "score"), path)
+		if err != nil {
+			return nil, err
+		}
+		scores[rel] = string(raw)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}

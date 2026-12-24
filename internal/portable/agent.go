@@ -282,6 +282,10 @@ For independent read-only analysis use {"op":"worker","args":{"brief":"question"
 			default:
 				return errors.New("unsupported portable request")
 			}
+			if os.Getenv("HB_WORKER") != "" &&
+				(op == "deliver" || op == "fallback" || op == "researcher" && (args["action"] == "use" || args["action"] == "share")) {
+				return errors.New("Leave researcher selection, experience sharing and solver nomination to the main developer")
+			}
 			result, err := call(op, args)
 			if err != nil || op == "deliver" || op == "researcher" && args["action"] == "use" {
 				return err
@@ -340,6 +344,9 @@ For independent read-only analysis use {"op":"worker","args":{"brief":"question"
 				if action == "share" && args["note"] == nil {
 					return errors.New("portable sharing requires a scoped note")
 				}
+				if action == "share" && os.Getenv("HB_WORKER") != "" {
+					return errors.New("Leave researcher selection, experience sharing and solver nomination to the main developer")
+				}
 				args["action"] = action
 				result, err := call("researcher", args)
 				if err != nil {
@@ -351,6 +358,9 @@ For independent read-only analysis use {"op":"worker","args":{"brief":"question"
 		if research && edit.Fallback != "" {
 			if edit.Test == "" {
 				return errors.New("fallback requires a practice test")
+			}
+			if os.Getenv("HB_WORKER") != "" {
+				return errors.New("Leave researcher selection, experience sharing and solver nomination to the main developer")
 			}
 			choice, err := call("fallback", object{"version": edit.Fallback})
 			if err != nil {
@@ -376,6 +386,9 @@ For independent read-only analysis use {"op":"worker","args":{"brief":"question"
 			continue
 		}
 		if edit.Test == "" {
+			if os.Getenv("HB_WORKER") != "" {
+				return errors.New("Leave researcher selection, experience sharing and solver nomination to the main developer")
+			}
 			_, err = call("deliver", object{"harness": "harness"})
 			return err
 		}

@@ -21,18 +21,18 @@ func TestPredictionUnknownAndNumericMetric(t *testing.T) {
 	expect := Object{"why": "diagnostic", "max": -2.5, "metric": "measured.signal"}
 	result := Object{"exit_code": 0, "timed_out": false}
 	record := Object{"run": "r1", "score": 0, "score_result": result, "invalid": Object{"verdict": "valid"}}
-	sameJSON(t, observePrediction(dir, record, expect), Object{"expect": expect, "outcome": "met", "actual": -2.5})
+	sameJSON(t, observePrediction(path, record, expect), Object{"expect": expect, "outcome": "met", "actual": -2.5})
 	for _, metric := range []string{"measured.flag", "missing", "measured.signal.value"} {
 		expect["metric"] = metric
-		sameJSON(t, observePrediction(dir, record, expect), unknownPrediction(expect, "no_measurement"))
+		sameJSON(t, observePrediction(path, record, expect), unknownPrediction(expect, "no_measurement"))
 	}
 	delete(expect, "metric")
 	record["score"] = nil
-	sameJSON(t, observePrediction(dir, record, expect), unknownPrediction(expect, "no_measurement"))
+	sameJSON(t, observePrediction(path, record, expect), unknownPrediction(expect, "no_measurement"))
 	result["timed_out"] = true
-	sameJSON(t, observePrediction(dir, record, expect), unknownPrediction(expect, "scoring_failed"))
+	sameJSON(t, observePrediction(path, record, expect), unknownPrediction(expect, "scoring_failed"))
 	record["invalid"] = Object{"verdict": "invalid"}
-	sameJSON(t, observePrediction(dir, record, expect), unknownPrediction(expect, "invalid_run"))
+	sameJSON(t, observePrediction(path, record, expect), unknownPrediction(expect, "invalid_run"))
 }
 
 func TestPredictionHandoffAndRerun(t *testing.T) {

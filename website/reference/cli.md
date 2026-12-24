@@ -23,7 +23,8 @@
 | --- | --- |
 | 预览一次公开题试跑 | `hb-host --json try D01` |
 | 预览整轮 | `hb-host --json optimize --time-limit 30m` |
-| 只到原版或开发阶段 | `hb-host --json optimize --until baseline` 或 `--until develop` |
+| 显式预跑完整练习基线 | `hb-host --json optimize --until baseline` |
+| 只开发，不交付 | `hb-host --json optimize --until develop` |
 | 恢复原实验 | `hb-host --json optimize --resume NUMBER` |
 | 预览独立考试 | `hb-host --json exam --experiment NUMBER` |
 
@@ -45,6 +46,8 @@
 
 ## 重复实验与自动化
 
-需要复用原版练习记录时，执行 `hb-host archive-baseline NUMBER`。审阅 `private/baseline`，在 `project.toml` 的 `[evaluation]` 中填入返回的 `baseline_sha256`，预览时核对 `budget.baseline.reused`。条件不符时不要沿用旧基线。
+默认优化不预跑练习基线。需要复用完整预跑记录时，执行 `hb-host archive-baseline NUMBER`。审阅 `private/baseline`，在 `project.toml` 的 `[evaluation]` 中填入返回的 `baseline_sha256`，预览时核对 `budget.baseline.reused`。条件不符时不要沿用旧基线。
+
+显式场景（`--scenario DIR --state DIR`）中，`plan` 和 `go` 默认也不预跑。整套预跑用 `plan --until baseline` 和 `go --until baseline`，单题用 `plan --task D01` 和 `baseline --task D01`。指定单题交付检查时用 `plan --until deliver --task D01` 预览。执行时使用对应预览的 `--accept-plan ID`。
 
 跨轮次经验、成组比较和服务器验收见[进阶指南](https://github.com/Xi0ng-Jun/harness-builder/blob/main/docs/README.md)。程序化接入的审批规则见[操作 Agent 手册](https://github.com/Xi0ng-Jun/harness-builder/blob/main/skills/hb-operator/SKILL.md)。

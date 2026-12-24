@@ -60,10 +60,8 @@ func codexCommand(runtime string, config []string) []string {
 	return append(argv, "-")
 }
 
-// codexHomeSource validates harness/codex-home and returns it, or "" when the
-// harness has none.
-func codexHomeSource(harness string) (string, error) {
-	src := filepath.Join(harness, "codex-home")
+// checkCodexHome validates one codex-home folder.
+func checkCodexHome(src string) (string, error) {
 	if isLink(src) {
 		return "", errors.New("codex-home must not be a symbolic link")
 	}
@@ -80,6 +78,12 @@ func codexHomeSource(harness string) (string, error) {
 		return "", errors.New("codex-home " + err.Error())
 	}
 	return src, nil
+}
+
+// codexHomeSource validates harness/codex-home and returns it, or "" when the
+// harness has none.
+func codexHomeSource(harness string) (string, error) {
+	return checkCodexHome(filepath.Join(harness, "codex-home"))
 }
 
 func codexSolver(f Fixed, runtime string, args []string, e environ) (Plan, error) {
@@ -144,6 +148,16 @@ func codexDeveloper(args []string, e environ) (Plan, error) {
 	if err != nil {
 		return Plan{}, err
 	}
-	return Plan{Argv: codexCommand(runtime, codexOverrides(e["HB_MODEL_URL"], e["HB_MODEL"], effort)),
-		Env: codexEnvironment(e, home, runtime).list(), Stdin: e["HB_BRIEF"], Dirs: []string{home}}, nil
+	plan := Plan{Argv: codexCommand(runtime, codexOverrides(e["HB_MODEL_URL"], e["HB_MODEL"], effort)),
+		Env: codexEnvironment(e, home, runtime).list(), Stdin: e["HB_BRIEF"], Dirs: []string{home}}
+	if researcher, ok := e["HB_RESEARCHER"]; ok && researcher != "" {
+		src, err := checkCodexHome(filepath.Join(researcher, "codex-home"))
+		if err != nil {
+			return Plan{}, err
+		}
+		if src != "" {
+			plan.Trees = []Tree{{From: src, To: home}}
+		}
+	}
+	return plan, nil
 }

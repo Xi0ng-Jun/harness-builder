@@ -239,7 +239,7 @@ func (r *Runtime) run(ctx context.Context, a attempt) (Object, error) {
 		}
 	}
 	if a.expect != nil {
-		record["prediction"] = observePrediction(dir, record, a.expect)
+		record["prediction"] = observePrediction(r.scorePath(dir), record, a.expect)
 	}
 	if err = store(filepath.Join(dir, "record.json"), record); err != nil {
 		return nil, err

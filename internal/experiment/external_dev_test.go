@@ -170,6 +170,20 @@ func TestDeveloperLaunchExternalAndEnvScrub(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(sessionDir, "bin", "hb")); err != nil {
 		t.Fatalf("expected installed hb shim in bin/: %v", err)
 	}
+	if _, err := os.Lstat(filepath.Join(sessionDir, "bin", "hb-base")); err != nil {
+		t.Fatalf("expected installed hb-base shim in bin/: %v", err)
+	}
+	if !strings.Contains(envText, "HB_BIN="+filepath.Join(sessionDir, "bin")) {
+		t.Fatalf("missing HB_BIN in env:\n%s", envText)
+	}
+	baseRaw, err := os.ReadFile(filepath.Join(sessionDir, "bin", "base.json"))
+	if err != nil {
+		t.Fatalf("missing base.json: %v", err)
+	}
+	var baseArgv []string
+	if err := json.Unmarshal(baseRaw, &baseArgv); err != nil || len(baseArgv) != 2 || baseArgv[0] != exe || baseArgv[1] != "_developer" {
+		t.Fatalf("base.json = %s (err=%v)", baseRaw, err)
+	}
 	respBytes, err := os.ReadFile(respDump)
 	if err != nil {
 		t.Fatalf("missing ops response: %v", err)

@@ -23,11 +23,14 @@ func legacyScope(o legacyOptions) (plan.ScenarioScope, string) {
 			scope.Target = "exam"
 		} else if o.until != "" {
 			scope.Target = o.until
+		} else if len(o.tasks) > 0 || o.seen["--repeats"] {
+			scope.Target = "baseline"
 		}
 		if o.cmd == "plan" {
 			scope.Tasks = o.tasks
 		}
 	case "baseline":
+		scope.Target = "baseline"
 		scope.Tasks = o.tasks
 	case "deliver":
 		scope.Tasks = o.tasks
@@ -35,7 +38,7 @@ func legacyScope(o legacyOptions) (plan.ScenarioScope, string) {
 		scope.Target = "exam"
 	}
 	open := "deliver"
-	if o.cmd == "go" {
+	if o.cmd == "go" || o.cmd == "baseline" {
 		open = scope.Target
 	}
 	return scope, open
@@ -158,8 +161,8 @@ func legacyPreview(io legacyIO, scen, state string, p *plan.Plan, o legacyOption
 	scope := []any{}
 	if o.exam {
 		scope = append(scope, "--exam")
-	} else if o.until != "" {
-		scope = append(scope, "--until", o.until)
+	} else if o.until != "" || p.ScenarioScope.Target == "baseline" {
+		scope = append(scope, "--until", p.ScenarioScope.Target)
 	}
 	for _, m := range o.materials {
 		scope = append(scope, "--materials", m)

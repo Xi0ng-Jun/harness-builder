@@ -3,6 +3,7 @@ package plan
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -125,9 +126,16 @@ func (p *Plan) CheckNumber() error {
 	return nil
 }
 
-func (p *Plan) Optimization(given, total, dev string) (Object, int) {
+func (p *Plan) Optimization(given, total, dev, target string) (Object, int) {
 	result, _ := p.Preview(given, nil)
 	delete(result, "optimization")
+	if target == "baseline" && p.Inputs["baseline_import"] == nil {
+		budget := maps.Clone(result["budget"].(Object))
+		n := len(p.Project.Tasks.Practice)
+		reruns := p.Inputs["exam"].(Object)["invalid_reruns"].(int)
+		budget["baseline"] = Object{"runs": n, "max_runs": n * (1 + reruns)}
+		result["budget"] = budget
+	}
 	if total == "" {
 		total = "30m"
 	}
