@@ -135,6 +135,9 @@ func (d *developer) prepare() error {
 	if err != nil {
 		return err
 	}
+	if err := stageInheritedWorkspaceAssets(d.State, d.workspace); err != nil {
+		return err
+	}
 	d.dir, err = allocate(d.State, "sessions", "s")
 	if err != nil {
 		return err
@@ -574,6 +577,9 @@ func (r *Runtime) develop() (workflow.Response, error) {
 	}
 	if err = r.append(append(events, event{"dev_session_finished", record})...); err != nil {
 		return reply, err
+	}
+	if _, perr := d.IngestProposal(d.workspace, d.id, d.dir); perr != nil {
+		return reply, perr
 	}
 	if rollbackErr != nil {
 		return reply, rollbackErr

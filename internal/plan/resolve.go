@@ -41,6 +41,9 @@ type Plan struct {
 	StateDir        string
 	ScenarioScope   ScenarioScope
 	scenarioFolders []string
+	assetOpts       *AssetOptions
+	resolvedAssets  *resolvedAssets
+	restoredAssets  Object
 }
 
 const TaskPrompt = "Follow the task described in input.txt.\n"

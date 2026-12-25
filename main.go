@@ -64,13 +64,18 @@ const help = `hb-host [--json] COMMAND [OPTIONS]
   archive-baseline NUMBER    Export verified practice runs to private/baseline
   view [--experiment NUMBER] [--out FILE]  Write an offline HTML snapshot
   experience [eN] [--experiment NUMBER]  List saved experience or verify a snapshot
+  experience export DIR [--experiment NUMBER] [--format jsonl]  Export L0 experience records
+  researcher export DIR --version rN [--experiment NUMBER]  Export a researcher package
+  skill list | export NAME DIR | import DIR | promote NAME --status STATUS  Manage Agent Skills
+  assets list [--experiment NUMBER]  List all exportable experiment and project assets
   [--state DIR] study plan | run | status | seal | results | exam  Paired studies
   study plan [--pairs N] [--experience DIR | --researcher DIR | --compare-tool TOOL]
   study run --accept-plan ID  Run or resume approved rounds
   exam-server pack | grant | serve | export  Independent blind exam domain
   --scenario DIR --state DIR plan|check|limits|add-material|baseline|develop|deliver|go
-  --state DIR status|results|report|verify|export DEST|stop  Legacy state commands
+  --state DIR status|results|report|verify|export DEST|archive DEST|stop  Legacy state commands
   export DIR [--experiment NUMBER]  Export an accepted version
+  archive DIR [--experiment NUMBER] [--with-artifacts]  Export an experiment archive
   results --list             List verified local experiments
   events ID [--from N] [--limit N]  Read verified event metadata
   help                       Show all engine commands
@@ -304,6 +309,9 @@ func main() {
 	}
 	if standalone() {
 		if code, handled := experienceCLI(os.Args[1:]); handled {
+			os.Exit(code)
+		}
+		if code, handled := assetsCommandsCLI(os.Args[1:]); handled {
 			os.Exit(code)
 		}
 	}

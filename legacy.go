@@ -16,7 +16,7 @@ import (
 type legacyOptions struct {
 	cmd, until, accept, sandbox, task, note, out string
 	exam, test, detach, failFast, close          bool
-	background                                   bool
+	background, withArtifacts                    bool
 	tasks, materials, enter, positional          []string
 	repeats                                      int
 	seconds                                      float64
@@ -39,6 +39,7 @@ var legacyAllowed = map[string]string{
 	"verify":       "",
 	"stop":         "",
 	"export":       "",
+	"archive":      "--with-artifacts",
 	"view":         "--out",
 }
 
@@ -76,7 +77,7 @@ func parseLegacy(cmd string, args []string) (legacyOptions, error) {
 		}
 		o.seen[name] = true
 		flag := map[string]*bool{"--test": &o.test, "--exam": &o.exam, "--detach": &o.detach, "--fail-fast": &o.failFast,
-			"--close": &o.close, "--background-child": &o.background}
+			"--close": &o.close, "--background-child": &o.background, "--with-artifacts": &o.withArtifacts}
 		if p, ok := flag[name]; ok {
 			if hasInline {
 				return o, usageError("%s takes no value", name)
@@ -143,7 +144,7 @@ func parseLegacy(cmd string, args []string) (legacyOptions, error) {
 	if o.exam && o.until != "" {
 		return o, usageError("--exam and --until cannot be combined")
 	}
-	want := map[string]int{"add-material": 1, "export": 1}
+	want := map[string]int{"add-material": 1, "export": 1, "archive": 1}
 	if n, ok := want[cmd]; ok && len(o.positional) != n {
 		return o, usageError("%s takes exactly %d path", cmd, n)
 	}

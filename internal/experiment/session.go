@@ -262,6 +262,26 @@ func (s *Session) inspect(id string) error {
 		return expired
 	}
 	exp := Object{"id": id, "seconds": saved.Experiment.Seconds, "development_seconds": saved.Experiment.Dev}
+	if s.Plan != nil && s.Plan.AssetsEmpty() {
+		var recordedAssets Object
+		_, _ = ledger.Read(s.Log, func(r ledger.Record) error {
+			if r.Kind == "plan_accepted" {
+				if val, derr := identity.Decode(r.Data); derr == nil {
+					if obj, ok := val.(Object); ok {
+						if in, ok := obj["inputs"].(Object); ok {
+							recordedAssets, _ = in["assets"].(Object)
+						}
+					}
+				}
+			}
+			return nil
+		})
+		if len(recordedAssets) > 0 {
+			if err = s.Plan.RestoreFrozenAssets(recordedAssets); err != nil {
+				return err
+			}
+		}
+	}
 	if err = s.Plan.BindExperiment(exp); err != nil {
 		return err
 	}

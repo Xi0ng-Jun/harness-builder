@@ -512,31 +512,9 @@ func copyAccepted(state, dir string, report, program Object) (int, error) {
 	if hash, err := identity.Tree(harness); err != nil || hash != digest {
 		return 0, errors.New("export differs from accepted version")
 	}
-	var usage string
-	if program == nil && report["outcome"] != nil && report["outcome"].(Object)["id"] == plan.ScenarioExperimentID {
-		usage = "Pass harness/ (with executable harness/start and MANIFEST.md) as the solver harness directory. Restore the original harness to roll back."
-	} else {
-		editable, _ := program["editable"].([]any)
-		entry, _ := program["entry"].(string)
-		positions, _ := program["harness_args"].([]any)
-		fileProgram := program["mode"] == nil && filepath.IsLocal(entry) && entry != "." && len(positions) > 0
-		paired := program["mode"] == "paired" && (entry == "@portable" && len(editable) == 1 || filepath.Ext(entry) == ".py" && filepath.IsLocal(entry))
-		if len(editable) == 0 || !paired && !fileProgram {
-			return 0, errors.New("export this program using its original engine")
-		}
-		usage = fmt.Sprintf("Use harness/%s as the solver prompt. Restore the original prompt to roll back.", editable[0])
-		if fileProgram {
-			usage = fmt.Sprintf("Run the original %s with {harness} replaced by the absolute path to harness/ in argument positions %v. Restore the original arguments to roll back.", entry, positions)
-		} else if entry != "@portable" {
-			target := "harness/" + fmt.Sprint(editable[0])
-			args, _ := program["args"].([]any)
-			for _, arg := range args {
-				if arg == "{harness}" {
-					target = "harness/"
-				}
-			}
-			usage = fmt.Sprintf("Run the original %s with %s at harness argument positions %v. Restore the original arguments to roll back.", entry, target, program["harness_args"])
-		}
+	usage, err := deliveryUsage(report, program)
+	if err != nil {
+		return 0, err
 	}
 	note := fmt.Sprintf("# Delivery %s\n\n%s\n\nThis export documents delivery only. Refer to the experiment report for evaluation results.\n\nHarness SHA-256: %s\n", version, usage, digest)
 	if err = configfile.Create(filepath.Join(dir, "README.md"), []byte(note)); err != nil {
@@ -562,11 +540,17 @@ func Export(state, dest string) (Object, error) {
 		}
 		dest = filepath.Join(home, dest[2:])
 	}
+	absState, err := filepath.Abs(state)
+	if err != nil {
+		return nil, err
+	}
+	absState = filepath.Clean(absState)
 	target, err := filepath.Abs(dest)
 	if err != nil {
 		return nil, err
 	}
-	if target == "/" || target == state || strings.HasPrefix(target, state+"/") || strings.HasPrefix(state, target+"/") {
+	target = filepath.Clean(target)
+	if target == string(filepath.Separator) || target == absState || strings.HasPrefix(target, absState+string(filepath.Separator)) || strings.HasPrefix(absState, target+string(filepath.Separator)) {
 		return nil, errors.New("export overlaps experiment state")
 	}
 	if _, err = ensure("/", filepath.Clean(strings.TrimPrefix(filepath.Dir(target), "/"))); err != nil {
@@ -584,15 +568,33 @@ func Export(state, dest string) (Object, error) {
 	if contents, err := os.ReadDir(target); err != nil || len(contents) > 0 {
 		return nil, errors.New("export requires an empty or new directory")
 	}
+	cleanup := func() {
+		if created {
+			os.RemoveAll(target)
+			return
+		}
+		for _, name := range []string{"harness", "README.md", "delivery.json", "evaluation.json", "provenance.json", "changes.patch"} {
+			os.RemoveAll(filepath.Join(target, name))
+		}
+	}
 	n, err := copyAccepted(state, target, report, facts.program)
 	if err != nil {
-		if created {
-			os.Remove(target)
-		}
+		cleanup()
+		return nil, err
+	}
+	paths, err := writeDeliveryPackage(state, target, report, &facts, facts.program)
+	if err != nil {
+		cleanup()
 		return nil, err
 	}
 	done := report["delivery"].(Object)["delivered"].(Object)
-	return Object{"schema_version": 1, "stage": "export", "ready": true, "issues": []any{}, "next_action": "results", "export": target, "harness": filepath.Join(target, "harness"), "readme": filepath.Join(target, "README.md"), "version": done["version"], "hash": done["hash"], "seq": done["record"], "files": n}, nil
+	row := Object{"schema_version": 1, "stage": "export", "ready": true, "issues": []any{}, "next_action": "results", "export": target, "harness": filepath.Join(target, "harness"), "readme": filepath.Join(target, "README.md"), "version": done["version"], "hash": done["hash"], "seq": done["record"], "files": n}
+	for _, key := range []string{"delivery", "evaluation", "provenance", "changes"} {
+		if path, ok := paths[key]; ok {
+			row[key] = path
+		}
+	}
+	return row, nil
 }
 
 func (r *Runtime) Publish() (string, error) {

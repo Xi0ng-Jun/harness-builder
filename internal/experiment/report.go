@@ -14,6 +14,7 @@ import (
 	"harness-builder/internal/identity"
 	"harness-builder/internal/knowledge"
 	"harness-builder/internal/ledger"
+	"harness-builder/internal/skills"
 )
 
 // Collect references in the same ledger pass as costs and comparison data.
@@ -208,6 +209,7 @@ func Verify(state string) (Object, error) {
 			frozen = append(frozen, "split lock changed")
 		}
 	}
+	frozen = append(frozen, verifyLockAndAssets(state, &f)...)
 	for _, record := range f.versions {
 		v, _ := record["version"].(string)
 		if !versionName.MatchString(v) {
@@ -252,6 +254,12 @@ func Verify(state string) (Object, error) {
 		}
 		problems["experience_versions"] = issues
 	}
+	skillsDir := filepath.Join(state, "skills")
+	if info, serr := os.Lstat(skillsDir); serr == nil && info.IsDir() {
+		if _, lerr := skills.List(skillsDir); lerr != nil {
+			problems["skill_versions"] = []string{lerr.Error()}
+		}
+	}
 	if len(frozen) > 0 {
 		problems["frozen"] = frozen
 	}
@@ -271,28 +279,19 @@ func validMeta(path, version, hash string) bool {
 	return err == nil && meta["version"] == version && meta["hash"] == hash
 }
 
-func WriteReport(state string) (Object, error) {
+// buildReportData computes the report object and Markdown text without writing
+// anything to state. WriteReport and Archive share it so both emit identical
+// report content.
+func buildReportData(state string) (Object, string, reportFacts, Object, error) {
 	var f reportFacts
 	result, err := readResults(state, false, &f)
 	if err != nil {
-		return nil, err
+		return nil, "", f, nil, err
 	}
 	if f.scenario == nil {
-		return nil, errors.New("incomplete experiment")
+		return nil, "", f, result, errors.New("incomplete experiment")
 	}
 	report := f.build(state, result)
-	dir, err := ensure(state, "report")
-	if err != nil {
-		return nil, err
-	}
-	raw, err := json.MarshalIndent(report, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	data, text := filepath.Join(dir, "report.json"), filepath.Join(dir, "report.md")
-	if err = configfile.Replace(data, append(raw, '\n')); err != nil {
-		return nil, err
-	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Experiment %s\n\nGenerated: %s\n\nLedger: %v entries, head `%v`\n\n", filepath.Base(filepath.Dir(state)), report["generated"], report["ledger"].(Object)["entries"], report["ledger"].(Object)["last_hash"])
 	fmt.Fprintf(&b, "Solver: %v. Developer: %v. Scenario record: %v. Split record: %v.\n\nPractice: %v.\n\n", f.scenario["solver_model"], f.scenario["developer_model"], f.scenario["record"], f.splitSeq, f.scenario["practice_tasks"])
@@ -363,7 +362,73 @@ func WriteReport(state string) (Object, error) {
 	} else {
 		b.WriteString("No accepted delivery.\n")
 	}
-	if err = configfile.Replace(text, []byte(b.String())); err != nil {
+	return report, b.String(), f, result, nil
+}
+
+// archiveReportFallback produces a minimal report for incomplete or legacy
+// experiments when archiving without modifying state.
+func archiveReportFallback(state, experimentID string, result Object, facts *reportFacts) (Object, string) {
+	generated := time.Now().UTC().Format(stamp)
+	stage := "incomplete"
+	var ledgerInfo any
+	var costs, delivery, exams any
+	if result != nil {
+		if s, ok := result["stage"].(string); ok && s != "" {
+			stage = s
+		}
+		ledgerInfo = result["ledger"]
+		costs = result["costs"]
+		delivery = result["delivery"]
+		exams = result["exams"]
+	}
+	if ledgerInfo == nil {
+		ledgerInfo = Object{"entries": 0, "last_hash": "", "problems": []any{}}
+	}
+	if exams == nil {
+		exams = []any{}
+	}
+	report := Object{
+		"generated":          generated,
+		"experiment":         experimentID,
+		"stage":              stage,
+		"incomplete":         true,
+		"ledger":             ledgerInfo,
+		"scenario":           nil,
+		"materials_problems": []string{},
+		"costs":              costs,
+		"delivery":           delivery,
+		"exams":              exams,
+	}
+	if facts != nil {
+		report["exams_refused"] = facts.refused
+	}
+	var b strings.Builder
+	entries, lastHash := any(0), any("")
+	if li, ok := ledgerInfo.(Object); ok {
+		entries, lastHash = li["entries"], li["last_hash"]
+	}
+	fmt.Fprintf(&b, "# Experiment %s\n\nGenerated: %s\n\nStatus: %s (incomplete experiment archive)\n\nLedger: %v entries, head `%v`\n\nNo accepted delivery.\n", experimentID, generated, stage, entries, lastHash)
+	return report, b.String()
+}
+
+func WriteReport(state string) (Object, error) {
+	report, markdown, _, _, err := buildReportData(state)
+	if err != nil {
+		return nil, err
+	}
+	dir, err := ensure(state, "report")
+	if err != nil {
+		return nil, err
+	}
+	raw, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	data, text := filepath.Join(dir, "report.json"), filepath.Join(dir, "report.md")
+	if err = configfile.Replace(data, append(raw, '\n')); err != nil {
+		return nil, err
+	}
+	if err = configfile.Replace(text, []byte(markdown)); err != nil {
 		return nil, err
 	}
 	return Object{"json": data, "text": text}, nil

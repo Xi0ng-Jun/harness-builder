@@ -123,7 +123,7 @@ func legacyCLI(args []string, machine bool) (int, bool) {
 		return io.fail(err), true
 	}
 	kind := scenarioState(abs)
-	reader := contains([]string{"status", "results", "report", "verify", "export", "view", "stop"}, cmd)
+	reader := contains([]string{"status", "results", "report", "verify", "export", "archive", "view", "stop"}, cmd)
 	if scen == "" && (!reader || kind == "other" || kind == "") {
 		if kind == "other" || !reader {
 			if !reader {
@@ -154,6 +154,9 @@ func legacyRead(io legacyIO, state, kind, scen string, o legacyOptions) int {
 		}
 		if io.cmd == "stop" {
 			return io.fail(errors.New("no go or development session is running"))
+		}
+		if io.cmd == "archive" {
+			return io.fail(errors.New("No experiment available."))
 		}
 		return io.ok(map[string]any{"stage": "not_started", "next_action": "plan", "in_use": nil, "go": nil, "exams": []any{},
 			"delivery": map[string]any{"delivered": nil}}, "Not started. Preview with hb-host plan.", 0)
@@ -195,6 +198,11 @@ func legacyRead(io legacyIO, state, kind, scen string, o legacyOptions) int {
 		}
 	case "export":
 		res, err = experiment.Export(state, o.positional[0])
+	case "archive":
+		res, err = experiment.Archive(state, o.positional[0], o.withArtifacts)
+		if err == nil {
+			text = fmt.Sprintf("Archived %v to %s", res["experiment"], res["export"])
+		}
 	case "view":
 		out := o.out
 		if out == "" {

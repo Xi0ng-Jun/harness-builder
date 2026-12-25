@@ -61,6 +61,7 @@ func packagedMethod(name string) (plan.Object, error) {
 type staticOptions struct {
 	test, foreground, background     bool
 	only, total, dev, accept, resume string
+	assets                           plan.AssetOptions
 	// target is the last workflow stage this invocation may reach. Approval
 	// IDs are scoped to it, so a narrower approval never authorizes more.
 	target string
@@ -113,8 +114,20 @@ func parseStatic(args []string) (staticOptions, error) {
 		opts.target = "deliver"
 		return opts, nil
 	}
-	usage = errors.New("Use optimize [--test] [--time-limit 30m] [--development-time 10m] [--until baseline|develop|deliver] [--accept-plan ID] [--foreground] or optimize --resume NUMBER [--until STAGE].")
-	values := map[string]*string{"--time-limit": &opts.total, "--development-time": &opts.dev, "--accept-plan": &opts.accept, "--resume": &opts.resume, "--until": &opts.target}
+	usage = errors.New("Use optimize [--test] [--time-limit 30m] [--development-time 10m] [--until baseline|develop|deliver] [--researcher rN|DIR] [--experience eN|DIR] [--skills DIR] [--memory-pack FILE] [--accept-plan ID] [--foreground] or optimize --resume NUMBER [--until STAGE].")
+	values := map[string]*string{
+		"--time-limit":       &opts.total,
+		"--development-time": &opts.dev,
+		"--accept-plan":      &opts.accept,
+		"--resume":           &opts.resume,
+		"--until":            &opts.target,
+		"--researcher":       &opts.assets.Researcher,
+		"--memory-pack":      &opts.assets.MemoryPack,
+	}
+	multiValues := map[string]*[]string{
+		"--experience": &opts.assets.Experience,
+		"--skills":     &opts.assets.Skills,
+	}
 	for i := 1; i < len(args); i++ {
 		if args[i] == "--foreground" && !opts.foreground {
 			opts.foreground = true
@@ -126,7 +139,8 @@ func parseStatic(args []string) (staticOptions, error) {
 		}
 		key, value, inline := strings.Cut(args[i], "=")
 		dest := values[key]
-		if dest == nil || *dest != "" {
+		multi := multiValues[key]
+		if (dest == nil && multi == nil) || (dest != nil && *dest != "") {
 			return opts, usage
 		}
 		if !inline {
@@ -139,7 +153,11 @@ func parseStatic(args []string) (staticOptions, error) {
 		if value == "" || strings.HasPrefix(value, "-") {
 			return opts, usage
 		}
-		*dest = value
+		if multi != nil {
+			*multi = append(*multi, value)
+		} else {
+			*dest = value
+		}
 	}
 	if opts.target == "" {
 		opts.target = "deliver"
@@ -317,7 +335,7 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 		}
 		args = mapped
 	}
-	if len(args) == 0 || !slices.Contains([]string{"init", "tasks", "start", "guide", "plan", "try", "optimize", "results", "status", "stop", "report", "verify", "export"}, args[0]) {
+	if len(args) == 0 || !slices.Contains([]string{"init", "tasks", "start", "guide", "plan", "try", "optimize", "results", "status", "stop", "report", "verify", "export", "archive"}, args[0]) {
 		return 0, false
 	}
 	// A bundled project must keep the engine identity used by its approval and
@@ -379,6 +397,58 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 	}
 	if args[0] == "results" || args[0] == "status" {
 		return standaloneResults(args, jsonMode)
+	}
+	if args[0] == "archive" {
+		dest, number, withArtifacts := "", "", false
+		for i := 1; i < len(args); i++ {
+			arg := args[i]
+			switch {
+			case arg == "--experiment":
+				if number != "" || i+1 >= len(args) || !experimentID.MatchString(args[i+1]) {
+					return problem("USAGE_ERROR", "Use archive DIR [--experiment NUMBER] [--with-artifacts].", 2)
+				}
+				number = args[i+1]
+				i++
+			case arg == "--with-artifacts":
+				if withArtifacts {
+					return problem("USAGE_ERROR", "Use archive DIR [--experiment NUMBER] [--with-artifacts].", 2)
+				}
+				withArtifacts = true
+			case arg == "" || strings.HasPrefix(arg, "-"):
+				return problem("USAGE_ERROR", "Use archive DIR [--experiment NUMBER] [--with-artifacts].", 2)
+			default:
+				if dest != "" {
+					return problem("USAGE_ERROR", "Use archive DIR [--experiment NUMBER] [--with-artifacts].", 2)
+				}
+				dest = arg
+			}
+		}
+		if dest == "" {
+			return problem("USAGE_ERROR", "Use archive DIR [--experiment NUMBER] [--with-artifacts].", 2)
+		}
+		root, err := os.Getwd()
+		if err != nil {
+			return problem("CONFIG_INVALID", err.Error(), 1)
+		}
+		var state string
+		if number != "" {
+			state = experiment.StatePath(root, number)
+		} else {
+			_, state, err = experiment.LatestState(root)
+		}
+		if err != nil || state == "" {
+			return problem("NO_EXPERIMENT", "No experiment available.", 1)
+		}
+		row, err := experiment.Archive(state, dest, withArtifacts)
+		if err != nil {
+			return problem("ARCHIVE_REFUSED", err.Error(), 1)
+		}
+		if jsonMode {
+			json.NewEncoder(os.Stdout).Encode(row)
+		} else {
+			fmt.Printf("Archived %v to %s\n", row["experiment"], row["export"])
+		}
+		return 0, true
 	}
 	if args[0] == "export" || args[0] == "report" || args[0] == "verify" {
 		pos := 1
@@ -485,8 +555,8 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 		return problem("USAGE_ERROR", err.Error(), 2)
 	}
 	optimize := args[0] == "optimize"
-	if opts.resume != "" && (opts.total != "" || opts.dev != "") {
-		return problem("CONFIG_INVALID", "Resume keeps the original budget. Omit new limits or start a new experiment.", 1)
+	if opts.resume != "" && (opts.total != "" || opts.dev != "" || !opts.assets.Empty()) {
+		return problem("CONFIG_INVALID", "Resume keeps the original budget and frozen inputs. Omit new limits or asset flags, or start a new experiment.", 1)
 	}
 	var saved *experiment.Session
 	p, err := resolveStatic(given)
@@ -504,7 +574,12 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 	if err == nil && opts.resume != "" {
 		saved, err = experiment.Resume(p, opts.resume)
 	} else if err == nil && optimize {
-		err = p.Configure(opts.total, opts.dev)
+		if !opts.assets.Empty() {
+			err = p.BindAssets(opts.assets)
+		}
+		if err == nil {
+			err = p.Configure(opts.total, opts.dev)
+		}
 	}
 	if err != nil {
 		return problem(errorCode(err), err.Error(), 1)

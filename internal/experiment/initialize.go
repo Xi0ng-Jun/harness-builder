@@ -81,6 +81,9 @@ func (s *Session) initializeAt(version, published string) error {
 	if err = configfile.Create(filepath.Join(s.State, "split.lock.json"), raw); err != nil {
 		return err
 	}
+	if err = s.writeInitialLockFile(digest, split); err != nil {
+		return err
+	}
 	v0 := filepath.Join(s.State, "harness/versions/v0")
 	for _, name := range []string{"harness", "harness/versions", "harness/versions/v0"} {
 		if err = os.Mkdir(filepath.Join(s.State, name), 0700); err != nil {

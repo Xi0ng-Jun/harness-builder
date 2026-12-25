@@ -59,11 +59,18 @@ func (d *developer) prepareResearcher() error {
 		return err
 	}
 	if len(r.versions) == 0 {
-		stock, err := ensure(d.dir, "stock")
-		if err != nil {
-			return err
+		source, note := "", "original developer"
+		inherited := filepath.Join(d.State, "frozen/assets/researcher")
+		if info, ierr := os.Lstat(inherited); ierr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+			source, note = inherited, "inherited researcher"
+		} else {
+			stock, serr := ensure(d.dir, "stock")
+			if serr != nil {
+				return serr
+			}
+			source = stock
 		}
-		meta, err := d.saveResearcher(r, stock, "original developer")
+		meta, err := d.saveResearcher(r, source, note)
 		if err != nil {
 			return err
 		}

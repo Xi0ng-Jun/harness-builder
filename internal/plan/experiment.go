@@ -150,6 +150,20 @@ func (p *Plan) Optimization(given, total, dev, target string) (Object, int) {
 	if dev != "" {
 		cmd = append(cmd, "--development-time", dev)
 	}
+	if p.assetOpts != nil {
+		if p.assetOpts.Researcher != "" {
+			cmd = append(cmd, "--researcher", p.assetOpts.Researcher)
+		}
+		for _, exp := range p.assetOpts.Experience {
+			cmd = append(cmd, "--experience", exp)
+		}
+		for _, sk := range p.assetOpts.Skills {
+			cmd = append(cmd, "--skills", sk)
+		}
+		if p.assetOpts.MemoryPack != "" {
+			cmd = append(cmd, "--memory-pack", p.assetOpts.MemoryPack)
+		}
+	}
 	result["next_command"] = cmd
 	for _, issue := range result["issues"].([]Object) {
 		if issue["code"] == "VALIDATION_REQUIRED" || issue["code"] == "VALIDATION_DAMAGED" {

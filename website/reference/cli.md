@@ -23,6 +23,7 @@
 | --- | --- |
 | 预览一次公开题试跑 | `hb-host --json try D01` |
 | 预览整轮 | `hb-host --json optimize --time-limit 30m` |
+| 带继承资产预览整轮 | `hb-host --json optimize --researcher r1 --experience e0 --skills ./skills --memory-pack ./pack.json` |
 | 显式预跑完整练习基线 | `hb-host --json optimize --until baseline` |
 | 只开发，不交付 | `hb-host --json optimize --until develop` |
 | 恢复原实验 | `hb-host --json optimize --resume NUMBER` |
@@ -41,8 +42,13 @@
 | 核对证据 | `hb-host verify --experiment NUMBER` |
 | 报告和网页 | `hb-host report --experiment NUMBER`、`hb-host view --experiment NUMBER --out review.html` |
 | 取回已验收版本 | `hb-host export ./out --experiment NUMBER` |
+| 导出完整实验档案 | `hb-host archive ./archive --experiment NUMBER` |
+| 导出经验记录 | `hb-host experience export ./experience --experiment NUMBER --format jsonl` |
+| 导出开发代理配置包 | `hb-host researcher export ./researcher --version rN --experiment NUMBER` |
+| 管理与导出技能包 | `hb-host skill list`、`hb-host skill import ./skill-dir`、`hb-host skill export NAME ./out` |
+| 汇总当前可导出资产 | `hb-host assets list --experiment NUMBER` |
 
-事件分页将 `next_seq` 传给下一次的 `--from`。`has_more=false` 只表示读到了当前记录的末尾，是否成功以 `results` 为准。
+事件分页将 `next_seq` 传给下一次的 `--from`。`has_more=false` 只表示读到了当前记录的末尾，是否成功以 `results` 为准。交付包、实验档案（加 `--with-artifacts` 连同大体积外部产物导出）与经验记录的目录及字段格式见 `docs/io-contract.md`。
 
 ## 重复实验与自动化
 

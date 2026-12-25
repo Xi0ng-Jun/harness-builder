@@ -215,6 +215,15 @@ func (v *Plan) Recheck(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if v.assetOpts != nil {
+		if err = current.BindAssets(*v.assetOpts); err != nil {
+			return err
+		}
+	} else if v.restoredAssets != nil {
+		if err = current.RestoreFrozenAssets(v.restoredAssets); err != nil {
+			return err
+		}
+	}
 	if v.Experiment != nil {
 		if err = current.BindExperiment(v.Experiment); err != nil {
 			return err

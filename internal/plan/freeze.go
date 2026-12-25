@@ -238,6 +238,9 @@ func (p *Plan) freeze(ctx context.Context, state, accepted string) (string, erro
 	if err = os.Rename(v.scene, filepath.Join(stage, "scenario")); err != nil {
 		return "", err
 	}
+	if err = p.freezeAssets(ctx, stage); err != nil {
+		return "", err
+	}
 	hash, err := identity.Check(stage, p.Inputs, accepted, "")
 	if err != nil {
 		return "", err
