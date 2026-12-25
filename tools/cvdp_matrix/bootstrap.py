@@ -1,6 +1,7 @@
 """Bootstrap CVDP v1.2.2 checkout, v1.1.0 datasets, materialized tasks, and offline Docker images."""
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import json
@@ -9,7 +10,9 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import ssl
 import subprocess
+import tarfile
 import tempfile
 import tomllib
 import urllib.request
@@ -35,6 +38,66 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+_CRED_URL_RE = re.compile(r"(https?://)[^/@\s]+@")
+
+
+def _scrub_cmd(argv: list[str]) -> list[str]:
+    return [_CRED_URL_RE.sub(r"\1<REDACTED>@", str(a)) for a in argv]
+
+
+def _run_checked(argv: list[str], **kwargs) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(argv, check=True, **kwargs)
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(f"Command failed (rc={exc.returncode}): {_scrub_cmd(list(exc.cmd))}") from None
+
+
+def _collect_host_ca_pem() -> bytes:
+    chunks: list[bytes] = []
+    seen_Real: set[Path] = set()
+    env_files = [
+        os.environ.get("SSL_CERT_FILE"),
+        os.environ.get("REQUESTS_CA_BUNDLE"),
+        os.environ.get("CURL_CA_BUNDLE"),
+    ]
+    sys_bundles = [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+    ]
+    for raw in [*env_files, *sys_bundles]:
+        if not raw:
+            continue
+        p = Path(raw)
+        try:
+            rp = p.resolve(strict=True)
+            if rp.is_file() and rp not in seen_Real:
+                data = rp.read_bytes()
+                if b"BEGIN CERTIFICATE" in data:
+                    chunks.append(data)
+                    seen_Real.add(rp)
+                    if raw in sys_bundles:
+                        break
+        except OSError:
+            continue
+    for anchor_dir in ("/usr/local/share/ca-certificates", "/etc/pki/ca-trust/source/anchors"):
+        ad = Path(anchor_dir)
+        if ad.is_dir():
+            for p in sorted(ad.rglob("*")):
+                try:
+                    rp = p.resolve(strict=True)
+                    if rp.is_file() and rp not in seen_Real:
+                        data = rp.read_bytes()
+                        if b"BEGIN CERTIFICATE" in data:
+                            chunks.append(data)
+                            seen_Real.add(rp)
+                except OSError:
+                    continue
+    return b"\n".join(chunks) + (b"\n" if chunks else b"")
+
+
 def _download(url: str, dest: Path, expected_sha256: str | None = None) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.is_file():
@@ -43,7 +106,11 @@ def _download(url: str, dest: Path, expected_sha256: str | None = None) -> None:
         dest.unlink()
     tmp = dest.with_suffix(dest.suffix + ".part")
     req = urllib.request.Request(url, headers={"User-Agent": "hb-cvdp-bootstrap/1.0"})
-    with urllib.request.urlopen(req, timeout=120) as resp, tmp.open("wb") as out:
+    ca_pem = _collect_host_ca_pem()
+    ctx = ssl.create_default_context()
+    if ca_pem:
+        ctx.load_verify_locations(cadata=ca_pem.decode("ascii", errors="ignore"))
+    with urllib.request.urlopen(req, timeout=180, context=ctx) as resp, tmp.open("wb") as out:
         shutil.copyfileobj(resp, out)
     if expected_sha256 is not None:
         got = _sha256(tmp)
@@ -128,10 +195,16 @@ def materialize_taskset(
     )
     wanted_ids = set(manifest["sets"]["practice"]) | set(manifest["sets"]["exam"])
     jsonl_path = cvdp_data_root / "dataset" / spec["jsonl"]
+    assets_dir = Path(__file__).resolve().parent / "assets"
+    gz_asset = assets_dir / (spec["jsonl"] + ".gz")
     vendor_jsonl = repo_root / "vendor/dataset" / spec["jsonl"]
-    if not jsonl_path.is_file() and vendor_jsonl.is_file() and _sha256(vendor_jsonl) == spec["sha256"]:
+    if not jsonl_path.is_file() or _sha256(jsonl_path) != spec["sha256"]:
         jsonl_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(vendor_jsonl, jsonl_path)
+        if gz_asset.is_file():
+            with gzip.open(gz_asset, "rb") as gz_in, jsonl_path.open("wb") as out_f:
+                shutil.copyfileobj(gz_in, out_f)
+        elif vendor_jsonl.is_file():
+            shutil.copy2(vendor_jsonl, jsonl_path)
     _download(f"{CVDP_HF_BASE}/{spec['jsonl']}", jsonl_path, spec["sha256"])
 
     rows = {}
@@ -161,6 +234,12 @@ def materialize_taskset(
     if out_root.exists():
         shutil.rmtree(out_root)
     out_root.mkdir(parents=True, exist_ok=True)
+
+    precompiled_plans: dict[str, list[dict]] = {}
+    plans_gz = assets_dir / "verifier_plans.json.gz"
+    if plans_gz.is_file():
+        with gzip.open(plans_gz, "rt", encoding="utf-8") as pf:
+            precompiled_plans = json.load(pf)
 
     for tid in sorted(rows):
         row = rows[tid]
@@ -210,34 +289,37 @@ def materialize_taskset(
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(cleaned, encoding="utf-8")
 
-        dc = _load_yaml_services(harness["docker-compose.yml"], sim_image=sim_image)
-        services = []
-        for sname in sorted((dc.get("services") or {})):
-            scfg = dc["services"][sname]
-            env_map: dict[str, str] = {}
-            ef_list = scfg.get("env_file") or []
-            if isinstance(ef_list, str):
-                ef_list = [ef_list]
-            for ef in ef_list:
-                ef_rel = ef.removeprefix("./")
-                if ef_rel in harness and harness[ef_rel] is not None:
-                    env_map.update(_parse_dotenv(harness[ef_rel]))
-            inline_env = scfg.get("environment") or {}
-            if isinstance(inline_env, list):
-                for item in inline_env:
-                    if "=" in str(item):
-                        k, v = str(item).split("=", 1)
-                        env_map[k] = v
-            elif isinstance(inline_env, dict):
-                for k, v in inline_env.items():
-                    env_map[str(k)] = str(v)
-            raw_wdir = (scfg.get("working_dir") or "/code/rundir").rstrip("/") or "/code/rundir"
-            wdir = "/rundir" if (spec["heavy"] and raw_wdir == "/rundir") else "/code/rundir"
-            cmd = scfg.get("command")
-            argv = shlex.split(cmd) if isinstance(cmd, str) else [str(x) for x in (cmd or [])]
-            if not argv:
-                raise RuntimeError(f"{tid}/{sname}: empty verifier command")
-            services.append({"name": sname, "argv": argv, "environment": env_map, "workdir": wdir})
+        if tid in precompiled_plans:
+            services = precompiled_plans[tid]
+        else:
+            dc = _load_yaml_services(harness["docker-compose.yml"], sim_image=sim_image)
+            services = []
+            for sname in sorted((dc.get("services") or {})):
+                scfg = dc["services"][sname]
+                env_map: dict[str, str] = {}
+                ef_list = scfg.get("env_file") or []
+                if isinstance(ef_list, str):
+                    ef_list = [ef_list]
+                for ef in ef_list:
+                    ef_rel = ef.removeprefix("./")
+                    if ef_rel in harness and harness[ef_rel] is not None:
+                        env_map.update(_parse_dotenv(harness[ef_rel]))
+                inline_env = scfg.get("environment") or {}
+                if isinstance(inline_env, list):
+                    for item in inline_env:
+                        if "=" in str(item):
+                            k, v = str(item).split("=", 1)
+                            env_map[k] = v
+                elif isinstance(inline_env, dict):
+                    for k, v in inline_env.items():
+                        env_map[str(k)] = str(v)
+                raw_wdir = (scfg.get("working_dir") or "/code/rundir").rstrip("/") or "/code/rundir"
+                wdir = "/rundir" if (spec["heavy"] and raw_wdir == "/rundir") else "/code/rundir"
+                cmd = scfg.get("command")
+                argv = shlex.split(cmd) if isinstance(cmd, str) else [str(x) for x in (cmd or [])]
+                if not argv:
+                    raise RuntimeError(f"{tid}/{sname}: empty verifier command")
+                services.append({"name": sname, "argv": argv, "environment": env_map, "workdir": wdir})
         (ver_dir / "plan.json").write_text(
             json.dumps({"task_id": tid, "heavy": spec["heavy"], "services": services}, indent=2) + "\n",
             encoding="utf-8",
@@ -285,44 +367,53 @@ def ensure_hb_host_binary(repo_root: Path, target_bin: Path) -> Path:
     target_bin.parent.mkdir(parents=True, exist_ok=True)
     version = tomllib.loads((repo_root / "pyproject.toml").read_text("utf-8"))["project"]["version"]
     ldflags = f"-s -w -X main.version={version}"
+    vendor_tar = Path(__file__).resolve().parent / "assets/go-vendor.tar.gz"
     go_cands = [
         shutil.which("go"),
         str(Path.home() / ".cache/hb-go-toolchain/go/bin/go"),
         "/usr/local/go/bin/go",
     ]
     go_bin = next((g for g in go_cands if g and Path(g).is_file() and os.access(g, os.X_OK)), None)
-    if go_bin:
-        print(f"  [build] Building static hb-host with host Go ({go_bin}) -> {target_bin} ...")
-        env = dict(os.environ, GOOS="linux", GOARCH="amd64", GOAMD64="v1", CGO_ENABLED="0")
-        subprocess.run(
-            [go_bin, "build", "-buildvcs=false", "-trimpath", "-ldflags", ldflags, "-o", str(target_bin), "."],
-            cwd=str(repo_root), env=env, check=True,
+
+    with tempfile.TemporaryDirectory(prefix="hb-go-src-") as tmp_src:
+        src_copy = Path(tmp_src) / "repo"
+        shutil.copytree(
+            repo_root, src_copy, symlinks=False,
+            ignore=shutil.ignore_patterns(".git", "dist-release", "website", "__pycache__", "*.pyc"),
         )
+        mod_flags = []
+        if vendor_tar.is_file():
+            with tarfile.open(vendor_tar, "r:gz") as tf:
+                tf.extractall(src_copy, filter="data")
+            mod_flags = ["-mod=vendor"]
+
+        if go_bin:
+            print(f"  [build] Building static hb-host offline with host Go ({go_bin}) -> {target_bin} ...")
+            env = dict(os.environ, GOOS="linux", GOARCH="amd64", GOAMD64="v1", CGO_ENABLED="0", GOPROXY="off")
+            _run_checked(
+                [go_bin, "build", *mod_flags, "-buildvcs=false", "-trimpath", "-ldflags", ldflags, "-o", str(target_bin), "."],
+                cwd=str(src_copy), env=env,
+            )
+            target_bin.chmod(0o755)
+            return target_bin
+
+        print(f"  [build] Host Go not found; building static hb-host offline via golang:1.24 Docker container -> {target_bin} ...")
+        uid_gid = f"{os.getuid()}:{os.getgid()}"
+        net_mode = "none" if mod_flags else "host"
+        argv = [
+            "docker", "run", "--rm", "--network", net_mode, "--user", uid_gid,
+            "--mount", f"type=bind,src={src_copy.resolve()},dst=/src,readonly",
+            "--mount", f"type=bind,src={target_bin.parent.resolve()},dst=/out",
+            "-w", "/src",
+            "-e", "HOME=/tmp", "-e", "GOCACHE=/tmp/go-build", "-e", "GOPATH=/tmp/go",
+            "-e", "GOOS=linux", "-e", "GOARCH=amd64", "-e", "GOAMD64=v1", "-e", "CGO_ENABLED=0",
+            "-e", "GOPROXY=off" if mod_flags else f"GOPROXY={os.environ.get('GOPROXY', 'https://proxy.golang.org,direct')}",
+            "golang:1.24", "go", "build", *mod_flags, "-buildvcs=false", "-trimpath",
+            "-ldflags", ldflags, "-o", f"/out/{target_bin.name}", ".",
+        ]
+        _run_checked(argv)
         target_bin.chmod(0o755)
         return target_bin
-
-    print(f"  [build] Host Go not found; building static hb-host via golang:1.24 Docker container -> {target_bin} ...")
-    uid_gid = f"{os.getuid()}:{os.getgid()}"
-    argv = [
-        "docker", "run", "--rm", "--network", "host", "--user", uid_gid,
-        "--mount", f"type=bind,src={repo_root.resolve()},dst=/src,readonly",
-        "--mount", f"type=bind,src={target_bin.parent.resolve()},dst=/out",
-        "-w", "/src",
-        "-e", "HOME=/tmp", "-e", "GOCACHE=/tmp/go-build", "-e", "GOPATH=/tmp/go",
-        "-e", "GOOS=linux", "-e", "GOARCH=amd64", "-e", "GOAMD64=v1", "-e", "CGO_ENABLED=0",
-    ]
-    for k in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
-              "http_proxy", "https_proxy", "no_proxy", "all_proxy", "GOPROXY"):
-        v = os.environ.get(k)
-        if v:
-            argv += ["-e", f"{k}={v}"]
-    argv += [
-        "golang:1.24", "go", "build", "-buildvcs=false", "-trimpath",
-        "-ldflags", ldflags, "-o", f"/out/{target_bin.name}", ".",
-    ]
-    subprocess.run(argv, check=True)
-    target_bin.chmod(0o755)
-    return target_bin
 
 
 def _docker_build_cmd(dockerfile: Path, tag: str, context_dir: Path) -> list[str]:
@@ -366,16 +457,19 @@ def ensure_cvdp_images(
     dsh_donor: str | None = None,
     dsh_v0_src: Path | None = None,
 ) -> dict[str, str]:
-    bench_dir = cvdp_data_root / "cvdp_benchmark"
+    assets_dir = Path(__file__).resolve().parent / "assets"
     vendor_docker = repo_root / "vendor/cvdp_benchmark/docker"
-    if (vendor_docker / "Dockerfile.sim").is_file() and (vendor_docker / "requirements.txt").is_file():
+    if (assets_dir / "Dockerfile.sim").is_file() and (assets_dir / "requirements.txt").is_file():
+        sim_df_src = assets_dir / "Dockerfile.sim"
+        sim_req_src = assets_dir / "requirements.txt"
+    elif (vendor_docker / "Dockerfile.sim").is_file() and (vendor_docker / "requirements.txt").is_file():
         sim_df_src = vendor_docker / "Dockerfile.sim"
         sim_req_src = vendor_docker / "requirements.txt"
     else:
+        bench_dir = cvdp_data_root / "cvdp_benchmark"
         if not (bench_dir / ".git").is_dir():
-            subprocess.run(
-                ["git", "clone", "--depth", "1", "--branch", CVDP_BENCH_TAG, CVDP_BENCH_REPO, str(bench_dir)],
-                check=True,
+            _run_checked(
+                ["git", "clone", "--depth", "1", "--branch", CVDP_BENCH_TAG, CVDP_BENCH_REPO, str(bench_dir)]
             )
         head = subprocess.check_output(["git", "-C", str(bench_dir), "rev-parse", "HEAD"], text=True).strip()
         if head != CVDP_BENCH_COMMIT:
@@ -383,14 +477,34 @@ def ensure_cvdp_images(
         sim_df_src = bench_dir / "docker/Dockerfile.sim"
         sim_req_src = bench_dir / "docker/requirements.txt"
 
+    host_ca_pem = _collect_host_ca_pem()
+    ca_dockerfile_snippet = (
+        "\nCOPY host-ca.crt /tmp/host-ca.crt\n"
+        "RUN if [ -s /tmp/host-ca.crt ]; then cat /tmp/host-ca.crt >> /etc/ssl/certs/ca-certificates.crt; fi && "
+        "rm -f /tmp/host-ca.crt\n"
+        "ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \\\n"
+        "    GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt \\\n"
+        "    CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \\\n"
+        "    REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \\\n"
+        "    NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \\\n"
+        "    NPM_CONFIG_CAFILE=/etc/ssl/certs/ca-certificates.crt \\\n"
+        "    UV_NATIVE_TLS=true\n\n"
+    )
+
     if not _docker_has_image(SIM_IMAGE):
-        print(f"  [build] Building {SIM_IMAGE} from CVDP v1.2.2 docker/Dockerfile.sim ...")
+        print(f"  [build] Building {SIM_IMAGE} from CVDP v1.2.2 docker/Dockerfile.sim (injecting host CA bundle={bool(host_ca_pem.strip())}) ...")
         with tempfile.TemporaryDirectory(prefix="hb-cvdp-sim-") as ctx:
             ctx_p = Path(ctx)
             (ctx_p / "docker").mkdir()
             shutil.copy2(sim_req_src, ctx_p / "docker/requirements.txt")
-            shutil.copy2(sim_df_src, ctx_p / "Dockerfile.sim")
-            subprocess.run(_docker_build_cmd(ctx_p / "Dockerfile.sim", SIM_IMAGE, ctx_p), check=True)
+            (ctx_p / "host-ca.crt").write_bytes(host_ca_pem)
+            raw_df = sim_df_src.read_text("utf-8")
+            marker = "RUN git clone"
+            if marker not in raw_df:
+                raise RuntimeError("Unexpected Dockerfile.sim layout: missing 'RUN git clone'")
+            patched_df = raw_df.replace(marker, ca_dockerfile_snippet + marker, 1)
+            (ctx_p / "Dockerfile.sim").write_text(patched_df, encoding="utf-8")
+            _run_checked(_docker_build_cmd(ctx_p / "Dockerfile.sim", SIM_IMAGE, ctx_p))
 
     if not _docker_has_image(CLAUDE_IMAGE):
         donor = claude_donor if (claude_donor and _docker_has_image(claude_donor)) else (
@@ -415,7 +529,7 @@ def ensure_cvdp_images(
                     f"{PERM_FIX_SH}\n",
                     encoding="utf-8",
                 )
-            subprocess.run(_docker_build_cmd(df, CLAUDE_IMAGE, Path(ctx)), check=True)
+            _run_checked(_docker_build_cmd(df, CLAUDE_IMAGE, Path(ctx)))
 
     dsh_stock_dir = cvdp_data_root / "shared" / "dsh-v0-stock"
     if not _docker_has_image(DSH_IMAGE) or not (dsh_stock_dir / "product").is_dir():
@@ -457,7 +571,7 @@ def ensure_cvdp_images(
                     encoding="utf-8",
                 )
             if not _docker_has_image(DSH_IMAGE):
-                subprocess.run(_docker_build_cmd(df, DSH_IMAGE, ctx_p), check=True)
+                _run_checked(_docker_build_cmd(df, DSH_IMAGE, ctx_p))
 
         if not (dsh_stock_dir / "product").is_dir():
             if dsh_stock_dir.exists():
