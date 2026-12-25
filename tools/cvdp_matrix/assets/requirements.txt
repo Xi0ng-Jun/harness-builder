@@ -68,7 +68,8 @@ cocotbext-axi==0.1.28 \
     # via
     #   -r docker/requirements.in
     #   cocotbext-pcie
-cocotbext-pcie @ git+https://github.com/alexforencich/cocotbext-pcie.git@92732edd2d8cef002f0e984697ff31ccfe8a19a9
+cocotbext-pcie @ https://github.com/alexforencich/cocotbext-pcie/archive/92732edd2d8cef002f0e984697ff31ccfe8a19a9.tar.gz \
+    --hash=sha256:5b441c99137a7e6fa8c5c98c9ccfedf0741c3e578f700e20925a421d106eda72
     # via -r docker/requirements.in
 coverage==7.13.4 \
     --hash=sha256:01d4cbc3c283a17fc1e42d614a119f7f438eabb593391283adca8dc86eff1246 \

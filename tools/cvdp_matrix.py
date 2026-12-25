@@ -151,7 +151,7 @@ def _prepare_dev_images(cvdp_data: Path, exp_root: Path) -> tuple[dict[str, str]
     uid = os.getuid()
     cc_dev = ensure_dev_image(
         CLAUDE_IMAGE, "/opt/claude-code", f"hb-cvdp-dev-claude:uid{uid}",
-        "/venv/bin/python -B -V && /opt/claude-code/bin/claude --version && iverilog -V | head -n 1",
+        "/venv/bin/python -B -V && /opt/claude-code/bin/claude --version && iverilog -V >/dev/null",
     )
     dsh_dev = ensure_dev_image(
         DSH_IMAGE, "/opt/hb-dsh", f"hb-cvdp-dev-dsh:uid{uid}",

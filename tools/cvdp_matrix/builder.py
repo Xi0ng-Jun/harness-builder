@@ -141,7 +141,7 @@ def assemble_scenario(
     par_runs = int(parallel_runs if parallel_runs is not None else spec["parallel_runs"])
     repeats = int(exam_repeats if exam_repeats is not None else spec["exam_repeats"])
     reserve_sec = int(spec["reserve_seconds"])
-    task_agent_sec = max(60, int(spec["run_seconds"]) - reserve_sec)
+    task_agent_sec = max(60, run_sec - reserve_sec)
 
     if dest.exists():
         shutil.rmtree(dest)

@@ -39,10 +39,13 @@ RUN python3 -m venv /venv
 ENV PATH=/venv/bin:$PATH
 
 COPY docker/requirements.txt /tmp/requirements.txt
-RUN /venv/bin/pip install --no-cache-dir --require-hashes --no-deps \
+RUN /venv/bin/pip install --no-cache-dir \
+        --retries 6 --timeout 60 --cert /etc/ssl/certs/ca-certificates.crt \
+        setuptools wheel && \
+    /venv/bin/pip install --no-cache-dir --no-build-isolation --require-hashes --no-deps \
         --retries 6 --timeout 60 --cert /etc/ssl/certs/ca-certificates.crt \
         -r /tmp/requirements.txt && \
     rm -f /tmp/requirements.txt
 
-RUN mkdir -p /code /rundir/harness
+RUN mkdir -p /code /rundir/harness && chmod -R 0777 /code /rundir
 WORKDIR /code

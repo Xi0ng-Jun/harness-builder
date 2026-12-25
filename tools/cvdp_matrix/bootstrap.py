@@ -105,13 +105,20 @@ def _download(url: str, dest: Path, expected_sha256: str | None = None) -> None:
             return
         dest.unlink()
     tmp = dest.with_suffix(dest.suffix + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": "hb-cvdp-bootstrap/1.0"})
-    ca_pem = _collect_host_ca_pem()
-    ctx = ssl.create_default_context()
-    if ca_pem:
-        ctx.load_verify_locations(cadata=ca_pem.decode("ascii", errors="ignore"))
-    with urllib.request.urlopen(req, timeout=180, context=ctx) as resp, tmp.open("wb") as out:
-        shutil.copyfileobj(resp, out)
+    curl_bin = shutil.which("curl")
+    if curl_bin:
+        _run_checked([
+            curl_bin, "--retry", "6", "--retry-delay", "2", "--retry-all-errors",
+            "--http1.1", "-fSL", "-A", "hb-cvdp-bootstrap/1.0", "-o", str(tmp), url,
+        ])
+    else:
+        req = urllib.request.Request(url, headers={"User-Agent": "hb-cvdp-bootstrap/1.0"})
+        ca_pem = _collect_host_ca_pem()
+        ctx = ssl.create_default_context()
+        if ca_pem:
+            ctx.load_verify_locations(cadata=ca_pem.decode("ascii", errors="ignore"))
+        with urllib.request.urlopen(req, timeout=180, context=ctx) as resp, tmp.open("wb") as out:
+            shutil.copyfileobj(resp, out)
     if expected_sha256 is not None:
         got = _sha256(tmp)
         if got != expected_sha256:
@@ -512,24 +519,50 @@ def ensure_cvdp_images(
         )
         print(f"  [build] Building {CLAUDE_IMAGE} (donor={donor or 'npm'}) ...")
         with tempfile.TemporaryDirectory(prefix="hb-cvdp-cc-") as ctx:
-            df = Path(ctx) / "Dockerfile"
+            ctx_p = Path(ctx)
+            (ctx_p / "host-ca.crt").write_bytes(host_ca_pem)
+            df = ctx_p / "Dockerfile"
             if donor:
                 df.write_text(
-                    f"FROM {donor} AS donor\nFROM {SIM_IMAGE}\n"
-                    "COPY --from=donor /opt/claude-code /opt/claude-code\n"
-                    f"RUN {PERM_FIX_SH}\n",
+                    f"FROM {donor} AS donor\n"
+                    "RUN mkdir -p /tmp/donor-cc && cp -a /opt/claude-code /tmp/donor-cc/claude-code && "
+                    "if [ ! -x /tmp/donor-cc/claude-code/bin/node ] && command -v node >/dev/null 2>&1; then "
+                    "mkdir -p /tmp/donor-cc/claude-code/bin && "
+                    "cp -L \"$(command -v node)\" /tmp/donor-cc/claude-code/bin/node && "
+                    "chmod 0755 /tmp/donor-cc/claude-code/bin/node; fi\n"
+                    f"FROM {SIM_IMAGE}\n"
+                    "COPY --from=donor /tmp/donor-cc/claude-code /opt/claude-code\n"
+                    "RUN if [ -x /opt/claude-code/bin/node ] && [ ! -e /usr/local/bin/node ]; then "
+                    "ln -s /opt/claude-code/bin/node /usr/local/bin/node; fi && "
+                    "if ! /opt/claude-code/bin/claude --version >/dev/null 2>&1; then "
+                    "rm -f /opt/claude-code/bin/node /usr/local/bin/node && "
+                    "curl --retry 6 --retry-delay 2 --retry-all-errors --http1.1 -fsSL https://deb.nodesource.com/setup_24.x | bash - && "
+                    "apt-get install -y --no-install-recommends nodejs && rm -rf /var/lib/apt/lists/*; fi && "
+                    f"{PERM_FIX_SH} && /opt/claude-code/bin/claude --version\n",
                     encoding="utf-8",
                 )
             else:
                 df.write_text(
                     f"FROM {SIM_IMAGE}\n"
-                    "RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - && "
+                    "RUN curl --retry 6 --retry-delay 2 --retry-all-errors --http1.1 -fsSL https://deb.nodesource.com/setup_24.x | bash - && "
                     "apt-get install -y --no-install-recommends nodejs && rm -rf /var/lib/apt/lists/*\n"
                     f"RUN npm install --global --no-audit --no-fund --prefix /opt/claude-code {CLAUDE_CODE_NPM} && "
-                    f"{PERM_FIX_SH}\n",
+                    f"{PERM_FIX_SH} && /opt/claude-code/bin/claude --version\n",
                     encoding="utf-8",
                 )
-            _run_checked(_docker_build_cmd(df, CLAUDE_IMAGE, Path(ctx)))
+            _run_checked(_docker_build_cmd(df, CLAUDE_IMAGE, ctx_p))
+
+    if dsh_v0_src is None:
+        search_cands: list[Path] = []
+        for base_cand in (cvdp_data_root.parent, Path(f"/localdata/{os.environ.get('USER', '')}")):
+            if base_cand.is_dir():
+                search_cands.append(base_cand / "hb-alw-dsh-formal-01/scenario/harness")
+                search_cands.extend(sorted(base_cand.glob("hb-alw-*/scenario/harness")))
+        search_cands.extend(sorted(Path.home().glob("hb_alw*/shared/dsh-v0-stock")))
+        for cand in search_cands:
+            if (cand / "product/packages").is_dir() and (cand / "start").is_file():
+                dsh_v0_src = cand.resolve()
+                break
 
     dsh_stock_dir = cvdp_data_root / "shared" / "dsh-v0-stock"
     if not _docker_has_image(DSH_IMAGE) or not (dsh_stock_dir / "product").is_dir():
@@ -538,22 +571,45 @@ def ensure_cvdp_images(
         with tempfile.TemporaryDirectory(prefix="hb-cvdp-dsh-") as ctx:
             ctx_p = Path(ctx)
             shutil.copytree(repo_root / "src/harness_builder/products/dsh/install", ctx_p / "install")
+            if dsh_v0_src and (dsh_v0_src / "product/packages").is_dir():
+                shutil.copytree(dsh_v0_src / "product", ctx_p / "host_stock_product", symlinks=False)
+            else:
+                (ctx_p / "host_stock_product").mkdir()
             df = ctx_p / "Dockerfile"
             if donor:
                 df.write_text(
                     f"FROM {donor} AS donor\nFROM {SIM_IMAGE}\n"
                     "COPY --from=donor /opt/hb-dsh /opt/hb-dsh\n"
                     "COPY install /opt/hb-dsh/install\n"
-                    "RUN mkdir -p /opt/hb-dsh-stock && "
-                    "/opt/hb-dsh/bin/node /opt/hb-dsh/install/prepare.mjs --npm "
-                    "/opt/hb-dsh/lib/node_modules/@deepseek-ai/dsh /opt/hb-dsh-stock/product && "
-                    f"{PERM_FIX_SH}\n",
+                    "COPY host_stock_product /tmp/host_stock_product\n"
+                    "RUN set -eux; "
+                    "if [ -x /opt/hb-dsh/bin/node ] && [ ! -e /usr/local/bin/node ]; then "
+                    "ln -s /opt/hb-dsh/bin/node /usr/local/bin/node; fi; "
+                    "CLI=''; "
+                    "for cand in /opt/hb-dsh/lib/node_modules/@deepseek-ai/dsh /opt/hb-dsh/runtime /opt/hb-dsh/node_modules/@deepseek-ai/dsh; do "
+                    "if [ -f \"$cand/package.json\" ]; then CLI=\"$cand\"; break; fi; done; "
+                    "if [ -z \"$CLI\" ]; then "
+                    "P=$(find /opt/hb-dsh -maxdepth 5 -name package.json -exec grep -l '\"@deepseek-ai/dsh\"' {} + 2>/dev/null | head -n 1 || true); "
+                    "[ -n \"$P\" ] && CLI=$(dirname \"$P\"); fi; "
+                    "test -n \"$CLI\"; "
+                    "if [ ! -x /opt/hb-dsh/bin/dsh-from-snapshot ]; then "
+                    "printf '#!/bin/sh\\nexec /opt/hb-dsh/bin/node /opt/hb-dsh/install/run.mjs %s \"$@\"\\n' \"$CLI\" > /opt/hb-dsh/bin/dsh-from-snapshot && "
+                    "chmod 0755 /opt/hb-dsh/bin/dsh-from-snapshot; fi; "
+                    "mkdir -p /opt/hb-dsh-stock; "
+                    "if [ -d /tmp/host_stock_product/packages ]; then "
+                    "cp -a /tmp/host_stock_product /opt/hb-dsh-stock/product; "
+                    "else "
+                    "/opt/hb-dsh/bin/node /opt/hb-dsh/install/prepare.mjs --npm \"$CLI\" /opt/hb-dsh-stock/product; "
+                    "fi; "
+                    "rm -rf /tmp/host_stock_product; "
+                    f"{PERM_FIX_SH}; "
+                    "HB_HARNESS=/opt/hb-dsh-stock /opt/hb-dsh/bin/dsh-from-snapshot --version\n",
                     encoding="utf-8",
                 )
             else:
                 df.write_text(
                     f"FROM {SIM_IMAGE}\n"
-                    "RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - && "
+                    "RUN curl --retry 6 --retry-delay 2 --retry-all-errors --http1.1 -fsSL https://deb.nodesource.com/setup_24.x | bash - && "
                     "apt-get install -y --no-install-recommends nodejs && rm -rf /var/lib/apt/lists/*\n"
                     "COPY install /opt/hb-dsh/install\n"
                     "RUN set -eux; mkdir -p /tmp/dsh-pack /opt/hb-dsh/bin /opt/hb-dsh-stock; "
@@ -561,13 +617,14 @@ def ensure_cvdp_images(
                     "TGZ=$(ls /tmp/dsh-pack/*.tgz); "
                     f"GOT=$(openssl dgst -sha512 -binary \"$TGZ\" | openssl base64 -A); test \"$GOT\" = '{DSH_SRI}'; "
                     "npm install --global --no-audit --no-fund --prefix /opt/hb-dsh \"$TGZ\"; rm -rf /tmp/dsh-pack; "
-                    "cp $(command -v node) /opt/hb-dsh/bin/node; "
+                    "cp -L $(command -v node) /opt/hb-dsh/bin/node; "
                     "CLI=/opt/hb-dsh/lib/node_modules/@deepseek-ai/dsh; "
                     "printf '#!/bin/sh\\nexec /opt/hb-dsh/bin/node %s/lib/bin.js \"$@\"\\n' \"$CLI\" > /opt/hb-dsh/bin/dsh; "
                     "printf '#!/bin/sh\\nexec /opt/hb-dsh/bin/node /opt/hb-dsh/install/run.mjs %s \"$@\"\\n' \"$CLI\" > /opt/hb-dsh/bin/dsh-from-snapshot; "
                     "chmod 0755 /opt/hb-dsh/bin/node /opt/hb-dsh/bin/dsh /opt/hb-dsh/bin/dsh-from-snapshot; "
                     "/opt/hb-dsh/bin/node /opt/hb-dsh/install/prepare.mjs --npm \"$CLI\" /opt/hb-dsh-stock/product; "
-                    f"{PERM_FIX_SH}\n",
+                    f"{PERM_FIX_SH}; "
+                    "HB_HARNESS=/opt/hb-dsh-stock /opt/hb-dsh/bin/dsh-from-snapshot --version\n",
                     encoding="utf-8",
                 )
             if not _docker_has_image(DSH_IMAGE):
@@ -585,7 +642,10 @@ def ensure_cvdp_images(
                     subprocess.run(["docker", "cp", f"{cid}:/opt/hb-dsh-stock/product", str(dsh_stock_dir / "product")], check=True)
                 finally:
                     subprocess.run(["docker", "rm", "-fv", cid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                shutil.copy2(repo_root / "src/harness_builder/products/dsh/harness/MANIFEST.md", dsh_stock_dir / "MANIFEST.md")
+                manifest_txt = (repo_root / "src/harness_builder/products/dsh/harness/MANIFEST.md").read_text("utf-8")
+                (dsh_stock_dir / "MANIFEST.md").write_text(
+                    manifest_txt.replace("/opt/hb/launch.py", "/opt/harness/bin/launch.py"), encoding="utf-8"
+                )
                 start_p = dsh_stock_dir / "start"
                 start_p.write_text("#!/bin/sh\nexec python3 -B /opt/harness/bin/launch.py\n", encoding="utf-8")
                 start_p.chmod(0o755)

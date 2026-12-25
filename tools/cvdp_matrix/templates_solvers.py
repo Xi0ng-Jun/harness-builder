@@ -147,9 +147,11 @@ def main():
     logs_hb.mkdir(parents=True, exist_ok=True)
     fixed_dir.mkdir(parents=True, exist_ok=True)
     c.copy_regular_tree(troot / "public/code", work_code)
-    shutil.copy2(troot / "public/prompt.json", work_code / "prompt.json") if False else None
     (work_code / "prompt.json").write_bytes((troot / "public/prompt.json").read_bytes())
     (fixed_dir / "instruction.txt").write_bytes((troot / "public/instruction.md").read_bytes())
+    if solver == "dsh" and (c.HERE / "container/launch.py").is_file():
+        shutil.copyfile(c.HERE / "container/launch.py", fixed_dir / "launch.py")
+        (fixed_dir / "launch.py").chmod(0o755)
     dump(fixed_dir / "fixed.json", {
         "agent_seconds": seconds, "model": model, "settings": settings,
         "real_claude": "/opt/claude-code/bin/claude",

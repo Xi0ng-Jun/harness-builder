@@ -253,7 +253,7 @@ def main():
     work_rundir = root / "work/rundir"
     for std in ("docs", "rtl", "verif", "rundir", "src"):
         (work_code / std).mkdir(parents=True, exist_ok=True)
-    work_rundir.mkdir(parents=True, exist_ok=True)
+    (work_rundir / "harness").mkdir(parents=True, exist_ok=True)
     c.copy_regular_tree(sub_code, work_code)
     if (troot / "verifier/rundir").is_dir():
         c.copy_regular_tree(troot / "verifier/rundir", work_rundir)
@@ -276,12 +276,9 @@ def main():
             "--cpus", str(s["verify_cpus"]), "--memory", str(s["verify_memory"]),
             "--label", f"hb.score={cname}",
             "--mount", f"type=bind,src={work_code.resolve()},dst=/code",
+            "--mount", f"type=bind,src={work_rundir.resolve()},dst=/rundir",
             "--mount", f"type=bind,src={src_dir},dst=/src,readonly",
             "--mount", f"type=bind,src={src_dir},dst=/code/src,readonly",
-        ]
-        if wdir == "/rundir":
-            argv += ["--mount", f"type=bind,src={work_rundir.resolve()},dst=/rundir"]
-        argv += [
             "-w", wdir,
             "-e", f"HOME={home_dir}",
             "-e", f"XDG_CACHE_HOME={home_dir}/.cache",
