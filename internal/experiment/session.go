@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sync"
 	"syscall"
 	"time"
 
@@ -27,6 +28,7 @@ type Session struct {
 	snapshot, head string
 	locks          []*os.File
 	target         string
+	saveMu         sync.Mutex
 }
 
 var idPattern = regexp.MustCompile(`^[0-9]{6}$`)

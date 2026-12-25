@@ -1,6 +1,7 @@
 package experiment
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -9,24 +10,58 @@ import (
 	"sync/atomic"
 )
 
+type canceledRequestError struct{}
+
+func (canceledRequestError) Error() string { return "request canceled" }
+func (canceledRequestError) Unwrap() error { return context.Canceled }
+
+var errRequestCanceled error = canceledRequestError{}
+
 type practiceBatch struct {
 	done   chan struct{}
 	result Object
 	err    error
 }
 
-func (d *developer) takeSlot() error {
+func (d *developer) takeSlot(ctx context.Context, slots chan struct{}) error {
+	if d.stopping.Err() != nil {
+		return ErrStopped
+	}
+	if err := d.ctx.Err(); err != nil {
+		return err
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return errRequestCanceled
+	}
+	var reqDone <-chan struct{}
+	if ctx != nil {
+		reqDone = ctx.Done()
+	}
 	select {
-	case d.slots <- struct{}{}:
+	case slots <- struct{}{}:
+		if d.stopping.Err() != nil {
+			<-slots
+			return ErrStopped
+		}
+		if err := d.ctx.Err(); err != nil {
+			<-slots
+			return err
+		}
+		if ctx != nil && ctx.Err() != nil {
+			<-slots
+			return errRequestCanceled
+		}
 		return nil
 	case <-d.ctx.Done():
 		return d.ctx.Err()
 	case <-d.stopping.Done():
 		return ErrStopped
+	case <-reqDone:
+		return errRequestCanceled
 	}
 }
 
-func (d *developer) waitBatch(args Object) (Object, error) {
+func (d *developer) waitBatch(ctx context.Context, args Object) (Object, error) {
 	id := practiceText(args, "id")
 	if id == "" || len(args) != 1 {
 		return nil, errors.New("expected a batch id")
@@ -35,8 +70,20 @@ func (d *developer) waitBatch(args Object) (Object, error) {
 	b := d.batches[id]
 	d.batchesMu.Unlock()
 	if b != nil {
-		<-b.done
-		return b.result, b.err
+		var reqDone <-chan struct{}
+		if ctx != nil {
+			reqDone = ctx.Done()
+		}
+		select {
+		case <-b.done:
+			return b.result, b.err
+		case <-reqDone:
+			return nil, errRequestCanceled
+		case <-d.ctx.Done():
+			return nil, d.ctx.Err()
+		case <-d.stopping.Done():
+			return nil, ErrStopped
+		}
 	}
 	var result Object
 	err := d.history(func(kind string, _ int, row Object) error {
@@ -51,7 +98,7 @@ func (d *developer) waitBatch(args Object) (Object, error) {
 	return result, err
 }
 
-func (d *developer) queueBatch(id string, args Object) (Object, error) {
+func (d *developer) queueBatch(ctx context.Context, id string, args Object) (Object, error) {
 	version := practiceText(args, "version")
 	tasks, _ := args["tasks"].([]any)
 	async, valid := args["no_wait"].(bool)
@@ -64,12 +111,14 @@ func (d *developer) queueBatch(id string, args Object) (Object, error) {
 	}
 	seen := map[string]bool{}
 	children := make([]any, len(tasks))
+	taskNames := make([]string, len(tasks))
 	for i, value := range tasks {
 		task, _ := value.(string)
 		if seen[task] || d.Plan.Session.Sides[task] != "practice" {
 			return nil, errors.New("expected distinct practice tasks")
 		}
 		seen[task] = true
+		taskNames[i] = task
 		children[i] = Object{"task": task, "id": fmt.Sprintf("child-%s-%04d", id, i+1)}
 	}
 	meta, err := d.savedMeta(version)
@@ -88,18 +137,34 @@ func (d *developer) queueBatch(id string, args Object) (Object, error) {
 	}
 	d.batches[id] = b
 	d.batchesMu.Unlock()
+	slotCtx := ctx
+	if async {
+		slotCtx = d.ctx
+	}
+	d.trackOp(&trackedOp{id: id, op: "run-many", status: "queued", tasks: taskNames, version: version})
 	go func() {
 		defer close(b.done)
-		b.result, b.err = d.runBatch(batch)
+		defer d.untrackOp(id)
+		b.result, b.err = d.runBatchWithCtx(slotCtx, id, batch)
 	}()
 	if async {
 		return Object{"id": id, "version": version, "status": "queued"}, nil
 	}
 	<-b.done
+	if b.err != nil {
+		return nil, b.err
+	}
+	if ctx != nil && ctx.Err() != nil && d.ctx.Err() == nil && d.stopping.Err() == nil {
+		return nil, errRequestCanceled
+	}
 	return b.result, b.err
 }
 
 func (d *developer) runBatch(batch Object) (Object, error) {
+	return d.runBatchWithCtx(d.ctx, practiceText(batch, "id"), batch)
+}
+
+func (d *developer) runBatchWithCtx(slotCtx context.Context, opID string, batch Object) (Object, error) {
 	children := batch["children"].([]any)
 	rows := make([]any, len(children))
 	failures := make([]error, len(children))
@@ -114,7 +179,7 @@ func (d *developer) runBatch(batch Object) (Object, error) {
 				if i >= len(children) {
 					return
 				}
-				rows[i], failures[i] = d.runChild(batch, children[i].(Object))
+				rows[i], failures[i] = d.runChild(slotCtx, opID, batch, children[i].(Object))
 			}
 		}()
 	}
@@ -131,17 +196,24 @@ func (d *developer) runBatch(batch Object) (Object, error) {
 	return result, d.append(event{"batch_done", result})
 }
 
-func (d *developer) runChild(batch, child Object) (Object, error) {
+func (d *developer) runChild(slotCtx context.Context, opID string, batch, child Object) (Object, error) {
 	row := maps.Clone(child)
 	row["batch"] = batch["id"]
 	finish := func(status, reason string) (Object, error) {
 		row["status"], row["reason"] = status, reason
 		return row, d.append(event{"batch_child", row})
 	}
-	if err := d.takeSlot(); err != nil {
+	if err := d.takeSlot(slotCtx, d.slots); err != nil {
+		if errors.Is(err, errRequestCanceled) && d.ctx.Err() == nil && d.stopping.Err() == nil {
+			return finish("not_started", "request canceled")
+		}
 		return finish("not_started", "session stopped")
 	}
-	defer func() { <-d.slots }()
+	d.incOpRunning(opID)
+	defer func() {
+		d.decOpRunning(opID)
+		<-d.slots
+	}()
 	row["status"] = "started"
 	if d.ctx.Err() != nil {
 		return finish("not_started", "session stopped")

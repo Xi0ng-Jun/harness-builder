@@ -232,6 +232,24 @@ func (c *core) handleRaw(ctx context.Context, rid string, raw []byte) (Reply, bo
 	return c.execute(ctx, rid, op, args), true
 }
 
+func (c *core) handleRawCanceled(rid string, raw []byte) (Reply, bool) {
+	if !ValidRequestID(rid) {
+		c.refuse(rid, "bad request id")
+		return Reply{}, false
+	}
+	op, args, err := decodeRequest(raw)
+	if err != nil {
+		c.emit(Event{Kind: "op_request", ID: rid, Args: map[string]any{}})
+		c.emit(Event{Kind: "op_done", ID: rid, OK: false, Error: err.Error()})
+		return Reply{ID: rid, Op: nil, OK: false, Error: err.Error()}, true
+	}
+	c.emit(Event{Kind: "op_request", ID: rid, Op: op, Args: args})
+	opCopy := op
+	reply := Reply{ID: rid, Op: &opCopy, OK: false, Error: "request canceled"}
+	c.emit(Event{Kind: "op_done", ID: rid, Op: op, OK: false, Error: reply.Error})
+	return reply, true
+}
+
 func (c *core) waitJob(ctx context.Context, target string, rawTimeout any) (Reply, bool) {
 	c.mu.Lock()
 	job, ok := c.jobs[target]

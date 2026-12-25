@@ -41,7 +41,11 @@ runs, including grading. You can finish early. Avoid idle polling.
 ## hb (JSON; see hb --help)
 
 - `hb status`, `hb history --task TASK [--version V]`: remaining resources, slots,
-  estimates, versions, fallback, previous runs and their validity.
+  estimates, versions, fallback, previous runs and their validity. `active_runs`
+  and `queued_ops` in `hb status` list live in-flight and queued work;
+  `{records}/runs/rNNNN/record.json` is written only after execution and grading
+  finish, so never treat an in-flight directory (`status: "running"` in
+  `status.json` or `out/meta.json`) as a finished result.
 - `hb enter TASK -- COMMAND ...` probes a task; `hb score TASK DIR` grades a product.
   Neither measures whether your solver can generate that product.
 - `hb save [--harness DIR]` snapshots the solver without nominating it.

@@ -25,7 +25,7 @@ func TestRejectCandidateBeforeSave(t *testing.T) {
 	}
 	d.batches = map[string]*practiceBatch{}
 	for _, tasks := range []any{[]any{}, []any{"a", "a"}, []any{"a", "b"}, []any{true}, "a"} {
-		_, err := d.request("b1", "run-many", Object{"tasks": tasks, "version": "v0"})
+		_, err := d.request(d.ctx, "b1", "run-many", Object{"tasks": tasks, "version": "v0"})
 		if err == nil || !strings.Contains(err.Error(), "distinct practice") {
 			t.Fatal(tasks, err)
 		}
@@ -51,7 +51,7 @@ func TestStoppedBatchDoesNotStart(t *testing.T) {
 			t.Fatal(row)
 		}
 	}
-	receipt, err := d.waitBatch(Object{"id": "b1"})
+	receipt, err := d.waitBatch(d.ctx, Object{"id": "b1"})
 	expOK(t, err)
 	sameJSON(t, receipt, result)
 	if len(d.slots) != 0 {

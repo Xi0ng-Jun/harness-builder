@@ -115,22 +115,24 @@ func serveConn(ctx context.Context, conn net.Conn, c *core, serverWG *sync.WaitG
 		}
 	}()
 
+	connCtx, cancelConn := context.WithCancel(ctx)
 	var connWG sync.WaitGroup
 	reader := bufio.NewReader(conn)
 	for {
 		line, err := readBoundedLine(reader, maxUnixLineBytes)
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 {
-			dispatchUnixLine(ctx, c, trimmed, &connWG, serverWG, writeReply)
+			dispatchUnixLine(ctx, connCtx, c, trimmed, &connWG, serverWG, writeReply)
 		}
 		if err != nil {
 			break
 		}
 	}
+	cancelConn()
 	connWG.Wait()
 }
 
-func dispatchUnixLine(ctx context.Context, c *core, raw []byte, connWG, serverWG *sync.WaitGroup, writeReply func(Reply)) {
+func dispatchUnixLine(serverCtx, connCtx context.Context, c *core, raw []byte, connWG, serverWG *sync.WaitGroup, writeReply func(Reply)) {
 	var meta struct {
 		ID     *string `json:"id"`
 		NoWait bool    `json:"no_wait"`
@@ -153,7 +155,7 @@ func dispatchUnixLine(ctx context.Context, c *core, raw []byte, connWG, serverWG
 			writeReply(Reply{ID: rid, Op: nil, OK: false, Error: err.Error()})
 			return
 		}
-		if err := c.startAsync(ctx, serverWG, rid, op, args); err != nil {
+		if err := c.startAsync(serverCtx, serverWG, rid, op, args); err != nil {
 			opCopy := op
 			writeReply(Reply{ID: rid, Op: &opCopy, OK: false, Error: err.Error()})
 			return
@@ -165,7 +167,7 @@ func dispatchUnixLine(ctx context.Context, c *core, raw []byte, connWG, serverWG
 	connWG.Add(1)
 	go func() {
 		defer connWG.Done()
-		reply, shouldReply := c.handleRaw(ctx, rid, raw)
+		reply, shouldReply := c.handleRaw(connCtx, rid, raw)
 		if shouldReply {
 			writeReply(reply)
 		}

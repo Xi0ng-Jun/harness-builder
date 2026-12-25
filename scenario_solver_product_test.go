@@ -247,6 +247,10 @@ cfg_path = Path(sys.argv[sys.argv.index("--config") + 1])
 cfg = json.loads(cfg_path.read_text())
 job_name = cfg["job_name"]
 jobs_dir = Path(cfg["jobs_dir"])
+meta_live = json.loads((cfg_path.parent.parent / "meta.json").read_text())
+if meta_live.get("status") != "running":
+    sys.stderr.write(f"expected live meta.json status='running', got {meta_live!r}\n")
+    sys.exit(3)
 overlay = json.loads((cfg_path.parent / "compose.yaml").read_text())
 vols = overlay["services"]["main"]["volumes"]
 bridge_dir = next(Path(v.split(":")[0]) for v in vols if ":/opt/hb-bridge:" in v)
@@ -441,6 +445,28 @@ out.mkdir(parents=True, exist_ok=True)
 			defer rt.Stop()
 			if err := rt.Baseline(); err != nil {
 				t.Fatalf("rt.Baseline() (including seal()) failed for %s: %v", solver, err)
+			}
+			outMetaRaw, err := os.ReadFile(filepath.Join(expState, "dev/runs/r0001/out/meta.json"))
+			if err != nil {
+				t.Fatalf("read out/meta.json for %s: %v", solver, err)
+			}
+			var outMeta map[string]any
+			if err := json.Unmarshal(outMetaRaw, &outMeta); err != nil {
+				t.Fatal(err)
+			}
+			if outMeta["status"] != "finished" {
+				t.Fatalf("expected finished out/meta.json status for %s, got %#v", solver, outMeta["status"])
+			}
+			runStatusRaw, err := os.ReadFile(filepath.Join(expState, "dev/runs/r0001/status.json"))
+			if err != nil {
+				t.Fatalf("read status.json for %s: %v", solver, err)
+			}
+			var runStatus map[string]any
+			if err := json.Unmarshal(runStatusRaw, &runStatus); err != nil {
+				t.Fatal(err)
+			}
+			if runStatus["status"] != "finished" || runStatus["record_ready"] != true {
+				t.Fatalf("unexpected finished status.json for %s: %#v", solver, runStatus)
 			}
 		})
 	}

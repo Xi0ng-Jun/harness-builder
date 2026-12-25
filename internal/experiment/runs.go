@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,53 @@ import (
 	"harness-builder/internal/identity"
 	"harness-builder/internal/products"
 )
+
+type activeRunInfo struct {
+	run        string
+	task       string
+	version    string
+	runSeconds float64
+	shortened  bool
+	startedAt  time.Time
+	runDir     string
+}
+
+func (r *Runtime) registerActiveRun(info *activeRunInfo) {
+	r.runsMu.Lock()
+	r.activeRuns = append(r.activeRuns, info)
+	r.runsMu.Unlock()
+}
+
+func (r *Runtime) unregisterActiveRun(runID string) {
+	r.runsMu.Lock()
+	for i, info := range r.activeRuns {
+		if info.run == runID {
+			r.activeRuns = append(r.activeRuns[:i], r.activeRuns[i+1:]...)
+			break
+		}
+	}
+	r.runsMu.Unlock()
+}
+
+func (r *Runtime) snapshotActiveRuns(now time.Time) []any {
+	r.runsMu.Lock()
+	defer r.runsMu.Unlock()
+	out := make([]any, 0, len(r.activeRuns))
+	for _, info := range r.activeRuns {
+		elapsed := max(0, now.Sub(info.startedAt).Seconds())
+		out = append(out, Object{
+			"run":             info.run,
+			"task":            info.task,
+			"version":         info.version,
+			"run_seconds":     info.runSeconds,
+			"shortened":       info.shortened,
+			"started_at":      info.startedAt.UTC().Format(time.RFC3339),
+			"elapsed_seconds": math.RoundToEven(elapsed*1000) / 1000,
+			"run_dir":         info.runDir,
+		})
+	}
+	return out
+}
 
 type attempt struct {
 	area, pool, task, version, harness, hash string
@@ -215,6 +263,31 @@ func (r *Runtime) run(ctx context.Context, a attempt) (Object, error) {
 	if err = r.begin(event{"run_started", base}); err != nil {
 		return nil, err
 	}
+	runID := filepath.Base(dir)
+	if a.area == "dev" {
+		shortened, _ := base["shortened"].(bool)
+		r.registerActiveRun(&activeRunInfo{
+			run:        runID,
+			task:       a.task,
+			version:    a.version,
+			runSeconds: a.seconds,
+			shortened:  shortened,
+			startedAt:  time.Now().UTC(),
+			runDir:     dir,
+		})
+		defer r.unregisterActiveRun(runID)
+	}
+	statusPath := filepath.Join(dir, "status.json")
+	if err = storeReplace(statusPath, Object{
+		"run":          runID,
+		"task":         a.task,
+		"version":      a.version,
+		"status":       "running",
+		"record_ready": false,
+	}); err != nil {
+		base["error"] = err.Error()
+		return nil, errors.Join(err, seal(dir), r.append(event{"run_aborted", base}))
+	}
 	run, usage, err := r.solve(ctx, dir, a)
 	var score, invalid Object
 	if err == nil {
@@ -225,7 +298,15 @@ func (r *Runtime) run(ctx context.Context, a attempt) (Object, error) {
 	}
 	if err != nil {
 		base["error"], base["usage"] = err.Error(), usage
-		return nil, errors.Join(err, seal(dir), r.append(event{"run_aborted", base}))
+		statusErr := storeReplace(statusPath, Object{
+			"run":          runID,
+			"task":         a.task,
+			"version":      a.version,
+			"status":       "aborted",
+			"record_ready": false,
+			"error":        err.Error(),
+		})
+		return nil, errors.Join(err, statusErr, seal(dir), r.append(event{"run_aborted", base}))
 	}
 	record := maps.Clone(base)
 	record["run_result"], record["score_result"], record["invalid"], record["usage"] = run, score, invalid, usage
@@ -242,6 +323,15 @@ func (r *Runtime) run(ctx context.Context, a attempt) (Object, error) {
 		record["prediction"] = observePrediction(r.scorePath(dir), record, a.expect)
 	}
 	if err = store(filepath.Join(dir, "record.json"), record); err != nil {
+		return nil, err
+	}
+	if err = storeReplace(statusPath, Object{
+		"run":          runID,
+		"task":         a.task,
+		"version":      a.version,
+		"status":       "finished",
+		"record_ready": true,
+	}); err != nil {
 		return nil, err
 	}
 	if err = seal(dir); err != nil {

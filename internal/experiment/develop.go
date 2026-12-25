@@ -396,6 +396,7 @@ func (d *developer) launchExternal(child context.Context, key string, stderr *os
 	}
 	opsDir := filepath.Join(d.dir, "ops")
 	d.slots = make(chan struct{}, d.Plan.Project.Limits.Parallel)
+	d.scoreSlots = make(chan struct{}, scoreSlotCap(int(d.Plan.Project.Limits.Parallel)))
 	d.batchesMu.Lock()
 	d.batches = map[string]*practiceBatch{}
 	d.batchesMu.Unlock()

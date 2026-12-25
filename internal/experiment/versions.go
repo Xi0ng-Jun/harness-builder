@@ -147,6 +147,8 @@ func (s *Session) saveCandidate(note string) (string, string, error) {
 }
 
 func (s *Session) saveTree(src, note string) (string, string, error) {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
 	hash, err := s.candidate(src)
 	if err != nil {
 		return "", "", err

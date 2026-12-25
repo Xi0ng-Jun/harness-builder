@@ -27,6 +27,8 @@ type Runtime struct {
 	stopping   context.Context
 	stopWork   context.CancelFunc
 	finished   bool
+	runsMu     sync.Mutex
+	activeRuns []*activeRunInfo
 	// examDomain is set only by Pack.OpenSitting inside the exam server.
 	examDomain bool
 }

@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -171,7 +172,14 @@ func runDir(ops, rid, op string, args object, noWait bool, stdout, stderr io.Wri
 	var payload object
 	payload.set("op", op)
 	payload.set("args", args)
+	payload.set("no_wait", noWait)
 	reqDir := filepath.Join(ops, "requests")
+	var sigCh chan os.Signal
+	if !noWait {
+		sigCh = make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+		defer signal.Stop(sigCh)
+	}
 	tmp := filepath.Join(reqDir, ".tmp-"+rid)
 	if err := os.WriteFile(tmp, []byte(pyDumps(payload, -1)), 0o644); err != nil {
 		return report(err, stdout, stderr)
@@ -187,7 +195,7 @@ func runDir(ops, rid, op string, args object, noWait bool, stdout, stderr io.Wri
 		fmt.Fprintln(stdout, pyDumps(ack, -1))
 		return 0
 	}
-	return waitDir(ops, rid, 0, false, stdout, stderr)
+	return waitDir(ops, rid, 0, false, sigCh, stdout, stderr)
 }
 
 func runWait(ops, rid string, timeout float64, hasTimeout bool, stdout, stderr io.Writer) int {
@@ -199,10 +207,21 @@ func runWait(ops, rid string, timeout float64, hasTimeout bool, stdout, stderr i
 		}
 		return runUnix(sock, newRequestID(), "wait", args, false, stdout, stderr)
 	}
-	return waitDir(ops, rid, timeout, hasTimeout, stdout, stderr)
+	return waitDir(ops, rid, timeout, hasTimeout, nil, stdout, stderr)
 }
 
-func waitDir(ops, rid string, timeout float64, hasTimeout bool, stdout, stderr io.Writer) int {
+func writeCancelFile(ops, rid string) {
+	reqDir := filepath.Join(ops, "requests")
+	tmp := filepath.Join(reqDir, ".tmp-"+rid+".cancel")
+	if err := os.WriteFile(tmp, nil, 0o644); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, filepath.Join(reqDir, rid+".cancel")); err != nil {
+		_ = os.Remove(tmp)
+	}
+}
+
+func waitDir(ops, rid string, timeout float64, hasTimeout bool, sigCh <-chan os.Signal, stdout, stderr io.Writer) int {
 	respPath := filepath.Join(ops, "responses", rid+".json")
 	var deadline time.Time
 	if hasTimeout {
@@ -224,7 +243,20 @@ func waitDir(ops, rid string, timeout float64, hasTimeout bool, stdout, stderr i
 			fmt.Fprintln(stdout, pyDumps(miss, -1))
 			return 1
 		}
-		time.Sleep(PollInterval)
+		timer := time.NewTimer(PollInterval)
+		select {
+		case sig := <-sigCh:
+			timer.Stop()
+			if raw, err := os.ReadFile(respPath); err == nil {
+				return printReply(raw, stdout, stderr)
+			}
+			writeCancelFile(ops, rid)
+			if s, ok := sig.(syscall.Signal); ok {
+				return 128 + int(s)
+			}
+			return 130
+		case <-timer.C:
+		}
 	}
 }
 

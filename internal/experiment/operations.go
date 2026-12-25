@@ -13,6 +13,20 @@ import (
 	"time"
 )
 
+type trackedOp struct {
+	id           string
+	op           string
+	status       string
+	task         string
+	tasks        []string
+	version      string
+	runningCount int
+}
+
+func scoreSlotCap(parallel int) int {
+	return max(1, min(4, parallel))
+}
+
 type developer struct {
 	*Runtime
 	ctx                                  context.Context
@@ -24,9 +38,107 @@ type developer struct {
 	start                                time.Time
 	used, remaining                      float64
 	slots                                chan struct{}
+	scoreSlots                           chan struct{}
+	opsMu                                sync.Mutex
+	pendingOps                           []*trackedOp
 	batchesMu                            sync.Mutex
 	batches                              map[string]*practiceBatch
 	opSeq                                atomic.Int64
+}
+
+func (d *developer) trackOp(op *trackedOp) {
+	if op.id == "" {
+		return
+	}
+	d.opsMu.Lock()
+	d.pendingOps = append(d.pendingOps, op)
+	d.opsMu.Unlock()
+}
+
+func (d *developer) setOpStatus(id, status string) {
+	if id == "" {
+		return
+	}
+	d.opsMu.Lock()
+	for _, op := range d.pendingOps {
+		if op.id == id {
+			op.status = status
+			break
+		}
+	}
+	d.opsMu.Unlock()
+}
+
+func (d *developer) incOpRunning(id string) {
+	if id == "" {
+		return
+	}
+	d.opsMu.Lock()
+	for _, op := range d.pendingOps {
+		if op.id == id {
+			op.runningCount++
+			op.status = "running"
+			break
+		}
+	}
+	d.opsMu.Unlock()
+}
+
+func (d *developer) decOpRunning(id string) {
+	if id == "" {
+		return
+	}
+	d.opsMu.Lock()
+	for _, op := range d.pendingOps {
+		if op.id == id {
+			if op.runningCount > 0 {
+				op.runningCount--
+			}
+			if op.runningCount == 0 {
+				op.status = "queued"
+			}
+			break
+		}
+	}
+	d.opsMu.Unlock()
+}
+
+func (d *developer) untrackOp(id string) {
+	if id == "" {
+		return
+	}
+	d.opsMu.Lock()
+	for i, op := range d.pendingOps {
+		if op.id == id {
+			d.pendingOps = append(d.pendingOps[:i], d.pendingOps[i+1:]...)
+			break
+		}
+	}
+	d.opsMu.Unlock()
+}
+
+func (d *developer) snapshotPendingOps() []any {
+	d.opsMu.Lock()
+	defer d.opsMu.Unlock()
+	out := make([]any, 0, len(d.pendingOps))
+	for _, op := range d.pendingOps {
+		row := Object{"id": op.id, "op": op.op, "status": op.status}
+		if op.task != "" {
+			row["task"] = op.task
+		}
+		if len(op.tasks) > 0 {
+			tasks := make([]any, len(op.tasks))
+			for i, t := range op.tasks {
+				tasks[i] = t
+			}
+			row["tasks"] = tasks
+		}
+		if op.version != "" {
+			row["version"] = op.version
+		}
+		out = append(out, row)
+	}
+	return out
 }
 
 func (d *developer) status() (Object, error) {
@@ -63,11 +175,25 @@ func (d *developer) status() (Object, error) {
 	if n := p.Developer.Requests; n > 0 {
 		remaining["requests"] = max(0, n-used["requests"].(int64)-int64(inflight))
 	}
+	now := time.Now().UTC()
 	elapsed := time.Since(d.start).Seconds()
-	status := Object{"practice_tasks": tasks, "versions": versions, "baseline_runs": baseline, "delivered": named, "delivery_checks": checks, "materials": materials,
-		"slots": Object{"total": p.Limits.Parallel, "free": int(p.Limits.Parallel) - len(d.slots)}, "solver_settings": d.Plan.Inputs["settings"], "run_seconds": limits["run_seconds"],
-		"per_run": d.Plan.Summary["budget"].(Object)["per_run"], "budget": Object{"caps": limits["dev_budget"], "used": used, "in_flight": inflight, "remaining": remaining},
-		"dev_time": Object{"limit_seconds": limits["dev_seconds"], "used_seconds": d.used + elapsed, "remaining_seconds": max(0, d.remaining-elapsed)}, "now": time.Now().UTC().Format(time.RFC3339)}
+	scoreTotal := scoreSlotCap(int(p.Limits.Parallel))
+	if d.scoreSlots != nil {
+		scoreTotal = cap(d.scoreSlots)
+	}
+	scoreFree := scoreTotal - len(d.scoreSlots)
+	status := Object{
+		"practice_tasks": tasks, "versions": versions, "baseline_runs": baseline, "delivered": named, "delivery_checks": checks, "materials": materials,
+		"slots":           Object{"total": p.Limits.Parallel, "free": int(p.Limits.Parallel) - len(d.slots)},
+		"score_slots":     Object{"total": scoreTotal, "free": scoreFree},
+		"active_runs":     d.snapshotActiveRuns(now),
+		"queued_ops":      d.snapshotPendingOps(),
+		"solver_settings": d.Plan.Inputs["settings"], "run_seconds": limits["run_seconds"],
+		"per_run":  d.Plan.Summary["budget"].(Object)["per_run"],
+		"budget":   Object{"caps": limits["dev_budget"], "used": used, "in_flight": inflight, "in_flight_model_requests": inflight, "remaining": remaining},
+		"dev_time": Object{"limit_seconds": limits["dev_seconds"], "used_seconds": d.used + elapsed, "remaining_seconds": max(0, d.remaining-elapsed)},
+		"now":      now.Format(time.RFC3339),
+	}
 	if d.Plan.Method["name"] == "research-v2" || d.Plan.Method["name"] == "research-v1" {
 		status["method"] = d.Plan.Method["name"]
 	}
@@ -78,13 +204,12 @@ func (d *developer) status() (Object, error) {
 }
 
 func (d *developer) operate(op string, args Object) (Object, error) {
-	return d.request("", op, args)
+	return d.request(d.ctx, "", op, args)
 }
 
 func (d *developer) Handle(ctx context.Context, op string, args map[string]any) (map[string]any, error) {
-	_ = ctx
 	id := fmt.Sprintf("%s-%04d", d.id, d.opSeq.Add(1))
-	return d.request(id, op, args)
+	return d.request(ctx, id, op, args)
 }
 
 func (d *developer) waitBatches() error {
@@ -102,7 +227,7 @@ func (d *developer) waitBatches() error {
 	return failure
 }
 
-func (d *developer) request(id, op string, args Object) (Object, error) {
+func (d *developer) request(ctx context.Context, id, op string, args Object) (Object, error) {
 	if d.stopping.Err() != nil {
 		return nil, ErrStopped
 	}
@@ -115,17 +240,28 @@ func (d *developer) request(id, op string, args Object) (Object, error) {
 	if op == "status" && len(args) == 0 {
 		return d.status()
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, errRequestCanceled
+	}
 	if op == "history" || op == "predictions" {
 		return d.historyPage(op, args)
 	}
-	if (op == "run" || op == "score") && d.slots != nil {
-		if err := d.takeSlot(); err != nil {
+	if op == "score" {
+		prepared, err := d.prepareProbe(args)
+		if err != nil {
 			return nil, err
 		}
-		defer func() { <-d.slots }()
-	}
-	if op == "score" {
-		return d.probe(args)
+		defer prepared.cleanup()
+		d.trackOp(&trackedOp{id: id, op: "score", status: "queued", task: prepared.task})
+		defer d.untrackOp(id)
+		if d.scoreSlots != nil {
+			if err := d.takeSlot(ctx, d.scoreSlots); err != nil {
+				return nil, err
+			}
+			defer func() { <-d.scoreSlots }()
+		}
+		d.setOpStatus(id, "running")
+		return d.executeProbe(prepared)
 	}
 	if op == "enter" {
 		return d.enterOp(args)
@@ -139,10 +275,10 @@ func (d *developer) request(id, op string, args Object) (Object, error) {
 	v2 := d.Plan.Method["name"] == "research-v2"
 	research := v2 || d.Plan.Method["name"] == "research-v1"
 	if research && op == "run-many" {
-		return d.queueBatch(id, args)
+		return d.queueBatch(ctx, id, args)
 	}
 	if research && op == "wait" {
-		return d.waitBatch(args)
+		return d.waitBatch(ctx, args)
 	}
 	if research && (op == "compare" || op == "diff" || op == "restore") {
 		return d.inspectVersions(op, args)
@@ -186,6 +322,9 @@ func (d *developer) request(id, op string, args Object) (Object, error) {
 	if err = d.ctx.Err(); err != nil {
 		return nil, err
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, errRequestCanceled
+	}
 	if op == "save" {
 		meta, err := d.savedMeta(version)
 		if err != nil {
@@ -223,6 +362,15 @@ func (d *developer) request(id, op string, args Object) (Object, error) {
 		}
 		return d.feedback(named, version)
 	}
+	d.trackOp(&trackedOp{id: id, op: "run", status: "queued", task: task, version: version})
+	defer d.untrackOp(id)
+	if d.slots != nil {
+		if err := d.takeSlot(ctx, d.slots); err != nil {
+			return nil, err
+		}
+		defer func() { <-d.slots }()
+	}
+	d.setOpStatus(id, "running")
 	record, err := d.run(d.ctx, attempt{area: "dev", pool: "dev", task: task, version: version, harness: d.versionPath(version), hash: hash, expect: expect, seconds: seconds})
 	if err != nil {
 		return nil, err
@@ -239,6 +387,7 @@ func (d *developer) request(id, op string, args Object) (Object, error) {
 // developer's gateway key, even on EOF, failed writes or a stopped agent.
 func (d *developer) serve(in io.Reader, out io.Writer) (failure error) {
 	d.slots = make(chan struct{}, d.Plan.Project.Limits.Parallel)
+	d.scoreSlots = make(chan struct{}, scoreSlotCap(int(d.Plan.Project.Limits.Parallel)))
 	d.batchesMu.Lock()
 	d.batches = map[string]*practiceBatch{}
 	d.batchesMu.Unlock()
@@ -262,7 +411,7 @@ func (d *developer) serve(in io.Reader, out io.Writer) (failure error) {
 		if err := d.append(event{"op_request", Object{"id": id, "op": req.Op, "args": req.Args}}); err != nil {
 			return err
 		}
-		result, err := d.request(id, req.Op, req.Args)
+		result, err := d.request(d.ctx, id, req.Op, req.Args)
 		var problem any
 		if err != nil {
 			problem = err.Error()

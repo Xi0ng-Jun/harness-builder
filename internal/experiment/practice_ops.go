@@ -140,9 +140,22 @@ func (d *developer) openProduct(rel string) (*os.Root, error) {
 	return root, nil
 }
 
-// A product probe uses the exact same grading contract, but never executes a
-// solver or contributes a run to version comparisons.
-func (d *developer) probe(args Object) (Object, error) {
+type preparedProbe struct {
+	task         string
+	expect       Object
+	stageDir     string
+	stageProduct string
+	hash         string
+}
+
+func (p *preparedProbe) cleanup() {
+	if p != nil && p.stageDir != "" {
+		_ = os.RemoveAll(p.stageDir)
+		p.stageDir = ""
+	}
+}
+
+func (d *developer) prepareProbe(args Object) (*preparedProbe, error) {
 	for key := range args {
 		if !slices.Contains([]string{"task", "submission", "product", "expect"}, key) {
 			return nil, errors.New("unexpected scoring option")
@@ -168,17 +181,28 @@ func (d *developer) probe(args Object) (Object, error) {
 		}
 		defer source.Close()
 	}
-	dir, err := allocate(d.State, "dev/scores", "s")
+	stageDir, err := os.MkdirTemp(d.State, ".score-stage-")
 	if err != nil {
 		return nil, err
 	}
-	product := filepath.Join(dir, "product")
+	p := &preparedProbe{
+		task:         task,
+		expect:       expect,
+		stageDir:     stageDir,
+		stageProduct: filepath.Join(stageDir, "product"),
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			p.cleanup()
+		}
+	}()
 	if directory {
-		if err = os.CopyFS(product, source.FS()); err != nil {
+		if err = os.CopyFS(p.stageProduct, source.FS()); err != nil {
 			return nil, err
 		}
 	} else {
-		work, err := ensure(dir, "product/artifacts/work")
+		work, err := ensure(stageDir, "product/artifacts/work")
 		if err != nil {
 			return nil, err
 		}
@@ -186,18 +210,32 @@ func (d *developer) probe(args Object) (Object, error) {
 			return nil, err
 		}
 	}
-	hash, err := identity.Tree(product)
+	p.hash, err = identity.Tree(p.stageProduct)
 	if err != nil {
 		return nil, err
 	}
-	base := Object{"area": "dev", "task": task, "score": filepath.Base(dir), "source": product, "product_hash": hash}
-	if expect != nil {
-		base["prediction"] = Object{"expect": expect}
+	ok = true
+	return p, nil
+}
+
+func (d *developer) executeProbe(p *preparedProbe) (Object, error) {
+	dir, err := allocate(d.State, "dev/scores", "s")
+	if err != nil {
+		return nil, err
+	}
+	product := filepath.Join(dir, "product")
+	if err = os.Rename(p.stageProduct, product); err != nil {
+		return nil, errors.Join(err, os.RemoveAll(dir))
+	}
+	p.cleanup()
+	base := Object{"area": "dev", "task": p.task, "score": filepath.Base(dir), "source": product, "product_hash": p.hash}
+	if p.expect != nil {
+		base["prediction"] = Object{"expect": p.expect}
 	}
 	if err = d.begin(event{"score_started", base}); err != nil {
 		return nil, err
 	}
-	result, err := d.score(d.ctx, dir, task, product)
+	result, err := d.score(d.ctx, dir, p.task, product)
 	if err != nil {
 		base["error"] = err.Error()
 		return nil, errors.Join(err, seal(dir), d.append(event{"score_aborted", base}))
@@ -208,8 +246,8 @@ func (d *developer) probe(args Object) (Object, error) {
 	if succeeded(result) {
 		record["score_value"] = d.scored(dir)
 	}
-	if expect != nil {
-		record["prediction"] = observePrediction(d.scorePath(dir), record, expect)
+	if p.expect != nil {
+		record["prediction"] = observePrediction(d.scorePath(dir), record, p.expect)
 	}
 	if err = store(filepath.Join(dir, "record.json"), record); err != nil {
 		return nil, err
@@ -221,6 +259,17 @@ func (d *developer) probe(args Object) (Object, error) {
 		return nil, err
 	}
 	return d.practiceResponse(record, dir, "score_dir")
+}
+
+// A product probe uses the exact same grading contract, but never executes a
+// solver or contributes a run to version comparisons.
+func (d *developer) probe(args Object) (Object, error) {
+	p, err := d.prepareProbe(args)
+	if err != nil {
+		return nil, err
+	}
+	defer p.cleanup()
+	return d.executeProbe(p)
 }
 
 func (d *developer) practiceResponse(record Object, dir, key string) (Object, error) {

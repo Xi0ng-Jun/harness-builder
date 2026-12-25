@@ -69,6 +69,14 @@ func store(path string, data Object) error {
 	return configfile.Create(path, append(raw, '\n'))
 }
 
+func storeReplace(path string, data Object) error {
+	raw, err := identity.Canonical(data)
+	if err != nil {
+		return err
+	}
+	return configfile.Replace(path, append(raw, '\n'))
+}
+
 // Gateway responses contain named maps and embedded parameter JSON. Decode
 // their wire form before including them in a canonical ledger entry.
 func wire(data Object) (Object, error) {

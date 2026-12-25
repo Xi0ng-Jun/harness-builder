@@ -183,10 +183,10 @@ def main():
     meta = {"task": task, "model": model, "settings": settings, "agent_image": s["agent_image"],
             "run_limit_seconds": limit, "task_agent_seconds": task_seconds, "agent_seconds": seconds,
             "reserve_seconds": s["reserve_seconds"], "stop_grace_seconds": s["stop_grace_seconds"],
-            "isolation_passed": False, "agent_started": False,
+            "status": "running", "isolation_passed": False, "agent_started": False,
             "submission_present": False, "transport": "harbor:claude_agent:ClaudeAgent", "network_mode": "none"}
     if seconds < 60:
-        dump(out / "meta.json", dict(meta, refused="time limit too short"))
+        dump(out / "meta.json", dict(meta, status="refused", refused="time limit too short"))
         c.die(f"at least {s['reserve_seconds']} + 60 seconds required")
     dump(out / "meta.json", meta)
     name = f"hb-claude-{os.getpid()}-{int(time.time())}"
@@ -221,7 +221,8 @@ def main():
         else:
             c.remove_containers(f"hb.run={name}")
             c.chown_back(s, out)
-        meta.update(harbor_exit_code=rc, stopped_by_signal=stopped,
+        meta.update(status="stopped" if stopped is not None else "finished",
+                    harbor_exit_code=rc, stopped_by_signal=stopped,
                     harbor_seconds=round(time.monotonic() - started, 3))
         meta.update(collect(out, name))
         meta["seal_sanitized"] = c.sanitize_for_seal(out)
