@@ -1,0 +1,483 @@
+"""Bootstrap CVDP v1.2.2 checkout, v1.1.0 datasets, materialized tasks, and offline Docker images."""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+import tomllib
+import urllib.request
+
+from . import (
+    CLAUDE_CODE_NPM, CLAUDE_IMAGE, CVDP_BENCH_COMMIT, CVDP_BENCH_REPO,
+    CVDP_BENCH_TAG, CVDP_HF_BASE, DSH_IMAGE, DSH_NPM, DSH_SRI,
+    DUAL_PORT_MEMORY_REF_SV, SIM_IMAGE, TASKSETS,
+)
+
+PERM_FIX_SH = (
+    "find /opt /venv /usr/local \\( -type d ! -perm -055 "
+    "-o -type f ! -perm -044 -o -type f -perm /111 ! -perm -011 \\) "
+    "-exec chmod a+rX {} + 2>/dev/null || true"
+)
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for blk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
+def _download(url: str, dest: Path, expected_sha256: str | None = None) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file():
+        if expected_sha256 is None or _sha256(dest) == expected_sha256:
+            return
+        dest.unlink()
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    req = urllib.request.Request(url, headers={"User-Agent": "hb-cvdp-bootstrap/1.0"})
+    with urllib.request.urlopen(req, timeout=120) as resp, tmp.open("wb") as out:
+        shutil.copyfileobj(resp, out)
+    if expected_sha256 is not None:
+        got = _sha256(tmp)
+        if got != expected_sha256:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(f"SHA-256 mismatch for {url}: got {got}, expected {expected_sha256}")
+    tmp.replace(dest)
+
+
+def _parse_dotenv(text: str) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if len(v) >= 2 and ((v[0] == v[-1] == '"') or (v[0] == v[-1] == "'")):
+            v = v[1:-1]
+        env[k] = v
+    return env
+
+
+def _load_yaml_services(compose_text: str, sim_image: str | None = None) -> dict:
+    try:
+        import yaml
+        return yaml.safe_load(compose_text)
+    except ImportError:
+        if not sim_image:
+            raise RuntimeError("PyYAML is required on host when --skip-images is used")
+        out = subprocess.check_output(
+            ["docker", "run", "--rm", "--network", "none", "-i", "--entrypoint",
+             "/venv/bin/python", sim_image, "-c",
+             "import sys, yaml, json; print(json.dumps(yaml.safe_load(sys.stdin.read())))"],
+            input=compose_text, text=True, timeout=60,
+        )
+        return json.loads(out)
+
+
+def _materialize_heavy_bundle(bundle: Path, commit: str, dst_code: Path) -> None:
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
+        raise ValueError(f"Invalid heavy commit: {commit!r}")
+    with tempfile.TemporaryDirectory(prefix="hb-cvdp-bundle-") as tmp:
+        root = Path(tmp)
+        chk = root / "checkout"
+        chk.mkdir()
+        env = {"PATH": os.defpath, "HOME": str(root), "LC_ALL": "C",
+               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+               "GIT_TERMINAL_PROMPT": "0"}
+        subprocess.run(["git", "-C", str(chk), "init", "-q"], env=env, check=True)
+        subprocess.run(["git", "-C", str(chk), "fetch", "-q", "--depth=1",
+                        "--no-tags", str(bundle), commit], env=env, check=True)
+        subprocess.run(["git", "-C", str(chk), "checkout", "-q", "--detach",
+                        "--force", commit], env=env, check=True)
+        is_wrapper = ("cvdp_" in bundle.name or "cvdp-" in bundle.name) and "_ext_" not in bundle.name
+        if is_wrapper:
+            ext = chk / "external"
+            if not ext.is_dir() or ext.is_symlink():
+                raise RuntimeError(f"Expected external/ directory in {bundle.name}@{commit}")
+            shutil.copytree(ext, dst_code, symlinks=False)
+            if (chk / "docs").is_dir() and not (chk / "docs").is_symlink():
+                shutil.copytree(chk / "docs", dst_code / "docs", dirs_exist_ok=True, symlinks=False)
+        else:
+            shutil.copytree(chk, dst_code, symlinks=False,
+                            ignore=shutil.ignore_patterns(".git"))
+
+
+def materialize_taskset(
+    cvdp_data_root: Path,
+    repo_root: Path,
+    taskset_name: str,
+    *,
+    sim_image: str | None = SIM_IMAGE,
+) -> Path:
+    spec = TASKSETS[taskset_name]
+    manifest = tomllib.loads(
+        (repo_root / "src/harness_builder/tasksets" / f"{taskset_name}.toml").read_text("utf-8")
+    )
+    wanted_ids = set(manifest["sets"]["practice"]) | set(manifest["sets"]["exam"])
+    jsonl_path = cvdp_data_root / "dataset" / spec["jsonl"]
+    vendor_jsonl = repo_root / "vendor/dataset" / spec["jsonl"]
+    if not jsonl_path.is_file() and vendor_jsonl.is_file() and _sha256(vendor_jsonl) == spec["sha256"]:
+        jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(vendor_jsonl, jsonl_path)
+    _download(f"{CVDP_HF_BASE}/{spec['jsonl']}", jsonl_path, spec["sha256"])
+
+    rows = {}
+    for line in jsonl_path.read_text("utf-8").splitlines():
+        if line.strip():
+            r = json.loads(line)
+            if r["id"] in wanted_ids:
+                rows[r["id"]] = r
+    if set(rows) != wanted_ids:
+        raise RuntimeError(f"Dataset {jsonl_path} missing IDs: {sorted(wanted_ids - set(rows))}")
+
+    bundles_dir = cvdp_data_root / "dataset" / "bundles"
+    if spec["heavy"]:
+        needed_repos = sorted({r["context"]["repo"] for r in rows.values()})
+        for repo_ref in needed_repos:
+            bname = f"{repo_ref}.bundle" if not repo_ref.endswith(".bundle") else repo_ref
+            url = f"{CVDP_HF_BASE}/cvdp_v1.1.0_agentic_heavy_code_generation_public/{bname}"
+            _download(url, bundles_dir / bname)
+
+    out_root = cvdp_data_root / "tasks" / taskset_name
+    marker = out_root / ".materialized.json"
+    if marker.is_file():
+        meta = json.loads(marker.read_text("utf-8"))
+        if meta.get("sha256") == spec["sha256"] and meta.get("count") == len(wanted_ids):
+            return out_root
+
+    if out_root.exists():
+        shutil.rmtree(out_root)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    for tid in sorted(rows):
+        row = rows[tid]
+        tdir = out_root / tid
+        pub_code = tdir / "public" / "code"
+        ver_dir = tdir / "verifier"
+        (ver_dir / "src").mkdir(parents=True, exist_ok=True)
+        (ver_dir / "rundir").mkdir(parents=True, exist_ok=True)
+
+        if spec["heavy"]:
+            repo_ref = row["context"]["repo"]
+            bname = f"{repo_ref}.bundle" if not repo_ref.endswith(".bundle") else repo_ref
+            _materialize_heavy_bundle(bundles_dir / bname, row["context"]["commit"], pub_code)
+            (pub_code / "rundir").mkdir(parents=True, exist_ok=True)
+        else:
+            for std in ("docs", "rtl", "verif", "rundir"):
+                (pub_code / std).mkdir(parents=True, exist_ok=True)
+            for rel, content in (row.get("context") or {}).items():
+                if content is None:
+                    continue
+                target = (pub_code / rel).resolve()
+                if not target.is_relative_to(pub_code.resolve()):
+                    raise RuntimeError(f"{tid}: unsafe context path {rel!r}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+
+        prompt = (row.get("prompt") or "").strip()
+        hint = (
+            "\n\n## Workspace Environment\n"
+            "- Current working directory: `/code`\n"
+            "- Available offline EDA tools: `iverilog`, `vvp`, `verilator`, `yosys`, `pytest`, `cocotb` (`/venv/bin/python`).\n"
+            "- Save all modified or newly created design files directly inside `/code`.\n"
+        )
+        (tdir / "public" / "instruction.md").write_text(prompt + hint, encoding="utf-8")
+        (tdir / "public" / "prompt.json").write_text(
+            json.dumps({"id": tid, "prompt": prompt}, indent=2) + "\n", encoding="utf-8"
+        )
+
+        harness = row.get("harness") or {}
+        for rel, content in harness.items():
+            if content is None or rel in ("Dockerfile", "docker-compose.yml"):
+                continue
+            cleaned = content.replace("__OSS_SIM_IMAGE__", SIM_IMAGE).replace("__OSS_PNR_IMAGE__", SIM_IMAGE)
+            target = (ver_dir / rel).resolve()
+            if not target.is_relative_to(ver_dir.resolve()):
+                raise RuntimeError(f"{tid}: unsafe harness path {rel!r}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(cleaned, encoding="utf-8")
+
+        dc = _load_yaml_services(harness["docker-compose.yml"], sim_image=sim_image)
+        services = []
+        for sname in sorted((dc.get("services") or {})):
+            scfg = dc["services"][sname]
+            env_map: dict[str, str] = {}
+            ef_list = scfg.get("env_file") or []
+            if isinstance(ef_list, str):
+                ef_list = [ef_list]
+            for ef in ef_list:
+                ef_rel = ef.removeprefix("./")
+                if ef_rel in harness and harness[ef_rel] is not None:
+                    env_map.update(_parse_dotenv(harness[ef_rel]))
+            inline_env = scfg.get("environment") or {}
+            if isinstance(inline_env, list):
+                for item in inline_env:
+                    if "=" in str(item):
+                        k, v = str(item).split("=", 1)
+                        env_map[k] = v
+            elif isinstance(inline_env, dict):
+                for k, v in inline_env.items():
+                    env_map[str(k)] = str(v)
+            raw_wdir = (scfg.get("working_dir") or "/code/rundir").rstrip("/") or "/code/rundir"
+            wdir = "/rundir" if (spec["heavy"] and raw_wdir == "/rundir") else "/code/rundir"
+            cmd = scfg.get("command")
+            argv = shlex.split(cmd) if isinstance(cmd, str) else [str(x) for x in (cmd or [])]
+            if not argv:
+                raise RuntimeError(f"{tid}/{sname}: empty verifier command")
+            services.append({"name": sname, "argv": argv, "environment": env_map, "workdir": wdir})
+        (ver_dir / "plan.json").write_text(
+            json.dumps({"task_id": tid, "heavy": spec["heavy"], "services": services}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+    _prepare_reference_fixtures(cvdp_data_root, taskset_name, out_root, bundles_dir)
+    marker.write_text(json.dumps({"sha256": spec["sha256"], "count": len(wanted_ids)}, indent=2) + "\n")
+    return out_root
+
+
+def _prepare_reference_fixtures(
+    cvdp_data_root: Path, taskset_name: str, tasks_root: Path, bundles_dir: Path
+) -> None:
+    spec = TASKSETS[taskset_name]
+    ref_tid = spec["ref_task"]
+    pub_src = tasks_root / ref_tid / "public" / "code"
+    ref_root = cvdp_data_root / "references" / taskset_name
+    if ref_root.exists():
+        shutil.rmtree(ref_root)
+    ref_code = ref_root / "ref" / "submission" / "code"
+    wrong_code = ref_root / "wrong" / "submission" / "code"
+    shutil.copytree(pub_src, ref_code, symlinks=False)
+    shutil.copytree(pub_src, wrong_code, symlinks=False)
+
+    target_file = ref_code / spec["ref_relpath"]
+    target_file.parent.mkdir(parents=True, exist_ok=True)
+    if taskset_name == "cvdp-agentic-oss":
+        target_file.write_text(DUAL_PORT_MEMORY_REF_SV, encoding="utf-8")
+    elif taskset_name == "cvdp-heavy-oss":
+        bundle = bundles_dir / "cvdp_agentic_heavy_802.11a.bundle"
+        clean_commit = "e9a732281d47bda1b4a346ef2aca6f97a1717f82"
+        with tempfile.TemporaryDirectory(prefix="hb-cvdp-ref-") as tmp:
+            subprocess.run(["git", "-C", tmp, "init", "-q"], check=True)
+            subprocess.run(["git", "-C", tmp, "fetch", "-q", "--depth=1", str(bundle), clean_commit], check=True)
+            clean_v = subprocess.check_output(
+                ["git", "-C", tmp, "show", f"{clean_commit}:external/Hardware/Transmitter/Transmitter.v"],
+                text=True,
+            )
+            target_file.write_text(clean_v, encoding="utf-8")
+
+
+def ensure_hb_host_binary(repo_root: Path, target_bin: Path) -> Path:
+    if target_bin.is_file() and os.access(target_bin, os.X_OK):
+        return target_bin
+    target_bin.parent.mkdir(parents=True, exist_ok=True)
+    version = tomllib.loads((repo_root / "pyproject.toml").read_text("utf-8"))["project"]["version"]
+    ldflags = f"-s -w -X main.version={version}"
+    go_cands = [
+        shutil.which("go"),
+        str(Path.home() / ".cache/hb-go-toolchain/go/bin/go"),
+        "/usr/local/go/bin/go",
+    ]
+    go_bin = next((g for g in go_cands if g and Path(g).is_file() and os.access(g, os.X_OK)), None)
+    if go_bin:
+        print(f"  [build] Building static hb-host with host Go ({go_bin}) -> {target_bin} ...")
+        env = dict(os.environ, GOOS="linux", GOARCH="amd64", GOAMD64="v1", CGO_ENABLED="0")
+        subprocess.run(
+            [go_bin, "build", "-buildvcs=false", "-trimpath", "-ldflags", ldflags, "-o", str(target_bin), "."],
+            cwd=str(repo_root), env=env, check=True,
+        )
+        target_bin.chmod(0o755)
+        return target_bin
+
+    print(f"  [build] Host Go not found; building static hb-host via golang:1.24 Docker container -> {target_bin} ...")
+    uid_gid = f"{os.getuid()}:{os.getgid()}"
+    argv = [
+        "docker", "run", "--rm", "--network", "host", "--user", uid_gid,
+        "--mount", f"type=bind,src={repo_root.resolve()},dst=/src,readonly",
+        "--mount", f"type=bind,src={target_bin.parent.resolve()},dst=/out",
+        "-w", "/src",
+        "-e", "HOME=/tmp", "-e", "GOCACHE=/tmp/go-build", "-e", "GOPATH=/tmp/go",
+        "-e", "GOOS=linux", "-e", "GOARCH=amd64", "-e", "GOAMD64=v1", "-e", "CGO_ENABLED=0",
+    ]
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+              "http_proxy", "https_proxy", "no_proxy", "all_proxy", "GOPROXY"):
+        v = os.environ.get(k)
+        if v:
+            argv += ["-e", f"{k}={v}"]
+    argv += [
+        "golang:1.24", "go", "build", "-buildvcs=false", "-trimpath",
+        "-ldflags", ldflags, "-o", f"/out/{target_bin.name}", ".",
+    ]
+    subprocess.run(argv, check=True)
+    target_bin.chmod(0o755)
+    return target_bin
+
+
+def _docker_build_cmd(dockerfile: Path, tag: str, context_dir: Path) -> list[str]:
+    cmd = ["docker", "build", "--network", "host", "-f", str(dockerfile), "-t", tag]
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+              "http_proxy", "https_proxy", "no_proxy", "all_proxy"):
+        v = os.environ.get(k)
+        if v:
+            cmd += ["--build-arg", f"{k}={v}"]
+    cmd.append(str(context_dir))
+    return cmd
+
+
+def _auto_detect_dsh_donor() -> str | None:
+    if _docker_has_image("hb-alw-dsh:check-437bcb2acf7d44eaa8a48f902768c2cc"):
+        return "hb-alw-dsh:check-437bcb2acf7d44eaa8a48f902768c2cc"
+    try:
+        imgs = subprocess.check_output(
+            ["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"], text=True, timeout=15
+        ).splitlines()
+        for img in imgs:
+            if img.startswith("hb-alw-dsh:") and "<none>" not in img:
+                return img
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _docker_has_image(tag: str) -> bool:
+    return subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{.Id}}", tag],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ).returncode == 0
+
+
+def ensure_cvdp_images(
+    cvdp_data_root: Path,
+    repo_root: Path,
+    *,
+    claude_donor: str | None = None,
+    dsh_donor: str | None = None,
+    dsh_v0_src: Path | None = None,
+) -> dict[str, str]:
+    bench_dir = cvdp_data_root / "cvdp_benchmark"
+    vendor_docker = repo_root / "vendor/cvdp_benchmark/docker"
+    if (vendor_docker / "Dockerfile.sim").is_file() and (vendor_docker / "requirements.txt").is_file():
+        sim_df_src = vendor_docker / "Dockerfile.sim"
+        sim_req_src = vendor_docker / "requirements.txt"
+    else:
+        if not (bench_dir / ".git").is_dir():
+            subprocess.run(
+                ["git", "clone", "--depth", "1", "--branch", CVDP_BENCH_TAG, CVDP_BENCH_REPO, str(bench_dir)],
+                check=True,
+            )
+        head = subprocess.check_output(["git", "-C", str(bench_dir), "rev-parse", "HEAD"], text=True).strip()
+        if head != CVDP_BENCH_COMMIT:
+            raise RuntimeError(f"CVDP repo HEAD mismatch: got {head}, expected {CVDP_BENCH_COMMIT}")
+        sim_df_src = bench_dir / "docker/Dockerfile.sim"
+        sim_req_src = bench_dir / "docker/requirements.txt"
+
+    if not _docker_has_image(SIM_IMAGE):
+        print(f"  [build] Building {SIM_IMAGE} from CVDP v1.2.2 docker/Dockerfile.sim ...")
+        with tempfile.TemporaryDirectory(prefix="hb-cvdp-sim-") as ctx:
+            ctx_p = Path(ctx)
+            (ctx_p / "docker").mkdir()
+            shutil.copy2(sim_req_src, ctx_p / "docker/requirements.txt")
+            shutil.copy2(sim_df_src, ctx_p / "Dockerfile.sim")
+            subprocess.run(_docker_build_cmd(ctx_p / "Dockerfile.sim", SIM_IMAGE, ctx_p), check=True)
+
+    if not _docker_has_image(CLAUDE_IMAGE):
+        donor = claude_donor if (claude_donor and _docker_has_image(claude_donor)) else (
+            "ssap-alw-agent:2.1.302" if _docker_has_image("ssap-alw-agent:2.1.302") else None
+        )
+        print(f"  [build] Building {CLAUDE_IMAGE} (donor={donor or 'npm'}) ...")
+        with tempfile.TemporaryDirectory(prefix="hb-cvdp-cc-") as ctx:
+            df = Path(ctx) / "Dockerfile"
+            if donor:
+                df.write_text(
+                    f"FROM {donor} AS donor\nFROM {SIM_IMAGE}\n"
+                    "COPY --from=donor /opt/claude-code /opt/claude-code\n"
+                    f"RUN {PERM_FIX_SH}\n",
+                    encoding="utf-8",
+                )
+            else:
+                df.write_text(
+                    f"FROM {SIM_IMAGE}\n"
+                    "RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - && "
+                    "apt-get install -y --no-install-recommends nodejs && rm -rf /var/lib/apt/lists/*\n"
+                    f"RUN npm install --global --no-audit --no-fund --prefix /opt/claude-code {CLAUDE_CODE_NPM} && "
+                    f"{PERM_FIX_SH}\n",
+                    encoding="utf-8",
+                )
+            subprocess.run(_docker_build_cmd(df, CLAUDE_IMAGE, Path(ctx)), check=True)
+
+    dsh_stock_dir = cvdp_data_root / "shared" / "dsh-v0-stock"
+    if not _docker_has_image(DSH_IMAGE) or not (dsh_stock_dir / "product").is_dir():
+        donor = dsh_donor if (dsh_donor and _docker_has_image(dsh_donor)) else _auto_detect_dsh_donor()
+        print(f"  [build] Building {DSH_IMAGE} and stock DSH v0 harness (donor={donor or 'npm'}) ...")
+        with tempfile.TemporaryDirectory(prefix="hb-cvdp-dsh-") as ctx:
+            ctx_p = Path(ctx)
+            shutil.copytree(repo_root / "src/harness_builder/products/dsh/install", ctx_p / "install")
+            df = ctx_p / "Dockerfile"
+            if donor:
+                df.write_text(
+                    f"FROM {donor} AS donor\nFROM {SIM_IMAGE}\n"
+                    "COPY --from=donor /opt/hb-dsh /opt/hb-dsh\n"
+                    "COPY install /opt/hb-dsh/install\n"
+                    "RUN mkdir -p /opt/hb-dsh-stock && "
+                    "/opt/hb-dsh/bin/node /opt/hb-dsh/install/prepare.mjs --npm "
+                    "/opt/hb-dsh/lib/node_modules/@deepseek-ai/dsh /opt/hb-dsh-stock/product && "
+                    f"{PERM_FIX_SH}\n",
+                    encoding="utf-8",
+                )
+            else:
+                df.write_text(
+                    f"FROM {SIM_IMAGE}\n"
+                    "RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - && "
+                    "apt-get install -y --no-install-recommends nodejs && rm -rf /var/lib/apt/lists/*\n"
+                    "COPY install /opt/hb-dsh/install\n"
+                    "RUN set -eux; mkdir -p /tmp/dsh-pack /opt/hb-dsh/bin /opt/hb-dsh-stock; "
+                    f"npm pack --pack-destination=/tmp/dsh-pack {DSH_NPM}; "
+                    "TGZ=$(ls /tmp/dsh-pack/*.tgz); "
+                    f"GOT=$(openssl dgst -sha512 -binary \"$TGZ\" | openssl base64 -A); test \"$GOT\" = '{DSH_SRI}'; "
+                    "npm install --global --no-audit --no-fund --prefix /opt/hb-dsh \"$TGZ\"; rm -rf /tmp/dsh-pack; "
+                    "cp $(command -v node) /opt/hb-dsh/bin/node; "
+                    "CLI=/opt/hb-dsh/lib/node_modules/@deepseek-ai/dsh; "
+                    "printf '#!/bin/sh\\nexec /opt/hb-dsh/bin/node %s/lib/bin.js \"$@\"\\n' \"$CLI\" > /opt/hb-dsh/bin/dsh; "
+                    "printf '#!/bin/sh\\nexec /opt/hb-dsh/bin/node /opt/hb-dsh/install/run.mjs %s \"$@\"\\n' \"$CLI\" > /opt/hb-dsh/bin/dsh-from-snapshot; "
+                    "chmod 0755 /opt/hb-dsh/bin/node /opt/hb-dsh/bin/dsh /opt/hb-dsh/bin/dsh-from-snapshot; "
+                    "/opt/hb-dsh/bin/node /opt/hb-dsh/install/prepare.mjs --npm \"$CLI\" /opt/hb-dsh-stock/product; "
+                    f"{PERM_FIX_SH}\n",
+                    encoding="utf-8",
+                )
+            if not _docker_has_image(DSH_IMAGE):
+                subprocess.run(_docker_build_cmd(df, DSH_IMAGE, ctx_p), check=True)
+
+        if not (dsh_stock_dir / "product").is_dir():
+            if dsh_stock_dir.exists():
+                shutil.rmtree(dsh_stock_dir)
+            if dsh_v0_src and (dsh_v0_src / "product").is_dir():
+                shutil.copytree(dsh_v0_src, dsh_stock_dir, symlinks=False)
+            else:
+                dsh_stock_dir.mkdir(parents=True, exist_ok=True)
+                cid = subprocess.check_output(["docker", "create", DSH_IMAGE], text=True).strip()
+                try:
+                    subprocess.run(["docker", "cp", f"{cid}:/opt/hb-dsh-stock/product", str(dsh_stock_dir / "product")], check=True)
+                finally:
+                    subprocess.run(["docker", "rm", "-fv", cid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                shutil.copy2(repo_root / "src/harness_builder/products/dsh/harness/MANIFEST.md", dsh_stock_dir / "MANIFEST.md")
+                start_p = dsh_stock_dir / "start"
+                start_p.write_text("#!/bin/sh\nexec python3 -B /opt/harness/bin/launch.py\n", encoding="utf-8")
+                start_p.chmod(0o755)
+
+    return {
+        "sim_image_id": subprocess.check_output(["docker", "image", "inspect", "--format", "{{.Id}}", SIM_IMAGE], text=True).strip(),
+        "claude_image_id": subprocess.check_output(["docker", "image", "inspect", "--format", "{{.Id}}", CLAUDE_IMAGE], text=True).strip(),
+        "dsh_image_id": subprocess.check_output(["docker", "image", "inspect", "--format", "{{.Id}}", DSH_IMAGE], text=True).strip(),
+    }

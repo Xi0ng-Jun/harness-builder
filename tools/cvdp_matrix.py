@@ -1,0 +1,646 @@
+#!/usr/bin/env python3
+"""CLI for bootstrapping, preparing, smoke-testing, launching, and inspecting Go hb-host CVDP experiments."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+from urllib.parse import urlsplit
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+
+from cvdp_matrix import (  # noqa: E402
+    CLAUDE_IMAGE, CLAUDE_MAX_OUTPUT_TOKENS, DEFAULT_MODEL, DSH_IMAGE,
+    EFFORT, EXPERIMENTS, GATEWAY_WAIT_SHARE_MAX, SMOKE_AGENT_SECONDS, TASKSETS,
+)
+from cvdp_matrix.bootstrap import ensure_cvdp_images, ensure_hb_host_binary, materialize_taskset  # noqa: E402
+from cvdp_matrix.builder import (  # noqa: E402
+    assemble_scenario, check_host_assets, copy_clean_tree, ensure_dev_image, load_cvdp_split,
+)
+
+
+def resolve_paths(args, *, require_existing_exp: bool = True):
+    exp_p = Path(args.exp_root)
+    if not require_existing_exp:
+        exp_p.mkdir(parents=True, exist_ok=True)
+    exp_root = exp_p.resolve(strict=True)
+    default_data = os.environ.get("HB_CVDP_ROOT") or (
+        f"/localdata/{os.environ.get('USER', '')}/cvdp"
+        if Path("/localdata").is_dir()
+        else str(exp_root / "cvdp_data")
+    )
+    cvdp_data = Path(args.cvdp_data_root or default_data)
+    cvdp_data.mkdir(parents=True, exist_ok=True)
+    cvdp_data = cvdp_data.resolve(strict=True)
+    state_root = Path(args.state_root or (cvdp_data / f"{exp_root.name}_state")).resolve()
+    state_root.mkdir(parents=True, exist_ok=True)
+    hb_cands = [args.hb_host] if args.hb_host else [
+        exp_root / "bin/hb-host",
+        REPO_ROOT / "dist-release/bin/hb-host",
+        shutil.which("hb-host"),
+    ]
+    hb_host = next((Path(p).resolve() for p in hb_cands if p and Path(p).is_file()), Path(exp_root / "bin/hb-host"))
+    return exp_root, cvdp_data, state_root, hb_host
+
+
+def detect_model_env(args) -> tuple[str, str]:
+    url_env, key_env = args.url_env, args.key_env
+    if not url_env:
+        url_env = "ANTHROPIC_BASE_URL" if os.environ.get("ANTHROPIC_BASE_URL") else "SSAP_GATEWAY"
+    if not key_env:
+        key_env = "ANTHROPIC_AUTH_TOKEN" if os.environ.get("ANTHROPIC_AUTH_TOKEN") else "SSAP_UPSTREAM_KEY"
+    if not os.environ.get(url_env) or not os.environ.get(key_env):
+        sys.exit(f"ERROR: model env vars {url_env} and/or {key_env} are not set in this shell.")
+    return url_env, key_env
+
+
+def _hb_env() -> dict[str, str]:
+    env = dict(os.environ, HB_TRUSTED_NATIVE="1")
+    hosts = {"127.0.0.1", "localhost", "::1"}
+    for uvar in ("ANTHROPIC_BASE_URL", "SSAP_GATEWAY"):
+        raw = env.get(uvar, "")
+        if raw:
+            h = urlsplit(raw).hostname
+            if h:
+                hosts.add(h)
+    cur = [x.strip() for x in (env.get("NO_PROXY") or env.get("no_proxy") or "").split(",") if x.strip()]
+    for h in sorted(hosts):
+        if h not in cur:
+            cur.append(h)
+    merged = ",".join(cur)
+    env["NO_PROXY"] = merged
+    env["no_proxy"] = merged
+    return env
+
+
+def hb_json(hb_host: Path, *argv: str) -> dict:
+    env = _hb_env()
+    p = subprocess.run([str(hb_host), "--json", *argv], env=env, text=True, capture_output=True)
+    try:
+        data = json.loads(p.stdout)
+    except ValueError as exc:
+        raise RuntimeError(f"hb-host {' '.join(argv)} failed (rc={p.returncode}): {p.stderr or p.stdout}") from exc
+    if p.returncode != 0 and not data.get("ready"):
+        raise RuntimeError(f"hb-host {' '.join(argv)} returned rc={p.returncode}: {json.dumps(data, indent=2)}")
+    return data
+
+
+def preview_plan_id(hb_host: Path, scen: Path, state: Path, *, baseline_only: bool, repeats: int = 1) -> str:
+    extra: tuple[str, ...] = ()
+    if repeats > 1:
+        extra = ("--repeats", str(repeats))
+    elif baseline_only:
+        extra = ("--until", "baseline")
+    prev = hb_json(hb_host, "--scenario", str(scen), "--state", str(state), "plan", *extra)
+    pid = prev.get("plan_id")
+    if not pid or not prev.get("launch_ready"):
+        raise RuntimeError(f"Scenario {scen} not launch_ready: {json.dumps(prev, indent=2)}")
+    if not baseline_only and repeats == 1 and prev.get("budget", {}).get("baseline", {}).get("max_runs") != 0:
+        raise RuntimeError(f"{scen}: expected zero practice pre-run; check hb-host binary")
+    return pid
+
+
+def qualify_and_plan_id(hb_host: Path, scen: Path, state: Path, *, baseline_only: bool = False, repeats: int = 1) -> str:
+    extra: tuple[str, ...] = ()
+    if repeats > 1:
+        extra = ("--repeats", str(repeats))
+    elif baseline_only:
+        extra = ("--until", "baseline")
+    hb_json(hb_host, "--scenario", str(scen), "--state", str(state), "plan", "--test", *extra)
+    return preview_plan_id(hb_host, scen, state, baseline_only=baseline_only, repeats=repeats)
+
+
+def cmd_bootstrap(args):
+    exp_root, cvdp_data, _, hb_host = resolve_paths(args, require_existing_exp=False)
+    print("=== 0. Ensuring Static hb-host Binary ===")
+    hb_built = ensure_hb_host_binary(REPO_ROOT, hb_host)
+    print(f"  [ok] hb-host ready at {hb_built}")
+    tsets = list(TASKSETS.keys()) if args.all_tasksets else [args.taskset]
+    img_ids = {}
+    if not args.skip_images:
+        print("=== 1. Building / Verifying CVDP v1.2.2 Simulator & Agent Images ===")
+        dsh_v0 = Path(args.dsh_v0_dir).resolve(strict=True) if args.dsh_v0_dir else None
+        img_ids = ensure_cvdp_images(
+            cvdp_data, REPO_ROOT, claude_donor=args.claude_donor,
+            dsh_donor=args.dsh_donor, dsh_v0_src=dsh_v0,
+        )
+        for k, v in img_ids.items():
+            print(f"  [ok] {k} = {v}")
+    for ts in tsets:
+        print(f"=== 2. Downloading & Materializing {ts} (Public Workspaces + Isolated Verifier Plans) ===")
+        out = materialize_taskset(cvdp_data, REPO_ROOT, ts, sim_image=None if args.skip_images else "nvidia/cvdp-sim:v1.0.0")
+        print(f"  [ok] materialized {ts} at {out}")
+    print(f"\nBootstrap complete under {cvdp_data} (exp_root={exp_root}). Next: run `prepare`.")
+
+
+def _prepare_dev_images(cvdp_data: Path, exp_root: Path) -> tuple[dict[str, str], Path]:
+    dsh_stock_src = cvdp_data / "shared/dsh-v0-stock"
+    if not (dsh_stock_src / "product").is_dir():
+        raise RuntimeError(f"Missing stock DSH v0 tree at {dsh_stock_src}; run `bootstrap` first")
+    dsh_stock_shared = exp_root / "shared/dsh-v0-stock"
+    if not (dsh_stock_shared / "product").is_dir():
+        if dsh_stock_shared.exists():
+            shutil.rmtree(dsh_stock_shared)
+        copy_clean_tree(dsh_stock_src, dsh_stock_shared)
+    uid = os.getuid()
+    cc_dev = ensure_dev_image(
+        CLAUDE_IMAGE, "/opt/claude-code", f"hb-cvdp-dev-claude:uid{uid}",
+        "/venv/bin/python -B -V && /opt/claude-code/bin/claude --version && iverilog -V | head -n 1",
+    )
+    dsh_dev = ensure_dev_image(
+        DSH_IMAGE, "/opt/hb-dsh", f"hb-cvdp-dev-dsh:uid{uid}",
+        "HB_HARNESS=/stock /opt/hb-dsh/bin/dsh-from-snapshot --version && verilator --version",
+        extra_mounts=("--mount", f"type=bind,src={dsh_stock_shared},dst=/stock,readonly"),
+    )
+    return {"claude-code": cc_dev, "dsh": dsh_dev}, dsh_stock_shared
+
+
+def cmd_prepare(args):
+    exp_root, cvdp_data, state_root, hb_host = resolve_paths(args, require_existing_exp=False)
+    url_env, key_env = detect_model_env(args)
+    taskset_name = args.taskset
+    spec_ts = TASKSETS[taskset_name]
+    exam_repeats = int(args.exam_repeats if args.exam_repeats is not None else spec_ts["exam_repeats"])
+
+    print(f"=== 1. Verifying Host & CVDP Benchmark Assets ({taskset_name}) ===")
+    facts = check_host_assets(hb_host, cvdp_data, taskset_name, require_docker=True)
+    practice_ids, exam_ids, groups = load_cvdp_split(REPO_ROOT, taskset_name)
+
+    print("=== 2. Preparing & Probing Non-Root Offline Developer Images ===")
+    dev_images, dsh_stock_shared = _prepare_dev_images(cvdp_data, exp_root)
+
+    print("=== 3. Assembling Scenarios & Qualifying Official CVDP Scorer (0 Model Calls) ===")
+    common_kw = dict(
+        taskset_name=taskset_name, groups=groups, cvdp_data_root=cvdp_data,
+        hb_host=hb_host, dsh_stock_shared=dsh_stock_shared, dev_images=dev_images,
+        model=args.model, url_env=url_env, key_env=key_env,
+        dev_seconds=args.dev_seconds, run_seconds=args.run_seconds,
+        parallel_runs=args.parallel_runs, exam_repeats=exam_repeats,
+    )
+    manifest_path = exp_root / "PREFLIGHT.json"
+    manifest = json.loads(manifest_path.read_text("utf-8")) if (manifest_path.is_file() and not args.clean_state) else {}
+    manifest.update({
+        "facts": facts, "taskset": taskset_name, "state_root": str(state_root),
+        "cvdp_data_root": str(cvdp_data), "model": args.model,
+        "url_env": url_env, "key_env": key_env, "exam_repeats": exam_repeats,
+    })
+    manifest.setdefault("experiments", {})
+    selected = tuple(args.only) if args.only else ("1a", "1c", "2a", "2b", "3a", "3b")
+
+    for key in selected:
+        spec = EXPERIMENTS[key]
+        rdir = exp_root / "runs" / spec["slug"]
+        sdir = state_root / spec["slug"]
+        if sdir.exists() and args.clean_state:
+            subprocess.run(["chmod", "-R", "u+w", str(sdir)], check=False)
+            shutil.rmtree(sdir)
+        if spec["kind"] == "baseline":
+            assemble_scenario(rdir / "practice-scenario", solver=spec["solver"], developer=None,
+                              practice_ids=practice_ids, exam_ids=exam_ids, copy_practice_files=False, **common_kw)
+            assemble_scenario(rdir / "exam-scenario", solver=spec["solver"], developer=None,
+                              practice_ids=exam_ids, exam_ids=practice_ids, copy_practice_files=False, **common_kw)
+            p_id = qualify_and_plan_id(hb_host, rdir / "practice-scenario", sdir / "practice-state", baseline_only=True, repeats=1)
+            e_id = qualify_and_plan_id(hb_host, rdir / "exam-scenario", sdir / "exam-state", baseline_only=True, repeats=exam_repeats)
+            manifest["experiments"][key] = {
+                "kind": "baseline",
+                "solver": spec["solver"],
+                "practice": {"scenario": str(rdir / "practice-scenario"), "state": str(sdir / "practice-state"), "plan_id": p_id, "repeats": 1},
+                "exam": {"scenario": str(rdir / "exam-scenario"), "state": str(sdir / "exam-state"), "plan_id": e_id, "repeats": exam_repeats},
+            }
+            print(f"  [ok] {key} ({spec['slug']}) qualified: practice={p_id[:12]}..., exam(x{exam_repeats})={e_id[:12]}...")
+        else:
+            assemble_scenario(rdir / "dev-scenario", solver=spec["solver"], developer=spec["developer"],
+                              practice_ids=practice_ids, exam_ids=exam_ids, copy_practice_files=True, **common_kw)
+            pid = qualify_and_plan_id(hb_host, rdir / "dev-scenario", sdir / "dev-state", baseline_only=False)
+            manifest["experiments"][key] = {
+                "kind": "research-v2",
+                "solver": spec["solver"],
+                "developer": spec["developer"],
+                "cold_start_no_baseline": True,
+                "dev": {"scenario": str(rdir / "dev-scenario"), "state": str(sdir / "dev-state"), "plan_id": pid},
+                "exam_dir": str(rdir / "exam-scenario"),
+                "exam_state": str(sdir / "exam-state"),
+                "practice_eval_dir": str(rdir / "practice-eval-scenario"),
+                "practice_eval_state": str(sdir / "practice-eval-state"),
+                "exam_repeats": exam_repeats,
+            }
+            print(f"  [ok] {key} ({spec['slug']}) qualified: plan_id={pid[:12]}...")
+
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    max_out_desc = f"{CLAUDE_MAX_OUTPUT_TOKENS}" if CLAUDE_MAX_OUTPUT_TOKENS else "stock product defaults (Claude=32000, DSH=256000)"
+    dev_s = args.dev_seconds or spec_ts["dev_seconds"]
+    run_s = args.run_seconds or spec_ts["run_seconds"]
+    par_s = args.parallel_runs or spec_ts["parallel_runs"]
+    print("\n=== 4. Locked CVDP Pre-Flight Charter Summary ===")
+    print(f"  1. Taskset & split            : {taskset_name} ({len(practice_ids)} practice / {len(exam_ids)} unseen exam, exam_repeats={exam_repeats})")
+    print(f"  2. Dual-side effort           : developer={EFFORT}, solver={EFFORT}")
+    print(f"  3. Max output tokens          : {max_out_desc}")
+    print(f"  4. Time-only budgets          : dev_seconds={dev_s}s, run_seconds={run_s}s, parallel={par_s}")
+    print(f"  5. Gateway wait share rule    : {GATEWAY_WAIT_SHARE_MAX} (checked ONLY on timed_out==True)")
+    print(f"  6. Saved manifest             : {manifest_path} (prepared={list(selected)}; run `smoke` next before `launch`)")
+
+
+def cmd_smoke(args):
+    exp_root, cvdp_data, state_root, hb_host = resolve_paths(args)
+    url_env, key_env = detect_model_env(args)
+    manifest = json.loads((exp_root / "PREFLIGHT.json").read_text("utf-8"))
+    taskset_name = manifest.get("taskset", args.taskset)
+    spec_ts = TASKSETS[taskset_name]
+    ref_task = spec_ts["ref_task"]
+    reserve_sec = int(spec_ts["reserve_seconds"])
+    practice_ids, exam_ids, groups = load_cvdp_split(REPO_ROOT, taskset_name)
+    dsh_stock_shared = exp_root / "shared/dsh-v0-stock"
+    targets = [] if args.dev_only else (["claude-code", "dsh"] if args.solver == "both" else [args.solver])
+    smoke_run_sec = reserve_sec + max(60, int(args.agent_seconds))
+
+    for solver in targets:
+        print(f"\n=== Smoke Testing {solver} on 1 Task ({ref_task}, {smoke_run_sec - reserve_sec}s agent cap) ===")
+        scen = exp_root / "runs" / f"_smoke-{solver}-scenario"
+        state = state_root / f"_smoke-{solver}-state"
+        if state.exists():
+            subprocess.run(["chmod", "-R", "u+w", str(state)], check=False)
+            shutil.rmtree(state)
+        assemble_scenario(
+            scen, taskset_name=taskset_name, solver=solver, developer=None,
+            practice_ids=practice_ids, exam_ids=exam_ids, groups=groups,
+            cvdp_data_root=cvdp_data, hb_host=hb_host, dsh_stock_shared=dsh_stock_shared,
+            dev_images={}, model=args.model, url_env=url_env, key_env=key_env,
+            run_seconds=smoke_run_sec, copy_practice_files=False,
+        )
+        hb_json(hb_host, "--scenario", str(scen), "--state", str(state), "plan", "--test", "--task", ref_task)
+        prev = hb_json(hb_host, "--scenario", str(scen), "--state", str(state), "plan", "--task", ref_task)
+        pid = prev["plan_id"]
+        chk = hb_json(hb_host, "--scenario", str(scen), "--state", str(state), "check", "--task", ref_task, "--seconds", str(smoke_run_sec))
+        if not chk.get("ok"):
+            raise RuntimeError(f"Offline access check failed for {solver}: {json.dumps(chk, indent=2)}")
+        print("  [ok] offline access check (score_empty + no-model isolation run + enter hb-host --version)")
+        hb_json(hb_host, "--scenario", str(scen), "--state", str(state), "baseline", "--task", ref_task, "--accept-plan", pid)
+        rec = json.loads((state / "dev/runs/r0001/record.json").read_text("utf-8"))
+        usage = json.loads((state / "dev/runs/r0001/usage.json").read_text("utf-8"))
+        inv = rec.get("invalid") or {}
+        pc = usage.get("param_checks") or {}
+        print(f"  [ok] real-model verdict       : {inv.get('verdict')} (score={rec.get('score')}, wait={usage.get('wait_wall_seconds')}s)")
+        if inv.get("verdict") != "valid" or pc.get("first_failure_path") is not None:
+            raise RuntimeError(f"Smoke test did not produce a clean valid run for {solver}!")
+
+    prepared_devs = [k for k, v in (manifest.get("experiments") or {}).items() if v.get("kind") == "research-v2"]
+    for exp_key in prepared_devs[:1] if not args.all_devs else prepared_devs:
+        entry = manifest["experiments"][exp_key]
+        dev_scen = Path(entry["dev"]["scenario"])
+        site_cfg = json.loads((dev_scen / "site.json").read_text("utf-8"))
+        dev_prod = entry["developer"]
+        dev_img = site_cfg["developer_container"]["image"]
+        print(f"\n=== Smoke Testing {exp_key.upper()} Real Go `hb-host develop` + Offline {dev_prod} Container (120s cap) ===")
+        scen = exp_root / f"runs/_smoke-{exp_key}-dev-scenario"
+        state = state_root / f"_smoke-{exp_key}-dev-state"
+        if state.exists():
+            subprocess.run(["chmod", "-R", "u+w", str(state)], check=False)
+            shutil.rmtree(state)
+        assemble_scenario(
+            scen, taskset_name=taskset_name, solver=entry["solver"], developer=dev_prod,
+            practice_ids=[ref_task], exam_ids=[exam_ids[0]], groups=groups,
+            cvdp_data_root=cvdp_data, hb_host=hb_host, dsh_stock_shared=dsh_stock_shared,
+            dev_images={dev_prod: dev_img}, model=args.model, url_env=url_env, key_env=key_env,
+            dev_seconds=120, copy_practice_files=True,
+        )
+        pid = qualify_and_plan_id(hb_host, scen, state, baseline_only=False)
+        hb_json(hb_host, "--scenario", str(scen), "--state", str(state), "develop", "--accept-plan", pid)
+        rec = json.loads((state / "sessions/s0001/record.json").read_text("utf-8"))
+        usage = rec.get("usage") or {}
+        inf = usage.get("inference") or {}
+        reqs = inf.get("admitted", usage.get("requests", 0))
+        succ = inf.get("successful_responses", usage.get("successful_responses", 0))
+        print(f"  [ok] s0001 finished           : requests={reqs}, successful_responses={succ}, seconds={rec.get('seconds')}")
+        if int(reqs or 0) <= 0 or int(succ or 0) <= 0:
+            raise RuntimeError(f"{exp_key.upper()} developer smoke made no successful model request!")
+    print("\nALL SMOKE CHECKS PASSED. Safe to run `launch`.")
+
+
+def _spawn_detached(script_body: str, log_file: Path) -> int:
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    env = _hb_env()
+    with log_file.open("ab") as out:
+        p = subprocess.Popen(
+            ["bash", "-euo", "pipefail", "-c", script_body],
+            env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    return p.pid
+
+
+def cmd_launch(args):
+    exp_root, _, _, hb_host = resolve_paths(args)
+    detect_model_env(args)
+    manifest = json.loads((exp_root / "PREFLIGHT.json").read_text("utf-8"))
+    taskset_name = manifest["taskset"]
+    ref_task = TASKSETS[taskset_name]["ref_task"]
+    check_sec = int(TASKSETS[taskset_name]["reserve_seconds"]) + 120
+    entry = manifest["experiments"][args.exp]
+    slug = EXPERIMENTS[args.exp]["slug"]
+    logs_dir = exp_root / "logs"
+
+    if entry["kind"] == "baseline":
+        pr, ex = entry["practice"], entry["exam"]
+        ex_rep = int(ex.get("repeats", 1))
+        ex_cmd = (
+            f'baseline --repeats {ex_rep} --accept-plan "{ex["plan_id"]}"'
+            if ex_rep > 1
+            else f'go --until baseline --accept-plan "{ex["plan_id"]}"'
+        )
+        script = (
+            f'"{hb_host}" --json --scenario "{pr["scenario"]}" --state "{pr["state"]}" '
+            f'go --until baseline --accept-plan "{pr["plan_id"]}"\n'
+            f'"{hb_host}" --json --scenario "{ex["scenario"]}" --state "{ex["state"]}" {ex_cmd}\n'
+        )
+        log_path = logs_dir / f"{slug}.log"
+        pid = _spawn_detached(script, log_path)
+        print(f"Started {args.exp} ({slug}, exam_repeats={ex_rep}) in background: PID={pid}, log={log_path}")
+        return
+
+    dev = entry["dev"]
+    current = preview_plan_id(hb_host, Path(dev["scenario"]), Path(dev["state"]), baseline_only=False)
+    if not entry.get("cold_start_no_baseline") or current != dev["plan_id"]:
+        sys.exit("Development plan changed; re-run `prepare` and `smoke` before `launch`.")
+
+    label = args.exp.upper()
+    exam_cmd = ""
+    if args.auto_exam:
+        self_py = f'"{sys.executable}" -B "{Path(__file__).resolve()}" --exp-root "{exp_root}" --cvdp-data-root "{manifest["cvdp_data_root"]}"'
+        pr_flag = " --with-practice" if args.with_practice else ""
+        exam_cmd = (
+            f'\necho "=== [$(date -u +%FT%TZ)] Starting {label} Export + Unseen Exam{pr_flag} ==="\n'
+            f'{self_py} launch-exam {args.exp} --foreground{pr_flag}\n'
+            f'echo "=== [$(date -u +%FT%TZ)] {label} Full Pipeline Completed ==="\n'
+        )
+    script = (
+        f'echo "=== [$(date -u +%FT%TZ)] {label} Stage 1: Offline Access Check ==="\n'
+        f'"{hb_host}" --json --scenario "{dev["scenario"]}" --state "{dev["state"]}" check --task "{ref_task}" --seconds {check_sec}\n'
+        f'echo "=== [$(date -u +%FT%TZ)] {label} Stage 2: Cold-Start Developer Session s0001 ==="\n'
+        f'"{hb_host}" --json --scenario "{dev["scenario"]}" --state "{dev["state"]}" develop --accept-plan "{dev["plan_id"]}"\n'
+        f'echo "=== [$(date -u +%FT%TZ)] {label} Stage 3: Finalize Delivery / Fallback ==="\n'
+        f'"{hb_host}" --json --scenario "{dev["scenario"]}" --state "{dev["state"]}" go --accept-plan "{dev["plan_id"]}"'
+        f'{exam_cmd}\n'
+    )
+    log_path = logs_dir / f"{slug}-dev.log"
+    pid = _spawn_detached(script, log_path)
+    print(f"Started {args.exp} ({slug}) in COLD-START mode (auto_exam={args.auto_exam}, with_practice={args.with_practice}): PID={pid}, log={log_path}")
+
+
+def cmd_launch_exam(args):
+    exp_root, cvdp_data, state_root, hb_host = resolve_paths(args)
+    url_env, key_env = detect_model_env(args)
+    manifest = json.loads((exp_root / "PREFLIGHT.json").read_text("utf-8"))
+    taskset_name = manifest["taskset"]
+    entry = manifest["experiments"][args.exp]
+    if entry["kind"] != "research-v2":
+        sys.exit("launch-exam applies to development experiments (2a, 2b, 3a, 3b).")
+    spec = EXPERIMENTS[args.exp]
+    repeats = int(args.repeats if args.repeats is not None else entry.get("exam_repeats", 3))
+    rdir = exp_root / "runs" / spec["slug"]
+    export_dir = rdir / "exported"
+    if not (export_dir / "harness").is_dir():
+        hb_json(hb_host, "--state", entry["dev"]["state"], "export", str(export_dir))
+
+    practice_ids, exam_ids, groups = load_cvdp_split(REPO_ROOT, taskset_name)
+    dsh_stock_shared = exp_root / "shared/dsh-v0-stock"
+    exam_scen = Path(entry["exam_dir"])
+    exam_state = Path(entry["exam_state"])
+    assemble_scenario(
+        exam_scen, taskset_name=taskset_name, solver=entry["solver"], developer=None,
+        practice_ids=exam_ids, exam_ids=practice_ids, groups=groups,
+        cvdp_data_root=cvdp_data, hb_host=hb_host, dsh_stock_shared=dsh_stock_shared,
+        dev_images={}, model=manifest["model"], url_env=url_env, key_env=key_env,
+        exam_repeats=repeats, copy_practice_files=False, harness_src=export_dir / "harness",
+    )
+    eid = qualify_and_plan_id(hb_host, exam_scen, exam_state, baseline_only=True, repeats=repeats)
+    run_argv = ("baseline", "--repeats", str(repeats), "--accept-plan", eid) if repeats > 1 else ("go", "--until", "baseline", "--accept-plan", eid)
+    if args.foreground:
+        hb_json(hb_host, "--scenario", str(exam_scen), "--state", str(exam_state), *run_argv)
+        print(f"Finished {len(exam_ids)}-task unseen exam (x{repeats}) for {args.exp} ({spec['slug']}).")
+    else:
+        log_p = exp_root / "logs" / f"{spec['slug']}-exam.log"
+        pid = _spawn_detached(f'"{hb_host}" --json --scenario "{exam_scen}" --state "{exam_state}" ' + " ".join(f'"{a}"' for a in run_argv), log_p)
+        print(f"Started {len(exam_ids)}-task unseen exam (x{repeats}) for {args.exp}: PID={pid}, log={log_p}")
+
+    if args.with_practice:
+        p_scen = Path(entry.get("practice_eval_dir") or (rdir / "practice-eval-scenario"))
+        p_state = Path(entry.get("practice_eval_state") or (state_root / spec["slug"] / "practice-eval-state"))
+        assemble_scenario(
+            p_scen, taskset_name=taskset_name, solver=entry["solver"], developer=None,
+            practice_ids=practice_ids, exam_ids=exam_ids, groups=groups,
+            cvdp_data_root=cvdp_data, hb_host=hb_host, dsh_stock_shared=dsh_stock_shared,
+            dev_images={}, model=manifest["model"], url_env=url_env, key_env=key_env,
+            copy_practice_files=False, harness_src=export_dir / "harness",
+        )
+        pid_p = qualify_and_plan_id(hb_host, p_scen, p_state, baseline_only=True, repeats=1)
+        if args.foreground:
+            hb_json(hb_host, "--scenario", str(p_scen), "--state", str(p_state), "go", "--until", "baseline", "--accept-plan", pid_p)
+            print(f"Finished {len(practice_ids)}-task practice re-eval for {args.exp}.")
+        else:
+            log_p2 = exp_root / "logs" / f"{spec['slug']}-practice-eval.log"
+            pid2 = _spawn_detached(f'"{hb_host}" --json --scenario "{p_scen}" --state "{p_state}" go --until baseline --accept-plan "{pid_p}"', log_p2)
+            print(f"Started {len(practice_ids)}-task practice re-eval for {args.exp}: PID={pid2}, log={log_p2}")
+
+
+def cmd_prepare_transfer(args):
+    exp_root, cvdp_data, state_root, hb_host = resolve_paths(args, require_existing_exp=False)
+    url_env, key_env = detect_model_env(args)
+    exp_dir = Path(args.experience).resolve(strict=True)
+    if not exp_dir.is_dir() or exp_dir.is_symlink():
+        sys.exit(f"Audited experience path must be an ordinary directory: {exp_dir}")
+    taskset_name = args.taskset
+    spec_ts = TASKSETS[taskset_name]
+    repeats = int(args.exam_repeats if args.exam_repeats is not None else spec_ts["exam_repeats"])
+    facts = check_host_assets(hb_host, cvdp_data, taskset_name, require_docker=True)
+    practice_ids, exam_ids, groups = load_cvdp_split(REPO_ROOT, taskset_name)
+    dev_images, dsh_stock_shared = _prepare_dev_images(cvdp_data, exp_root)
+
+    pairs_manifest = {
+        "facts": facts, "taskset": taskset_name, "experience_dir": str(exp_dir),
+        "developer": args.developer, "solver": args.solver, "model": args.model,
+        "url_env": url_env, "key_env": key_env, "exam_repeats": repeats,
+        "cvdp_data_root": str(cvdp_data), "pairs": {},
+    }
+    for idx in range(1, args.pairs + 1):
+        pair_key = f"pair{idx}"
+        pairs_manifest["pairs"][pair_key] = {}
+        for arm in ("control", "treatment"):
+            slug = f"transfer-{pair_key}-{arm}"
+            rdir = exp_root / "runs" / slug
+            sdir = state_root / slug
+            if sdir.exists():
+                subprocess.run(["chmod", "-R", "u+w", str(sdir)], check=False)
+                shutil.rmtree(sdir)
+            assemble_scenario(
+                rdir / "dev-scenario", taskset_name=taskset_name,
+                solver=args.solver, developer=args.developer,
+                practice_ids=practice_ids, exam_ids=exam_ids, groups=groups,
+                cvdp_data_root=cvdp_data, hb_host=hb_host, dsh_stock_shared=dsh_stock_shared,
+                dev_images=dev_images, model=args.model, url_env=url_env, key_env=key_env,
+                dev_seconds=args.dev_seconds, run_seconds=args.run_seconds,
+                parallel_runs=args.parallel_runs, exam_repeats=repeats, copy_practice_files=True,
+            )
+            if arm == "treatment":
+                hb_json(hb_host, "--scenario", str(rdir / "dev-scenario"), "--state", str(sdir / "dev-state"),
+                        "add-material", str(exp_dir), "--note", "audited-stage1-experience")
+            pid = qualify_and_plan_id(hb_host, rdir / "dev-scenario", sdir / "dev-state", baseline_only=False)
+            pairs_manifest["pairs"][pair_key][arm] = {
+                "slug": slug, "scenario": str(rdir / "dev-scenario"),
+                "state": str(sdir / "dev-state"), "plan_id": pid,
+                "exam_dir": str(rdir / "exam-scenario"), "exam_state": str(sdir / "exam-state"),
+            }
+            print(f"  [ok] {pair_key}/{arm} qualified: plan_id={pid[:12]}...")
+    out_p = exp_root / "TRANSFER_PREFLIGHT.json"
+    out_p.write_text(json.dumps(pairs_manifest, indent=2) + "\n", encoding="utf-8")
+    print(f"\nSaved {args.pairs}-pair transfer preflight to {out_p}.")
+
+
+def cmd_launch_transfer(args):
+    exp_root, cvdp_data, _, hb_host = resolve_paths(args)
+    url_env, key_env = detect_model_env(args)
+    tm = json.loads((exp_root / "TRANSFER_PREFLIGHT.json").read_text("utf-8"))
+    taskset_name = tm["taskset"]
+    ref_task = TASKSETS[taskset_name]["ref_task"]
+    check_sec = int(TASKSETS[taskset_name]["reserve_seconds"]) + 120
+    repeats = int(tm.get("exam_repeats", 3))
+    practice_ids, exam_ids, groups = load_cvdp_split(REPO_ROOT, taskset_name)
+    dsh_stock_shared = exp_root / "shared/dsh-v0-stock"
+    selected_pairs = [f"pair{i}" for i in args.pair] if args.pair else sorted(tm["pairs"])
+
+    for pkey in selected_pairs:
+        for arm in ("control", "treatment"):
+            cell = tm["pairs"][pkey][arm]
+            slug = cell["slug"]
+            export_dir = exp_root / "runs" / slug / "exported"
+            exam_scen = Path(cell["exam_dir"])
+            exam_state = Path(cell["exam_state"])
+            run_exam_snippet = ""
+            if args.auto_exam:
+                run_exam_snippet = (
+                    f'\n"{hb_host}" --json --state "{cell["state"]}" export "{export_dir}"\n'
+                    f'"{sys.executable}" -B -c \'from pathlib import Path; import sys; sys.path.insert(0, "{REPO_ROOT / "tools"}"); '
+                    f'from cvdp_matrix.builder import assemble_scenario; '
+                    f'assemble_scenario(Path("{exam_scen}"), taskset_name="{taskset_name}", solver="{tm["solver"]}", developer=None, '
+                    f'practice_ids={exam_ids!r}, exam_ids={practice_ids!r}, groups={groups!r}, cvdp_data_root=Path("{cvdp_data}"), '
+                    f'hb_host=Path("{hb_host}"), dsh_stock_shared=Path("{dsh_stock_shared}"), dev_images={{}}, '
+                    f'model="{tm["model"]}", url_env="{url_env}", key_env="{key_env}", exam_repeats={repeats}, '
+                    f'copy_practice_files=False, harness_src=Path("{export_dir / "harness"}"))\'\n'
+                    f'"{hb_host}" --json --scenario "{exam_scen}" --state "{exam_state}" plan --test --repeats {repeats}\n'
+                    f'EID=$("{hb_host}" --json --scenario "{exam_scen}" --state "{exam_state}" plan --repeats {repeats} | '
+                    f'"{sys.executable}" -c "import sys,json; print(json.load(sys.stdin)[\'plan_id\'])")\n'
+                    f'"{hb_host}" --json --scenario "{exam_scen}" --state "{exam_state}" baseline --repeats {repeats} --accept-plan "$EID"\n'
+                )
+            script = (
+                f'"{hb_host}" --json --scenario "{cell["scenario"]}" --state "{cell["state"]}" check --task "{ref_task}" --seconds {check_sec}\n'
+                f'"{hb_host}" --json --scenario "{cell["scenario"]}" --state "{cell["state"]}" develop --accept-plan "{cell["plan_id"]}"\n'
+                f'"{hb_host}" --json --scenario "{cell["scenario"]}" --state "{cell["state"]}" go --accept-plan "{cell["plan_id"]}"'
+                f'{run_exam_snippet}\n'
+            )
+            log_p = exp_root / "logs" / f"{slug}.log"
+            pid = _spawn_detached(script, log_p)
+            print(f"Started {pkey}/{arm} ({slug}, auto_exam={args.auto_exam}): PID={pid}, log={log_p}")
+
+
+def cmd_status(args):
+    exp_root, _, _, hb_host = resolve_paths(args)
+    pf = exp_root / "PREFLIGHT.json"
+    if pf.is_file():
+        manifest = json.loads(pf.read_text("utf-8"))
+        for key, entry in manifest.get("experiments", {}).items():
+            if entry["kind"] == "baseline":
+                for part in ("practice", "exam"):
+                    st = hb_json(hb_host, "--state", entry[part]["state"], "status")
+                    print(f"[{key}/{part}] stage={st.get('stage')} active={bool(st.get('in_use') or st.get('go'))}")
+            else:
+                st = hb_json(hb_host, "--state", entry["dev"]["state"], "status")
+                deliv = (st.get("delivery") or {}).get("delivered")
+                print(f"[{key}/dev] stage={st.get('stage')} delivered={deliv} active={bool(st.get('in_use') or st.get('go'))}")
+                if Path(entry["exam_state"]).is_dir():
+                    est = hb_json(hb_host, "--state", entry["exam_state"], "status")
+                    print(f"[{key}/exam] stage={est.get('stage')} active={bool(est.get('in_use') or est.get('go'))}")
+    tf = exp_root / "TRANSFER_PREFLIGHT.json"
+    if tf.is_file():
+        tm = json.loads(tf.read_text("utf-8"))
+        for pkey, arms in tm.get("pairs", {}).items():
+            for arm, cell in arms.items():
+                st = hb_json(hb_host, "--state", cell["state"], "status")
+                deliv = (st.get("delivery") or {}).get("delivered")
+                print(f"[transfer/{pkey}/{arm}] stage={st.get('stage')} delivered={deliv} active={bool(st.get('in_use') or st.get('go'))}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--exp-root", default=".", help="Experiment workspace root (e.g. ~/hb_cvdp_run)")
+    ap.add_argument("--cvdp-data-root", default=None, help="CVDP dataset & materialized tasks root (default: /localdata/$USER/cvdp)")
+    ap.add_argument("--state-root", default=None, help="State directory (default: <cvdp-data-root>/<exp>_state)")
+    ap.add_argument("--hb-host", default=None, help="Path to static hb-host binary")
+    ap.add_argument("--taskset", choices=tuple(TASKSETS.keys()), default="cvdp-agentic-oss")
+    ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--url-env", default=None)
+    ap.add_argument("--key-env", default=None)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_boot = sub.add_parser("bootstrap", help="Clone CVDP v1.2.2, download v1.1.0 datasets, build offline images & materialize tasks")
+    p_boot.add_argument("--all-tasksets", action="store_true", help="Materialize both Stage 1 (92) and Stage 2 Heavy (75) tasksets")
+    p_boot.add_argument("--skip-images", action="store_true", help="Only download and materialize tasks without building Docker images")
+    p_boot.add_argument("--claude-donor", default=None, help="Optional existing image containing /opt/claude-code")
+    p_boot.add_argument("--dsh-donor", default=None, help="Optional existing image containing /opt/hb-dsh")
+    p_boot.add_argument("--dsh-v0-dir", default=None, help="Optional existing stock DSH v0 harness directory")
+
+    p_prep = sub.add_parser("prepare", help="Verify assets, build non-root dev images, assemble & qualify CVDP experiments (0 model calls)")
+    p_prep.add_argument("--only", nargs="+", choices=tuple(EXPERIMENTS.keys()), default=["1a", "1c", "2a", "2b", "3a", "3b"])
+    p_prep.add_argument("--clean-state", action="store_true")
+    p_prep.add_argument("--dev-seconds", type=int, default=None)
+    p_prep.add_argument("--run-seconds", type=int, default=None)
+    p_prep.add_argument("--parallel-runs", type=int, default=None)
+    p_prep.add_argument("--exam-repeats", type=int, default=None)
+
+    p_smoke = sub.add_parser("smoke", help="Run offline check + 1-task real-model solver & developer container smoke check")
+    p_smoke.add_argument("--solver", choices=("both", "claude-code", "dsh"), default="both")
+    p_smoke.add_argument("--dev-only", action="store_true")
+    p_smoke.add_argument("--all-devs", action="store_true")
+    p_smoke.add_argument("--agent-seconds", type=int, default=SMOKE_AGENT_SECONDS)
+
+    p_launch = sub.add_parser("launch", help="Launch a prepared Stage 1 experiment (1a, 1c, 2a, 2b, 3a, 3b)")
+    p_launch.add_argument("exp", choices=tuple(EXPERIMENTS.keys()))
+    p_launch.add_argument("--auto-exam", action="store_true", help="Automatically chain 3-repeat unseen exam after dev finishes")
+    p_launch.add_argument("--with-practice", action="store_true", help="With --auto-exam, also re-evaluate practice set for full 92-task table")
+
+    p_exam = sub.add_parser("launch-exam", help="Export delivered harness and launch multi-repeat unseen exam")
+    p_exam.add_argument("exp", choices=("2a", "2b", "3a", "3b"))
+    p_exam.add_argument("--repeats", type=int, default=None)
+    p_exam.add_argument("--foreground", action="store_true")
+    p_exam.add_argument("--with-practice", action="store_true")
+
+    p_pt = sub.add_parser("prepare-transfer", help="Prepare Stage 2 paired experience-transfer experiments (Control vs Treatment)")
+    p_pt.add_argument("--experience", required=True, help="Path to audited Stage 1 experience directory")
+    p_pt.add_argument("--pairs", type=int, default=3)
+    p_pt.add_argument("--developer", choices=("claude-code", "dsh"), default="claude-code")
+    p_pt.add_argument("--solver", choices=("claude-code", "dsh"), default="claude-code")
+    p_pt.add_argument("--dev-seconds", type=int, default=None)
+    p_pt.add_argument("--run-seconds", type=int, default=None)
+    p_pt.add_argument("--parallel-runs", type=int, default=None)
+    p_pt.add_argument("--exam-repeats", type=int, default=None)
+
+    p_lt = sub.add_parser("launch-transfer", help="Launch prepared Stage 2 paired experience-transfer runs")
+    p_lt.add_argument("--pair", type=int, nargs="*", default=None, help="Specific pair indices (e.g. 1 2 3); default: all")
+    p_lt.add_argument("--auto-exam", action="store_true")
+
+    sub.add_parser("status", help="Inspect live status across all prepared experiments and transfer pairs")
+    args = ap.parse_args()
+    {
+        "bootstrap": cmd_bootstrap, "prepare": cmd_prepare, "smoke": cmd_smoke,
+        "launch": cmd_launch, "launch-exam": cmd_launch_exam,
+        "prepare-transfer": cmd_prepare_transfer, "launch-transfer": cmd_launch_transfer,
+        "status": cmd_status,
+    }[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

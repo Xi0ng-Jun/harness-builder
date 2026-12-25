@@ -49,3 +49,13 @@ def test_proposal_is_usable_without_a_pin():
     pin = sha256((CATALOG / 'analog-design-bench.toml').read_bytes()).hexdigest()
     assert (len(data['practice']), len(data['exam']), ref, digest, status) == (36, 14, 'oracle', pin, 'proposed')
     assert 'accepted_manifest_sha256' not in data
+
+
+def test_cvdp_oss_splits_are_disjoint_across_stages():
+    s1, ref1, _, st1 = task_catalog.expand(
+        dict(taskset='cvdp-agentic-oss', practice='practice', exam='exam'))
+    s2, ref2, _, st2 = task_catalog.expand(
+        dict(taskset='cvdp-heavy-oss', practice='practice', exam='exam'))
+    assert (len(s1['practice']), len(s1['exam']), ref1, st1) == (24, 68, 'saved_artifact', 'proposed')
+    assert (len(s2['practice']), len(s2['exam']), ref2, st2) == (20, 55, 'saved_artifact', 'proposed')
+    assert set(s1['groups'].values()).isdisjoint(set(s2['groups'].values()))
