@@ -15,27 +15,34 @@ RUN git clone --depth 1 --branch v13_0 \
     ./configure --prefix=/usr/local && make -j$(nproc) && make install && \
     rm -rf /tmp/iverilog
 
-RUN git clone --depth 1 --branch yosys-0.40 \
-        https://github.com/YosysHQ/yosys.git /tmp/yosys && \
-    cd /tmp/yosys && make -j$(nproc) PREFIX=/usr/local && \
-    make install PREFIX=/usr/local && rm -rf /tmp/yosys
+RUN mkdir -p /tmp/yosys /tmp/yosys/abc && \
+    curl --retry 6 --retry-delay 2 --retry-all-errors --http1.1 -fSL \
+        https://github.com/YosysHQ/yosys/archive/refs/tags/yosys-0.40.tar.gz \
+        | tar -xz --strip-components=1 -C /tmp/yosys && \
+    rm -rf /tmp/yosys/abc && mkdir -p /tmp/yosys/abc && \
+    curl --retry 6 --retry-delay 2 --retry-all-errors --http1.1 -fSL \
+        https://github.com/YosysHQ/abc/archive/0cd90d0.tar.gz \
+        | tar -xz --strip-components=1 -C /tmp/yosys/abc && \
+    printf '0cd90d0\n' > /tmp/yosys/abc/.gitcommit && \
+    cd /tmp/yosys && make -j$(nproc) ABCPULL=0 PREFIX=/usr/local && \
+    make install ABCPULL=0 PREFIX=/usr/local && rm -rf /tmp/yosys
 
-RUN git clone --depth 1 --branch v5.038 \
-        https://github.com/verilator/verilator.git /tmp/verilator && \
+RUN mkdir -p /tmp/verilator && \
+    curl --retry 6 --retry-delay 2 --retry-all-errors --http1.1 -fSL \
+        https://github.com/verilator/verilator/archive/refs/tags/v5.038.tar.gz \
+        | tar -xz --strip-components=1 -C /tmp/verilator && \
     cd /tmp/verilator && autoconf && \
     ./configure --prefix=/usr/local && make -j$(nproc) && make install && \
     rm -rf /tmp/verilator
 
-RUN curl -LsSf https://astral.sh/uv/install.sh | sh
-ENV PATH=/root/.local/bin:$PATH
-
-RUN uv venv /venv
+RUN python3 -m venv /venv
 ENV PATH=/venv/bin:$PATH
 
 COPY docker/requirements.txt /tmp/requirements.txt
-RUN uv pip sync --python /venv/bin/python /tmp/requirements.txt && \
-    /venv/bin/python -m ensurepip --upgrade && \
-    ln -sf /venv/bin/pip3 /venv/bin/pip
+RUN /venv/bin/pip install --no-cache-dir --require-hashes --no-deps \
+        --retries 6 --timeout 60 --cert /etc/ssl/certs/ca-certificates.crt \
+        -r /tmp/requirements.txt && \
+    rm -f /tmp/requirements.txt
 
 RUN mkdir -p /code /rundir/harness
 WORKDIR /code
