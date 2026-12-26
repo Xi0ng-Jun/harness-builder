@@ -161,6 +161,42 @@ def _load_yaml_services(compose_text: str, sim_image: str | None = None) -> dict
         return json.loads(out)
 
 
+def _copy_repo_tree(
+    src_dir: Path,
+    dst_dir: Path,
+    boundary_real: Path,
+    _ancestors: frozenset[Path] = frozenset(),
+) -> None:
+    """Copy a git checkout into a pure regular-file tree, skipping dangling/escaping/cyclic symlinks."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    cur_real = src_dir.resolve()
+    seen_dirs = _ancestors | {cur_real}
+    for entry in sorted(os.scandir(src_dir), key=lambda e: e.name):
+        name = entry.name
+        if name in (".git", "__pycache__") or name.endswith((".pyc", ".pyo")):
+            continue
+        p = Path(entry.path)
+        dst_p = dst_dir / name
+        if entry.is_symlink():
+            try:
+                target_real = p.resolve(strict=True)
+            except (OSError, RuntimeError):
+                # Dangling or broken symlink loop (e.g. unpopulated submodule link in cva6)
+                continue
+            if not target_real.is_relative_to(boundary_real):
+                continue
+            if target_real.is_dir():
+                if target_real in seen_dirs:
+                    continue
+                _copy_repo_tree(target_real, dst_p, boundary_real, seen_dirs)
+            elif target_real.is_file():
+                shutil.copy2(target_real, dst_p)
+        elif entry.is_dir(follow_symlinks=False):
+            _copy_repo_tree(p, dst_p, boundary_real, seen_dirs)
+        elif entry.is_file(follow_symlinks=False):
+            shutil.copy2(p, dst_p)
+
+
 def _materialize_heavy_bundle(bundle: Path, commit: str, dst_code: Path) -> None:
     if not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
         raise ValueError(f"Invalid heavy commit: {commit!r}")
@@ -172,21 +208,21 @@ def _materialize_heavy_bundle(bundle: Path, commit: str, dst_code: Path) -> None
                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                "GIT_TERMINAL_PROMPT": "0"}
         subprocess.run(["git", "-C", str(chk), "init", "-q"], env=env, check=True)
-        subprocess.run(["git", "-C", str(chk), "fetch", "-q", "--depth=1",
+        subprocess.run(["git", "-C", str(chk), "fetch", "-q",
                         "--no-tags", str(bundle), commit], env=env, check=True)
         subprocess.run(["git", "-C", str(chk), "checkout", "-q", "--detach",
                         "--force", commit], env=env, check=True)
+        chk_real = chk.resolve(strict=True)
         is_wrapper = ("cvdp_" in bundle.name or "cvdp-" in bundle.name) and "_ext_" not in bundle.name
         if is_wrapper:
             ext = chk / "external"
             if not ext.is_dir() or ext.is_symlink():
                 raise RuntimeError(f"Expected external/ directory in {bundle.name}@{commit}")
-            shutil.copytree(ext, dst_code, symlinks=False)
+            _copy_repo_tree(ext, dst_code, chk_real)
             if (chk / "docs").is_dir() and not (chk / "docs").is_symlink():
-                shutil.copytree(chk / "docs", dst_code / "docs", dirs_exist_ok=True, symlinks=False)
+                _copy_repo_tree(chk / "docs", dst_code / "docs", chk_real)
         else:
-            shutil.copytree(chk, dst_code, symlinks=False,
-                            ignore=shutil.ignore_patterns(".git"))
+            _copy_repo_tree(chk, dst_code, chk_real)
 
 
 def materialize_taskset(
@@ -295,6 +331,8 @@ def materialize_taskset(
                 raise RuntimeError(f"{tid}: unsafe harness path {rel!r}")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(cleaned, encoding="utf-8")
+        if (ver_dir / "harness_library.py").is_file() and not (ver_dir / "src/harness_library.py").exists():
+            shutil.copy2(ver_dir / "harness_library.py", ver_dir / "src/harness_library.py")
 
         if tid in precompiled_plans:
             services = precompiled_plans[tid]
@@ -360,7 +398,7 @@ def _prepare_reference_fixtures(
         clean_commit = "e9a732281d47bda1b4a346ef2aca6f97a1717f82"
         with tempfile.TemporaryDirectory(prefix="hb-cvdp-ref-") as tmp:
             subprocess.run(["git", "-C", tmp, "init", "-q"], check=True)
-            subprocess.run(["git", "-C", tmp, "fetch", "-q", "--depth=1", str(bundle), clean_commit], check=True)
+            subprocess.run(["git", "-C", tmp, "fetch", "-q", str(bundle), clean_commit], check=True)
             clean_v = subprocess.check_output(
                 ["git", "-C", tmp, "show", f"{clean_commit}:external/Hardware/Transmitter/Transmitter.v"],
                 text=True,

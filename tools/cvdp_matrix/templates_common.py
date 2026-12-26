@@ -249,10 +249,14 @@ def main():
 
     plan = json.loads((troot / "verifier/plan.json").read_text(encoding="utf-8"))
     services = plan["services"]
+    is_heavy = bool(plan.get("heavy"))
     work_code = root / "work/code"
     work_rundir = root / "work/rundir"
-    for std in ("docs", "rtl", "verif", "rundir", "src"):
-        (work_code / std).mkdir(parents=True, exist_ok=True)
+    if is_heavy:
+        (work_code / "rundir").mkdir(parents=True, exist_ok=True)
+    else:
+        for std in ("docs", "rtl", "verif", "rundir", "src"):
+            (work_code / std).mkdir(parents=True, exist_ok=True)
     (work_rundir / "harness").mkdir(parents=True, exist_ok=True)
     c.copy_regular_tree(sub_code, work_code)
     if (troot / "verifier/rundir").is_dir():
@@ -278,7 +282,10 @@ def main():
             "--mount", f"type=bind,src={work_code.resolve()},dst=/code",
             "--mount", f"type=bind,src={work_rundir.resolve()},dst=/rundir",
             "--mount", f"type=bind,src={src_dir},dst=/src,readonly",
-            "--mount", f"type=bind,src={src_dir},dst=/code/src,readonly",
+        ]
+        if not is_heavy:
+            argv += ["--mount", f"type=bind,src={src_dir},dst=/code/src,readonly"]
+        argv += [
             "-w", wdir,
             "-e", f"HOME={home_dir}",
             "-e", f"XDG_CACHE_HOME={home_dir}/.cache",
