@@ -32,10 +32,12 @@ TASK_TYPE_RE = re.compile(r"^[a-z0-9_-]+(\.[a-z0-9_-]+)+$")
 
 
 class MockMemoryState:
-    def __init__(self, *, mcp_only: bool = False, empty_inject: bool = False, search_hits: bool = False):
+    def __init__(self, *, mcp_only: bool = False, empty_inject: bool = False,
+                 search_hits: bool = False, stub_inject: bool = False):
         self.mcp_only = mcp_only
         self.empty_inject = empty_inject
         self.search_hits = search_hits
+        self.stub_inject = stub_inject
         self.token = "tok_unit_8765"
         self.batches: list[list[dict]] = []
         self.stored: list[dict] = []
@@ -63,6 +65,21 @@ def make_handler(state: MockMemoryState):
         def do_GET(self):
             if not state.mcp_only and self.path.startswith("/v1/health"):
                 self._json(200, {"status": "ok", "version": "1.1.0"})
+                return
+            if not state.mcp_only and self.path.startswith("/v1/memories/mem_"):
+                if not self._check_auth():
+                    return
+                mid = self.path.rsplit("/", 1)[-1]
+                idx = int(mid.split("_")[-1]) - 1
+                if 0 <= idx < len(state.stored):
+                    rec = dict(state.stored[idx], id=mid)
+                    self._json(200, {"memory": rec, "quality": {}})
+                    return
+            if not state.mcp_only and self.path.startswith("/v1/cases/case_"):
+                if not self._check_auth():
+                    return
+                cid = self.path.rsplit("/", 1)[-1]
+                self._json(200, {"case": {"case_id": cid, "outcome": "success", "pillars": ["Rescore timeout runs first"]}})
                 return
             self._json(404, {"code": "NOT_FOUND", "message": "not found"})
 
@@ -134,6 +151,22 @@ def make_handler(state: MockMemoryState):
         def _build_inject(self) -> dict:
             if state.empty_inject:
                 return {"pack_id": "inj_empty", "text": "", "sections": {"strong": [], "weak": []}}
+            if state.stub_inject:
+                weak_stubs = [
+                    {"guidance_strength": "weak", "id": f"mem_{i:03d}", "kind": "memory",
+                     "reason": "no active principle matched", "score": 1.2, "tokens": 180}
+                    for i in range(1, len(state.stored) + 1)
+                ]
+                weak_stubs.append(
+                    {"guidance_strength": "weak", "id": "case_abc123", "kind": "case",
+                     "reason": "no active principle matched", "score": 0.76, "tokens": 25}
+                )
+                return {
+                    "pack_id": "inj_stub_01",
+                    "task_match": {"task_type": "eda.rtl_design", "task_type_confidence": 1.0},
+                    "text": "## Reference\nStub fallback text",
+                    "sections": {"strong": [], "weak": weak_stubs},
+                }
             weak = [{"memory": {"id": f"mem_{i:03d}", "experience_type": m["experience_type"], "content": m["content"]}} for i, m in enumerate(state.stored, 1)]
             return {
                 "pack_id": "inj_bundle_01",
@@ -268,6 +301,37 @@ class ConnectorHTTPTests(unittest.TestCase):
             dest = Path(td) / "mcp_pull"
             self.assertEqual(conn.main(["pull", str(dest), "--task", "RTL lint", "--json"]), 0)
             self.assertTrue((dest / "NOTES.md").is_file())
+
+    def test_v110_citation_stub_hydration_and_case_kind(self):
+        st = MockMemoryState(stub_inject=True)
+        url = self._start_server(st)
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+            os.environ, {"EXPERIENCE_MEMORY_URL": url, "EXPERIENCE_MEMORY_TOKEN": st.token}
+        ):
+            root = Path(td)
+            exp = root / "exp"
+            exp.mkdir()
+            (exp / "records.jsonl").write_text(
+                json.dumps({
+                    "record_id": "hb-scenario-e0",
+                    "project": "scenario",
+                    "experience_type": "note",
+                    "title": "Diagnose hidden grader compile-manifest mismatch",
+                    "content": "Check all RTL files listed in compile manifest before running Verilator.",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(conn.main(["push", str(exp), "--task-type", "eda.rtl_design", "--json"]), 0)
+            self.assertNotIn("project_id", st.stored[0].get("scope", {}))
+            pulled = root / "pulled_v110"
+            self.assertEqual(conn.main([
+                "pull", str(pulled), "--task", "Multi-file RTL repo harness",
+                "--task-type", "eda.rtl_design", "--filter-task-type", "--json",
+            ]), 0)
+            notes = (pulled / "NOTES.md").read_text("utf-8")
+            self.assertIn("Check all RTL files listed in compile manifest", notes)
+            self.assertIn("Rescore timeout runs first", notes)
+            self.assertNotIn('"guidance_strength"', notes)
 
 
 if __name__ == "__main__":

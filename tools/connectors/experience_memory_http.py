@@ -749,9 +749,13 @@ def convert_record(
         value = first_nonempty_str(*candidates)
         return process_text(value, strip_fences, redact_terms, token) if value else ""
 
+    rec_project = record.get("project")
+    if isinstance(rec_project, str) and rec_project.strip() == "scenario":
+        rec_project = None
+
     scope: dict[str, str] = {}
     for key, value in (
-        ("project_id", scope_value(project_id, raw_scope.get("project_id"), record.get("project"))),
+        ("project_id", scope_value(project_id, raw_scope.get("project_id"), rec_project)),
         ("agent_id", scope_value(agent_id, raw_scope.get("agent_id"))),
         ("run_id", scope_value(run_id, raw_scope.get("run_id"), record.get("run_id"))),
         ("user_id", scope_value(user_id, raw_scope.get("user_id"))),
@@ -1280,6 +1284,18 @@ def _unwrap_pack_entry(entry: Any) -> tuple[str | None, dict[str, Any]]:
     return wrapper_kind, data
 
 
+def _entry_has_body(data: dict[str, Any]) -> bool:
+    for key in ("content", "statement", "text", "summary", "title", "resolution"):
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            return True
+    for list_key in ("steps", "key_flow", "pillars"):
+        value = data.get(list_key)
+        if isinstance(value, list) and any(str(x).strip() for x in value):
+            return True
+    return False
+
+
 def _entry_content(data: dict[str, Any]) -> str:
     for key in ("content", "statement", "text", "summary"):
         value = data.get(key)
@@ -1292,6 +1308,111 @@ def _entry_content(data: dict[str, Any]) -> str:
         return json.dumps(data, ensure_ascii=False, sort_keys=True)
     except (TypeError, ValueError):
         return str(data)
+
+
+def hydrate_pack_entries(client: MemoryClient, pack: dict[str, Any]) -> None:
+    """Hydrate v1.1.0 citation-only stubs in sections.{strong,weak} with full record bodies."""
+    containers: list[list[Any]] = []
+    for top_key in ("strong", "constraints", "weak", "reference", "items"):
+        val = pack.get(top_key)
+        if isinstance(val, list):
+            containers.append(val)
+    sections = pack.get("sections")
+    if isinstance(sections, dict):
+        for sec_key in ("strong", "constraints", "weak", "reference", "items"):
+            val = sections.get(sec_key)
+            if isinstance(val, list):
+                containers.append(val)
+
+    for entries in containers:
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            wrapper_kind, unwrapped = _unwrap_pack_entry(entry)
+            if _entry_has_body(unwrapped):
+                continue
+            item_id = ""
+            for id_key in ("record_id", "memory_id", "principle_id", "case_id", "target_id", "id"):
+                val = unwrapped.get(id_key)
+                if isinstance(val, str) and val.strip():
+                    item_id = val.strip()
+                    break
+            if not item_id:
+                continue
+            raw_kind = wrapper_kind or (unwrapped.get("kind") if isinstance(unwrapped.get("kind"), str) else "")
+            if raw_kind == "case" or item_id.startswith("case_"):
+                kind = "case"
+            elif raw_kind == "principle" or item_id.startswith(("pr_", "prin_")):
+                kind = "principle"
+            else:
+                kind = "memory"
+
+            quoted = urllib.parse.quote(item_id, safe="")
+            detail: Any = None
+            try:
+                if kind == "memory":
+                    try:
+                        resp = client.request_json("GET", f"/v1/memories/{quoted}")
+                    except ConnectorError as exc:
+                        if exc.status != 404:
+                            raise
+                        resp = client.mcp_call("memory_get", {"memory_id": item_id})
+                    if isinstance(resp, dict):
+                        detail = resp.get("memory") if isinstance(resp.get("memory"), dict) else resp
+                elif kind == "case":
+                    try:
+                        resp = client.request_json("GET", f"/v1/cases/{quoted}")
+                    except ConnectorError as exc:
+                        if exc.status != 404:
+                            raise
+                        resp = client.mcp_call("memory_cases", {"case_id": item_id})
+                    if isinstance(resp, dict):
+                        if isinstance(resp.get("case"), dict):
+                            detail = resp["case"]
+                        elif isinstance(resp.get("cases"), list) and resp["cases"] and isinstance(resp["cases"][0], dict):
+                            detail = resp["cases"][0]
+                        elif any(k in resp for k in ("key_flow", "pillars", "outcome", "summary", "content")):
+                            detail = resp
+                elif kind == "principle":
+                    try:
+                        resp = client.request_json("GET", f"/v1/principles/{quoted}")
+                    except ConnectorError as exc:
+                        if exc.status != 404:
+                            raise
+                        resp = client.mcp_call("memory_principles", {"principle_id": item_id})
+                    if isinstance(resp, dict):
+                        if isinstance(resp.get("principle"), dict):
+                            detail = resp["principle"]
+                        elif isinstance(resp.get("principles"), list) and resp["principles"] and isinstance(resp["principles"][0], dict):
+                            detail = resp["principles"][0]
+                        elif any(k in resp for k in ("statement", "mechanism", "applies_when")):
+                            detail = resp
+            except ConnectorError:
+                continue
+
+            if not isinstance(detail, dict):
+                continue
+            for k, v in detail.items():
+                if k not in entry or entry[k] in (None, "", [], {}):
+                    entry[k] = v
+            if kind == "case" and not any(
+                isinstance(entry.get(k), str) and entry[k].strip()
+                for k in ("content", "statement", "text", "summary")
+            ):
+                parts_c: list[str] = []
+                if isinstance(detail.get("outcome"), str) and detail["outcome"].strip():
+                    parts_c.append(f"outcome={detail['outcome'].strip()}")
+                for lkey in ("pillars", "key_flow"):
+                    lval = detail.get(lkey)
+                    if isinstance(lval, list) and lval:
+                        joined = "; ".join(str(x).strip() for x in lval[:6] if str(x).strip())
+                        if joined:
+                            parts_c.append(f"{lkey}: {joined}")
+                lineage = detail.get("lineage") or detail.get("derived_from")
+                if isinstance(lineage, list) and lineage:
+                    parts_c.append("derived_from=" + ",".join(str(x) for x in lineage[:8]))
+                if parts_c:
+                    entry["summary"] = " | ".join(parts_c)
 
 
 def iter_pack_items(pack: Any) -> list[PackItem]:
@@ -1331,8 +1452,11 @@ def iter_pack_items(pack: Any) -> list[PackItem]:
             seen_contents.add(content_for_dedupe)
             item_id = f"item_{len(items) + 1}"
 
+        explicit_kind = data.get("kind") if isinstance(data.get("kind"), str) else None
         if wrapper_kind in TARGET_KINDS:
             target_kind = wrapper_kind
+        elif explicit_kind in TARGET_KINDS:
+            target_kind = explicit_kind
         elif section in {"strong", "constraints"}:
             target_kind = "principle"
         elif "principle_id" in data or (
@@ -1340,7 +1464,7 @@ def iter_pack_items(pack: Any) -> list[PackItem]:
             and any(key in data for key in ("applies_when", "mechanism", "status"))
         ):
             target_kind = "principle"
-        elif "case_id" in data:
+        elif "case_id" in data or item_id.startswith("case_"):
             target_kind = "case"
         else:
             target_kind = "memory"
@@ -1348,8 +1472,8 @@ def iter_pack_items(pack: Any) -> list[PackItem]:
         raw_type = data.get("experience_type") or data.get("type")
         if isinstance(raw_type, str) and raw_type.strip():
             item_type = raw_type.strip()
-        elif target_kind == "principle":
-            item_type = "principle"
+        elif target_kind in {"principle", "case"}:
+            item_type = target_kind
         else:
             item_type = "note"
 
@@ -1459,9 +1583,18 @@ def render_pack_item(item: PackItem) -> str:
     lines = [
         f"### [{neutralize_imperatives(item.id)}] type={neutralize_imperatives(item.type)}"
     ]
+    title = data.get("title")
+    body_text = _entry_content(data)
+    if isinstance(title, str) and title.strip() and title.strip() != body_text.strip():
+        lines += _render_field("Title", title.strip())
+
     task_type = data.get("task_type")
     if isinstance(task_type, str) and task_type.strip():
         lines += _render_field("Observed task type", task_type)
+    elif isinstance(task_type, list) and task_type:
+        joined_tt = ", ".join(str(x).strip() for x in task_type if str(x).strip())
+        if joined_tt:
+            lines += _render_field("Observed task type", joined_tt)
 
     trigger = data.get("trigger")
     if isinstance(trigger, str) and trigger.strip():
@@ -1483,13 +1616,17 @@ def render_pack_item(item: PackItem) -> str:
     if applies_when not in (None, "", [], {}):
         lines += _render_field("Previously observed applicability", _jsonish(applies_when))
 
-    lines += _render_field("Observation", _entry_content(data))
+    lines += _render_field("Observation", body_text)
+
+    mechanism = data.get("mechanism")
+    if isinstance(mechanism, str) and mechanism.strip():
+        lines += _render_field("Observed mechanism", mechanism)
 
     resolution = data.get("resolution")
     if isinstance(resolution, str) and resolution.strip():
         lines += _render_field("Prior resolution", resolution)
 
-    lines += _render_steps(data.get("steps"))
+    lines += _render_steps(data.get("steps") or data.get("key_flow"))
 
     tags = data.get("tags")
     if isinstance(tags, list) and tags:
@@ -1515,15 +1652,22 @@ NOTES_HEADER = (
 def render_notes(pack: dict[str, Any], items: Sequence[PackItem] | None = None) -> str:
     if items is None:
         items = iter_pack_items(pack)
+    rich_items = [item for item in items if _entry_has_body(item.data)]
+    text = pack.get("text")
+    has_pack_text = isinstance(text, str) and bool(text.strip())
+    if rich_items:
+        parts = [NOTES_HEADER, "\n## Previously observed items\n"]
+        for item in rich_items:
+            parts.append("\n" + render_pack_item(item) + "\n")
+        return "".join(parts)
+    if has_pack_text:
+        neutral = neutralize_imperatives(neutralize_headings(str(text))).strip()
+        return NOTES_HEADER + "\n## Previously observed items\n\n" + neutral + "\n"
     if items:
         parts = [NOTES_HEADER, "\n## Previously observed items\n"]
         for item in items:
             parts.append("\n" + render_pack_item(item) + "\n")
         return "".join(parts)
-    text = pack.get("text")
-    if isinstance(text, str) and text.strip():
-        neutral = neutralize_imperatives(neutralize_headings(text)).strip()
-        return NOTES_HEADER + "\n## Previously observed items\n\n" + neutral + "\n"
     return NOTES_HEADER + "\nNo previously observed items were returned for this task.\n"
 
 
@@ -2000,6 +2144,8 @@ def cmd_pull(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     }
     if task_type:
         inject_payload["task_type"] = task_type
+        if getattr(args, "filter_task_type", False):
+            inject_payload["filters"] = {"task_type": [task_type]}
     if context is not None:
         inject_payload["context"] = scrub_obj(context, (), token)
     if args.project_id:
@@ -2012,6 +2158,7 @@ def cmd_pull(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     if not isinstance(pack, dict):
         raise ConnectorError("Inject returned a non-object payload")
     pack = copy.deepcopy(pack)
+    hydrate_pack_entries(client, pack)
 
     items = iter_pack_items(pack)
     retrieval = "inject"
@@ -2020,6 +2167,8 @@ def cmd_pull(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         search_payload: dict[str, Any] = {"query": task, "top_k": args.max_items}
         if task_type:
             search_payload["task_type"] = task_type
+            if getattr(args, "filter_task_type", False):
+                search_payload["filters"] = {"task_type": [task_type]}
         if args.project_id:
             search_payload["scope"] = {"project_id": args.project_id}
         search_response, _search_transport = client.post_rest_or_mcp(
@@ -2286,6 +2435,7 @@ def build_parser() -> argparse.ArgumentParser:
     pull.add_argument("dest", metavar="DEST_DIR", help="Destination directory (nonexistent or empty)")
     pull.add_argument("--task", required=True, metavar="TEXT", help="Task description for injection")
     pull.add_argument("--task-type", default=None, metavar="DOMAIN.ACTIVITY")
+    pull.add_argument("--filter-task-type", action="store_true", help="Restrict retrieval strictly to --task-type")
     pull.add_argument("--project-id", default=None, metavar="ID")
     pull.add_argument("--context-json", default=None, metavar="JSON", help="JSON object with task context")
     pull.add_argument("--budget-tokens", type=int, default=1200, metavar="N")
