@@ -1,253 +1,443 @@
-"""Package scrubbed, GitHub-safe CVDP experiment artifacts, traces, submissions, and HTML views for offline analysis."""
+"""Pack fine-grained CVDP server experiment details into <=250-line text chunks and reassemble locally."""
 from __future__ import annotations
 
+import base64
 from collections import Counter
-import gzip
+import difflib
+import hashlib
 import io
 import json
-import os
+import lzma
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import tarfile
 
-from urllib.parse import urlsplit
-
-from . import EXPERIMENTS
-from .report import print_cvdp_report
-
-_CRED_RE = re.compile(r"(https?://)[^/@\s\"']+@", re.IGNORECASE)
-_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]{12,}", re.IGNORECASE)
-_SKIP_DIRS = {".home", "__pycache__", ".cache", ".pytest_cache", "node_modules", "sim_build", ".git"}
-_SKIP_EXTS = {".vcd", ".fst", ".out", ".o", ".a", ".so", ".pyc", ".whl", ".tar", ".gz", ".bundle"}
-_RTL_EXTS = {".v", ".sv", ".vh", ".svh"}
-_TOOL_KW = ("iverilog", "vvp", "verilator", "yosys", "pytest", "cocotb")
+TEXT_EXTS = {
+    ".md", ".txt", ".json", ".toml", ".yml", ".yaml", ".py", ".sh",
+    ".mjs", ".js", ".ts", ".v", ".sv", ".vh", ".svh", ".csv", ".patch",
+}
+SKIP_DIRS = {".home", "sessions", "__pycache__", ".git", ".cache", "sim_build", "node_modules", "vcd"}
+SKIP_EXTS = {".vcd", ".fst", ".vvp", ".o", ".a", ".so", ".pyc", ".tgz", ".gz", ".bundle"}
+EDA_TOOLS = ("iverilog", "vvp", "verilator", "yosys", "pytest", "cocotb")
 
 
-def _build_scrubber() -> list[tuple[str, str]]:
-    repls: list[tuple[str, str]] = []
-    for k in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "SSAP_UPSTREAM_KEY", "HB_MODEL_KEY"):
-        v = (os.environ.get(k) or "").strip()
-        if len(v) >= 6:
-            repls.append((v, "<REDACTED_SECRET>"))
-    for uvar, tag in (
-        ("ANTHROPIC_BASE_URL", "<INTERNAL_GATEWAY_HOST>"),
-        ("SSAP_GATEWAY", "<INTERNAL_GATEWAY_HOST>"),
-        ("HTTP_PROXY", "<INTERNAL_PROXY_HOST>"),
-        ("HTTPS_PROXY", "<INTERNAL_PROXY_HOST>"),
-        ("http_proxy", "<INTERNAL_PROXY_HOST>"),
-        ("https_proxy", "<INTERNAL_PROXY_HOST>"),
-    ):
-        raw = (os.environ.get(uvar) or "").strip()
-        if raw:
-            h = urlsplit(raw).hostname
-            if h and h not in ("127.0.0.1", "localhost", "::1"):
-                repls.append((h, tag))
-    # Sort longest-first to avoid partial substring clobbering
-    return sorted(set(repls), key=lambda x: -len(x[0]))
+def _read_json(path: Path):
+    try:
+        if path.is_file():
+            return json.loads(path.read_text("utf-8", errors="replace"))
+    except (OSError, ValueError):
+        pass
+    return None
 
 
-def _scrub(text: str, secrets: list[tuple[str, str]]) -> str:
-    out = _CRED_RE.sub(r"\1<REDACTED>@", text)
-    out = _BEARER_RE.sub(r"\1<REDACTED>", out)
-    for needle, tag in secrets:
-        out = out.replace(needle, tag)
-    return out
+def _add_bytes(tf: tarfile.TarFile, arcname: str, data: bytes) -> None:
+    info = tarfile.TarInfo(name=arcname)
+    info.size = len(data)
+    info.mode = 0o644
+    tf.addfile(info, io.BytesIO(data))
 
 
-def _write_scrubbed(src: Path, dst: Path, secrets: list[str], max_bytes: int = 2_000_000) -> bool:
-    if not src.is_file() or src.is_symlink() or src.stat().st_size > max_bytes:
-        return False
-    raw = src.read_text("utf-8", errors="replace")
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    dst.write_text(_scrub(raw, secrets), encoding="utf-8")
-    return True
+def _add_file_if_exists(tf: tarfile.TarFile, src: Path, arcname: str, max_bytes: int | None = None) -> None:
+    try:
+        if not src.is_file() or src.is_symlink():
+            return
+        raw = src.read_bytes()
+        if max_bytes is not None and len(raw) > max_bytes:
+            raw = b"...[truncated head]...\n" + raw[-max_bytes:]
+        _add_bytes(tf, arcname, raw)
+    except OSError:
+        pass
 
 
-def _copy_filtered_tree(src_root: Path, dst_root: Path, secrets: list[str], *, skip_sessions: bool = False) -> int:
-    if not src_root.is_dir() or src_root.is_symlink():
-        return 0
-    copied = 0
-    for root, dirs, files in os.walk(src_root, followlinks=False):
-        rp = Path(root)
-        rel_dir = rp.relative_to(src_root)
-        dirs[:] = [
-            d for d in dirs
-            if d not in _SKIP_DIRS
-            and not (skip_sessions and rel_dir == Path(".") and d == "sessions")
-            and not (rp / d).is_symlink()
-        ]
-        for fname in files:
-            fp = rp / fname
-            if fp.is_symlink() or fp.suffix.lower() in _SKIP_EXTS:
-                continue
-            if _write_scrubbed(fp, dst_root / rel_dir / fname, secrets, max_bytes=524_288):
-                copied += 1
-    return copied
+def _summarize_stream_file(stream_path: Path, *, max_events: int | None = None, max_cmds: int = 10) -> dict:
+    """Extract compact tool & reasoning summary from Claude stream-json or DSH ndjson."""
+    turns = 0
+    tool_counts: Counter[str] = Counter()
+    eda_hits: Counter[str] = Counter()
+    bash_cmds: list[str] = []
+    edited_files: list[str] = []
+    events_digest: list[dict] = []
+    final_reason = None
 
-
-def _summarize_agent_stream(hb_log_dir: Path) -> dict:
-    counts: Counter[str] = Counter()
-    for sname in ("claude.jsonl", "dsh.ndjson"):
-        sp = hb_log_dir / sname
-        if not sp.is_file() or sp.is_symlink():
-            continue
-        counts["stream_bytes"] += sp.stat().st_size
-        try:
-            with sp.open("r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    counts["events"] += 1
-                    low = line.lower()
-                    if '"tool_use"' in low or '"tool_call"' in low or '"bash"' in low:
-                        counts["tool_events"] += 1
-                    for kw in _TOOL_KW:
-                        if kw in low:
-                            counts[f"{kw}_mentions"] += 1
-        except OSError:
-            pass
-    return dict(counts)
-
-
-def _export_one_state(state_dir: Path, dst_dir: Path, hb_host: Path, hb_env: dict, secrets: list[str]) -> dict:
-    if not state_dir.is_dir():
-        return {"exists": False}
-    dst_dir.mkdir(parents=True, exist_ok=True)
-
-    # 1. Ledger & harness versions & knowledge snapshots
-    for lfile in ("ledger/ledger.jsonl", "ledger/head.json"):
-        _write_scrubbed(state_dir / lfile, dst_dir / lfile, secrets, max_bytes=25_000_000)
-    _copy_filtered_tree(state_dir / "harness/versions", dst_dir / "harness_versions", secrets)
-    _copy_filtered_tree(state_dir / "knowledge", dst_dir / "knowledge", secrets)
-
-    # 2. Developer workspace, session metadata, and compressed dev session streams
-    ws_files = _copy_filtered_tree(state_dir / "workspace", dst_dir / "dev_workspace", secrets, skip_sessions=True)
-    _copy_filtered_tree(state_dir / "sessions", dst_dir / "dev_sessions_meta", secrets)
-    ws_sess = state_dir / "workspace/sessions"
-    if ws_sess.is_dir():
-        gz_dir = dst_dir / "dev_session_streams"
-        gz_dir.mkdir(parents=True, exist_ok=True)
-        for sf in sorted(ws_sess.iterdir()):
-            if sf.is_file() and not sf.is_symlink() and sf.stat().st_size <= 200_000_000:
-                txt = _scrub(sf.read_text("utf-8", errors="replace"), secrets).encode("utf-8")
-                gz_bytes = gzip.compress(txt, compresslevel=6)
-                if len(gz_bytes) <= 45_000_000:
-                    (gz_dir / (sf.name + ".gz")).write_bytes(gz_bytes)
-
-    # 3. Native hb-host HTML view (read-only, lock-free)
-    view_html = dst_dir / "view.html"
-    if hb_host.is_file():
-        res = subprocess.run(
-            [str(hb_host), "--state", str(state_dir), "view", "--out", str(view_html)],
-            env=hb_env, capture_output=True, text=True,
-        )
-        if res.returncode == 0 and view_html.is_file():
-            view_html.write_text(_scrub(view_html.read_text("utf-8", errors="replace"), secrets), encoding="utf-8")
-
-    # 4. Merge all Solver runs -> runs_index.jsonl + verify_logs.jsonl.gz + submissions.tar.gz
-    runs_root = state_dir / "dev/runs"
-    n_runs = 0
-    if runs_root.is_dir():
-        idx_lines: list[str] = []
-        vlog_buf = io.StringIO()
-        sub_tar_p = dst_dir / "submissions.tar.gz"
-        with tarfile.open(sub_tar_p, "w:gz") as stf:
-            for rdir in sorted(runs_root.glob("r*")):
-                if not rdir.is_dir() or rdir.is_symlink():
+    try:
+        with stream_path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
                     continue
-                n_runs += 1
-                rid = rdir.name
-                row: dict = {"run": rid}
-                for key, rel in (
-                    ("record", "record.json"),
-                    ("usage", "usage.json"),
-                    ("meta", "out/meta.json"),
-                    ("verify_metrics", "score/verify/metrics.json"),
-                    ("agent_run", "out/logs/agent/hb/run.json"),
-                ):
-                    p = rdir / rel
-                    if p.is_file() and not p.is_symlink():
-                        try:
-                            row[key] = json.loads(_scrub(p.read_text("utf-8", errors="replace"), secrets))
-                        except ValueError:
-                            pass
-                row["trace_telemetry"] = _summarize_agent_stream(rdir / "out/logs/agent/hb")
-                idx_lines.append(json.dumps(row, ensure_ascii=False))
+                try:
+                    ev = json.loads(s)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                etype = str(ev.get("type") or "")
+                if etype == "final":
+                    final_reason = (ev.get("reason") or {}).get("kind") or ev.get("reason")
 
-                slog = rdir / "score/verify/summary.log"
-                if slog.is_file() and not slog.is_symlink():
-                    vlog_buf.write(json.dumps({
-                        "run": rid,
-                        "task": (row.get("record") or {}).get("task"),
-                        "summary_log": _scrub(slog.read_text("utf-8", errors="replace")[-12000:], secrets),
-                    }, ensure_ascii=False) + "\n")
+                # Claude stream-json assistant message blocks
+                msg = ev.get("message") if isinstance(ev.get("message"), dict) else ev
+                content = msg.get("content")
+                if etype in ("assistant", "turn", "model") or msg.get("role") == "assistant":
+                    turns += 1
+                if isinstance(content, list):
+                    for blk in content:
+                        if not isinstance(blk, dict):
+                            continue
+                        btype = blk.get("type")
+                        if btype == "text" and max_events is not None and len(events_digest) < max_events:
+                            txt = str(blk.get("text") or "").strip()
+                            if txt:
+                                events_digest.append({"kind": "text", "text": txt[:600]})
+                        elif btype in ("tool_use", "tool_call"):
+                            tname = str(blk.get("name") or "tool")
+                            tool_counts[tname] += 1
+                            inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                            cmd = str(inp.get("command") or inp.get("cmd") or "")
+                            fp = str(inp.get("file_path") or inp.get("path") or "")
+                            if cmd:
+                                if len(bash_cmds) < 60:
+                                    bash_cmds.append(cmd[:240])
+                                for tool_kw in EDA_TOOLS:
+                                    if tool_kw in cmd:
+                                        eda_hits[tool_kw] += 1
+                            if fp and fp not in edited_files and len(edited_files) < 40:
+                                edited_files.append(fp)
+                            if max_events is not None and len(events_digest) < max_events:
+                                events_digest.append({
+                                    "kind": "tool", "name": tname,
+                                    "cmd": cmd[:300] if cmd else None,
+                                    "path": fp or None,
+                                })
 
-                sub_code = rdir / "out/submission/code"
-                if sub_code.is_dir() and not sub_code.is_symlink():
-                    for fp in sorted(sub_code.rglob("*")):
-                        if fp.is_file() and not fp.is_symlink() and fp.suffix.lower() in _RTL_EXTS and fp.stat().st_size <= 262_144:
-                            arcname = f"{rid}/{fp.relative_to(sub_code)}"
-                            data = _scrub(fp.read_text("utf-8", errors="replace"), secrets).encode("utf-8")
-                            ti = tarfile.TarInfo(name=arcname)
-                            ti.size = len(data)
-                            ti.mode = 0o644
-                            stf.addfile(ti, io.BytesIO(data))
+                # DSH ndjson tool events
+                if "tool" in etype or "command" in ev or "toolName" in ev:
+                    tname = str(ev.get("toolName") or ev.get("tool") or etype)
+                    if tname and btype if "btype" in locals() else True:
+                        if not isinstance(content, list):
+                            tool_counts[tname] += 1
+                    args_obj = ev.get("input") or ev.get("args") or ev
+                    if isinstance(args_obj, dict):
+                        cmd = str(args_obj.get("command") or args_obj.get("cmd") or "")
+                        fp = str(args_obj.get("path") or args_obj.get("filePath") or "")
+                        if cmd:
+                            if len(bash_cmds) < 60:
+                                bash_cmds.append(cmd[:240])
+                            for tool_kw in EDA_TOOLS:
+                                if tool_kw in cmd:
+                                    eda_hits[tool_kw] += 1
+                        if fp and fp not in edited_files and len(edited_files) < 40:
+                            edited_files.append(fp)
+                        if max_events is not None and len(events_digest) < max_events and (cmd or fp):
+                            events_digest.append({"kind": "dsh_tool", "name": tname, "cmd": cmd[:300], "path": fp})
+                if max_events is not None and len(events_digest) < max_events:
+                    txt_val = ev.get("text") or ev.get("delta")
+                    if isinstance(txt_val, str) and len(txt_val.strip()) > 30 and etype not in ("delta", "content_block_delta"):
+                        events_digest.append({"kind": etype or "msg", "text": txt_val.strip()[:600]})
+    except OSError:
+        pass
 
-        (dst_dir / "runs_index.jsonl").write_text("\n".join(idx_lines) + ("\n" if idx_lines else ""), encoding="utf-8")
-        with gzip.open(dst_dir / "verify_logs.jsonl.gz", "wt", encoding="utf-8", compresslevel=6) as vf:
-            vf.write(vlog_buf.getvalue())
+    res = {
+        "file": stream_path.name,
+        "bytes": stream_path.stat().st_size if stream_path.exists() else 0,
+        "turns": turns,
+        "tool_counts": dict(tool_counts),
+        "eda_tool_mentions": dict(eda_hits),
+        "edited_files": edited_files,
+        "sample_commands": bash_cmds[:max_cmds],
+        "final_reason": final_reason,
+    }
+    if max_events is not None:
+        res["events_digest"] = events_digest
+    return res
 
-    return {"exists": True, "runs": n_runs, "workspace_files": ws_files}
+
+def _pack_harness_tree(tf: tarfile.TarFile, hdir: Path, arc_prefix: str, dsh_stock_prod: Path | None) -> None:
+    if not hdir.is_dir():
+        return
+    stock_prod = dsh_stock_prod if (dsh_stock_prod and dsh_stock_prod.is_dir()) else None
+    diff_chunks: list[str] = []
+    for p in sorted(hdir.rglob("*")):
+        try:
+            if not p.is_file() or p.is_symlink():
+                continue
+            rel = p.relative_to(hdir)
+            if any(part in SKIP_DIRS for part in rel.parts) or p.suffix.lower() in SKIP_EXTS:
+                continue
+            if rel.parts[0] == "product" and stock_prod is not None:
+                sub_rel = Path(*rel.parts[1:])
+                orig = stock_prod / sub_rel
+                cur_bytes = p.read_bytes()
+                if orig.is_file() and orig.read_bytes() == cur_bytes:
+                    continue  # unchanged stock DSH file; omit bloat
+                orig_lines = orig.read_text("utf-8", errors="replace").splitlines(True) if orig.is_file() else []
+                cur_lines = cur_bytes.decode("utf-8", errors="replace").splitlines(True)
+                diff_chunks.extend(difflib.unified_diff(
+                    orig_lines, cur_lines, fromfile=f"a/product/{sub_rel}", tofile=f"b/product/{sub_rel}",
+                ))
+            _add_file_if_exists(tf, p, f"{arc_prefix}/{rel.as_posix()}", max_bytes=131072)
+        except OSError:
+            continue
+    if diff_chunks:
+        _add_bytes(tf, f"{arc_prefix}/_product_vs_stock.patch", "".join(diff_chunks).encode("utf-8"))
 
 
-def export_analysis_bundle(
-    repo_root: Path, exp_root: Path, hb_host: Path, hb_env: dict, hb_status_fn, out_dir: Path
-) -> tuple[Path, Path]:
-    secrets = _build_scrubber()
+def _pack_workspace_notes(tf: tarfile.TarFile, ws: Path, arc_prefix: str) -> None:
+    if not ws.is_dir():
+        return
+    for p in sorted(ws.rglob("*")):
+        try:
+            if not p.is_file() or p.is_symlink():
+                continue
+            rel = p.relative_to(ws)
+            if any(part in SKIP_DIRS for part in rel.parts) or p.suffix.lower() in SKIP_EXTS:
+                continue
+            st_size = p.stat().st_size
+            if st_size == 0 or st_size > 98304:
+                continue
+            if p.suffix.lower() in TEXT_EXTS or p.name in ("MANIFEST.md", "CLAUDE.md", "start", "Dockerfile"):
+                _add_file_if_exists(tf, p, f"{arc_prefix}/{rel.as_posix()}", max_bytes=98304)
+        except OSError:
+            continue
+
+
+def _pack_state_dir(
+    tf: tarfile.TarFile, state_dir: Path, arc_prefix: str, *,
+    is_dev: bool, dsh_stock_prod: Path | None, with_rtl: bool,
+) -> int:
+    if not state_dir.is_dir():
+        return 0
+    _add_file_if_exists(tf, state_dir / "ledger/head.json", f"{arc_prefix}/ledger/head.json")
+    _add_file_if_exists(tf, state_dir / "ledger/ledger.jsonl", f"{arc_prefix}/ledger/ledger.jsonl")
+
+    if is_dev:
+        vroot = state_dir / "harness/versions"
+        if vroot.is_dir():
+            for vp in sorted(vroot.iterdir()):
+                if vp.is_file() and vp.suffix == ".json":
+                    _add_file_if_exists(tf, vp, f"{arc_prefix}/harness_versions/{vp.name}")
+                elif vp.is_dir():
+                    _pack_harness_tree(tf, vp, f"{arc_prefix}/harness_versions/{vp.name}", dsh_stock_prod)
+        kroot = state_dir / "knowledge/versions"
+        if kroot.is_dir():
+            for kp in sorted(kroot.rglob("*")):
+                if kp.is_file() and not kp.is_symlink():
+                    _add_file_if_exists(tf, kp, f"{arc_prefix}/knowledge/{kp.relative_to(kroot).as_posix()}", 98304)
+        sroot = state_dir / "sessions"
+        if sroot.is_dir():
+            for sp in sorted(sroot.glob("s*")):
+                for fn in ("record.json", "usage.json", "brief.md"):
+                    _add_file_if_exists(tf, sp / fn, f"{arc_prefix}/sessions/{sp.name}/{fn}", 65536)
+        _pack_workspace_notes(tf, state_dir / "workspace", f"{arc_prefix}/workspace")
+        ws_sess = state_dir / "workspace/sessions"
+        if ws_sess.is_dir():
+            digests = [
+                _summarize_stream_file(fp, max_events=220)
+                for fp in sorted(ws_sess.iterdir())
+                if fp.is_file() and fp.suffix in (".jsonl", ".ndjson")
+            ]
+            if digests:
+                _add_bytes(tf, f"{arc_prefix}/dev_session_streams_digest.json",
+                           (json.dumps(digests, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+
+    runs_dir = state_dir / "dev/runs"
+    if not runs_dir.is_dir():
+        return 0
+    rows: list[str] = []
+    for rdir in sorted(runs_dir.glob("r*")):
+        if not rdir.is_dir():
+            continue
+        rec = _read_json(rdir / "record.json") or {"run": rdir.name}
+        usage = None if "usage" in rec else _read_json(rdir / "usage.json")
+        meta = _read_json(rdir / "out/meta.json")
+        vmetrics = _read_json(rdir / "score/verify/metrics.json")
+        slog_p = rdir / "score/verify/summary.log"
+        slog_tail = None
+        if slog_p.is_file() and (is_dev or rec.get("score") != 1.0):
+            try:
+                tail_lim = 1500 if is_dev else 650
+                slog_tail = slog_p.read_text("utf-8", errors="replace")[-tail_lim:]
+            except OSError:
+                pass
+        hb_logs = rdir / "out/logs/agent/hb"
+        trace_sum = None
+        for cand in ("claude.jsonl", "dsh.ndjson"):
+            if (hb_logs / cand).is_file():
+                trace_sum = _summarize_stream_file(
+                    hb_logs / cand, max_events=None, max_cmds=(25 if is_dev else 8),
+                )
+                break
+        stderr_tail = None
+        for err_cand in ("claude.stderr", "dsh.stderr"):
+            ep = hb_logs / err_cand
+            if ep.is_file() and ep.stat().st_size > 0:
+                try:
+                    stderr_tail = ep.read_text("utf-8", errors="replace")[-800:]
+                except OSError:
+                    pass
+        row = {
+            "run": rdir.name, "record": rec, "usage": usage,
+            "meta": meta, "verify_metrics": vmetrics,
+            "solver_trace": trace_sum, "stderr_tail": stderr_tail,
+            "verify_log_tail": slog_tail,
+        }
+        rows.append(json.dumps(row, ensure_ascii=False))
+        if with_rtl and (rdir / "out/submission/code").is_dir():
+            for sv in sorted((rdir / "out/submission/code").rglob("*")):
+                if sv.is_file() and sv.suffix.lower() in (".v", ".sv", ".vh", ".svh") and sv.stat().st_size <= 65536:
+                    rel_sv = sv.relative_to(rdir / "out/submission/code").as_posix()
+                    _add_file_if_exists(tf, sv, f"{arc_prefix}/submissions/{rdir.name}/{rel_sv}", 65536)
+    if rows:
+        _add_bytes(tf, f"{arc_prefix}/runs_digest.jsonl", ("\n".join(rows) + "\n").encode("utf-8"))
+    return len(rows)
+
+
+def export_experiment_chunks(
+    exp_root: Path, out_dir: Path, *,
+    only: list[str] | None = None, max_lines: int = 240,
+    line_width: int = 240, with_rtl: bool = False,
+) -> dict:
+    if not 20 <= max_lines <= 250:
+        raise ValueError("--max-lines must be between 20 and 250")
+    pf_path = exp_root / "PREFLIGHT.json"
+    if not pf_path.is_file():
+        raise RuntimeError(f"Missing {pf_path}")
+    manifest = json.loads(pf_path.read_text("utf-8"))
+    dsh_stock_prod = exp_root / "shared/dsh-v0-stock/product"
+
+    tar_buf = io.BytesIO()
+    total_runs = 0
+    selected = only or list((manifest.get("experiments") or {}).keys())
+    with tarfile.open(fileobj=tar_buf, mode="w") as tf:
+        _add_file_if_exists(tf, pf_path, "PREFLIGHT.json")
+        _add_file_if_exists(tf, exp_root / "TRANSFER_PREFLIGHT.json", "TRANSFER_PREFLIGHT.json")
+        if (exp_root / "logs").is_dir():
+            for lp in sorted((exp_root / "logs").glob("*.log")):
+                _add_file_if_exists(tf, lp, f"logs/{lp.name}", max_bytes=65536)
+        for key in selected:
+            e = (manifest.get("experiments") or {}).get(key)
+            if not e:
+                continue
+            if e["kind"] == "baseline":
+                for part in ("practice", "exam"):
+                    for fn in ("scenario.json", "site.json", "evaluation.toml"):
+                        _add_file_if_exists(tf, Path(e[part]["scenario"]) / fn, f"experiments/{key}/{part}-scenario/{fn}")
+                    total_runs += _pack_state_dir(
+                        tf, Path(e[part]["state"]), f"experiments/{key}/{part}-state",
+                        is_dev=False, dsh_stock_prod=dsh_stock_prod, with_rtl=with_rtl,
+                    )
+            else:
+                for fn in ("scenario.json", "site.json", "evaluation.toml"):
+                    _add_file_if_exists(tf, Path(e["dev"]["scenario"]) / fn, f"experiments/{key}/dev-scenario/{fn}")
+                exp_harness = Path(e["dev"]["scenario"]).parent / "exported/harness"
+                _pack_harness_tree(tf, exp_harness, f"experiments/{key}/exported_harness", dsh_stock_prod)
+                total_runs += _pack_state_dir(
+                    tf, Path(e["dev"]["state"]), f"experiments/{key}/dev-state",
+                    is_dev=True, dsh_stock_prod=dsh_stock_prod, with_rtl=with_rtl,
+                )
+                total_runs += _pack_state_dir(
+                    tf, Path(e["practice_eval_state"]), f"experiments/{key}/practice-eval-state",
+                    is_dev=False, dsh_stock_prod=dsh_stock_prod, with_rtl=with_rtl,
+                )
+                total_runs += _pack_state_dir(
+                    tf, Path(e["exam_state"]), f"experiments/{key}/exam-state",
+                    is_dev=False, dsh_stock_prod=dsh_stock_prod, with_rtl=with_rtl,
+                )
+
+    raw_tar = tar_buf.getvalue()
+    xz_bytes = lzma.compress(raw_tar, format=lzma.FORMAT_XZ, preset=9 | lzma.PRESET_EXTREME)
+    arc_sha = hashlib.sha256(xz_bytes).hexdigest()
+    b64_str = base64.b64encode(xz_bytes).decode("ascii")
+    b64_lines = [b64_str[i:i + line_width] for i in range(0, len(b64_str), line_width)]
+
+    payload_per_chunk = max_lines - 2  # reserve line 1 header + last line footer => total <= max_lines (<=250)
+    chunks = [b64_lines[i:i + payload_per_chunk] for i in range(0, len(b64_lines), payload_per_chunk)] or [[]]
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for old in out_dir.glob("part_*.txt"):
+        old.unlink()
+
+    written_files: list[Path] = []
+    n_total = len(chunks)
+    for idx, body_lines in enumerate(chunks, start=1):
+        body_joined = "\n".join(body_lines)
+        c_sha = hashlib.sha256(body_joined.encode("ascii")).hexdigest()[:16]
+        hdr = f"# HB-CVDP-CHUNK {idx:03d}/{n_total:03d} chunk_sha256={c_sha} archive_sha256={arc_sha}"
+        ftr = f"# END-HB-CVDP-CHUNK {idx:03d}/{n_total:03d}"
+        full_lines = [hdr, *body_lines, ftr]
+        assert len(full_lines) <= max_lines <= 250
+        p = out_dir / f"part_{idx:03d}_of_{n_total:03d}.txt"
+        p.write_text("\n".join(full_lines) + "\n", encoding="utf-8")
+        written_files.append(p)
+
+    return {
+        "experiments": selected,
+        "runs_packed": total_runs,
+        "raw_tar_bytes": len(raw_tar),
+        "xz_bytes": len(xz_bytes),
+        "archive_sha256": arc_sha,
+        "num_chunks": n_total,
+        "max_lines_per_chunk": max_lines,
+        "files": [str(p) for p in written_files],
+    }
+
+
+_CHUNK_RE = re.compile(
+    r"# HB-CVDP-CHUNK (\d+)/(\d+) chunk_sha256=([0-9a-f]+) archive_sha256=([0-9a-f]{64})\r?\n"
+    r"(.*?)\r?\n# END-HB-CVDP-CHUNK \1/\2",
+    re.DOTALL,
+)
+
+
+def import_experiment_chunks(sources: list[Path], out_dir: Path) -> dict:
+    raw_texts: list[str] = []
+    for src in sources:
+        if src.is_dir():
+            for fp in sorted(src.glob("*.txt")):
+                raw_texts.append(fp.read_text("utf-8"))
+        elif src.is_file():
+            raw_texts.append(src.read_text("utf-8"))
+        else:
+            raise FileNotFoundError(f"Chunk source not found: {src}")
+
+    found: dict[int, str] = {}
+    expected_total = None
+    expected_arc_sha = None
+    for txt in raw_texts:
+        for m in _CHUNK_RE.finditer(txt):
+            idx, total = int(m.group(1)), int(m.group(2))
+            c_sha, arc_sha, body = m.group(3), m.group(4), m.group(5)
+            body_norm = "\n".join(ln.strip() for ln in body.splitlines() if ln.strip())
+            got_c_sha = hashlib.sha256(body_norm.encode("ascii")).hexdigest()[:len(c_sha)]
+            if got_c_sha != c_sha:
+                raise RuntimeError(f"Chunk {idx:03d}/{total:03d} corrupted (sha256 {got_c_sha} != {c_sha})")
+            if expected_total is None:
+                expected_total, expected_arc_sha = total, arc_sha
+            elif (total, arc_sha) != (expected_total, expected_arc_sha):
+                raise RuntimeError("Mixed chunks from different exports detected!")
+            found[idx] = body_norm.replace("\n", "")
+
+    if not expected_total:
+        raise RuntimeError("No valid `# HB-CVDP-CHUNK` blocks found in input path(s).")
+    missing = [i for i in range(1, expected_total + 1) if i not in found]
+    if missing:
+        raise RuntimeError(f"Missing chunk(s): {missing} (have {sorted(found)} of 1..{expected_total})")
+
+    b64_all = "".join(found[i] for i in range(1, expected_total + 1))
+    xz_bytes = base64.b64decode(b64_all)
+    if hashlib.sha256(xz_bytes).hexdigest() != expected_arc_sha:
+        raise RuntimeError("Full archive SHA-256 mismatch after reassembly!")
+
+    raw_tar = lzma.decompress(xz_bytes, format=lzma.FORMAT_XZ)
     if out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-
-    pf = exp_root / "PREFLIGHT.json"
-    if not pf.is_file():
-        raise RuntimeError(f"Missing {pf}")
-    _write_scrubbed(pf, out_dir / "PREFLIGHT.json", secrets)
-    if (exp_root / "TRANSFER_PREFLIGHT.json").is_file():
-        _write_scrubbed(exp_root / "TRANSFER_PREFLIGHT.json", out_dir / "TRANSFER_PREFLIGHT.json", secrets)
-
-    # Capture text report
-    import contextlib
-    rep_buf = io.StringIO()
-    with contextlib.redirect_stdout(rep_buf):
-        print_cvdp_report(repo_root, exp_root, hb_status_fn)
-    (out_dir / "SUMMARY_REPORT.txt").write_text(_scrub(rep_buf.getvalue(), secrets), encoding="utf-8")
-
-    # Outer logs
-    if (exp_root / "logs").is_dir():
-        for lf in sorted((exp_root / "logs").glob("*.log")):
-            _write_scrubbed(lf, out_dir / "logs" / lf.name, secrets, max_bytes=5_000_000)
-
-    manifest = json.loads(pf.read_text("utf-8"))
-    summary_stats: dict = {}
-    for key, entry in manifest.get("experiments", {}).items():
-        slug = EXPERIMENTS[key]["slug"]
-        exp_dst = out_dir / "experiments" / f"{key}-{slug}"
-        summary_stats[key] = {}
-        if entry["kind"] == "baseline":
-            for part in ("practice", "exam"):
-                summary_stats[key][part] = _export_one_state(
-                    Path(entry[part]["state"]), exp_dst / part, hb_host, hb_env, secrets
-                )
-        else:
-            exp_h = exp_root / "runs" / slug / "exported/harness"
-            if exp_h.is_dir():
-                _copy_filtered_tree(exp_h, exp_dst / "exported_harness", secrets)
-            for label, skey in (("dev", "dev"), ("practice_eval", "practice_eval_state"), ("exam", "exam_state")):
-                sp = Path(entry["dev"]["state"]) if skey == "dev" else Path(entry[skey])
-                summary_stats[key][label] = _export_one_state(sp, exp_dst / label, hb_host, hb_env, secrets)
-
-    (out_dir / "EXPORT_MANIFEST.json").write_text(json.dumps(summary_stats, indent=2) + "\n", encoding="utf-8")
-    tar_path = out_dir.parent / f"{out_dir.name}.tar.gz"
-    with tarfile.open(tar_path, "w:gz") as tf:
-        tf.add(out_dir, arcname=out_dir.name)
-    return out_dir, tar_path
+    with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r") as tf:
+        tf.extractall(out_dir, filter="data")
+    return {
+        "chunks_verified": expected_total,
+        "archive_sha256": expected_arc_sha,
+        "extracted_bytes": len(raw_tar),
+        "out_dir": str(out_dir.resolve()),
+    }

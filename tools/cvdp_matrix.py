@@ -23,7 +23,7 @@ from cvdp_matrix.bootstrap import ensure_cvdp_images, ensure_hb_host_binary, mat
 from cvdp_matrix.builder import (  # noqa: E402
     assemble_scenario, check_host_assets, copy_clean_tree, ensure_dev_image, load_cvdp_split,
 )
-from cvdp_matrix.export_bundle import export_analysis_bundle  # noqa: E402
+from cvdp_matrix.export_bundle import export_experiment_chunks, import_experiment_chunks  # noqa: E402
 from cvdp_matrix.report import print_cvdp_report  # noqa: E402
 
 
@@ -585,20 +585,29 @@ def cmd_report(args):
     )
 
 
-def cmd_export_analysis(args):
-    exp_root, _, _, hb_host = resolve_paths(args)
-    out_dir = Path(args.out).resolve() if args.out else (exp_root / "cvdp_s1_analysis")
-    d_path, tar_path = export_analysis_bundle(
-        REPO_ROOT,
-        exp_root,
-        hb_host,
-        _hb_env(),
-        lambda state_dir: hb_json(hb_host, "--state", str(state_dir), "status"),
-        out_dir,
+def cmd_export_bundle(args):
+    exp_root, _, _, _ = resolve_paths(args)
+    out_dir = Path(args.out_dir or (exp_root / "export_chunks")).resolve()
+    res = export_experiment_chunks(
+        exp_root, out_dir,
+        only=args.only, max_lines=args.max_lines,
+        line_width=args.line_width, with_rtl=args.with_rtl,
     )
-    mb = tar_path.stat().st_size / (1024 * 1024)
-    print(f"Exported scrubbed analysis directory : {d_path}")
-    print(f"Exported compressed analysis archive : {tar_path} ({mb:.2f} MiB)")
+    print(f"=== Exported CVDP Fine-Grained Analysis Bundle ({res['num_chunks']} chunk file(s), <= {res['max_lines_per_chunk']} lines each) ===")
+    print(f"  Experiments packed : {res['experiments']} ({res['runs_packed']} runs)")
+    print(f"  Compression        : {res['raw_tar_bytes']:,} bytes -> {res['xz_bytes']:,} bytes (.tar.xz)")
+    print(f"  Archive SHA-256    : {res['archive_sha256']}")
+    print(f"  Chunk directory    : {out_dir}")
+    for fp in res["files"]:
+        n_ln = sum(1 for _ in Path(fp).open("r", encoding="utf-8"))
+        print(f"    - {fp}  ({n_ln} lines)")
+
+
+def cmd_import_bundle(args):
+    sources = [Path(p) for p in args.sources]
+    out_dir = Path(args.out).resolve()
+    res = import_experiment_chunks(sources, out_dir)
+    print(f"=== Verified & Extracted {res['chunks_verified']} Chunk(s) -> {res['out_dir']} ({res['extracted_bytes']:,} bytes) ===")
 
 
 def main():
@@ -661,14 +670,25 @@ def main():
 
     sub.add_parser("status", help="Inspect live status across all prepared experiments and transfer pairs")
     sub.add_parser("report", help="Print full Practice Pass@1, Exam Mean±Std, Exam Pass@3, versions, and invalid breakdown")
-    p_exp = sub.add_parser("export-analysis", help="Package scrubbed ledgers, evolved harnesses, dev traces, RTL submissions, and HTML views")
-    p_exp.add_argument("--out", default=None, help="Output directory path (default: <exp-root>/cvdp_s1_analysis)")
+
+    p_exp = sub.add_parser("export-bundle", help="Compress & split fine-grained experiment details into <=250-line text chunks")
+    p_exp.add_argument("--out-dir", default=None, help="Output folder for chunk files (default: <exp-root>/export_chunks)")
+    p_exp.add_argument("--only", nargs="+", choices=tuple(EXPERIMENTS.keys()), default=None, help="Optional subset of experiments")
+    p_exp.add_argument("--max-lines", type=int, default=240, help="Maximum lines per text chunk (default: 240, max: 250)")
+    p_exp.add_argument("--line-width", type=int, default=240, help="Base64 characters per payload line (default: 240)")
+    p_exp.add_argument("--with-rtl", action="store_true", help="Also pack every run's submitted .v/.sv RTL files")
+
+    p_imp = sub.add_parser("import-bundle", help="Verify, reassemble, and extract chunked text files back into a local folder")
+    p_imp.add_argument("sources", nargs="+", help="Directory containing part_*.txt or one/more chunk text files")
+    p_imp.add_argument("--out", default="server_analysis_bundle", help="Destination directory for extracted bundle")
+
     args = ap.parse_args()
     {
         "bootstrap": cmd_bootstrap, "prepare": cmd_prepare, "smoke": cmd_smoke,
         "launch": cmd_launch, "launch-exam": cmd_launch_exam,
         "prepare-transfer": cmd_prepare_transfer, "launch-transfer": cmd_launch_transfer,
-        "status": cmd_status, "report": cmd_report, "export-analysis": cmd_export_analysis,
+        "status": cmd_status, "report": cmd_report,
+        "export-bundle": cmd_export_bundle, "import-bundle": cmd_import_bundle,
     }[args.cmd](args)
 
 
