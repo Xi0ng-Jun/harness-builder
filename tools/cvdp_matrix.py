@@ -24,7 +24,7 @@ from cvdp_matrix.builder import (  # noqa: E402
     assemble_scenario, check_host_assets, copy_clean_tree, ensure_dev_image, load_cvdp_split,
 )
 from cvdp_matrix.export_bundle import export_experiment_chunks, import_experiment_chunks  # noqa: E402
-from cvdp_matrix.report import print_cvdp_report  # noqa: E402
+from cvdp_matrix.report import print_cvdp_report, print_transfer_report  # noqa: E402
 
 
 def resolve_paths(args, *, require_existing_exp: bool = True):
@@ -121,7 +121,7 @@ def qualify_and_plan_id(hb_host: Path, scen: Path, state: Path, *, baseline_only
 def cmd_bootstrap(args):
     exp_root, cvdp_data, _, hb_host = resolve_paths(args, require_existing_exp=False)
     print("=== 0. Ensuring Static hb-host Binary ===")
-    hb_built = ensure_hb_host_binary(REPO_ROOT, hb_host)
+    hb_built = ensure_hb_host_binary(REPO_ROOT, hb_host, force=args.rebuild_hb_host)
     print(f"  [ok] hb-host ready at {hb_built}")
     tsets = list(TASKSETS.keys()) if args.all_tasksets else [args.taskset]
     img_ids = {}
@@ -578,11 +578,13 @@ def cmd_status(args):
 
 def cmd_report(args):
     exp_root, _, _, hb_host = resolve_paths(args)
-    print_cvdp_report(
-        REPO_ROOT,
-        exp_root,
-        lambda state_dir: hb_json(hb_host, "--state", str(state_dir), "status"),
-    )
+    status_fn = lambda state_dir: hb_json(hb_host, "--state", str(state_dir), "status")
+    if (exp_root / "PREFLIGHT.json").is_file():
+        print_cvdp_report(REPO_ROOT, exp_root, status_fn)
+    if (exp_root / "TRANSFER_PREFLIGHT.json").is_file():
+        print_transfer_report(REPO_ROOT, exp_root, status_fn)
+    if not (exp_root / "PREFLIGHT.json").is_file() and not (exp_root / "TRANSFER_PREFLIGHT.json").is_file():
+        raise RuntimeError(f"Neither PREFLIGHT.json nor TRANSFER_PREFLIGHT.json found under {exp_root}")
 
 
 def cmd_export_bundle(args):
@@ -628,6 +630,7 @@ def main():
     p_boot.add_argument("--claude-donor", default=None, help="Optional existing image containing /opt/claude-code")
     p_boot.add_argument("--dsh-donor", default=None, help="Optional existing image containing /opt/hb-dsh")
     p_boot.add_argument("--dsh-v0-dir", default=None, help="Optional existing stock DSH v0 harness directory")
+    p_boot.add_argument("--rebuild-hb-host", action="store_true", help="Force rebuilding hb-host even if the binary already exists")
 
     p_prep = sub.add_parser("prepare", help="Verify assets, build non-root dev images, assemble & qualify CVDP experiments (0 model calls)")
     p_prep.add_argument("--only", nargs="+", choices=tuple(EXPERIMENTS.keys()), default=["1a", "1c", "2a", "2b", "3a", "3b"])

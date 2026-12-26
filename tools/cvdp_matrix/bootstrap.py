@@ -368,8 +368,8 @@ def _prepare_reference_fixtures(
             target_file.write_text(clean_v, encoding="utf-8")
 
 
-def ensure_hb_host_binary(repo_root: Path, target_bin: Path) -> Path:
-    if target_bin.is_file() and os.access(target_bin, os.X_OK):
+def ensure_hb_host_binary(repo_root: Path, target_bin: Path, *, force: bool = False) -> Path:
+    if not force and target_bin.is_file() and os.access(target_bin, os.X_OK):
         return target_bin
     target_bin.parent.mkdir(parents=True, exist_ok=True)
     version = tomllib.loads((repo_root / "pyproject.toml").read_text("utf-8"))["project"]["version"]
@@ -382,45 +382,48 @@ def ensure_hb_host_binary(repo_root: Path, target_bin: Path) -> Path:
     ]
     go_bin = next((g for g in go_cands if g and Path(g).is_file() and os.access(g, os.X_OK)), None)
 
-    with tempfile.TemporaryDirectory(prefix="hb-go-src-") as tmp_src:
-        src_copy = Path(tmp_src) / "repo"
-        shutil.copytree(
-            repo_root, src_copy, symlinks=False,
-            ignore=shutil.ignore_patterns(".git", "dist-release", "website", "__pycache__", "*.pyc"),
-        )
-        mod_flags = []
-        if vendor_tar.is_file():
-            with tarfile.open(vendor_tar, "r:gz") as tf:
-                tf.extractall(src_copy, filter="data")
-            mod_flags = ["-mod=vendor"]
-
-        if go_bin:
-            print(f"  [build] Building static hb-host offline with host Go ({go_bin}) -> {target_bin} ...")
-            env = dict(os.environ, GOOS="linux", GOARCH="amd64", GOAMD64="v1", CGO_ENABLED="0", GOPROXY="off")
-            _run_checked(
-                [go_bin, "build", *mod_flags, "-buildvcs=false", "-trimpath", "-ldflags", ldflags, "-o", str(target_bin), "."],
-                cwd=str(src_copy), env=env,
+    tmp_bin = target_bin.parent / f".{target_bin.name}.new.{os.getpid()}"
+    try:
+        with tempfile.TemporaryDirectory(prefix="hb-go-src-") as tmp_src:
+            src_copy = Path(tmp_src) / "repo"
+            shutil.copytree(
+                repo_root, src_copy, symlinks=False,
+                ignore=shutil.ignore_patterns(".git", "dist-release", "website", "__pycache__", "*.pyc"),
             )
-            target_bin.chmod(0o755)
-            return target_bin
+            mod_flags = []
+            if vendor_tar.is_file():
+                with tarfile.open(vendor_tar, "r:gz") as tf:
+                    tf.extractall(src_copy, filter="data")
+                mod_flags = ["-mod=vendor"]
 
-        print(f"  [build] Host Go not found; building static hb-host offline via golang:1.24 Docker container -> {target_bin} ...")
-        uid_gid = f"{os.getuid()}:{os.getgid()}"
-        net_mode = "none" if mod_flags else "host"
-        argv = [
-            "docker", "run", "--rm", "--network", net_mode, "--user", uid_gid,
-            "--mount", f"type=bind,src={src_copy.resolve()},dst=/src,readonly",
-            "--mount", f"type=bind,src={target_bin.parent.resolve()},dst=/out",
-            "-w", "/src",
-            "-e", "HOME=/tmp", "-e", "GOCACHE=/tmp/go-build", "-e", "GOPATH=/tmp/go",
-            "-e", "GOOS=linux", "-e", "GOARCH=amd64", "-e", "GOAMD64=v1", "-e", "CGO_ENABLED=0",
-            "-e", "GOPROXY=off" if mod_flags else f"GOPROXY={os.environ.get('GOPROXY', 'https://proxy.golang.org,direct')}",
-            "golang:1.24", "go", "build", *mod_flags, "-buildvcs=false", "-trimpath",
-            "-ldflags", ldflags, "-o", f"/out/{target_bin.name}", ".",
-        ]
-        _run_checked(argv)
-        target_bin.chmod(0o755)
+            if go_bin:
+                print(f"  [build] Building static hb-host offline with host Go ({go_bin}) -> {target_bin} ...")
+                env = dict(os.environ, GOOS="linux", GOARCH="amd64", GOAMD64="v1", CGO_ENABLED="0", GOPROXY="off")
+                _run_checked(
+                    [go_bin, "build", *mod_flags, "-buildvcs=false", "-trimpath", "-ldflags", ldflags, "-o", str(tmp_bin), "."],
+                    cwd=str(src_copy), env=env,
+                )
+            else:
+                print(f"  [build] Host Go not found; building static hb-host offline via golang:1.24 Docker container -> {target_bin} ...")
+                uid_gid = f"{os.getuid()}:{os.getgid()}"
+                net_mode = "none" if mod_flags else "host"
+                argv = [
+                    "docker", "run", "--rm", "--network", net_mode, "--user", uid_gid,
+                    "--mount", f"type=bind,src={src_copy.resolve()},dst=/src,readonly",
+                    "--mount", f"type=bind,src={target_bin.parent.resolve()},dst=/out",
+                    "-w", "/src",
+                    "-e", "HOME=/tmp", "-e", "GOCACHE=/tmp/go-build", "-e", "GOPATH=/tmp/go",
+                    "-e", "GOOS=linux", "-e", "GOARCH=amd64", "-e", "GOAMD64=v1", "-e", "CGO_ENABLED=0",
+                    "-e", "GOPROXY=off" if mod_flags else f"GOPROXY={os.environ.get('GOPROXY', 'https://proxy.golang.org,direct')}",
+                    "golang:1.24", "go", "build", *mod_flags, "-buildvcs=false", "-trimpath",
+                    "-ldflags", ldflags, "-o", f"/out/{tmp_bin.name}", ".",
+                ]
+                _run_checked(argv)
+        tmp_bin.chmod(0o755)
+        tmp_bin.replace(target_bin)
         return target_bin
+    finally:
+        tmp_bin.unlink(missing_ok=True)
 
 
 def _docker_build_cmd(dockerfile: Path, tag: str, context_dir: Path) -> list[str]:

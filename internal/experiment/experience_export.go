@@ -45,7 +45,16 @@ type experienceSaved struct {
 
 type experienceExportDataset struct {
 	experiment string
+	project    string
 	records    []Object
+}
+
+// ExportExperienceOptions controls how an experience export is assembled.
+// IncludeDelivered additionally harvests read-only L0 notes from the
+// experiment's delivered workspace, researcher guide and harness manifest.
+type ExportExperienceOptions struct {
+	Version          string
+	IncludeDelivered bool
 }
 
 type experienceManifest struct {
@@ -76,6 +85,12 @@ func ExperienceRecords(state string) ([]Object, error) {
 // selects one eN snapshot; an empty version (or "all") exports every recorded
 // snapshot. State is never modified and dest must be empty or nonexistent.
 func ExportExperience(state, dest, version string) (Object, error) {
+	return ExportExperienceWithOptions(state, dest, ExportExperienceOptions{Version: version})
+}
+
+// ExportExperienceWithOptions is ExportExperience with explicit options.
+func ExportExperienceWithOptions(state, dest string, opts ExportExperienceOptions) (Object, error) {
+	version := opts.Version
 	resolved, err := resolveExperienceState(state)
 	if err != nil {
 		return nil, err
@@ -87,6 +102,13 @@ func ExportExperience(state, dest, version string) (Object, error) {
 	dataset, err := loadExperienceExport(resolved, version)
 	if err != nil {
 		return nil, err
+	}
+	if opts.IncludeDelivered {
+		extra, err := experienceDeliveredRecords(resolved, dataset)
+		if err != nil {
+			return nil, err
+		}
+		dataset.records = append(dataset.records, extra...)
 	}
 	var body bytes.Buffer
 	for _, record := range dataset.records {
@@ -208,7 +230,7 @@ func loadExperienceExport(state, wantVersion string) (experienceExportDataset, e
 		}
 		records = append(records, record)
 	}
-	return experienceExportDataset{experiment: experiment, records: records}, nil
+	return experienceExportDataset{experiment: experiment, project: project, records: records}, nil
 }
 
 func readExperienceLedger(state string) ([]experienceSaved, string, bool, Object, error) {
@@ -695,4 +717,281 @@ func experienceMakeParents(dir string) ([]string, error) {
 		return nil, err
 	}
 	return append(created, dir), nil
+}
+
+// experienceDeliveredLedgerRef points at one ledger event for evidence.
+type experienceDeliveredLedgerRef struct {
+	version string
+	seq     int
+	hash    string
+	created string
+}
+
+type experienceDeliveredLedger struct {
+	researcher  *experienceDeliveredLedgerRef
+	designated  *experienceDeliveredLedgerRef
+	fallback    *experienceDeliveredLedgerRef
+	harnessMeta map[string]string
+}
+
+// experienceDeliveredRecords harvests generic L0 notes from state that were
+// not recorded as eN snapshots: workspace experience notes, the latest
+// non-stock researcher guide, and the latest delivered harness manifest.
+func experienceDeliveredRecords(state string, dataset experienceExportDataset) ([]Object, error) {
+	experiment := dataset.experiment
+	project := dataset.project
+	taskIDs := experienceTaskIDs(state)
+	clean := func(text string) string {
+		return scrubArchiveString(experienceReplaceTaskIDs(text, taskIDs))
+	}
+	seenContent := map[string]bool{}
+	for _, record := range dataset.records {
+		if content, ok := record["content"].(string); ok {
+			if trimmed := strings.TrimSpace(content); trimmed != "" {
+				seenContent[trimmed] = true
+			}
+		}
+	}
+	events, err := readExperienceDeliveredLedger(state)
+	if err != nil {
+		return nil, err
+	}
+	records := []Object{}
+	appendNote := func(id string, tags []any, title, content string, evidence Object, created string) {
+		record := Object{
+			"record_id":         id,
+			"experience_type":   "note",
+			"title":             title,
+			"content":           content,
+			"tags":              tags,
+			"evidence":          []any{evidence},
+			"confidence":        experienceExportConfidence,
+			"verified":          false,
+			"source_experiment": experiment,
+		}
+		if project != "" {
+			record["project"] = project
+		}
+		if created != "" {
+			record["created_at"] = created
+		}
+		records = append(records, record)
+	}
+
+	// a) Ordinary unlinked UTF-8 .md/.txt notes in workspace/experience/.
+	dir := filepath.Join(state, "workspace", "experience")
+	if entries, err := os.ReadDir(dir); err == nil {
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			switch strings.ToLower(filepath.Ext(entry.Name())) {
+			case ".md", ".txt":
+				names = append(names, entry.Name())
+			}
+		}
+		sort.Strings(names)
+		count := 0
+		for _, name := range names {
+			raw, err := experienceReadFile(filepath.Join(dir, name), experienceReadLimit)
+			if err != nil {
+				continue
+			}
+			if !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 {
+				continue
+			}
+			text := strings.TrimSpace(string(raw))
+			if text == "" || seenContent[text] {
+				continue
+			}
+			sum := sha256.Sum256(raw)
+			count++
+			appendNote(
+				fmt.Sprintf("hb-%s-workspace-%02d", experiment, count),
+				[]any{"workspace-experience"},
+				experienceLimitRunes(clean(experienceFirstLine(text)), experienceTitleLimit),
+				experienceLimitRunes(clean(text), experienceContentLimit),
+				Object{"experiment": experiment, "record": 0, "hash": "sha256:" + hex.EncodeToString(sum[:])},
+				"",
+			)
+		}
+	}
+
+	// b) Latest non-stock researcher guide.
+	if ref := events.researcher; ref != nil && ref.version != "" && ref.version != "r0" && researcherName.MatchString(ref.version) {
+		path := filepath.Join(state, "researcher", "versions", ref.version, "GUIDE.md")
+		if raw, err := experienceReadFile(path, experienceReadLimit); err == nil {
+			if text := experienceHarvestText(raw); text != "" {
+				appendNote(
+					fmt.Sprintf("hb-%s-researcher-%s", experiment, ref.version),
+					[]any{"researcher-guide", ref.version},
+					experienceLimitRunes(clean(experienceFirstLine(text)), experienceTitleLimit),
+					experienceLimitRunes(clean(text), experienceContentLimit),
+					Object{"experiment": experiment, "record": ref.seq, "hash": experienceEvidenceHash(ref.hash)},
+					ref.created,
+				)
+			}
+		}
+	}
+
+	// c) Latest delivered harness manifest (skipping the stock v0 harness).
+	ref := events.designated
+	if ref == nil || ref.version == "" {
+		ref = events.fallback
+	}
+	if ref != nil && ref.version != "" && ref.version != "v0" && versionName.MatchString(ref.version) {
+		path := filepath.Join(state, "harness", "versions", ref.version, "MANIFEST.md")
+		if raw, err := experienceReadFile(path, experienceReadLimit); err == nil {
+			if text := experienceHarvestText(raw); text != "" {
+				created := ref.created
+				if created == "" {
+					created = events.harnessMeta[ref.version]
+				}
+				appendNote(
+					fmt.Sprintf("hb-%s-delivered-%s", experiment, ref.version),
+					[]any{"delivered-manifest", ref.version},
+					experienceLimitRunes(clean(experienceFirstLine(text)), experienceTitleLimit),
+					experienceLimitRunes(clean(text), experienceContentLimit),
+					Object{"experiment": experiment, "record": ref.seq, "hash": experienceEvidenceHash(ref.hash)},
+					created,
+				)
+			}
+		}
+	}
+	return records, nil
+}
+
+func experienceHarvestText(raw []byte) string {
+	if !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+func experienceEvidenceHash(hash string) string {
+	hash = strings.TrimSpace(hash)
+	if strings.HasPrefix(hash, "sha256:") {
+		return hash
+	}
+	return "sha256:" + hash
+}
+
+func readExperienceDeliveredLedger(state string) (experienceDeliveredLedger, error) {
+	events := experienceDeliveredLedger{harnessMeta: map[string]string{}}
+	_, err := ledger.Read(filepath.Join(state, "ledger"), func(e ledger.Record) error {
+		value, err := identity.Decode(e.Data)
+		if err != nil {
+			return nil
+		}
+		data, ok := value.(Object)
+		if !ok {
+			return nil
+		}
+		version, _ := data["version"].(string)
+		created, _ := data["created"].(string)
+		ref := &experienceDeliveredLedgerRef{version: version, seq: e.Seq, hash: e.Hash, created: created}
+		switch e.Kind {
+		case "researcher_saved":
+			if version != "" {
+				events.researcher = ref
+			}
+		case "delivery_designated":
+			if version != "" {
+				events.designated = ref
+			}
+		case "delivery_fallback":
+			if version != "" {
+				events.fallback = ref
+			}
+		case "harness_saved":
+			if version != "" && created != "" {
+				events.harnessMeta[version] = created
+			}
+		}
+		return nil
+	})
+	if errors.Is(err, ledger.ErrMissing) {
+		return events, nil
+	}
+	if err != nil {
+		return experienceDeliveredLedger{}, err
+	}
+	return events, nil
+}
+
+// experienceTaskIDs collects the experiment's own task identifiers from the
+// frozen scenario, split lock and practice task directories. Only ids of at
+// least four characters are collected to avoid replacing trivial substrings.
+func experienceTaskIDs(state string) []string {
+	seen := map[string]bool{}
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if len(id) < 4 || seen[id] {
+			return
+		}
+		seen[id] = true
+	}
+	addIDs := func(raw any) {
+		switch list := raw.(type) {
+		case []any:
+			for _, item := range list {
+				if id, ok := item.(string); ok {
+					add(id)
+				}
+			}
+		case []string:
+			for _, id := range list {
+				add(id)
+			}
+		}
+	}
+	if raw, err := experienceReadFile(filepath.Join(state, "frozen", "scenario", "scenario.json"), experienceReadLimit); err == nil {
+		value, err := identity.Decode(raw)
+		if cfg, ok := value.(Object); err == nil && ok {
+			if tasks, ok := cfg["tasks"].([]any); ok {
+				for _, item := range tasks {
+					if task, ok := item.(Object); ok {
+						if id, ok := task["id"].(string); ok {
+							add(id)
+						}
+					}
+				}
+			}
+		}
+	}
+	if raw, err := experienceReadFile(filepath.Join(state, "split.lock.json"), experienceReadLimit); err == nil {
+		value, err := identity.Decode(raw)
+		if lock, ok := value.(Object); err == nil && ok {
+			addIDs(lock["practice"])
+			addIDs(lock["exam"])
+			if split, ok := lock["split"].(Object); ok {
+				addIDs(split["practice"])
+				addIDs(split["exam"])
+			}
+		}
+	}
+	if entries, err := os.ReadDir(filepath.Join(state, "frozen", "practice")); err == nil {
+		for _, entry := range entries {
+			add(entry.Name())
+		}
+	}
+	ids := make([]string, 0, len(seen))
+	for id := range seen {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		if len(ids[i]) != len(ids[j]) {
+			return len(ids[i]) > len(ids[j])
+		}
+		return ids[i] < ids[j]
+	})
+	return ids
+}
+
+func experienceReplaceTaskIDs(text string, ids []string) string {
+	for _, id := range ids {
+		text = strings.ReplaceAll(text, id, "<task>")
+	}
+	return text
 }

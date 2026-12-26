@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"harness-builder/internal/identity"
+	"harness-builder/internal/ledger"
 )
 
 type exportFixture struct {
@@ -461,4 +462,187 @@ func sameExportTree(a, b map[string]string) bool {
 		}
 	}
 	return true
+}
+
+func writeExportFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func ledgerEventForKind(t *testing.T, state, kind string) (int, string) {
+	t.Helper()
+	seq, hash := -1, ""
+	_, err := ledger.Read(filepath.Join(state, "ledger"), func(e ledger.Record) error {
+		if e.Kind == kind {
+			seq, hash = e.Seq, e.Hash
+		}
+		return nil
+	})
+	expOK(t, err)
+	if seq < 0 {
+		t.Fatalf("missing ledger event %s", kind)
+	}
+	return seq, hash
+}
+
+func addDeliveredFixture(t *testing.T, f *exportFixture) (int, string, int, string) {
+	t.Helper()
+	writeExportFile(t, filepath.Join(f.state, "frozen", "scenario", "scenario.json"),
+		`{"tasks":[{"id":"task_alpha"},{"id":"task_beta_long"}],"split":{"practice":["split_task_1"],"exam":[]}}`)
+	writeExportFile(t, filepath.Join(f.state, "split.lock.json"),
+		`{"hash":"lock-hash","split":{"practice":["split_task_1"],"exam":["exam_task_9"],"groups":{}}}`)
+	writeExportFile(t, filepath.Join(f.state, "frozen", "practice", "practice_dir_task", "task.toml"), "x")
+
+	writeExportFile(t, filepath.Join(f.state, "workspace", "experience", "00-dup.md"), f.guide0)
+	writeExportFile(t, filepath.Join(f.state, "workspace", "experience", "01-empty.txt"), "  \n\t\n")
+	writeExportFile(t, filepath.Join(f.state, "workspace", "experience", "02-note.md"),
+		"# Notes\n\nFor task_alpha use sk-abcdefghijklmnop1234 and task_beta_long.\n")
+	writeExportFile(t, filepath.Join(f.state, "workspace", "experience", "03-skip.json"), `{"a":1}`)
+	writeExportFile(t, filepath.Join(f.state, "workspace", "real-target.md"), "linked body\n")
+	expOK(t, os.Symlink(filepath.Join(f.state, "workspace", "real-target.md"), filepath.Join(f.state, "workspace", "experience", "04-link.md")))
+
+	writeExportFile(t, filepath.Join(f.state, "researcher", "versions", "r0", "GUIDE.md"), "stock guide\n")
+	writeExportFile(t, filepath.Join(f.state, "researcher", "versions", "r1", "GUIDE.md"),
+		"# Researcher\n\nHandle split_task_1 carefully.\n")
+	writeExportFile(t, filepath.Join(f.state, "harness", "versions", "v0", "MANIFEST.md"), "stock manifest\n")
+	writeExportFile(t, filepath.Join(f.state, "harness", "versions", "v1", "MANIFEST.md"),
+		"# Manifest\n\nBuilt for exam_task_9.\n")
+
+	expAppend(t, f.state,
+		expEntry(t, "researcher_saved", Object{"version": "r0", "hash": strings.Repeat("1", 64), "created": "2025-01-01T00:00:00+00:00"}),
+		expEntry(t, "researcher_saved", Object{"version": "r1", "hash": strings.Repeat("2", 64), "created": "2025-01-02T00:00:00+00:00"}),
+		expEntry(t, "harness_saved", Object{"version": "v1", "hash": strings.Repeat("3", 64), "created": "2025-01-03T00:00:00+00:00"}),
+		expEntry(t, "delivery_designated", Object{"version": "v1", "hash": strings.Repeat("3", 64)}),
+	)
+	rSeq, rHash := ledgerEventForKind(t, f.state, "researcher_saved")
+	dSeq, dHash := ledgerEventForKind(t, f.state, "delivery_designated")
+	return rSeq, rHash, dSeq, dHash
+}
+
+func TestExperienceExportIncludeDelivered(t *testing.T) {
+	f := newExportFixture(t)
+	rSeq, rHash, dSeq, dHash := addDeliveredFixture(t, f)
+
+	defaultDest := filepath.Join(t.TempDir(), "default")
+	if _, err := ExportExperience(f.state, defaultDest, ""); err != nil {
+		t.Fatal(err)
+	}
+	defaultRecords, _ := readExportRecords(t, filepath.Join(defaultDest, "records.jsonl"))
+	if len(defaultRecords) != 2 {
+		t.Fatalf("default export changed: %d records: %#v", len(defaultRecords), defaultRecords)
+	}
+	for _, record := range defaultRecords {
+		if id := record["record_id"].(string); id != "hb-000001-e0" && id != "hb-000001-e1" {
+			t.Fatalf("default export included delivered record: %#v", record)
+		}
+	}
+
+	dest := filepath.Join(t.TempDir(), "included")
+	result, err := ExportExperienceWithOptions(f.state, dest, ExportExperienceOptions{IncludeDelivered: true})
+	expOK(t, err)
+	records, raw := readExportRecords(t, filepath.Join(dest, "records.jsonl"))
+	if len(records) != 5 {
+		t.Fatalf("got %d records: %#v", len(records), records)
+	}
+	if result["records"] != 5 {
+		t.Fatalf("bad envelope records: %#v", result)
+	}
+	for _, forbidden := range []string{"task_alpha", "task_beta_long", "split_task_1", "exam_task_9", "practice_dir_task", "sk-abcdefghijklmnop1234", "stock guide", "stock manifest"} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("records leaked %q: %s", forbidden, raw)
+		}
+	}
+
+	ws := records[2]
+	if ws["record_id"] != "hb-000001-workspace-01" || ws["experience_type"] != "note" ||
+		ws["project"] != "demo-project" || ws["confidence"] != 0.5 || ws["verified"] != false ||
+		ws["source_experiment"] != "000001" {
+		t.Fatalf("bad workspace record: %#v", ws)
+	}
+	if tags, ok := ws["tags"].([]any); !ok || len(tags) != 1 || tags[0] != "workspace-experience" {
+		t.Fatalf("bad workspace tags: %#v", ws["tags"])
+	}
+	wsContent := ws["content"].(string)
+	if !strings.Contains(wsContent, "For <task> use [REDACTED] and <task>.") || ws["title"] != "# Notes" {
+		t.Fatalf("bad workspace content/title: %#v %q", ws["title"], wsContent)
+	}
+	wsFile, err := os.ReadFile(filepath.Join(f.state, "workspace", "experience", "02-note.md"))
+	expOK(t, err)
+	wsSum := sha256.Sum256(wsFile)
+	wsEvidence := ws["evidence"].([]any)[0].(map[string]any)
+	if wsEvidence["experiment"] != "000001" || wsEvidence["record"] != float64(0) ||
+		wsEvidence["hash"] != "sha256:"+hex.EncodeToString(wsSum[:]) {
+		t.Fatalf("bad workspace evidence: %#v", wsEvidence)
+	}
+
+	res := records[3]
+	if res["record_id"] != "hb-000001-researcher-r1" || res["created_at"] != "2025-01-02T00:00:00+00:00" {
+		t.Fatalf("bad researcher record: %#v", res)
+	}
+	if tags, ok := res["tags"].([]any); !ok || len(tags) != 2 || tags[0] != "researcher-guide" || tags[1] != "r1" {
+		t.Fatalf("bad researcher tags: %#v", res["tags"])
+	}
+	if !strings.Contains(res["content"].(string), "Handle <task> carefully.") {
+		t.Fatalf("bad researcher content: %q", res["content"])
+	}
+	resEvidence := res["evidence"].([]any)[0].(map[string]any)
+	if resEvidence["record"] != float64(rSeq) || resEvidence["hash"] != "sha256:"+rHash {
+		t.Fatalf("bad researcher evidence: %#v (want seq=%d hash=%s)", resEvidence, rSeq, rHash)
+	}
+
+	del := records[4]
+	if del["record_id"] != "hb-000001-delivered-v1" || del["created_at"] != "2025-01-03T00:00:00+00:00" {
+		t.Fatalf("bad delivered record: %#v", del)
+	}
+	if tags, ok := del["tags"].([]any); !ok || len(tags) != 2 || tags[0] != "delivered-manifest" || tags[1] != "v1" {
+		t.Fatalf("bad delivered tags: %#v", del["tags"])
+	}
+	if !strings.Contains(del["content"].(string), "Built for <task>.") {
+		t.Fatalf("bad delivered content: %q", del["content"])
+	}
+	delEvidence := del["evidence"].([]any)[0].(map[string]any)
+	if delEvidence["record"] != float64(dSeq) || delEvidence["hash"] != "sha256:"+dHash {
+		t.Fatalf("bad delivered evidence: %#v (want seq=%d hash=%s)", delEvidence, dSeq, dHash)
+	}
+}
+
+func TestExperienceExportIncludeDeliveredSkipsV0AndUsesFallback(t *testing.T) {
+	f := newExportFixture(t)
+	writeExportFile(t, filepath.Join(f.state, "harness", "versions", "v0", "MANIFEST.md"), "stock v0 manifest\n")
+	expAppend(t, f.state, expEntry(t, "delivery_designated", Object{"version": "v0", "hash": strings.Repeat("4", 64)}))
+	dest := filepath.Join(t.TempDir(), "v0-only")
+	if _, err := ExportExperienceWithOptions(f.state, dest, ExportExperienceOptions{IncludeDelivered: true}); err != nil {
+		t.Fatal(err)
+	}
+	records, raw := readExportRecords(t, filepath.Join(dest, "records.jsonl"))
+	if len(records) != 2 || strings.Contains(string(raw), "stock v0 manifest") {
+		t.Fatalf("v0 manifest exported: %d %s", len(records), raw)
+	}
+
+	fb := newExportFixture(t)
+	writeExportFile(t, filepath.Join(fb.state, "harness", "versions", "v2", "MANIFEST.md"), "fallback manifest for task_alpha\n")
+	writeExportFile(t, filepath.Join(fb.state, "frozen", "scenario", "scenario.json"), `{"tasks":[{"id":"task_alpha"}]}`)
+	expAppend(t, fb.state, expEntry(t, "delivery_fallback", Object{"version": "v2", "hash": strings.Repeat("5", 64)}))
+	fSeq, fHash := ledgerEventForKind(t, fb.state, "delivery_fallback")
+	dest2 := filepath.Join(t.TempDir(), "fallback")
+	if _, err := ExportExperienceWithOptions(fb.state, dest2, ExportExperienceOptions{IncludeDelivered: true}); err != nil {
+		t.Fatal(err)
+	}
+	records, raw = readExportRecords(t, filepath.Join(dest2, "records.jsonl"))
+	if len(records) != 3 {
+		t.Fatalf("fallback not exported: %d %s", len(records), raw)
+	}
+	del := records[2]
+	if del["record_id"] != "hb-000001-delivered-v2" || del["content"] != "fallback manifest for <task>" {
+		t.Fatalf("bad fallback record: %#v", del)
+	}
+	ev := del["evidence"].([]any)[0].(map[string]any)
+	if ev["record"] != float64(fSeq) || ev["hash"] != "sha256:"+fHash {
+		t.Fatalf("bad fallback evidence: %#v", ev)
+	}
 }

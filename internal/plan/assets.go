@@ -608,19 +608,42 @@ func extractMemoryPackItems(pack Object) []any {
 			return
 		}
 		for _, el := range list {
-			if m, ok := el.(Object); ok {
-				rawItems = append(rawItems, m)
+			m, ok := el.(Object)
+			if !ok {
+				continue
 			}
+			unwrapped := m
+			for _, subKey := range []string{"memory", "principle", "case"} {
+				if sub, ok := m[subKey].(Object); ok && len(sub) > 0 {
+					merged := Object{}
+					for k, val := range m {
+						if k != subKey {
+							merged[k] = val
+						}
+					}
+					for k, val := range sub {
+						merged[k] = val
+					}
+					unwrapped = merged
+					break
+				}
+			}
+			rawItems = append(rawItems, unwrapped)
 		}
 	}
-	for _, key := range []string{"items", "strong", "constraints", "weak", "reference"} {
+	for _, key := range []string{"items", "strong", "constraints", "weak", "reference", "memories", "results"} {
 		collect(pack[key])
+	}
+	if sections, ok := pack["sections"].(Object); ok {
+		for _, key := range []string{"strong", "constraints", "weak", "reference", "items"} {
+			collect(sections[key])
+		}
 	}
 	out := make([]any, 0, len(rawItems))
 	seen := map[string]bool{}
 	for i, it := range rawItems {
 		recID := ""
-		for _, k := range []string{"record_id", "memory_id", "principle_id", "case_id", "id"} {
+		for _, k := range []string{"record_id", "memory_id", "principle_id", "case_id", "target_id", "id"} {
 			if s, _ := it[k].(string); strings.TrimSpace(s) != "" {
 				recID = strings.TrimSpace(s)
 				break
@@ -653,6 +676,19 @@ func extractMemoryPackItems(pack Object) []any {
 			"record_id":    recID,
 			"content_hash": cHash,
 		})
+	}
+	if len(out) == 0 {
+		if txt, _ := pack["text"].(string); strings.TrimSpace(txt) != "" {
+			recID, _ := pack["pack_id"].(string)
+			if strings.TrimSpace(recID) == "" {
+				recID = "pack_text"
+			}
+			sum := sha256.Sum256([]byte(txt))
+			out = append(out, Object{
+				"record_id":    strings.TrimSpace(recID),
+				"content_hash": "sha256:" + hex.EncodeToString(sum[:]),
+			})
+		}
 	}
 	return out
 }

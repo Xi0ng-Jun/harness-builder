@@ -35,6 +35,24 @@ func TestExtractMemoryPackItemsStrongWeakPartitions(t *testing.T) {
 	if first["record_id"] != "prin_1" || second["record_id"] != "mem_7" {
 		t.Fatalf("unexpected record_ids: %#v", items)
 	}
+
+	// Live agent-experience-memory v1.1.0 nested sections.{strong,weak} and search results.
+	v11Raw := []byte(`{
+		"pack_id": "inj_2b9f01",
+		"task_match": {"task_type": "eda.rtl_design", "confidence": 0.91},
+		"sections": {
+			"strong": [{"id": "pr_001", "statement": "Run verilator --lint-only before full sim"}],
+			"weak": [{"memory": {"id": "mem_3ab1c9", "content": "Reset polarity mismatch in async FIFO"}}]
+		}
+	}`)
+	v11Decoded, err := identity.Decode(v11Raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v11Items := extractMemoryPackItems(v11Decoded.(Object))
+	if len(v11Items) != 2 || v11Items[0].(Object)["record_id"] != "pr_001" || v11Items[1].(Object)["record_id"] != "mem_3ab1c9" {
+		t.Fatalf("expected nested sections items, got %#v", v11Items)
+	}
 }
 
 func TestBindAssetsOverlapAndDigestChange(t *testing.T) {

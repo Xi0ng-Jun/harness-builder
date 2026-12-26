@@ -214,3 +214,60 @@ def print_cvdp_report(repo_root: Path, exp_root: Path, hb_status_fn) -> None:
                     print("\n=== Invalid Run Reason Breakdown (Excluded / Retried by invalid.py) ===")
                     any_inv = True
                 print(f"  [{key.upper()} {label}] {dict(reasons)}")
+
+
+def print_transfer_report(repo_root: Path, exp_root: Path, hb_status_fn) -> None:
+    tf = exp_root / "TRANSFER_PREFLIGHT.json"
+    if not tf.is_file():
+        return
+    tm = json.loads(tf.read_text("utf-8"))
+    taskset_name = tm["taskset"]
+    repeats = int(tm.get("exam_repeats", 3))
+    practice_ids, exam_ids, _ = load_cvdp_split(repo_root, taskset_name)
+
+    print(
+        f"\n=== CVDP Stage 2 Paired Transfer Report ({taskset_name}: {len(practice_ids)} Practice / "
+        f"{len(exam_ids)} Unseen Exam x {repeats} | Dev={tm['developer']} -> Solver={tm['solver']}) ==="
+    )
+    hdr = (
+        f"{'Pair/Arm':<18} | {'Versions':<18} | {'DevTrials':<14} | "
+        f"{'Exam Valid Mean±Std':<21} | {'Exam All Mean±Std':<21} | {'Exam Pass@3':<11} | {'ValidSlots':<10}"
+    )
+    print("-" * len(hdr))
+    print(hdr)
+    print("-" * len(hdr))
+    for pkey in sorted((tm.get("pairs") or {}).keys()):
+        pair_means: dict[str, float] = {}
+        for arm in ("control", "treatment"):
+            cell = tm["pairs"][pkey][arm]
+            ds = Path(cell["state"])
+            vers, deliv = _collect_versions(ds)
+            if not deliv and ds.is_dir():
+                try:
+                    st = hb_status_fn(ds)
+                    deliv = (st.get("delivery") or {}).get("version") or (
+                        "delivered" if (st.get("delivery") or {}).get("delivered") else None
+                    )
+                except Exception:
+                    pass
+            v_desc = f"{deliv or (vers[-1] if vers else 'v0')} ({len(vers)} vers)"
+            dt = _eval_baseline_state(ds, practice_ids, 1)
+            dt_str = f"{dt['valid_runs']}/{dt['total_runs']} runs" if dt.get("exists") else "pending"
+            x = _eval_baseline_state(Path(cell["exam_state"]), exam_ids, repeats)
+            if x.get("exists") and x["valid_runs"] > 0:
+                xv_str = f"{x['valid_mean']:5.1f}% ± {x['valid_std']:4.1f}%"
+                xs_str = f"{x['strict_mean']:5.1f}% ± {x['strict_std']:4.1f}%"
+                p3_str = f"{x['pass_at_k']:5.1f}%"
+                sl_str = f"{x['valid_slots']}/{x['total_slots']}"
+                pair_means[arm] = x["valid_mean"]
+            else:
+                xv_str = xs_str = p3_str = sl_str = "pending"
+            print(
+                f"{f'{pkey}/{arm}':<18} | {v_desc:<18} | {dt_str:<14} | "
+                f"{xv_str:<21} | {xs_str:<21} | {p3_str:<11} | {sl_str:<10}"
+            )
+        if "control" in pair_means and "treatment" in pair_means:
+            diff = pair_means["treatment"] - pair_means["control"]
+            print(f"  -> {pkey} Δ (Treatment - Control) = {diff:+.2f} pp")
+    print("-" * len(hdr))
+

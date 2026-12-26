@@ -117,9 +117,15 @@ func experienceCLI(args []string) (int, bool) {
 
 func experienceExportCLI(args []string, explicit, number string, machine bool) (int, bool) {
 	dest, format := "", ""
+	includeDelivered := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
+		case arg == "--include-delivered":
+			if includeDelivered {
+				return draftUsage(machine), true
+			}
+			includeDelivered = true
 		case arg == "--experiment":
 			if number != "" || explicit != "" || i+1 >= len(args) || !experimentID.MatchString(args[i+1]) {
 				return draftUsage(machine), true
@@ -148,7 +154,7 @@ func experienceExportCLI(args []string, explicit, number string, machine bool) (
 	if err != nil {
 		return experienceExportFailure(machine, "REQUEST_REFUSED", "resolve_issues", err)
 	}
-	row, err := experiment.ExportExperience(state, dest, "")
+	row, err := experiment.ExportExperienceWithOptions(state, dest, experiment.ExportExperienceOptions{IncludeDelivered: includeDelivered})
 	if err != nil {
 		return experienceExportFailure(machine, "EXPORT_REFUSED", "resolve_issues", err)
 	}

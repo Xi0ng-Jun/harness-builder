@@ -64,7 +64,7 @@ const help = `hb-host [--json] COMMAND [OPTIONS]
   archive-baseline NUMBER    Export verified practice runs to private/baseline
   view [--experiment NUMBER] [--out FILE]  Write an offline HTML snapshot
   experience [eN] [--experiment NUMBER]  List saved experience or verify a snapshot
-  experience export DIR [--experiment NUMBER] [--format jsonl]  Export L0 experience records
+  experience export DIR [--experiment NUMBER] [--format jsonl] [--include-delivered]  Export L0 experience records
   researcher export DIR --version rN [--experiment NUMBER]  Export a researcher package
   skill list | export NAME DIR | import DIR | promote NAME --status STATUS  Manage Agent Skills
   assets list [--experiment NUMBER]  List all exportable experiment and project assets
