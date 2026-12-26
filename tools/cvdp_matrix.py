@@ -23,6 +23,7 @@ from cvdp_matrix.bootstrap import ensure_cvdp_images, ensure_hb_host_binary, mat
 from cvdp_matrix.builder import (  # noqa: E402
     assemble_scenario, check_host_assets, copy_clean_tree, ensure_dev_image, load_cvdp_split,
 )
+from cvdp_matrix.report import print_cvdp_report  # noqa: E402
 
 
 def resolve_paths(args, *, require_existing_exp: bool = True):
@@ -574,6 +575,15 @@ def cmd_status(args):
                 print(f"[transfer/{pkey}/{arm}] stage={st.get('stage')} delivered={deliv} active={bool(st.get('in_use') or st.get('go'))}")
 
 
+def cmd_report(args):
+    exp_root, _, _, hb_host = resolve_paths(args)
+    print_cvdp_report(
+        REPO_ROOT,
+        exp_root,
+        lambda state_dir: hb_json(hb_host, "--state", str(state_dir), "status"),
+    )
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--exp-root", default=".", help="Experiment workspace root (e.g. ~/hb_cvdp_run)")
@@ -633,12 +643,13 @@ def main():
     p_lt.add_argument("--auto-exam", action="store_true")
 
     sub.add_parser("status", help="Inspect live status across all prepared experiments and transfer pairs")
+    sub.add_parser("report", help="Print full Practice Pass@1, Exam Mean±Std, Exam Pass@3, versions, and invalid breakdown")
     args = ap.parse_args()
     {
         "bootstrap": cmd_bootstrap, "prepare": cmd_prepare, "smoke": cmd_smoke,
         "launch": cmd_launch, "launch-exam": cmd_launch_exam,
         "prepare-transfer": cmd_prepare_transfer, "launch-transfer": cmd_launch_transfer,
-        "status": cmd_status,
+        "status": cmd_status, "report": cmd_report,
     }[args.cmd](args)
 
 
