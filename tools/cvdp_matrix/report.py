@@ -174,9 +174,12 @@ def print_cvdp_report(repo_root: Path, exp_root: Path, hb_status_fn) -> None:
                 "vers": v_desc, "dev_trials": dev_trials, "p": p_res, "x": x_res,
             }
 
+    total_exam_slots = len(exam_ids) * repeats
+    p_col = f"Practice({len(practice_ids)})"
+    x_all_col = f"Exam All{total_exam_slots} Mean±Std"
     header = (
         f"{'Exp':<4} | {'Developer':<12} | {'Solver':<22} | {'Versions':<16} | "
-        f"{'Practice(24)':<14} | {'Exam Valid Mean±Std':<21} | {'Exam All204 Mean±Std':<21} | {'Exam Pass@3':<11} | {'ValidSlots':<10}"
+        f"{p_col:<14} | {'Exam Valid Mean±Std':<21} | {x_all_col:<21} | {'Exam Pass@3':<11} | {'ValidSlots':<10}"
     )
     print("-" * len(header))
     print(header)
@@ -236,6 +239,9 @@ def print_transfer_report(repo_root: Path, exp_root: Path, hb_status_fn) -> None
     print("-" * len(hdr))
     print(hdr)
     print("-" * len(hdr))
+    agg_valid: dict[str, list[float]] = {"control": [], "treatment": []}
+    agg_pass3: dict[str, list[float]] = {"control": [], "treatment": []}
+    pair_diffs: list[float] = []
     for pkey in sorted((tm.get("pairs") or {}).keys()):
         pair_means: dict[str, float] = {}
         for arm in ("control", "treatment"):
@@ -267,6 +273,9 @@ def print_transfer_report(repo_root: Path, exp_root: Path, hb_status_fn) -> None
                 p3_str = f"{x['pass_at_k']:5.1f}%"
                 sl_str = f"{x['valid_slots']}/{x['total_slots']}"
                 pair_means[arm] = x["valid_mean"]
+                if x["valid_slots"] >= max(1, x["total_slots"] // 2):
+                    agg_valid[arm].append(x["valid_mean"])
+                    agg_pass3[arm].append(x["pass_at_k"])
             else:
                 xv_str = xs_str = p3_str = sl_str = "pending"
             print(
@@ -275,6 +284,22 @@ def print_transfer_report(repo_root: Path, exp_root: Path, hb_status_fn) -> None
             )
         if "control" in pair_means and "treatment" in pair_means:
             diff = pair_means["treatment"] - pair_means["control"]
+            pair_diffs.append(diff)
             print(f"  -> {pkey} Δ (Treatment - Control) = {diff:+.2f} pp")
     print("-" * len(hdr))
+    if agg_valid["control"] and agg_valid["treatment"]:
+        cm = statistics.mean(agg_valid["control"])
+        cs = statistics.stdev(agg_valid["control"]) if len(agg_valid["control"]) > 1 else 0.0
+        tm_m = statistics.mean(agg_valid["treatment"])
+        tm_s = statistics.stdev(agg_valid["treatment"]) if len(agg_valid["treatment"]) > 1 else 0.0
+        dm = statistics.mean(pair_diffs) if pair_diffs else (tm_m - cm)
+        ds_std = statistics.stdev(pair_diffs) if len(pair_diffs) > 1 else 0.0
+        cp3 = statistics.mean(agg_pass3["control"])
+        tp3 = statistics.mean(agg_pass3["treatment"])
+        print(
+            f"  [Aggregate ({len(pair_diffs)} completed pair(s))] "
+            f"Control={cm:.1f}%±{cs:.1f}% (Pass@3={cp3:.1f}%)  ->  "
+            f"Treatment={tm_m:.1f}%±{tm_s:.1f}% (Pass@3={tp3:.1f}%)  |  "
+            f"Paired Δ = {dm:+.2f} ± {ds_std:.2f} pp"
+        )
 

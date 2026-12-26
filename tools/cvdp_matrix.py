@@ -9,6 +9,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
+from datetime import datetime, timezone
 
 from urllib.parse import urlsplit
 
@@ -625,8 +627,236 @@ def cmd_status(args):
                 print(f"[transfer/{pkey}/{arm}] stage={st.get('stage')} delivered={deliv} active={bool(st.get('in_use') or st.get('go'))}")
 
 
+def _has_recorded_runs(state_dir: str | Path) -> bool:
+    runs_d = Path(state_dir) / "dev/runs"
+    return runs_d.is_dir() and any(runs_d.glob("r*/record.json"))
+
+
+def _active_slug_pids(exp_root: Path, state_root: Path, slug: str) -> list[int]:
+    me = os.getpid()
+    needles = (str(exp_root / "runs" / slug), str(state_root / slug))
+    pids: list[int] = []
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return pids
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == me:
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        cmd = raw.replace(b"\x00", b" ").decode("utf-8", "replace")
+        if any(n in cmd for n in needles):
+            pids.append(pid)
+    return sorted(pids)
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def _wait_for_slugs(
+    exp_root: Path, state_root: Path, slugs: list[str],
+    write_state_fn, wave_name: str, poll_seconds: int = 30,
+) -> None:
+    while True:
+        active = {s: _active_slug_pids(exp_root, state_root, s) for s in slugs}
+        active = {s: p for s, p in active.items() if p}
+        if not active:
+            time.sleep(5)
+            recheck = {s: _active_slug_pids(exp_root, state_root, s) for s in slugs}
+            recheck = {s: p for s, p in recheck.items() if p}
+            if not recheck:
+                return
+            active = recheck
+        write_state_fn("running", wave_name, active)
+        time.sleep(poll_seconds)
+
+
+def cmd_queue_weekend(args):
+    exp_root, cvdp_data, state_root, hb_host = resolve_paths(args)
+    url_env, key_env = detect_model_env(args)
+    tf_path = exp_root / "TRANSFER_PREFLIGHT.json"
+    if not tf_path.is_file():
+        sys.exit(f"Missing {tf_path}; run `prepare-transfer` first.")
+    tm = json.loads(tf_path.read_text("utf-8"))
+    q_path = exp_root / "WEEKEND_QUEUE.json"
+
+    if not args.foreground:
+        if q_path.is_file():
+            old_q = json.loads(q_path.read_text("utf-8"))
+            if old_q.get("status") == "running" and _pid_alive(old_q.get("pid")):
+                print(f"Weekend queue is ALREADY running (PID={old_q['pid']}, wave={old_q.get('current_wave')}).")
+                return
+        if not args.skip_baselines:
+            pf_path = exp_root / "PREFLIGHT.json"
+            existing_exps = json.loads(pf_path.read_text("utf-8")).get("experiments", {}) if pf_path.is_file() else {}
+            need_b = [k for k in ("1a", "1c") if k not in existing_exps]
+            if need_b:
+                print(f"=== Pre-qualifying Stage 2 Stock Baselines ({need_b}) on {tm['taskset']} (0 Model Calls) ===")
+                prep_ns = argparse.Namespace(
+                    exp_root=str(exp_root), cvdp_data_root=str(cvdp_data), state_root=str(state_root),
+                    hb_host=str(hb_host), taskset=tm["taskset"], model=tm["model"],
+                    url_env=url_env, key_env=key_env, only=need_b, clean_state=False,
+                    dev_seconds=None, run_seconds=None, parallel_runs=None,
+                    exam_repeats=int(tm.get("exam_repeats", 3)),
+                )
+                cmd_prepare(prep_ns)
+
+        log_p = exp_root / "logs" / "weekend-queue.log"
+        log_p.parent.mkdir(parents=True, exist_ok=True)
+        cmd_argv = [
+            sys.executable, "-B", str(Path(__file__).resolve()),
+            "--exp-root", str(exp_root), "--cvdp-data-root", str(cvdp_data),
+            "--state-root", str(state_root), "--hb-host", str(hb_host),
+            "--taskset", tm["taskset"], "--model", tm["model"],
+            "queue-weekend", "--foreground",
+        ]
+        if args.skip_baselines:
+            cmd_argv.append("--skip-baselines")
+        if args.s1_exp_root:
+            cmd_argv += ["--s1-exp-root", str(Path(args.s1_exp_root).expanduser().resolve())]
+        with log_p.open("ab") as out:
+            proc = subprocess.Popen(
+                cmd_argv, env=_hb_env(), stdin=subprocess.DEVNULL,
+                stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        print(f"\n=== Weekend Autopilot Queue Armed (PID={proc.pid}) ===")
+        print(f"  Queue log  : {log_p}")
+        print(f"  State file : {q_path}")
+        print("  Schedule   : Wave 1 (wait Pair 1) -> Wave 2 (Pair 2) -> Wave 3 (Pair 3)"
+              + ("" if args.skip_baselines else " -> Wave 4 (Stage 2 Stock v0 Baselines 1A+1C)")
+              + (" -> Wave 5 (Stage 1 3A Practice fill-in + Memory feedback)" if args.s1_exp_root else ""))
+        return
+
+    completed_waves: list[str] = []
+
+    def write_q(status: str, wave: str, active: dict | None = None) -> None:
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        payload = {
+            "pid": os.getpid(), "status": status, "current_wave": wave,
+            "completed_waves": completed_waves, "active_slugs": active or {},
+            "updated_at": now,
+        }
+        tmp = q_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(q_path)
+
+    def log_msg(msg: str) -> None:
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        print(f"[{now}] {msg}", flush=True)
+
+    log_msg("Weekend autopilot queue daemon started.")
+    pairs = sorted((tm.get("pairs") or {}).keys())
+    for idx, pkey in enumerate(pairs, 1):
+        pnum = int(pkey.removeprefix("pair"))
+        slugs = [tm["pairs"][pkey]["control"]["slug"], tm["pairs"][pkey]["treatment"]["slug"]]
+        active_now = [s for s in slugs if _active_slug_pids(exp_root, state_root, s)]
+        done_now = [
+            arm for arm in ("control", "treatment")
+            if _has_recorded_runs(tm["pairs"][pkey][arm]["exam_state"])
+        ]
+        wave_lbl = f"Wave {idx}: Stage 2 {pkey} (control + treatment)"
+        if not active_now and len(done_now) < 2:
+            log_msg(f"Launching {wave_lbl} ...")
+            lt_ns = argparse.Namespace(
+                exp_root=str(exp_root), cvdp_data_root=str(cvdp_data), state_root=str(state_root),
+                hb_host=str(hb_host), taskset=tm["taskset"], model=tm["model"],
+                url_env=url_env, key_env=key_env, pair=[pnum], auto_exam=True, with_practice=True,
+            )
+            cmd_launch_transfer(lt_ns)
+            time.sleep(3)
+        else:
+            log_msg(f"Attaching to {wave_lbl} (active={active_now}, done={done_now}) ...")
+        _wait_for_slugs(exp_root, state_root, slugs, write_q, wave_lbl)
+        completed_waves.append(wave_lbl)
+        log_msg(f"Completed {wave_lbl}.")
+
+    if not args.skip_baselines and (exp_root / "PREFLIGHT.json").is_file():
+        pf = json.loads((exp_root / "PREFLIGHT.json").read_text("utf-8"))
+        b_keys = [k for k in ("1a", "1c") if k in pf.get("experiments", {})]
+        if b_keys:
+            wave_b = f"Wave {len(pairs) + 1}: Stage 2 Stock v0 Baselines ({', '.join(k.upper() for k in b_keys)})"
+            b_slugs = [EXPERIMENTS[k]["slug"] for k in b_keys]
+            for k in b_keys:
+                bslug = EXPERIMENTS[k]["slug"]
+                ex_done = _has_recorded_runs(pf["experiments"][k]["exam"]["state"])
+                if not _active_slug_pids(exp_root, state_root, bslug) and not ex_done:
+                    log_msg(f"Launching Stage 2 stock baseline {k.upper()} ({bslug}) ...")
+                    l_ns = argparse.Namespace(
+                        exp_root=str(exp_root), cvdp_data_root=str(cvdp_data), state_root=str(state_root),
+                        hb_host=str(hb_host), taskset=pf["taskset"], model=pf["model"],
+                        url_env=url_env, key_env=key_env, exp=k, auto_exam=False, with_practice=False,
+                    )
+                    cmd_launch(l_ns)
+                    time.sleep(2)
+            _wait_for_slugs(exp_root, state_root, b_slugs, write_q, wave_b)
+            completed_waves.append(wave_b)
+            log_msg(f"Completed {wave_b}.")
+
+    if args.s1_exp_root:
+        s1_root = Path(args.s1_exp_root).expanduser().resolve()
+        s1_pf = s1_root / "PREFLIGHT.json"
+        if s1_pf.is_file():
+            s1_m = json.loads(s1_pf.read_text("utf-8"))
+            e3a = (s1_m.get("experiments") or {}).get("3a")
+            if e3a:
+                p_state = Path(e3a.get("practice_eval_state") or (Path(s1_m["state_root"]) / "3a-dsh-dev-claude/practice-eval-state"))
+                p_scen = Path(e3a.get("practice_eval_dir") or (s1_root / "runs/3a-dsh-dev-claude/practice-eval-scenario"))
+                exp_h = s1_root / "runs/3a-dsh-dev-claude/exported/harness"
+                if exp_h.is_dir() and not _has_recorded_runs(p_state):
+                    wave_s1 = "Wave Final: Stage 1 3A Practice(24) Fill-in"
+                    write_q("running", wave_s1, {"3a-practice-eval": [os.getpid()]})
+                    log_msg(f"Running {wave_s1} ...")
+                    p_ids, x_ids, grps = load_cvdp_split(REPO_ROOT, s1_m["taskset"])
+                    assemble_scenario(
+                        p_scen, taskset_name=s1_m["taskset"], solver=e3a["solver"], developer=None,
+                        practice_ids=p_ids, exam_ids=x_ids, groups=grps,
+                        cvdp_data_root=Path(s1_m["cvdp_data_root"]), hb_host=hb_host,
+                        dsh_stock_shared=s1_root / "shared/dsh-v0-stock", dev_images={},
+                        model=s1_m["model"], url_env=url_env, key_env=key_env,
+                        copy_practice_files=False, harness_src=exp_h,
+                    )
+                    pid_p = qualify_and_plan_id(hb_host, p_scen, p_state, baseline_only=True, repeats=1)
+                    hb_json(hb_host, "--scenario", str(p_scen), "--state", str(p_state), "go", "--until", "baseline", "--accept-plan", pid_p)
+                    completed_waves.append(wave_s1)
+                    log_msg(f"Completed {wave_s1}.")
+
+    if os.environ.get("EXPERIENCE_MEMORY_TOKEN"):
+        conn_py = REPO_ROOT / "tools/connectors/experience_memory_http.py"
+        if conn_py.is_file():
+            for pkey in pairs:
+                t_state = tm["pairs"][pkey]["treatment"]["state"]
+                if Path(t_state).is_dir():
+                    subprocess.run([sys.executable, "-B", str(conn_py), "feedback", "--state", t_state],
+                                   env=_hb_env(), check=False)
+
+    write_q("completed", "all_waves_done", {})
+    log_msg("ALL WEEKEND AUTOPILOT WAVES COMPLETED SUCCESSFULLY.")
+
+
 def cmd_report(args):
     exp_root, _, _, hb_host = resolve_paths(args)
+    q_path = exp_root / "WEEKEND_QUEUE.json"
+    if q_path.is_file():
+        q = json.loads(q_path.read_text("utf-8"))
+        alive = _pid_alive(q.get("pid"))
+        q_st = q.get("status")
+        if q_st == "running" and not alive:
+            q_st = "stopped"
+        print(f"=== Weekend Autopilot Queue: status={q_st} (PID={q.get('pid')}) | current={q.get('current_wave')} | done={len(q.get('completed_waves') or [])} ===")
     status_fn = lambda state_dir: hb_json(hb_host, "--state", str(state_dir), "status")
     if (exp_root / "PREFLIGHT.json").is_file():
         print_cvdp_report(REPO_ROOT, exp_root, status_fn)
@@ -728,6 +958,11 @@ def main():
     p_lte.add_argument("--foreground", action="store_true")
     p_lte.add_argument("--with-practice", action="store_true")
 
+    p_qw = sub.add_parser("queue-weekend", help="Arm detached autopilot queue for Pair 1->2->3 + Stage 2 Stock Baselines + S1 3A fill-in")
+    p_qw.add_argument("--skip-baselines", action="store_true", help="Skip Stage 2 Stock v0 baselines (1A + 1C)")
+    p_qw.add_argument("--s1-exp-root", default=None, help="Optional Stage 1 exp-root (e.g. ~/hb_cvdp_s1) to fill 3A Practice(24)")
+    p_qw.add_argument("--foreground", action="store_true", help=argparse.SUPPRESS)
+
     sub.add_parser("status", help="Inspect live status across all prepared experiments and transfer pairs")
     sub.add_parser("report", help="Print full Practice Pass@1, Exam Mean±Std, Exam Pass@3, versions, and invalid breakdown")
 
@@ -747,7 +982,7 @@ def main():
         "bootstrap": cmd_bootstrap, "prepare": cmd_prepare, "smoke": cmd_smoke,
         "launch": cmd_launch, "launch-exam": cmd_launch_exam,
         "prepare-transfer": cmd_prepare_transfer, "launch-transfer": cmd_launch_transfer,
-        "launch-transfer-exam": cmd_launch_transfer_exam,
+        "launch-transfer-exam": cmd_launch_transfer_exam, "queue-weekend": cmd_queue_weekend,
         "status": cmd_status, "report": cmd_report,
         "export-bundle": cmd_export_bundle, "import-bundle": cmd_import_bundle,
     }[args.cmd](args)
