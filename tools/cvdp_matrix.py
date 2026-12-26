@@ -496,6 +496,8 @@ def cmd_prepare_transfer(args):
                 "slug": slug, "scenario": str(rdir / "dev-scenario"),
                 "state": str(sdir / "dev-state"), "plan_id": pid,
                 "exam_dir": str(rdir / "exam-scenario"), "exam_state": str(sdir / "exam-state"),
+                "practice_eval_dir": str(rdir / "practice-eval-scenario"),
+                "practice_eval_state": str(sdir / "practice-eval-state"),
             }
             print(f"  [ok] {pair_key}/{arm} qualified: plan_id={pid[:12]}...")
     out_p = exp_root / "TRANSFER_PREFLIGHT.json"
@@ -504,49 +506,96 @@ def cmd_prepare_transfer(args):
 
 
 def cmd_launch_transfer(args):
-    exp_root, cvdp_data, _, hb_host = resolve_paths(args)
-    url_env, key_env = detect_model_env(args)
+    exp_root, _, _, hb_host = resolve_paths(args)
     tm = json.loads((exp_root / "TRANSFER_PREFLIGHT.json").read_text("utf-8"))
     taskset_name = tm["taskset"]
     ref_task = TASKSETS[taskset_name]["ref_task"]
     check_sec = int(TASKSETS[taskset_name]["reserve_seconds"]) + 120
-    repeats = int(tm.get("exam_repeats", 3))
-    practice_ids, exam_ids, groups = load_cvdp_split(REPO_ROOT, taskset_name)
-    dsh_stock_shared = exp_root / "shared/dsh-v0-stock"
     selected_pairs = [f"pair{i}" for i in args.pair] if args.pair else sorted(tm["pairs"])
 
     for pkey in selected_pairs:
         for arm in ("control", "treatment"):
             cell = tm["pairs"][pkey][arm]
             slug = cell["slug"]
-            export_dir = exp_root / "runs" / slug / "exported"
-            exam_scen = Path(cell["exam_dir"])
-            exam_state = Path(cell["exam_state"])
             run_exam_snippet = ""
             if args.auto_exam:
+                self_py = (
+                    f'"{sys.executable}" -B "{Path(__file__).resolve()}" '
+                    f'--exp-root "{exp_root}" --cvdp-data-root "{tm["cvdp_data_root"]}" --hb-host "{hb_host}"'
+                )
+                pr_flag = " --with-practice" if args.with_practice else ""
                 run_exam_snippet = (
-                    f'\n"{hb_host}" --json --state "{cell["state"]}" export "{export_dir}"\n'
-                    f'"{sys.executable}" -B -c \'from pathlib import Path; import sys; sys.path.insert(0, "{REPO_ROOT / "tools"}"); '
-                    f'from cvdp_matrix.builder import assemble_scenario; '
-                    f'assemble_scenario(Path("{exam_scen}"), taskset_name="{taskset_name}", solver="{tm["solver"]}", developer=None, '
-                    f'practice_ids={exam_ids!r}, exam_ids={practice_ids!r}, groups={groups!r}, cvdp_data_root=Path("{cvdp_data}"), '
-                    f'hb_host=Path("{hb_host}"), dsh_stock_shared=Path("{dsh_stock_shared}"), dev_images={{}}, '
-                    f'model="{tm["model"]}", url_env="{url_env}", key_env="{key_env}", exam_repeats={repeats}, '
-                    f'copy_practice_files=False, harness_src=Path("{export_dir / "harness"}"))\'\n'
-                    f'"{hb_host}" --json --scenario "{exam_scen}" --state "{exam_state}" plan --test --repeats {repeats}\n'
-                    f'EID=$("{hb_host}" --json --scenario "{exam_scen}" --state "{exam_state}" plan --repeats {repeats} | '
-                    f'"{sys.executable}" -c "import sys,json; print(json.load(sys.stdin)[\'plan_id\'])")\n'
-                    f'"{hb_host}" --json --scenario "{exam_scen}" --state "{exam_state}" baseline --repeats {repeats} --accept-plan "$EID"\n'
+                    f'\necho "=== [$(date -u +%FT%TZ)] Starting {pkey}/{arm} Export + Unseen Exam{pr_flag} ==="\n'
+                    f'{self_py} launch-transfer-exam {pkey} {arm} --foreground{pr_flag}\n'
+                    f'echo "=== [$(date -u +%FT%TZ)] {pkey}/{arm} Full Pipeline Completed ==="\n'
                 )
             script = (
+                f'echo "=== [$(date -u +%FT%TZ)] {pkey}/{arm} Stage 1: Offline Access Check ==="\n'
                 f'"{hb_host}" --json --scenario "{cell["scenario"]}" --state "{cell["state"]}" check --task "{ref_task}" --seconds {check_sec}\n'
+                f'echo "=== [$(date -u +%FT%TZ)] {pkey}/{arm} Stage 2: Cold-Start Developer Session s0001 ==="\n'
                 f'"{hb_host}" --json --scenario "{cell["scenario"]}" --state "{cell["state"]}" develop --accept-plan "{cell["plan_id"]}"\n'
+                f'echo "=== [$(date -u +%FT%TZ)] {pkey}/{arm} Stage 3: Finalize Delivery / Fallback ==="\n'
                 f'"{hb_host}" --json --scenario "{cell["scenario"]}" --state "{cell["state"]}" go --accept-plan "{cell["plan_id"]}"'
                 f'{run_exam_snippet}\n'
             )
             log_p = exp_root / "logs" / f"{slug}.log"
             pid = _spawn_detached(script, log_p)
-            print(f"Started {pkey}/{arm} ({slug}, auto_exam={args.auto_exam}): PID={pid}, log={log_p}")
+            print(f"Started {pkey}/{arm} ({slug}, auto_exam={args.auto_exam}, with_practice={args.with_practice}): PID={pid}, log={log_p}")
+
+
+def cmd_launch_transfer_exam(args):
+    exp_root, cvdp_data, state_root, hb_host = resolve_paths(args)
+    url_env, key_env = detect_model_env(args)
+    tm = json.loads((exp_root / "TRANSFER_PREFLIGHT.json").read_text("utf-8"))
+    taskset_name = tm["taskset"]
+    pkey = args.pair_key if args.pair_key.startswith("pair") else f"pair{args.pair_key}"
+    cell = tm["pairs"][pkey][args.arm]
+    slug = cell["slug"]
+    repeats = int(args.repeats if args.repeats is not None else tm.get("exam_repeats", 3))
+    rdir = exp_root / "runs" / slug
+    export_dir = rdir / "exported"
+    if not (export_dir / "harness").is_dir():
+        hb_json(hb_host, "--state", cell["state"], "export", str(export_dir))
+
+    practice_ids, exam_ids, groups = load_cvdp_split(REPO_ROOT, taskset_name)
+    dsh_stock_shared = exp_root / "shared/dsh-v0-stock"
+    exam_scen = Path(cell["exam_dir"])
+    exam_state = Path(cell["exam_state"])
+    assemble_scenario(
+        exam_scen, taskset_name=taskset_name, solver=tm["solver"], developer=None,
+        practice_ids=exam_ids, exam_ids=practice_ids, groups=groups,
+        cvdp_data_root=cvdp_data, hb_host=hb_host, dsh_stock_shared=dsh_stock_shared,
+        dev_images={}, model=tm["model"], url_env=url_env, key_env=key_env,
+        exam_repeats=repeats, copy_practice_files=False, harness_src=export_dir / "harness",
+    )
+    eid = qualify_and_plan_id(hb_host, exam_scen, exam_state, baseline_only=True, repeats=repeats)
+    run_argv = ("baseline", "--repeats", str(repeats), "--accept-plan", eid) if repeats > 1 else ("go", "--until", "baseline", "--accept-plan", eid)
+    if args.foreground:
+        hb_json(hb_host, "--scenario", str(exam_scen), "--state", str(exam_state), *run_argv)
+        print(f"Finished {len(exam_ids)}-task unseen exam (x{repeats}) for {pkey}/{args.arm} ({slug}).")
+    else:
+        log_p = exp_root / "logs" / f"{slug}-exam.log"
+        pid = _spawn_detached(f'"{hb_host}" --json --scenario "{exam_scen}" --state "{exam_state}" ' + " ".join(f'"{a}"' for a in run_argv), log_p)
+        print(f"Started {len(exam_ids)}-task unseen exam (x{repeats}) for {pkey}/{args.arm}: PID={pid}, log={log_p}")
+
+    if args.with_practice:
+        p_scen = Path(cell.get("practice_eval_dir") or (rdir / "practice-eval-scenario"))
+        p_state = Path(cell.get("practice_eval_state") or (state_root / slug / "practice-eval-state"))
+        assemble_scenario(
+            p_scen, taskset_name=taskset_name, solver=tm["solver"], developer=None,
+            practice_ids=practice_ids, exam_ids=exam_ids, groups=groups,
+            cvdp_data_root=cvdp_data, hb_host=hb_host, dsh_stock_shared=dsh_stock_shared,
+            dev_images={}, model=tm["model"], url_env=url_env, key_env=key_env,
+            copy_practice_files=False, harness_src=export_dir / "harness",
+        )
+        pid_p = qualify_and_plan_id(hb_host, p_scen, p_state, baseline_only=True, repeats=1)
+        if args.foreground:
+            hb_json(hb_host, "--scenario", str(p_scen), "--state", str(p_state), "go", "--until", "baseline", "--accept-plan", pid_p)
+            print(f"Finished {len(practice_ids)}-task practice re-eval for {pkey}/{args.arm} ({slug}).")
+        else:
+            log_p2 = exp_root / "logs" / f"{slug}-practice-eval.log"
+            pid2 = _spawn_detached(f'"{hb_host}" --json --scenario "{p_scen}" --state "{p_state}" go --until baseline --accept-plan "{pid_p}"', log_p2)
+            print(f"Started {len(practice_ids)}-task practice re-eval for {pkey}/{args.arm}: PID={pid2}, log={log_p2}")
 
 
 def cmd_status(args):
@@ -670,6 +719,14 @@ def main():
     p_lt = sub.add_parser("launch-transfer", help="Launch prepared Stage 2 paired experience-transfer runs")
     p_lt.add_argument("--pair", type=int, nargs="*", default=None, help="Specific pair indices (e.g. 1 2 3); default: all")
     p_lt.add_argument("--auto-exam", action="store_true")
+    p_lt.add_argument("--with-practice", action="store_true", help="With --auto-exam, also evaluate delivered harness on practice set")
+
+    p_lte = sub.add_parser("launch-transfer-exam", help="Export delivered transfer harness and run unseen exam")
+    p_lte.add_argument("pair_key", help="Pair key or number (e.g. pair1 or 1)")
+    p_lte.add_argument("arm", choices=("control", "treatment"))
+    p_lte.add_argument("--repeats", type=int, default=None)
+    p_lte.add_argument("--foreground", action="store_true")
+    p_lte.add_argument("--with-practice", action="store_true")
 
     sub.add_parser("status", help="Inspect live status across all prepared experiments and transfer pairs")
     sub.add_parser("report", help="Print full Practice Pass@1, Exam Mean±Std, Exam Pass@3, versions, and invalid breakdown")
@@ -690,6 +747,7 @@ def main():
         "bootstrap": cmd_bootstrap, "prepare": cmd_prepare, "smoke": cmd_smoke,
         "launch": cmd_launch, "launch-exam": cmd_launch_exam,
         "prepare-transfer": cmd_prepare_transfer, "launch-transfer": cmd_launch_transfer,
+        "launch-transfer-exam": cmd_launch_transfer_exam,
         "status": cmd_status, "report": cmd_report,
         "export-bundle": cmd_export_bundle, "import-bundle": cmd_import_bundle,
     }[args.cmd](args)

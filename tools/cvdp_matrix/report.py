@@ -230,7 +230,7 @@ def print_transfer_report(repo_root: Path, exp_root: Path, hb_status_fn) -> None
         f"{len(exam_ids)} Unseen Exam x {repeats} | Dev={tm['developer']} -> Solver={tm['solver']}) ==="
     )
     hdr = (
-        f"{'Pair/Arm':<18} | {'Versions':<18} | {'DevTrials':<14} | "
+        f"{'Pair/Arm':<18} | {'Versions':<18} | {'Practice(' + str(len(practice_ids)) + ')':<14} | "
         f"{'Exam Valid Mean±Std':<21} | {'Exam All Mean±Std':<21} | {'Exam Pass@3':<11} | {'ValidSlots':<10}"
     )
     print("-" * len(hdr))
@@ -251,8 +251,15 @@ def print_transfer_report(repo_root: Path, exp_root: Path, hb_status_fn) -> None
                 except Exception:
                     pass
             v_desc = f"{deliv or (vers[-1] if vers else 'v0')} ({len(vers)} vers)"
+            p_eval_path = cell.get("practice_eval_state")
+            p_res = _eval_baseline_state(Path(p_eval_path), practice_ids, 1) if p_eval_path else {"exists": False}
             dt = _eval_baseline_state(ds, practice_ids, 1)
-            dt_str = f"{dt['valid_runs']}/{dt['total_runs']} runs" if dt.get("exists") else "pending"
+            if p_res.get("exists") and p_res["valid_runs"] > 0:
+                dt_str = f"{p_res['valid_mean']:5.1f}% ({p_res['valid_slots']}/{p_res['total_slots']})"
+            elif dt.get("exists") and dt["valid_runs"] > 0:
+                dt_str = f"dev:{dt['valid_runs']}/{dt['total_runs']} runs"
+            else:
+                dt_str = "pending"
             x = _eval_baseline_state(Path(cell["exam_state"]), exam_ids, repeats)
             if x.get("exists") and x["valid_runs"] > 0:
                 xv_str = f"{x['valid_mean']:5.1f}% ± {x['valid_std']:4.1f}%"
