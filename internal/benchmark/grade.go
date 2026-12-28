@@ -64,14 +64,20 @@ type GradeOptions struct {
 	Op              string        // score (default) or oracle
 }
 
-// JudgeHash identifies the scoring path: adapter content, operation and
-// score contract. Rescoring is idempotent per (submission, judge_hash).
-func JudgeHash(p *Pack, op string) (string, error) {
+// JudgeHash identifies the scoring path for one task: adapter content,
+// operation, score contract, and the task's private tests, baseline and
+// environment digests. Rescoring is idempotent per (submission, judge_hash).
+func JudgeHash(p *Pack, taskID, op string) (string, error) {
+	d, ok := p.digests[taskID]
+	if !ok {
+		return "", fmt.Errorf("TASK_UNKNOWN: %s", taskID)
+	}
 	argv := p.Manifest.Commands.Score
 	if op == "oracle" {
 		argv = p.Manifest.Commands.Oracle
 	}
-	return digestOf(map[string]any{"adapter_digest": p.Lock.AdapterDigest, "op": op, "argv": argv, "score": p.Manifest.Score})
+	return digestOf(map[string]any{"adapter_digest": p.Lock.AdapterDigest, "op": op, "argv": argv, "score": p.Manifest.Score,
+		"task_id": taskID, "private": d.Private, "workspace": d.Workspace, "environment": p.Lock.Environments[d.Environment]})
 }
 
 // ScoreSubmission rebuilds the submitted workspace from the clean baseline
@@ -102,7 +108,7 @@ func ScoreSubmission(ctx context.Context, p *Pack, taskID, submissionDir, outDir
 	if g.ExecutionStatus == "" {
 		g.ExecutionStatus = ExecutionCompleted
 	}
-	if g.JudgeHash, err = JudgeHash(p, op); err != nil {
+	if g.JudgeHash, err = JudgeHash(p, taskID, op); err != nil {
 		return nil, err
 	}
 	gradeFrom(ctx, p, op, taskID, paths, submissionDir, output, opts, g)
@@ -146,7 +152,7 @@ func gradeFrom(ctx context.Context, p *Pack, op, taskID string, paths TaskPaths,
 	req := map[string]any{"task_id": taskID, "base": base, "submission": work, "private": paths.Private,
 		"output": output, "empty": sub.Empty}
 	g.inputs = map[string]string{"base": base, "submission": work, "private": paths.Private, "output": output, "scratch": scratch}
-	res, err := runner.Call(ctx, p.Manifest, op, req, CallOptions{Dir: scratch, Timeout: opts.Timeout})
+	res, err := runner.Call(ctx, p.Manifest, op, req, CallOptions{Timeout: opts.Timeout})
 	var ie *InfraError
 	if errors.As(err, &ie) {
 		infra(ie)

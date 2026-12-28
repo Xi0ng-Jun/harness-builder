@@ -170,6 +170,15 @@ func TestSubmissionRoundTrip(t *testing.T) {
 		spec := patchSpec()
 		spec.SymlinkPolicy = "local"
 		roundTrip(t, base, work, hash, spec)
+		// A chain whose text looks local but really escapes is refused.
+		base, work, hash = baseAndWork(t)
+		os.MkdirAll(filepath.Join(work, "x"), 0o755)
+		os.Symlink("..", filepath.Join(work, "x", "y"))
+		os.Symlink("y/..", filepath.Join(work, "x", "z"))
+		var se *SubmissionError
+		if _, err := Capture(base, work, filepath.Join(tempDir(t), "s"), spec, hash); !errors.As(err, &se) || se.Path != "x/z" {
+			t.Errorf("escaping symlink chain accepted: %v", err)
+		}
 	})
 	t.Run("tampered submission rejected", func(t *testing.T) {
 		base, work, hash := baseAndWork(t)

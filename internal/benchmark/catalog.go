@@ -126,7 +126,32 @@ func ParseCatalog(raw []byte) (*Catalog, error) {
 		}
 	}
 	c.GroupOverlap = groupOverlap(c.Tasks)
+	// Private material (tests, references, wrong samples) must never sit
+	// inside, or contain, any task's solver-visible files.
+	for _, t := range c.Tasks {
+		for _, priv := range t.privatePaths() {
+			for _, o := range c.Tasks {
+				for _, pub := range []string{o.Public.Instruction, o.Public.Workspace} {
+					if within(pub, priv) || within(priv, pub) {
+						return bad("task %s: private path %q overlaps public path %q of task %s", t.ID, priv, pub, o.ID)
+					}
+				}
+			}
+		}
+	}
 	return &c, nil
+}
+
+func (t *Task) privatePaths() []string {
+	out := []string{t.Private}
+	if t.Checks != nil {
+		for _, p := range []string{t.Checks.Reference, t.Checks.Wrong} {
+			if p != "" {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
 }
 
 func (t *Task) paths() []string {

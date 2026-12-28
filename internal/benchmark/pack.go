@@ -300,6 +300,16 @@ func buildLock(root string, meta Lock) (*Lock, *Catalog, *Manifest, error) {
 		l.Groups[t.Group] = append(l.Groups[t.Group], t.ID)
 	}
 	l.GroupOverlap = cat.GroupOverlap
+	// Without source_id, identical solver-visible content across splits is
+	// still the same source and would leak reserved tasks into practice.
+	seen := map[string]string{}
+	for _, t := range l.Tasks {
+		key := t.Instruction + "/" + t.Workspace
+		if other, ok := seen[key]; ok && other != t.Split {
+			return nil, nil, nil, fmt.Errorf("CATALOG_INVALID: task %s duplicates the public content of a task in another split", t.ID)
+		}
+		seen[key] = t.Split
+	}
 	if l.GroupOverlap == nil {
 		l.GroupOverlap = []string{}
 	}
@@ -360,17 +370,11 @@ func runPrepare(ctx context.Context, m *Manifest, source, data string, opts Prep
 	if err := os.Mkdir(data, 0o755); err != nil {
 		return err
 	}
-	work, err := os.MkdirTemp("", "hb-prepare-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(work)
 	runner := opts.Runner
 	if runner == nil {
 		runner = NativeRunner{}
 	}
-	_, err = runner.Call(ctx, m, "prepare", map[string]any{"source": source, "dest": data}, CallOptions{Dir: work, Timeout: opts.Timeout})
-	if err != nil {
+	if _, err := runner.Call(ctx, m, "prepare", map[string]any{"source": source, "dest": data}, CallOptions{Timeout: opts.Timeout}); err != nil {
 		return err
 	}
 	// Converter output must be plain files and directories only.
@@ -690,14 +694,21 @@ func unseal(root string) {
 	})
 }
 
-// checkPlainTree refuses links, devices, FIFOs and sockets.
+// checkPlainTree refuses links, hardlinks, devices, FIFOs and sockets.
 func checkPlainTree(root string) error {
 	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if !d.IsDir() && !d.Type().IsRegular() {
-			return fmt.Errorf("PACK_INVALID: unsupported entry %s", path)
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 {
+			return fmt.Errorf("PACK_INVALID: unsupported or hard-linked entry %s", path)
 		}
 		return nil
 	})

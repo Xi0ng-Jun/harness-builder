@@ -124,6 +124,40 @@ func TestConformanceIndependentOracle(t *testing.T) {
 		}
 	})
 
+	t.Run("missing evidence blocks verified", func(t *testing.T) {
+		g := copyFixture(t, f)
+		flipByte(t, filepath.Join(g.source, "catalog.json"), `,"wrong":"checks/t2/wrong"`, ``)
+		if r := checkPack(t, preparePack(t, g), ""); r.Status != ConformanceUnverified || r.Coverage.Covered != 1 {
+			t.Fatalf("missing wrong sample: %s %+v", r.Status, r.Coverage)
+		}
+		g = copyFixture(t, f)
+		flipByte(t, filepath.Join(g.source, "catalog.json"), `"env-a":{"profile":"plain"}`, `"env-a":{"profile":"plain"},"env-b":{"profile":"other"}`)
+		flipByte(t, filepath.Join(g.source, "catalog.json"), `"private":"private/hidden-alpha","environment":"env-a"`, `"private":"private/hidden-alpha","environment":"env-b"`)
+		r := checkPack(t, preparePack(t, g), "")
+		if r.Status != ConformanceUnverified || r.Coverage.Environments != 2 || r.Coverage.CoveredEnvironments != 1 {
+			t.Fatalf("uncovered environment: %s %+v", r.Status, r.Coverage)
+		}
+	})
+
+	t.Run("only declared temp prefixes normalize", func(t *testing.T) {
+		// Both paths report a per-process judge directory; it differs per run.
+		withJudge := strings.Replace(fixtureScore, `"cwd":"%s"`, `"cwd":"%s","entrypoint":"/tmp/judge-'$$'/run"`, 1)
+		g := withScripts(t, f, withJudge, withJudge)
+		if r := checkPack(t, preparePack(t, g), ""); r.Status != ConformanceMismatch || !hasDiff(r, "entrypoint") {
+			t.Fatalf("undeclared temp path normalized: %s", r.Status)
+		}
+		flipByte(t, filepath.Join(g.adapter, "adapter.toml"), "[commands]", "[conformance]\ntemp_prefixes = [\"/tmp/judge-\"]\n[commands]")
+		if r := checkPack(t, preparePack(t, g), ""); r.Status != ConformanceVerified {
+			t.Fatalf("declared temp prefix not normalized: %s %+v", r.Status, r.Samples)
+		}
+		// The declared prefix cannot hide a different cwd.
+		wrongCwd := strings.Replace(withJudge, `"cwd":"%s"`, `"cwd":"/tmp/judge-x%s"`, 1)
+		writeFile(t, filepath.Join(g.adapter, "official"), wrongCwd, 0o755)
+		if r := checkPack(t, preparePack(t, g), ""); r.Status != ConformanceMismatch || !hasDiff(r, "cwd") {
+			t.Fatalf("temp prefix hid a cwd change: %s", r.Status)
+		}
+	})
+
 	t.Run("one byte input change invalidates proof", func(t *testing.T) {
 		p := preparePack(t, f)
 		r := checkPack(t, p, proofs)
@@ -196,6 +230,18 @@ func TestScoreSubmissionGrade(t *testing.T) {
 		len(g.Evidence) != 1 || g.JudgeHash == "" || g.SubmissionHash == "" {
 		t.Fatalf("grade %+v", g)
 	}
+	q := preparePack(t, func() fixture {
+		h := copyFixture(t, newFixture(t))
+		flipByte(t, filepath.Join(h.source, "private", "t1", "expected.txt"), "42", "43")
+		return h
+	}())
+	for task, same := range map[string]bool{"t1": false, "t2": true} {
+		a, _ := JudgeHash(p, task, "score")
+		b, _ := JudgeHash(q, task, "score")
+		if (a == b) != same {
+			t.Errorf("judge hash of %s: same=%v want %v", task, a == b, same)
+		}
+	}
 	if ok, _ := g.Success(p.Manifest.Score); !ok {
 		t.Fatal("pass_at not reached")
 	}
@@ -218,9 +264,9 @@ func TestCallCommandInfra(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return m.CallCommand(context.Background(), "score", map[string]any{"task_id": "t1"}, CallOptions{Dir: tempDir(t), Timeout: timeout})
+		return m.CallCommand(context.Background(), "score", map[string]any{"task_id": "t1"}, CallOptions{Timeout: timeout})
 	}
-	ok := "#!/bin/sh\ncat >/dev/null\n[ -z \"$OPENAI_API_KEY$ANTHROPIC_API_KEY\" ] || exit 9\nprintf '{\"schema\":1,\"status\":\"scored\",\"score\":0.5}'\n"
+	ok := "#!/bin/sh\ncat >/dev/null\n[ -z \"$OPENAI_API_KEY$ANTHROPIC_API_KEY\" ] || exit 9\n[ -f adapter.toml ] || exit 8\nprintf '{\"schema\":1,\"status\":\"scored\",\"score\":0.5}'\n"
 	if r, err := run(ok, 5*time.Second); err != nil || r.Output["score"] == nil {
 		t.Fatalf("clean call failed (credential leak?): %v", err)
 	}
@@ -242,9 +288,15 @@ func TestCallCommandInfra(t *testing.T) {
 			t.Errorf("%s: want InfraError, got %v", name, err)
 		}
 	}
-	pidFile := filepath.Join(tempDir(t), "child.pid")
 	start := time.Now()
-	_, err := run("#!/bin/sh\ncat >/dev/null\nsleep 30 &\necho $! > "+pidFile+"\nsleep 30\n", 300*time.Millisecond)
+	_, err := run("#!/bin/sh\ncat >/dev/null\nexec yes\n", 20*time.Second)
+	var flood *InfraError
+	if !asInfra(err, &flood) || flood.Code != "STDOUT" || time.Since(start) > 10*time.Second {
+		t.Fatalf("stdout flood not bounded: %v", err)
+	}
+	pidFile := filepath.Join(tempDir(t), "child.pid")
+	start = time.Now()
+	_, err = run("#!/bin/sh\ncat >/dev/null\nsleep 30 &\necho $! > "+pidFile+"\nsleep 30\n", 300*time.Millisecond)
 	var infra *InfraError
 	if !asInfra(err, &infra) || !infra.TimedOut || time.Since(start) > 10*time.Second {
 		t.Fatalf("timeout not enforced: %v", err)

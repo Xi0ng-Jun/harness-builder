@@ -99,7 +99,8 @@ const fixtureCatalog = `{"schema":1,"dataset_id":"fixture-set","revision":"v1",
 "tasks":[
 {"id":"t1","split":"practice","group":"g1","public":{"instruction":"tasks/t1/instruction.md","workspace":"tasks/t1/workspace"},"private":"private/t1","environment":"env-a",
  "checks":{"reference":"checks/t1/reference","wrong":"checks/t1/wrong","expected":{"reference":1,"wrong":0}}},
-{"id":"t2","split":"practice","group":"g2","public":{"instruction":"tasks/t2/instruction.md","workspace":"tasks/t2/workspace"},"private":"private/t2","environment":"env-a"},
+{"id":"t2","split":"practice","group":"g2","public":{"instruction":"tasks/t2/instruction.md","workspace":"tasks/t2/workspace"},"private":"private/t2","environment":"env-a",
+ "checks":{"reference":"checks/t2/reference","wrong":"checks/t2/wrong"}},
 {"id":"` + reservedID + `","split":"reserved","group":"reserved-group-zeta","source_id":"src-hidden-omega","public":{"instruction":"tasks/hidden-alpha/instruction.md","workspace":"tasks/hidden-alpha/workspace"},"private":"private/hidden-alpha","environment":"env-a"}
 ]}`
 
@@ -117,6 +118,8 @@ func fixtureSource(t *testing.T, dir string) string {
 	writeFile(t, filepath.Join(dir, "checks", "t1", "reference", "answer.txt"), "42\n", 0o644)
 	writeFile(t, filepath.Join(dir, "checks", "t1", "wrong", "README"), "workspace t1\n", 0o644)
 	writeFile(t, filepath.Join(dir, "checks", "t1", "wrong", "answer.txt"), "41\n", 0o644)
+	writeFile(t, filepath.Join(dir, "checks", "t2", "reference", "answer.txt"), "7\n", 0o644)
+	writeFile(t, filepath.Join(dir, "checks", "t2", "wrong", "answer.txt"), "8\n", 0o644)
 	return dir
 }
 
@@ -320,14 +323,18 @@ func TestPackIdentity(t *testing.T) {
 func TestCatalogValidation(t *testing.T) {
 	f := newFixture(t)
 	cases := map[string][2]string{
-		"duplicate id":       {`"id":"t2"`, `"id":"t1"`},
-		"undeclared env":     {`"environment":"env-a"}`, `"environment":"env-b"}`},
-		"missing file":       {`tasks/t2/instruction.md`, `tasks/t2/missing.md`},
-		"bad split":          {`"split":"practice","group":"g2"`, `"split":"exam","group":"g2"`},
-		"path escape":        {`"private":"private/t2"`, `"private":"../outside"`},
-		"unknown key":        {`"dataset_id"`, `"extra":1,"dataset_id"`},
-		"duplicate json key": {`"revision":"v1"`, `"revision":"v1","revision":"v2"`},
-		"cross split source": {`"group":"g2",`, `"group":"g2","source_id":"src-hidden-omega",`},
+		"duplicate id":        {`"id":"t2"`, `"id":"t1"`},
+		"undeclared env":      {`"environment":"env-a"}`, `"environment":"env-b"}`},
+		"missing file":        {`tasks/t2/instruction.md`, `tasks/t2/missing.md`},
+		"bad split":           {`"split":"practice","group":"g2"`, `"split":"exam","group":"g2"`},
+		"path escape":         {`"private":"private/t2"`, `"private":"../outside"`},
+		"unknown key":         {`"dataset_id"`, `"extra":1,"dataset_id"`},
+		"duplicate json key":  {`"revision":"v1"`, `"revision":"v1","revision":"v2"`},
+		"cross split source":  {`"group":"g2",`, `"group":"g2","source_id":"src-hidden-omega",`},
+		"private in public":   {`"private":"private/t2"`, `"private":"tasks/t1/workspace"`},
+		"reference in public": {`"reference":"checks/t2/reference"`, `"reference":"tasks/t2/workspace"`},
+		"same content across splits": {`"instruction":"tasks/hidden-alpha/instruction.md","workspace":"tasks/hidden-alpha/workspace"`,
+			`"instruction":"tasks/t2/instruction.md","workspace":"tasks/t2/workspace"`},
 	}
 	for name, c := range cases {
 		g := copyFixture(t, f)
@@ -367,6 +374,9 @@ func TestManifestStrict(t *testing.T) {
 		"escaping paths": {`paths = ["answer.txt"]`, `paths = ["../answer.txt"]`},
 		"symlink policy": {`max_files = 10`, "max_files = 10\nsymlink_policy = \"follow\""},
 		"unknown table":  {`[commands]`, "[extra]\nx = 1\n[commands]"},
+		"free regex":     {`[commands]`, "[conformance]\nnormalize = [\"^.*$\"]\n[commands]"},
+		"root temp":      {`[commands]`, "[conformance]\ntemp_prefixes = [\"/tmp\"]\n[commands]"},
+		"short name":     {`[commands]`, "[conformance]\ncontainer_prefixes = [\"a\"]\n[commands]"},
 	}
 	for name, c := range bad {
 		raw := strings.Replace(fixtureAdapterToml, c[0], c[1], 1)
@@ -396,6 +406,17 @@ printf '{"schema":1,"catalog":"catalog.json"}'
 	}
 	if len(p.Lock.Tasks) != 3 {
 		t.Fatalf("tasks: %d", len(p.Lock.Tasks))
+	}
+	// Hard links in converter output are refused before sealing.
+	writeFile(t, filepath.Join(g.adapter, "prepare"), `#!/bin/sh
+req=$(cat)
+field() { printf '%s' "$req" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
+cp -R "$(field source)/." "$(field dest)/"
+ln "$(field dest)/catalog.json" "$(field dest)/linked.json"
+printf '{"schema":1,"catalog":"catalog.json"}'
+`, 0o755)
+	if _, err := Prepare(context.Background(), g.adapter, g.source, filepath.Join(tempDir(t), "p"), PrepareOptions{AllowDynamic: true}); err == nil {
+		t.Fatal("hard-linked converter output accepted")
 	}
 	// A failing converter is an infrastructure error and leaves no destination.
 	writeFile(t, filepath.Join(g.adapter, "prepare"), "#!/bin/sh\necho broken >&2\nexit 3\n", 0o755)
