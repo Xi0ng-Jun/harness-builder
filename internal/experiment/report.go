@@ -31,6 +31,8 @@ type reportFacts struct {
 	experiences                      []Object
 	reviews                          []any
 	refused                          []any
+	isBenchmark                      bool
+	isCompare                        bool
 }
 
 func (f *reportFacts) observe(e ledger.Record, d Object) {
@@ -52,6 +54,9 @@ func (f *reportFacts) observe(e ledger.Record, d Object) {
 		}
 	case "scenario":
 		cfg, _ := d["config"].(Object)
+		if cfg != nil && cfg["mode"] == "benchmark" {
+			f.isBenchmark = true
+		}
 		models, _ := cfg["models"].(Object)
 		split, _ := f.split["split"].(Object)
 		settings, _ := cfg["solver_settings"].(Object)
@@ -65,6 +70,13 @@ func (f *reportFacts) observe(e ledger.Record, d Object) {
 	case "plan_accepted":
 		f.inputs, _ = d["inputs"].(Object)
 		f.planID, _ = d["plan_id"].(string)
+		if f.inputs != nil && f.inputs["mode"] == "benchmark" {
+			f.isBenchmark = true
+		}
+	case "compare_registered", "compare_finished":
+		f.isBenchmark, f.isCompare = true, true
+	case "score_saved", "block_settled", "compare_run":
+		f.isBenchmark = true
 	case "harness_saved":
 		f.versions = append(f.versions, d)
 	case "experience_saved":
@@ -164,7 +176,11 @@ func (f *reportFacts) build(state string, result Object) Object {
 	if len(f.reviews) > 0 {
 		dev["experience_reviews"] = f.reviews
 	}
-	return Object{"generated": time.Now().UTC().Format(stamp), "ledger": result["ledger"], "scenario": f.scenario, "materials_problems": f.materials(state), "costs": result["costs"], "delivery": result["delivery"], "development": dev, "exams": result["exams"], "exams_refused": f.refused}
+	out := Object{"generated": time.Now().UTC().Format(stamp), "ledger": result["ledger"], "scenario": f.scenario, "materials_problems": f.materials(state), "costs": result["costs"], "delivery": result["delivery"], "development": dev, "exams": result["exams"], "exams_refused": f.refused}
+	if result != nil && result["benchmark"] != nil {
+		out["benchmark"] = result["benchmark"]
+	}
+	return out
 }
 
 func Status(state string, running bool) (Object, error) {
@@ -279,6 +295,27 @@ func validMeta(path, version, hash string) bool {
 	return err == nil && meta["version"] == version && meta["hash"] == hash
 }
 
+func formatBenchmarkMarkdown(b *strings.Builder, bench Object) {
+	if bench == nil {
+		return
+	}
+	b.WriteString("\n## Benchmark\n\n")
+	fmt.Fprintf(b, "Mode: `%v` | Condition: `%v` | Evaluation: `%v` | Public pack: `%v`\n",
+		bench["mode"], bench["condition_id"], bench["evaluation_id"], bench["public_pack_id"])
+	if conf, ok := bench["conformance"].(Object); ok && conf != nil {
+		fmt.Fprintf(b, "\nConformance: status=`%v`, source=`%v`, proof_key=`%v`, infra_ok=`%v`.\n",
+			conf["status"], conf["source"], conf["proof_key"], conf["infra_ok"])
+	}
+	if grades, ok := bench["grades"].(Object); ok && grades != nil {
+		fmt.Fprintf(b, "\nGrades: graded=%v, valid=%v, invalid=%v, violation=%v, not_graded=%v, infra_error=%v.\n",
+			grades["graded"], grades["valid"], grades["invalid"], grades["violation"], grades["not_graded"], grades["infra_error"])
+	}
+	if paired, ok := bench["paired"].(Object); ok && paired != nil {
+		fmt.Fprintf(b, "\nPaired schedule: blocks_settled=%v/%v, runs=%v, skew_breaches=%v, skew_acks=%v.\n",
+			paired["blocks_settled"], paired["blocks_reserved"], paired["runs"], paired["skew_breaches"], paired["skew_acks"])
+	}
+}
+
 // buildReportData computes the report object and Markdown text without writing
 // anything to state. WriteReport and Archive share it so both emit identical
 // report content.
@@ -289,6 +326,22 @@ func buildReportData(state string) (Object, string, reportFacts, Object, error) 
 		return nil, "", f, nil, err
 	}
 	if f.scenario == nil {
+		if f.isCompare && result != nil {
+			report := f.build(state, result)
+			var b strings.Builder
+			fmt.Fprintf(&b, "# Benchmark Comparison %v\n\nGenerated: %s\n\nLedger: %v entries, head `%v`\n",
+				result["experiment"], report["generated"], report["ledger"].(Object)["entries"], report["ledger"].(Object)["last_hash"])
+			if bench, ok := report["benchmark"].(Object); ok {
+				formatBenchmarkMarkdown(&b, bench)
+			}
+			if costs, ok := report["costs"].(Object); ok {
+				if cmpCost, ok := costs["compare"].(Object); ok {
+					fmt.Fprintf(&b, "\n## Model usage\n\n| Stage | Requests | Tokens | Records |\n|---|---:|---:|---|\n| compare | %v | %v | %v |\n",
+						cmpCost["requests"], cmpCost["total_tokens"], cmpCost["records"])
+				}
+			}
+			return report, b.String(), f, result, nil
+		}
 		return nil, "", f, result, errors.New("incomplete experiment")
 	}
 	report := f.build(state, result)
@@ -317,12 +370,18 @@ func buildReportData(state string) (Object, string, reportFacts, Object, error) 
 	costs := report["costs"].(Object)
 	dev := costs["development"].(Object)
 	b.WriteString("## Model usage\n\n| Stage | Requests | Tokens | Records |\n|---|---:|---:|---|\n")
-	for _, name := range []string{"access_checks", "baseline", "developer_agent", "runs", "delivery_trials"} {
+	for _, name := range []string{"access_checks", "baseline", "developer_agent", "runs", "delivery_trials", "compare"} {
 		row, ok := costs[name].(Object)
 		if !ok {
+			if name == "compare" {
+				continue
+			}
 			row = dev[name].(Object)
 		}
 		fmt.Fprintf(&b, "| %s | %v | %v | %v |\n", name, row["requests"], row["total_tokens"], row["records"])
+	}
+	if bench, ok := report["benchmark"].(Object); ok {
+		formatBenchmarkMarkdown(&b, bench)
 	}
 	fmt.Fprintf(&b, "\nDevelopment: %.3f seconds, records %v.\n", f.seconds, f.refs["sessions"])
 	if research, ok := report["development"].(Object)["researcher"].(Object); ok {

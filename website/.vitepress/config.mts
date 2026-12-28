@@ -13,6 +13,7 @@ export default defineConfig({
     nav: [
       { text: '快速上手', link: '/tutorials/quickstart' },
       { text: '接入项目', link: '/tutorials/connect' },
+      { text: '接入 Benchmark', link: '/tutorials/benchmark' },
       { text: '命令速查', link: '/reference/cli' },
       { text: '参与开发', link: 'https://github.com/Xi0ng-Jun/harness-builder/blob/main/CONTRIBUTING.md' }
     ],
@@ -33,6 +34,7 @@ export default defineConfig({
           { text: '准备案例和评分规则', link: '/modules/tasks' },
           { text: '接入文件或表格', link: '/tutorials/connect' },
           { text: '接入已有程序', link: '/modules/products' },
+          { text: '接入通用 Benchmark', link: '/tutorials/benchmark' },
           { text: '运行一次优化', link: '/modules/optimization' },
           { text: '看结果、导出和回退', link: '/modules/results' }
         ]

@@ -72,10 +72,10 @@ const help = `hb-host [--json] COMMAND [OPTIONS]
   [--state DIR] study plan | run | status | seal | results | exam  Paired studies
   study plan [--pairs N] [--experience DIR | --researcher DIR | --compare-tool TOOL]
   study run --accept-plan ID  Run or resume approved rounds
-  bench prepare --adapter DIR --source DIR --out DIR [--allow-dynamic] [--require-disjoint-groups]
-  bench check --pack DIR [--conformance all|none] [--sample FILE] [--allow-dynamic]
-  bench rescore --source-state DIR --pack DIR --out DIR [--accept-plan ID]
-  [--state DIR] compare plan | run [--ack-skew BLOCK_ID] | status | results [--format jsonl]
+  bench prepare --adapter DIR --source DIR --out DIR [--allow-dynamic] [--require-disjoint-groups] [--timeout DURATION]
+  bench check --pack DIR [--conformance all|none] [--sample FILE] [--allow-dynamic] [--proof-dir DIR] [--out FILE] [--timeout DURATION]
+  bench rescore (--source-state DIR | --external-manifest FILE | --import FILE) --pack DIR --out DIR [--accept-plan ID]
+  [--site PATH] [--state DIR] compare plan --spec FILE | compare run [--spec FILE] [--accept-plan ID] [--ack-skew BLOCK_ID] [--operator NAME] | compare status | compare results [--format json|jsonl]
   exam-server pack | grant | serve | export  Independent blind exam domain
   --scenario DIR --state DIR plan|check|limits|add-material|baseline|develop|deliver|go
   --state DIR status|results|report|verify|export DEST|archive DEST|stop  Legacy state commands
