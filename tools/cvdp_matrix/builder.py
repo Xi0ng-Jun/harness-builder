@@ -14,6 +14,7 @@ from . import (
     CLAUDE_IMAGE, CLAUDE_MAX_OUTPUT_TOKENS, CVDP_BENCH_COMMIT, DSH_IMAGE,
     EFFORT, GATEWAY_WAIT_SHARE_MAX, SIM_IMAGE, STOP_GRACE_SECONDS, TASKSETS,
 )
+from .bootstrap import PLAN_SCHEMA_VERSION
 from .templates_common import COMMON_PY, ENTER_PY, FORWARD_PY, ISOLATION_PY, SCORE_PY
 from .templates_developers import DEV_CONTAINER_PY
 from .templates_invalid import INVALID_PY
@@ -97,14 +98,25 @@ def check_host_assets(hb_host: Path, cvdp_data_root: Path, taskset_name: str, *,
     spec = TASKSETS[taskset_name]
     tasks_root = cvdp_data_root / "tasks" / taskset_name
     ref_root = cvdp_data_root / "references" / taskset_name
-    if not (tasks_root / ".materialized.json").is_file() or not (ref_root / "ref/submission/code").is_dir():
+    marker_path = tasks_root / ".materialized.json"
+    if not marker_path.is_file() or not (ref_root / "ref/submission/code").is_dir():
         raise RuntimeError(f"Missing materialized tasks/references under {cvdp_data_root}; run `bootstrap` first")
+    try:
+        marker_meta = json.loads(marker_path.read_text("utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Unreadable .materialized.json under {tasks_root}") from exc
+    if marker_meta.get("plan_schema") != PLAN_SCHEMA_VERSION:
+        raise RuntimeError(
+            f"Stale materialized tasks at {tasks_root} (plan_schema={marker_meta.get('plan_schema')!r}, "
+            f"expected {PLAN_SCHEMA_VERSION}); re-run `bootstrap` into a fresh cvdp-data-root"
+        )
     facts = {
         "hb_host_sha256": hashlib.sha256(hb_host.read_bytes()).hexdigest(),
         "hb_host_version": sys_info.get("version"),
         "taskset": taskset_name,
         "dataset_sha256": spec["sha256"],
         "cvdp_bench_commit": CVDP_BENCH_COMMIT,
+        "plan_schema": PLAN_SCHEMA_VERSION,
     }
     if require_docker:
         for label, img in (("sim_image_id", SIM_IMAGE), ("claude_image_id", CLAUDE_IMAGE), ("dsh_image_id", DSH_IMAGE)):

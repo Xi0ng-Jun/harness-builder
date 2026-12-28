@@ -28,6 +28,7 @@ PERM_FIX_SH = (
     "-o -type f ! -perm -044 -o -type f -perm /111 ! -perm -011 \\) "
     "-exec chmod a+rX {} + 2>/dev/null || true"
 )
+PLAN_SCHEMA_VERSION = 2
 
 
 def _sha256(path: Path) -> str:
@@ -161,6 +162,102 @@ def _load_yaml_services(compose_text: str, sim_image: str | None = None) -> dict
         return json.loads(out)
 
 
+def build_service_plans(
+    tid: str,
+    harness: dict,
+    *,
+    heavy: bool,
+    sim_image: str | None = None,
+) -> list[dict]:
+    """Compile verifier service plans matching official CVDP v1.2.2 Repository / AgenticRepository."""
+    dc = _load_yaml_services(harness["docker-compose.yml"], sim_image=sim_image)
+    wdir = "/rundir" if heavy else "/code/rundir"
+    services: list[dict] = []
+    # Preserve YAML declaration order (official repository.py:1221 iterates data["services"].keys()).
+    for sname, scfg in (dc.get("services") or {}).items():
+        scfg = scfg or {}
+        env_map: dict[str, str] = {}
+        ef_list = scfg.get("env_file") or []
+        if isinstance(ef_list, str):
+            ef_list = [ef_list]
+        for ef in ef_list:
+            ef_rel = ef.removeprefix("./")
+            if ef_rel in harness and harness[ef_rel] is not None:
+                env_map.update(_parse_dotenv(harness[ef_rel]))
+        inline_env = scfg.get("environment") or {}
+        if isinstance(inline_env, list):
+            for item in inline_env:
+                if "=" in str(item):
+                    k, v = str(item).split("=", 1)
+                    env_map[k] = v
+        elif isinstance(inline_env, dict):
+            for k, v in inline_env.items():
+                env_map[str(k)] = str(v)
+        cmd = scfg.get("command")
+        argv = shlex.split(cmd) if isinstance(cmd, str) else [str(x) for x in (cmd or [])]
+        if not argv:
+            raise RuntimeError(f"{tid}/{sname}: empty verifier command")
+        services.append({"name": sname, "argv": argv, "environment": env_map, "workdir": wdir})
+    if not services:
+        raise RuntimeError(f"{tid}: no services found in docker-compose.yml")
+    return services
+
+
+def validate_service_plans(tid: str, services: list[dict], *, heavy: bool) -> list[dict]:
+    expected_wdir = "/rundir" if heavy else "/code/rundir"
+    if not isinstance(services, list) or not services:
+        raise RuntimeError(f"{tid}: invalid or empty service plan list")
+    for svc in services:
+        if svc.get("workdir") != expected_wdir:
+            raise RuntimeError(
+                f"{tid}/{svc.get('name')}: contradictory workdir {svc.get('workdir')!r}, expected {expected_wdir!r}"
+            )
+        if not svc.get("name") or not svc.get("argv"):
+            raise RuntimeError(f"{tid}: malformed service entry {svc!r}")
+    return services
+
+
+def compile_all_verifier_plans(
+    repo_root: Path,
+    out_path: Path | None = None,
+    *,
+    sim_image: str | None = None,
+) -> dict[str, list[dict]]:
+    """Non-destructively compile canonical v2 verifier plans for all 167 tasks from bundled assets."""
+    assets_dir = Path(__file__).resolve().parent / "assets"
+    all_plans: dict[str, list[dict]] = {}
+    for taskset_name, spec in TASKSETS.items():
+        manifest = tomllib.loads(
+            (repo_root / "src/harness_builder/tasksets" / f"{taskset_name}.toml").read_text("utf-8")
+        )
+        wanted_ids = set(manifest["sets"]["practice"]) | set(manifest["sets"]["exam"])
+        gz_asset = assets_dir / (spec["jsonl"] + ".gz")
+        raw_bytes = gzip.decompress(gz_asset.read_bytes())
+        got_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if got_sha != spec["sha256"]:
+            raise RuntimeError(f"{gz_asset}: SHA-256 mismatch ({got_sha} != {spec['sha256']})")
+        for line in raw_bytes.decode("utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            tid = row["id"]
+            if tid in wanted_ids:
+                all_plans[tid] = build_service_plans(
+                    tid, row.get("harness") or {}, heavy=bool(spec["heavy"]), sim_image=sim_image,
+                )
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = (json.dumps(dict(sorted(all_plans.items())), indent=2) + "\n").encode("utf-8")
+        if out_path.suffix == ".gz":
+            buf = io.BytesIO()
+            with gzip.GzipFile(filename="verifier_plans.json", mode="wb", fileobj=buf, mtime=0) as gz:
+                gz.write(payload)
+            out_path.write_bytes(buf.getvalue())
+        else:
+            out_path.write_bytes(payload)
+    return dict(sorted(all_plans.items()))
+
+
 def _copy_repo_tree(
     src_dir: Path,
     dst_dir: Path,
@@ -271,7 +368,11 @@ def materialize_taskset(
     marker = out_root / ".materialized.json"
     if marker.is_file():
         meta = json.loads(marker.read_text("utf-8"))
-        if meta.get("sha256") == spec["sha256"] and meta.get("count") == len(wanted_ids):
+        if (
+            meta.get("sha256") == spec["sha256"]
+            and meta.get("count") == len(wanted_ids)
+            and meta.get("plan_schema") == PLAN_SCHEMA_VERSION
+        ):
             return out_root
 
     if out_root.exists():
@@ -335,43 +436,25 @@ def materialize_taskset(
             shutil.copy2(ver_dir / "harness_library.py", ver_dir / "src/harness_library.py")
 
         if tid in precompiled_plans:
-            services = precompiled_plans[tid]
+            services = validate_service_plans(tid, precompiled_plans[tid], heavy=bool(spec["heavy"]))
         else:
-            dc = _load_yaml_services(harness["docker-compose.yml"], sim_image=sim_image)
-            services = []
-            for sname in sorted((dc.get("services") or {})):
-                scfg = dc["services"][sname]
-                env_map: dict[str, str] = {}
-                ef_list = scfg.get("env_file") or []
-                if isinstance(ef_list, str):
-                    ef_list = [ef_list]
-                for ef in ef_list:
-                    ef_rel = ef.removeprefix("./")
-                    if ef_rel in harness and harness[ef_rel] is not None:
-                        env_map.update(_parse_dotenv(harness[ef_rel]))
-                inline_env = scfg.get("environment") or {}
-                if isinstance(inline_env, list):
-                    for item in inline_env:
-                        if "=" in str(item):
-                            k, v = str(item).split("=", 1)
-                            env_map[k] = v
-                elif isinstance(inline_env, dict):
-                    for k, v in inline_env.items():
-                        env_map[str(k)] = str(v)
-                raw_wdir = (scfg.get("working_dir") or "/code/rundir").rstrip("/") or "/code/rundir"
-                wdir = "/rundir" if (spec["heavy"] and raw_wdir == "/rundir") else "/code/rundir"
-                cmd = scfg.get("command")
-                argv = shlex.split(cmd) if isinstance(cmd, str) else [str(x) for x in (cmd or [])]
-                if not argv:
-                    raise RuntimeError(f"{tid}/{sname}: empty verifier command")
-                services.append({"name": sname, "argv": argv, "environment": env_map, "workdir": wdir})
+            services = build_service_plans(tid, harness, heavy=bool(spec["heavy"]), sim_image=sim_image)
         (ver_dir / "plan.json").write_text(
-            json.dumps({"task_id": tid, "heavy": spec["heavy"], "services": services}, indent=2) + "\n",
+            json.dumps(
+                {"task_id": tid, "heavy": spec["heavy"], "plan_schema": PLAN_SCHEMA_VERSION, "services": services},
+                indent=2,
+            ) + "\n",
             encoding="utf-8",
         )
 
     _prepare_reference_fixtures(cvdp_data_root, taskset_name, out_root, bundles_dir)
-    marker.write_text(json.dumps({"sha256": spec["sha256"], "count": len(wanted_ids)}, indent=2) + "\n")
+    marker.write_text(
+        json.dumps(
+            {"sha256": spec["sha256"], "count": len(wanted_ids), "plan_schema": PLAN_SCHEMA_VERSION},
+            indent=2,
+        ) + "\n",
+        encoding="utf-8",
+    )
     return out_root
 
 

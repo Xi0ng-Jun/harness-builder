@@ -169,6 +169,48 @@ COMPILE_ERR_RE = re.compile(
     r"(?:syntax error|Error-\\[|%Error|elaboration failed|iverilog.*failed|CalledProcessError.*iverilog|CalledProcessError.*verilator)",
     re.IGNORECASE,
 )
+TEST_FAIL_BANNER_RE = re.compile(r"\\bTESTS?\\s+FAILED\\b(?!\\s*[:=]\\s*0\\b)", re.IGNORECASE)
+ZERO_TEST_FAIL_RE = re.compile(r"\\b(?:0|no|zero)\\s+tests?\\s+failed\\b", re.IGNORECASE)
+COCOTB_FAIL_SUMMARY_RE = re.compile(r"TESTS=\\d+\\s+PASS=\\d+\\s+FAIL=[1-9]\\d*\\s+SKIP=\\d+")
+PYTEST_FAIL_SUMMARY_RE = re.compile(r"^=+.*\\b[1-9]\\d*\\s+(?:failed|errors?)\\b.*=+\\s*$")
+IVERILOG_ERR_LINE_RE = re.compile(
+    r"^(?:[^\\n]+:\\d+:\\s*(?:syntax\\s+error\\b|error:(?!\\s*0\\b)).*|I\\s+give\\s+up\\.\\s*|"
+    r".*\\b(?:\\d+\\s+error\\(s\\)\\s+during\\s+elaboration|elaboration\\s+failed|Unable\\s+to\\s+open\\s+input\\s+file)\\b.*)$",
+    re.IGNORECASE,
+)
+HARD_SIM_FAIL_LINE_RE = re.compile(
+    r"^\\s*(?:%Error(?:-|\\b).*|\\*\\*\\s*Fatal\\b.*|ASSERT(?:ION)?\\s+FAIL(?:ED|URE)?\\b.*)$"
+)
+GENERIC_SV_ERROR_LINE_RE = re.compile(
+    r"^\\s*(?:ERROR:\\s+(?!0\\b)\\S+.*|\\*\\*\\s*Error\\b.*)$"
+)
+
+
+def detect_log_failure_banner(raw: str) -> str | None:
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    for ln in lines:
+        scrubbed = ZERO_TEST_FAIL_RE.sub("", ln)
+        if TEST_FAIL_BANNER_RE.search(scrubbed):
+            return redact_log(ln, max_chars=240)
+    coco = COCOTB_SUMMARY_RE.findall(raw)
+    authoritative_cocotb_pass = (
+        bool(coco)
+        and sum(int(m[1]) for m in coco) > 0
+        and all(int(m[2]) == 0 for m in coco)
+    )
+    ordered_rxs = [
+        COCOTB_FAIL_SUMMARY_RE,
+        PYTEST_FAIL_SUMMARY_RE,
+        IVERILOG_ERR_LINE_RE,
+        HARD_SIM_FAIL_LINE_RE,
+    ]
+    if not authoritative_cocotb_pass:
+        ordered_rxs.append(GENERIC_SV_ERROR_LINE_RE)
+    for rx in ordered_rxs:
+        for ln in lines:
+            if rx.search(ln):
+                return redact_log(ln, max_chars=240)
+    return None
 
 
 def project(src: Path, dst: Path) -> None:
@@ -236,7 +278,8 @@ def main():
     verify_dir.mkdir(parents=True, exist_ok=True)
     if missing_sub:
         metrics = {
-            "task_id": task, "score": 0.0, "compile_ok": 0,
+            "task_id": task, "score": 0.0, "strict_functional_score": 0.0,
+            "log_failure_banner": None, "compile_ok": 0,
             "passed_tests": 0, "total_tests": 0, "test_pass_rate": 0.0,
             "services_passed": 0, "services_total": 0,
             "failure_kind": "missing_submission", "status": "ok", "evaluation_error": False,
@@ -253,12 +296,20 @@ def main():
     work_code = root / "work/code"
     work_rundir = root / "work/rundir"
     if is_heavy:
-        (work_code / "rundir").mkdir(parents=True, exist_ok=True)
+        work_code.mkdir(parents=True, exist_ok=True)
     else:
         for std in ("docs", "rtl", "verif", "rundir", "src"):
             (work_code / std).mkdir(parents=True, exist_ok=True)
     (work_rundir / "harness").mkdir(parents=True, exist_ok=True)
     c.copy_regular_tree(sub_code, work_code)
+    if is_heavy:
+        # Official AgenticRepository mounts /rundir cleanly from harness rundir;
+        # never mix solver build clutter under sub_code/rundir into /rundir or /code/rundir.
+        if (work_code / "rundir").exists():
+            shutil.rmtree(work_code / "rundir")
+        (work_code / "rundir").mkdir(parents=True, exist_ok=True)
+        if (troot / "public/code/rundir").is_dir():
+            c.copy_regular_tree(troot / "public/code/rundir", work_code / "rundir")
     if (troot / "verifier/rundir").is_dir():
         c.copy_regular_tree(troot / "verifier/rundir", work_rundir)
 
@@ -272,8 +323,8 @@ def main():
 
     for svc in services:
         cname = f"hb-cvdp-score-{uuid4().hex[:14]}"
-        wdir = svc["workdir"]
-        home_dir = "/rundir" if wdir == "/rundir" else "/code/rundir"
+        wdir = "/rundir" if is_heavy else (svc.get("workdir") or "/code/rundir")
+        home_dir = "/rundir" if (is_heavy or wdir == "/rundir") else "/code/rundir"
         argv = [
             "docker", "run", "--rm", "--init", "--name", cname,
             "--network", "none", "--user", uid_gid,
@@ -338,9 +389,14 @@ def main():
     else:
         fkind = "assertion_or_sim_failure"
 
+    log_failure_banner = detect_log_failure_banner(full_log)
+    strict_functional_score = 1.0 if (all_ok and log_failure_banner is None) else 0.0
+
     metrics = {
         "task_id": task,
         "score": 1.0 if all_ok else 0.0,
+        "strict_functional_score": strict_functional_score,
+        "log_failure_banner": log_failure_banner,
         "compile_ok": 0 if compile_failed else 1,
         "passed_tests": pass_t,
         "total_tests": total_t,

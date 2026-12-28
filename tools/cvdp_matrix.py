@@ -21,7 +21,9 @@ from cvdp_matrix import (  # noqa: E402
     CLAUDE_IMAGE, CLAUDE_MAX_OUTPUT_TOKENS, DEFAULT_MODEL, DSH_IMAGE,
     EFFORT, EXPERIMENTS, GATEWAY_WAIT_SHARE_MAX, SMOKE_AGENT_SECONDS, TASKSETS,
 )
-from cvdp_matrix.bootstrap import ensure_cvdp_images, ensure_hb_host_binary, materialize_taskset  # noqa: E402
+from cvdp_matrix.bootstrap import (  # noqa: E402
+    compile_all_verifier_plans, ensure_cvdp_images, ensure_hb_host_binary, materialize_taskset,
+)
 from cvdp_matrix.builder import (  # noqa: E402
     assemble_scenario, check_host_assets, copy_clean_tree, ensure_dev_image, load_cvdp_split,
 )
@@ -121,6 +123,12 @@ def qualify_and_plan_id(hb_host: Path, scen: Path, state: Path, *, baseline_only
 
 
 def cmd_bootstrap(args):
+    if getattr(args, "plan_only_out", None):
+        out_p = Path(args.plan_only_out).expanduser().resolve()
+        plans = compile_all_verifier_plans(REPO_ROOT, out_p)
+        n_svc = sum(len(v) for v in plans.values())
+        print(f"  [ok] compiled {len(plans)} task plans ({n_svc} services) -> {out_p}")
+        return
     exp_root, cvdp_data, _, hb_host = resolve_paths(args, require_existing_exp=False)
     print("=== 0. Ensuring Static hb-host Binary ===")
     hb_built = ensure_hb_host_binary(REPO_ROOT, hb_host, force=args.rebuild_hb_host)
@@ -201,9 +209,13 @@ def cmd_prepare(args):
         spec = EXPERIMENTS[key]
         rdir = exp_root / "runs" / spec["slug"]
         sdir = state_root / spec["slug"]
-        if sdir.exists() and args.clean_state:
-            subprocess.run(["chmod", "-R", "u+w", str(sdir)], check=False)
-            shutil.rmtree(sdir)
+        if args.clean_state:
+            if sdir.exists():
+                subprocess.run(["chmod", "-R", "u+w", str(sdir)], check=False)
+                shutil.rmtree(sdir)
+            if (rdir / "exported").exists():
+                subprocess.run(["chmod", "-R", "u+w", str(rdir / "exported")], check=False)
+                shutil.rmtree(rdir / "exported")
         if spec["kind"] == "baseline":
             assemble_scenario(rdir / "practice-scenario", solver=spec["solver"], developer=None,
                               practice_ids=practice_ids, exam_ids=exam_ids, copy_practice_files=False, **common_kw)
@@ -326,12 +338,71 @@ def cmd_smoke(args):
     print("\nALL SMOKE CHECKS PASSED. Safe to run `launch`.")
 
 
-def _spawn_detached(script_body: str, log_file: Path) -> int:
+def _is_populated_state_dir(sdir: Path) -> bool:
+    if not sdir.exists():
+        return False
+    candidates = [sdir]
+    if sdir.is_dir():
+        candidates.extend(p for p in sdir.iterdir() if p.is_dir())
+    for cand in candidates:
+        if (
+            (cand / "ledger_events.jsonl").is_file()
+            or (cand / "ledger/ledger.jsonl").is_file()
+            or (cand / "dev/runs").is_dir()
+            or (cand / "dev/scores").is_dir()
+            or (cand / "sessions").is_dir()
+        ):
+            return True
+    return False
+
+
+def _fresh_export_harness(hb_host: Path, dev_state: str | Path, export_dir: Path) -> Path:
+    export_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_export = export_dir.parent / f".{export_dir.name}.tmp.{os.getpid()}"
+    if tmp_export.exists():
+        subprocess.run(["chmod", "-R", "u+w", str(tmp_export)], check=False)
+        shutil.rmtree(tmp_export)
+    try:
+        hb_json(hb_host, "--state", str(dev_state), "export", str(tmp_export))
+        if not (tmp_export / "harness").is_dir():
+            raise RuntimeError(f"hb-host export into {tmp_export} did not produce harness/")
+        if export_dir.exists():
+            subprocess.run(["chmod", "-R", "u+w", str(export_dir)], check=False)
+            shutil.rmtree(export_dir)
+        tmp_export.replace(export_dir)
+    finally:
+        if tmp_export.exists():
+            subprocess.run(["chmod", "-R", "u+w", str(tmp_export)], check=False)
+            shutil.rmtree(tmp_export, ignore_errors=True)
+    return export_dir / "harness"
+
+
+def _exit_marker_path(logs_dir: Path, slug: str) -> Path:
+    return logs_dir / f"{slug}.exit.json"
+
+
+def _spawn_detached(script_body: str, log_file: Path, exit_status_file: Path | None = None) -> int:
     log_file.parent.mkdir(parents=True, exist_ok=True)
+    if exit_status_file is not None:
+        exit_status_file.parent.mkdir(parents=True, exist_ok=True)
+        exit_status_file.unlink(missing_ok=True)
+        st_quoted = str(exit_status_file.resolve()).replace("'", "'\"'\"'")
+        wrapped_body = (
+            f"_hb_status_file='{st_quoted}'\n"
+            '_hb_on_exit() {\n'
+            '  local rc=$?\n'
+            '  printf \'{"exit_code": %d, "finished_at": "%s"}\\n\' "$rc" "$(date -u +%FT%TZ)" > "${_hb_status_file}.tmp" '
+            '&& mv -f "${_hb_status_file}.tmp" "${_hb_status_file}"\n'
+            '}\n'
+            'trap _hb_on_exit EXIT\n'
+            + script_body
+        )
+    else:
+        wrapped_body = script_body
     env = _hb_env()
     with log_file.open("ab") as out:
         p = subprocess.Popen(
-            ["bash", "-euo", "pipefail", "-c", script_body],
+            ["bash", "-euo", "pipefail", "-c", wrapped_body],
             env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
             start_new_session=True,
         )
@@ -363,7 +434,7 @@ def cmd_launch(args):
             f'"{hb_host}" --json --scenario "{ex["scenario"]}" --state "{ex["state"]}" {ex_cmd}\n'
         )
         log_path = logs_dir / f"{slug}.log"
-        pid = _spawn_detached(script, log_path)
+        pid = _spawn_detached(script, log_path, exit_status_file=_exit_marker_path(logs_dir, slug))
         print(f"Started {args.exp} ({slug}, exam_repeats={ex_rep}) in background: PID={pid}, log={log_path}")
         return
 
@@ -392,7 +463,7 @@ def cmd_launch(args):
         f'{exam_cmd}\n'
     )
     log_path = logs_dir / f"{slug}-dev.log"
-    pid = _spawn_detached(script, log_path)
+    pid = _spawn_detached(script, log_path, exit_status_file=_exit_marker_path(logs_dir, slug))
     print(f"Started {args.exp} ({slug}) in COLD-START mode (auto_exam={args.auto_exam}, with_practice={args.with_practice}): PID={pid}, log={log_path}")
 
 
@@ -408,8 +479,7 @@ def cmd_launch_exam(args):
     repeats = int(args.repeats if args.repeats is not None else entry.get("exam_repeats", 3))
     rdir = exp_root / "runs" / spec["slug"]
     export_dir = rdir / "exported"
-    if not (export_dir / "harness").is_dir():
-        hb_json(hb_host, "--state", entry["dev"]["state"], "export", str(export_dir))
+    harness_dir = _fresh_export_harness(hb_host, entry["dev"]["state"], export_dir)
 
     practice_ids, exam_ids, groups = load_cvdp_split(REPO_ROOT, taskset_name)
     dsh_stock_shared = exp_root / "shared/dsh-v0-stock"
@@ -420,7 +490,7 @@ def cmd_launch_exam(args):
         practice_ids=exam_ids, exam_ids=practice_ids, groups=groups,
         cvdp_data_root=cvdp_data, hb_host=hb_host, dsh_stock_shared=dsh_stock_shared,
         dev_images={}, model=manifest["model"], url_env=url_env, key_env=key_env,
-        exam_repeats=repeats, copy_practice_files=False, harness_src=export_dir / "harness",
+        exam_repeats=repeats, copy_practice_files=False, harness_src=harness_dir,
     )
     eid = qualify_and_plan_id(hb_host, exam_scen, exam_state, baseline_only=True, repeats=repeats)
     run_argv = ("baseline", "--repeats", str(repeats), "--accept-plan", eid) if repeats > 1 else ("go", "--until", "baseline", "--accept-plan", eid)
@@ -429,7 +499,10 @@ def cmd_launch_exam(args):
         print(f"Finished {len(exam_ids)}-task unseen exam (x{repeats}) for {args.exp} ({spec['slug']}).")
     else:
         log_p = exp_root / "logs" / f"{spec['slug']}-exam.log"
-        pid = _spawn_detached(f'"{hb_host}" --json --scenario "{exam_scen}" --state "{exam_state}" ' + " ".join(f'"{a}"' for a in run_argv), log_p)
+        pid = _spawn_detached(
+            f'"{hb_host}" --json --scenario "{exam_scen}" --state "{exam_state}" ' + " ".join(f'"{a}"' for a in run_argv),
+            log_p, exit_status_file=_exit_marker_path(exp_root / "logs", f"{spec['slug']}-exam"),
+        )
         print(f"Started {len(exam_ids)}-task unseen exam (x{repeats}) for {args.exp}: PID={pid}, log={log_p}")
 
     if args.with_practice:
@@ -440,7 +513,7 @@ def cmd_launch_exam(args):
             practice_ids=practice_ids, exam_ids=exam_ids, groups=groups,
             cvdp_data_root=cvdp_data, hb_host=hb_host, dsh_stock_shared=dsh_stock_shared,
             dev_images={}, model=manifest["model"], url_env=url_env, key_env=key_env,
-            copy_practice_files=False, harness_src=export_dir / "harness",
+            copy_practice_files=False, harness_src=harness_dir,
         )
         pid_p = qualify_and_plan_id(hb_host, p_scen, p_state, baseline_only=True, repeats=1)
         if args.foreground:
@@ -448,7 +521,10 @@ def cmd_launch_exam(args):
             print(f"Finished {len(practice_ids)}-task practice re-eval for {args.exp}.")
         else:
             log_p2 = exp_root / "logs" / f"{spec['slug']}-practice-eval.log"
-            pid2 = _spawn_detached(f'"{hb_host}" --json --scenario "{p_scen}" --state "{p_state}" go --until baseline --accept-plan "{pid_p}"', log_p2)
+            pid2 = _spawn_detached(
+                f'"{hb_host}" --json --scenario "{p_scen}" --state "{p_state}" go --until baseline --accept-plan "{pid_p}"',
+                log_p2, exit_status_file=_exit_marker_path(exp_root / "logs", f"{spec['slug']}-practice-eval"),
+            )
             print(f"Started {len(practice_ids)}-task practice re-eval for {args.exp}: PID={pid2}, log={log_p2}")
 
 
@@ -458,6 +534,19 @@ def cmd_prepare_transfer(args):
     exp_dir = Path(args.experience).resolve(strict=True)
     if not exp_dir.is_dir() or exp_dir.is_symlink():
         sys.exit(f"Audited experience path must be an ordinary directory: {exp_dir}")
+    clean_state = bool(getattr(args, "clean_state", False))
+    populated_existing: list[Path] = []
+    for idx in range(1, args.pairs + 1):
+        for arm in ("control", "treatment"):
+            sdir_chk = state_root / f"transfer-pair{idx}-{arm}"
+            if _is_populated_state_dir(sdir_chk):
+                populated_existing.append(sdir_chk)
+    if populated_existing and not clean_state:
+        joined = ", ".join(str(p) for p in populated_existing)
+        raise RuntimeError(
+            f"Refusing to clobber existing populated transfer state directory without --clean-state: {joined}"
+        )
+
     taskset_name = args.taskset
     spec_ts = TASKSETS[taskset_name]
     repeats = int(args.exam_repeats if args.exam_repeats is not None else spec_ts["exam_repeats"])
@@ -478,8 +567,14 @@ def cmd_prepare_transfer(args):
             slug = f"transfer-{pair_key}-{arm}"
             rdir = exp_root / "runs" / slug
             sdir = state_root / slug
-            if sdir.exists():
-                subprocess.run(["chmod", "-R", "u+w", str(sdir)], check=False)
+            if clean_state:
+                if sdir.exists():
+                    subprocess.run(["chmod", "-R", "u+w", str(sdir)], check=False)
+                    shutil.rmtree(sdir)
+                if (rdir / "exported").exists():
+                    subprocess.run(["chmod", "-R", "u+w", str(rdir / "exported")], check=False)
+                    shutil.rmtree(rdir / "exported")
+            elif sdir.exists() and not _is_populated_state_dir(sdir):
                 shutil.rmtree(sdir)
             assemble_scenario(
                 rdir / "dev-scenario", taskset_name=taskset_name,
@@ -541,7 +636,7 @@ def cmd_launch_transfer(args):
                 f'{run_exam_snippet}\n'
             )
             log_p = exp_root / "logs" / f"{slug}.log"
-            pid = _spawn_detached(script, log_p)
+            pid = _spawn_detached(script, log_p, exit_status_file=_exit_marker_path(exp_root / "logs", slug))
             print(f"Started {pkey}/{arm} ({slug}, auto_exam={args.auto_exam}, with_practice={args.with_practice}): PID={pid}, log={log_p}")
 
 
@@ -556,8 +651,7 @@ def cmd_launch_transfer_exam(args):
     repeats = int(args.repeats if args.repeats is not None else tm.get("exam_repeats", 3))
     rdir = exp_root / "runs" / slug
     export_dir = rdir / "exported"
-    if not (export_dir / "harness").is_dir():
-        hb_json(hb_host, "--state", cell["state"], "export", str(export_dir))
+    harness_dir = _fresh_export_harness(hb_host, cell["state"], export_dir)
 
     practice_ids, exam_ids, groups = load_cvdp_split(REPO_ROOT, taskset_name)
     dsh_stock_shared = exp_root / "shared/dsh-v0-stock"
@@ -568,7 +662,7 @@ def cmd_launch_transfer_exam(args):
         practice_ids=exam_ids, exam_ids=practice_ids, groups=groups,
         cvdp_data_root=cvdp_data, hb_host=hb_host, dsh_stock_shared=dsh_stock_shared,
         dev_images={}, model=tm["model"], url_env=url_env, key_env=key_env,
-        exam_repeats=repeats, copy_practice_files=False, harness_src=export_dir / "harness",
+        exam_repeats=repeats, copy_practice_files=False, harness_src=harness_dir,
     )
     eid = qualify_and_plan_id(hb_host, exam_scen, exam_state, baseline_only=True, repeats=repeats)
     run_argv = ("baseline", "--repeats", str(repeats), "--accept-plan", eid) if repeats > 1 else ("go", "--until", "baseline", "--accept-plan", eid)
@@ -577,7 +671,10 @@ def cmd_launch_transfer_exam(args):
         print(f"Finished {len(exam_ids)}-task unseen exam (x{repeats}) for {pkey}/{args.arm} ({slug}).")
     else:
         log_p = exp_root / "logs" / f"{slug}-exam.log"
-        pid = _spawn_detached(f'"{hb_host}" --json --scenario "{exam_scen}" --state "{exam_state}" ' + " ".join(f'"{a}"' for a in run_argv), log_p)
+        pid = _spawn_detached(
+            f'"{hb_host}" --json --scenario "{exam_scen}" --state "{exam_state}" ' + " ".join(f'"{a}"' for a in run_argv),
+            log_p, exit_status_file=_exit_marker_path(exp_root / "logs", f"{slug}-exam"),
+        )
         print(f"Started {len(exam_ids)}-task unseen exam (x{repeats}) for {pkey}/{args.arm}: PID={pid}, log={log_p}")
 
     if args.with_practice:
@@ -588,7 +685,7 @@ def cmd_launch_transfer_exam(args):
             practice_ids=practice_ids, exam_ids=exam_ids, groups=groups,
             cvdp_data_root=cvdp_data, hb_host=hb_host, dsh_stock_shared=dsh_stock_shared,
             dev_images={}, model=tm["model"], url_env=url_env, key_env=key_env,
-            copy_practice_files=False, harness_src=export_dir / "harness",
+            copy_practice_files=False, harness_src=harness_dir,
         )
         pid_p = qualify_and_plan_id(hb_host, p_scen, p_state, baseline_only=True, repeats=1)
         if args.foreground:
@@ -596,7 +693,10 @@ def cmd_launch_transfer_exam(args):
             print(f"Finished {len(practice_ids)}-task practice re-eval for {pkey}/{args.arm} ({slug}).")
         else:
             log_p2 = exp_root / "logs" / f"{slug}-practice-eval.log"
-            pid2 = _spawn_detached(f'"{hb_host}" --json --scenario "{p_scen}" --state "{p_state}" go --until baseline --accept-plan "{pid_p}"', log_p2)
+            pid2 = _spawn_detached(
+                f'"{hb_host}" --json --scenario "{p_scen}" --state "{p_state}" go --until baseline --accept-plan "{pid_p}"',
+                log_p2, exit_status_file=_exit_marker_path(exp_root / "logs", f"{slug}-practice-eval"),
+            )
             print(f"Started {len(practice_ids)}-task practice re-eval for {pkey}/{args.arm}: PID={pid2}, log={log_p2}")
 
 
@@ -625,6 +725,129 @@ def cmd_status(args):
                 st = hb_json(hb_host, "--state", cell["state"], "status")
                 deliv = (st.get("delivery") or {}).get("delivered")
                 print(f"[transfer/{pkey}/{arm}] stage={st.get('stage')} delivered={deliv} active={bool(st.get('in_use') or st.get('go'))}")
+
+
+def _count_baseline_slots(state_dir: str | Path) -> int:
+    sd = Path(state_dir)
+    ledger_p = sd / "ledger/ledger.jsonl"
+    if not ledger_p.is_file():
+        ledger_p = sd / "ledger_events.jsonl"
+    if not ledger_p.is_file():
+        return 0
+    slots: set[tuple[str, int]] = set()
+    try:
+        for line in ledger_p.read_text("utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                ev = json.loads(s)
+            except ValueError:
+                continue
+            if ev.get("kind") != "baseline_run":
+                continue
+            data = ev.get("data") or {}
+            if isinstance(data, str):
+                try:
+                    data = json.loads(data)
+                except ValueError:
+                    continue
+            task = data.get("task")
+            rep = int(data.get("repeat") or 1)
+            if isinstance(task, str) and task:
+                slots.add((task, rep))
+    except OSError:
+        return 0
+    return len(slots)
+
+
+def _read_slug_exit_status(exp_root: Path, slug: str) -> dict:
+    logs_dir = exp_root / "logs"
+    marker = _exit_marker_path(logs_dir, slug)
+    exit_code: int | None = None
+    has_marker = False
+    if marker.is_file():
+        try:
+            obj = json.loads(marker.read_text("utf-8"))
+            if isinstance(obj.get("exit_code"), int):
+                exit_code = int(obj["exit_code"])
+                has_marker = True
+        except (OSError, ValueError):
+            pass
+    log_error = False
+    log_reason = None
+    for cand in (logs_dir / f"{slug}.log", logs_dir / f"{slug}-dev.log"):
+        if not cand.is_file():
+            continue
+        try:
+            txt = cand.read_text("utf-8", errors="replace")
+        except OSError:
+            continue
+        if '"code": "RUN_STOPPED"' in txt or '"ready": false' in txt or "access check " in txt and " failed" in txt:
+            log_error = True
+            for ln in txt.splitlines():
+                if "reason" in ln or "failed" in ln or "ERROR" in ln:
+                    log_reason = ln.strip()[:200]
+                    break
+    return {
+        "has_marker": has_marker,
+        "exit_code": exit_code,
+        "log_error": log_error,
+        "log_reason": log_reason,
+    }
+
+
+def _verify_wave_targets(exp_root: Path, targets: list[dict]) -> tuple[str, dict]:
+    per_slug: dict[str, dict] = {}
+    statuses: list[str] = []
+    for tgt in targets:
+        slug = tgt["slug"]
+        ex_info = _read_slug_exit_status(exp_root, slug)
+        exit_code = ex_info["exit_code"]
+        rc_ok = (exit_code == 0) if ex_info["has_marker"] else (not ex_info["log_error"])
+        st_rows = []
+        tot_obs = 0
+        tot_exp = 0
+        all_states_ok = True
+        for st in tgt["states"]:
+            obs = _count_baseline_slots(st["path"])
+            exp = int(st["expected_slots"])
+            ok = obs >= exp and exp > 0
+            if not ok:
+                all_states_ok = False
+            tot_obs += obs
+            tot_exp += exp
+            st_rows.append({
+                "label": st["label"],
+                "state": str(st["path"]),
+                "observed_slots": obs,
+                "expected_slots": exp,
+                "ok": ok,
+            })
+        if rc_ok and all_states_ok:
+            t_status = "completed"
+        elif tot_obs == 0:
+            t_status = "failed"
+        else:
+            t_status = "partial"
+        statuses.append(t_status)
+        per_slug[slug] = {
+            "status": t_status,
+            "exit_code": exit_code,
+            "has_exit_marker": ex_info["has_marker"],
+            "log_error": ex_info["log_error"],
+            "log_reason": ex_info["log_reason"],
+            "observed_slots": tot_obs,
+            "expected_slots": tot_exp,
+            "states": st_rows,
+        }
+    if statuses and all(s == "completed" for s in statuses):
+        wave_status = "completed"
+    elif statuses and all(s == "failed" for s in statuses):
+        wave_status = "failed"
+    else:
+        wave_status = "partial"
+    return wave_status, {"status": wave_status, "targets": per_slug}
 
 
 def _has_recorded_runs(state_dir: str | Path) -> bool:
@@ -742,12 +965,19 @@ def cmd_queue_weekend(args):
         return
 
     completed_waves: list[str] = []
+    partial_waves: list[str] = []
+    failed_waves: list[str] = []
+    wave_results: dict[str, dict] = {}
 
     def write_q(status: str, wave: str, active: dict | None = None) -> None:
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         payload = {
             "pid": os.getpid(), "status": status, "current_wave": wave,
-            "completed_waves": completed_waves, "active_slugs": active or {},
+            "completed_waves": completed_waves,
+            "partial_waves": partial_waves,
+            "failed_waves": failed_waves,
+            "wave_results": wave_results,
+            "active_slugs": active or {},
             "updated_at": now,
         }
         tmp = q_path.with_suffix(".json.tmp")
@@ -758,7 +988,24 @@ def cmd_queue_weekend(args):
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         print(f"[{now}] {msg}", flush=True)
 
+    def record_wave(wave_lbl: str, w_status: str, details: dict) -> None:
+        wave_results[wave_lbl] = details
+        if w_status == "completed":
+            completed_waves.append(wave_lbl)
+            log_msg(f"Completed {wave_lbl}.")
+        elif w_status == "partial":
+            partial_waves.append(wave_lbl)
+            log_msg(f"PARTIAL {wave_lbl}: {json.dumps(details, sort_keys=True)}")
+        else:
+            failed_waves.append(wave_lbl)
+            log_msg(f"FAILED {wave_lbl}: {json.dumps(details, sort_keys=True)}")
+
     log_msg("Weekend autopilot queue daemon started.")
+    tm_prac_ids, tm_exam_ids, _ = load_cvdp_split(REPO_ROOT, tm["taskset"])
+    tm_repeats = int(tm.get("exam_repeats", TASKSETS[tm["taskset"]]["exam_repeats"]))
+    exp_exam_slots = len(tm_exam_ids) * tm_repeats
+    exp_prac_slots = len(tm_prac_ids)
+
     pairs = sorted((tm.get("pairs") or {}).keys())
     for idx, pkey in enumerate(pairs, 1):
         pnum = int(pkey.removeprefix("pair"))
@@ -766,7 +1013,7 @@ def cmd_queue_weekend(args):
         active_now = [s for s in slugs if _active_slug_pids(exp_root, state_root, s)]
         done_now = [
             arm for arm in ("control", "treatment")
-            if _has_recorded_runs(tm["pairs"][pkey][arm]["exam_state"])
+            if _count_baseline_slots(tm["pairs"][pkey][arm]["exam_state"]) >= exp_exam_slots
         ]
         wave_lbl = f"Wave {idx}: Stage 2 {pkey} (control + treatment)"
         if not active_now and len(done_now) < 2:
@@ -781,18 +1028,34 @@ def cmd_queue_weekend(args):
         else:
             log_msg(f"Attaching to {wave_lbl} (active={active_now}, done={done_now}) ...")
         _wait_for_slugs(exp_root, state_root, slugs, write_q, wave_lbl)
-        completed_waves.append(wave_lbl)
-        log_msg(f"Completed {wave_lbl}.")
+        wave_targets = []
+        for arm in ("control", "treatment"):
+            cell = tm["pairs"][pkey][arm]
+            req_states = [{"label": "exam", "path": cell["exam_state"], "expected_slots": exp_exam_slots}]
+            if cell.get("practice_eval_state"):
+                req_states.append({"label": "practice_eval", "path": cell["practice_eval_state"], "expected_slots": exp_prac_slots})
+            wave_targets.append({"slug": cell["slug"], "states": req_states})
+        w_st, w_det = _verify_wave_targets(exp_root, wave_targets)
+        record_wave(wave_lbl, w_st, w_det)
 
     if not args.skip_baselines and (exp_root / "PREFLIGHT.json").is_file():
         pf = json.loads((exp_root / "PREFLIGHT.json").read_text("utf-8"))
+        pf_prac_ids, pf_exam_ids, _ = load_cvdp_split(REPO_ROOT, pf["taskset"])
         b_keys = [k for k in ("1a", "1c") if k in pf.get("experiments", {})]
         if b_keys:
             wave_b = f"Wave {len(pairs) + 1}: Stage 2 Stock v0 Baselines ({', '.join(k.upper() for k in b_keys)})"
             b_slugs = [EXPERIMENTS[k]["slug"] for k in b_keys]
+            b_targets = []
             for k in b_keys:
                 bslug = EXPERIMENTS[k]["slug"]
-                ex_done = _has_recorded_runs(pf["experiments"][k]["exam"]["state"])
+                b_entry = pf["experiments"][k]
+                b_rep = int(b_entry["exam"].get("repeats", pf.get("exam_repeats", 3)))
+                b_exp_exam = len(pf_exam_ids) * b_rep
+                b_exp_prac = len(pf_prac_ids) * int(b_entry["practice"].get("repeats", 1))
+                ex_done = (
+                    _count_baseline_slots(b_entry["exam"]["state"]) >= b_exp_exam
+                    and _count_baseline_slots(b_entry["practice"]["state"]) >= b_exp_prac
+                )
                 if not _active_slug_pids(exp_root, state_root, bslug) and not ex_done:
                     log_msg(f"Launching Stage 2 stock baseline {k.upper()} ({bslug}) ...")
                     l_ns = argparse.Namespace(
@@ -802,9 +1065,16 @@ def cmd_queue_weekend(args):
                     )
                     cmd_launch(l_ns)
                     time.sleep(2)
+                b_targets.append({
+                    "slug": bslug,
+                    "states": [
+                        {"label": "practice", "path": b_entry["practice"]["state"], "expected_slots": b_exp_prac},
+                        {"label": "exam", "path": b_entry["exam"]["state"], "expected_slots": b_exp_exam},
+                    ],
+                })
             _wait_for_slugs(exp_root, state_root, b_slugs, write_q, wave_b)
-            completed_waves.append(wave_b)
-            log_msg(f"Completed {wave_b}.")
+            wb_st, wb_det = _verify_wave_targets(exp_root, b_targets)
+            record_wave(wave_b, wb_st, wb_det)
 
     if args.s1_exp_root:
         s1_root = Path(args.s1_exp_root).expanduser().resolve()
@@ -816,23 +1086,32 @@ def cmd_queue_weekend(args):
                 p_state = Path(e3a.get("practice_eval_state") or (Path(s1_m["state_root"]) / "3a-dsh-dev-claude/practice-eval-state"))
                 p_scen = Path(e3a.get("practice_eval_dir") or (s1_root / "runs/3a-dsh-dev-claude/practice-eval-scenario"))
                 exp_h = s1_root / "runs/3a-dsh-dev-claude/exported/harness"
-                if exp_h.is_dir() and not _has_recorded_runs(p_state):
+                p_ids, x_ids, grps = load_cvdp_split(REPO_ROOT, s1_m["taskset"])
+                if exp_h.is_dir() and _count_baseline_slots(p_state) < len(p_ids):
                     wave_s1 = "Wave Final: Stage 1 3A Practice(24) Fill-in"
                     write_q("running", wave_s1, {"3a-practice-eval": [os.getpid()]})
                     log_msg(f"Running {wave_s1} ...")
-                    p_ids, x_ids, grps = load_cvdp_split(REPO_ROOT, s1_m["taskset"])
-                    assemble_scenario(
-                        p_scen, taskset_name=s1_m["taskset"], solver=e3a["solver"], developer=None,
-                        practice_ids=p_ids, exam_ids=x_ids, groups=grps,
-                        cvdp_data_root=Path(s1_m["cvdp_data_root"]), hb_host=hb_host,
-                        dsh_stock_shared=s1_root / "shared/dsh-v0-stock", dev_images={},
-                        model=s1_m["model"], url_env=url_env, key_env=key_env,
-                        copy_practice_files=False, harness_src=exp_h,
-                    )
-                    pid_p = qualify_and_plan_id(hb_host, p_scen, p_state, baseline_only=True, repeats=1)
-                    hb_json(hb_host, "--scenario", str(p_scen), "--state", str(p_state), "go", "--until", "baseline", "--accept-plan", pid_p)
-                    completed_waves.append(wave_s1)
-                    log_msg(f"Completed {wave_s1}.")
+                    s1_err = None
+                    try:
+                        assemble_scenario(
+                            p_scen, taskset_name=s1_m["taskset"], solver=e3a["solver"], developer=None,
+                            practice_ids=p_ids, exam_ids=x_ids, groups=grps,
+                            cvdp_data_root=Path(s1_m["cvdp_data_root"]), hb_host=hb_host,
+                            dsh_stock_shared=s1_root / "shared/dsh-v0-stock", dev_images={},
+                            model=s1_m["model"], url_env=url_env, key_env=key_env,
+                            copy_practice_files=False, harness_src=exp_h,
+                        )
+                        pid_p = qualify_and_plan_id(hb_host, p_scen, p_state, baseline_only=True, repeats=1)
+                        hb_json(hb_host, "--scenario", str(p_scen), "--state", str(p_state), "go", "--until", "baseline", "--accept-plan", pid_p)
+                    except Exception as exc:
+                        s1_err = str(exc)
+                    obs_s1 = _count_baseline_slots(p_state)
+                    s1_ok = (s1_err is None) and (obs_s1 >= len(p_ids))
+                    s1_st = "completed" if s1_ok else ("failed" if obs_s1 == 0 else "partial")
+                    record_wave(wave_s1, s1_st, {
+                        "status": s1_st, "observed_slots": obs_s1,
+                        "expected_slots": len(p_ids), "error": s1_err,
+                    })
 
     if os.environ.get("EXPERIENCE_MEMORY_TOKEN"):
         conn_py = REPO_ROOT / "tools/connectors/experience_memory_http.py"
@@ -843,8 +1122,18 @@ def cmd_queue_weekend(args):
                     subprocess.run([sys.executable, "-B", str(conn_py), "feedback", "--state", t_state],
                                    env=_hb_env(), check=False)
 
-    write_q("completed", "all_waves_done", {})
-    log_msg("ALL WEEKEND AUTOPILOT WAVES COMPLETED SUCCESSFULLY.")
+    if not failed_waves and not partial_waves:
+        write_q("completed", "all_waves_done", {})
+        log_msg("ALL WEEKEND AUTOPILOT WAVES COMPLETED SUCCESSFULLY.")
+    elif not completed_waves and not partial_waves:
+        write_q("failed", "all_waves_done", {})
+        log_msg(f"WEEKEND AUTOPILOT FINISHED WITH FAILURES: status=failed, failed_waves={failed_waves}")
+    else:
+        write_q("partial", "all_waves_done", {})
+        log_msg(
+            f"WEEKEND AUTOPILOT FINISHED INCOMPLETE: status=partial, "
+            f"completed={completed_waves}, partial={partial_waves}, failed={failed_waves}"
+        )
 
 
 def cmd_report(args):
@@ -914,6 +1203,7 @@ def main():
     p_boot.add_argument("--dsh-donor", default=None, help="Optional existing image containing /opt/hb-dsh")
     p_boot.add_argument("--dsh-v0-dir", default=None, help="Optional existing stock DSH v0 harness directory")
     p_boot.add_argument("--rebuild-hb-host", action="store_true", help="Force rebuilding hb-host even if the binary already exists")
+    p_boot.add_argument("--plan-only-out", default=None, help="Compile canonical v2 verifier_plans.json(.gz) to this path without touching cvdp-data-root")
 
     p_prep = sub.add_parser("prepare", help="Verify assets, build non-root dev images, assemble & qualify CVDP experiments (0 model calls)")
     p_prep.add_argument("--only", nargs="+", choices=tuple(EXPERIMENTS.keys()), default=["1a", "1c", "2a", "2b", "3a", "3b"])
@@ -949,6 +1239,7 @@ def main():
     p_pt.add_argument("--run-seconds", type=int, default=None)
     p_pt.add_argument("--parallel-runs", type=int, default=None)
     p_pt.add_argument("--exam-repeats", type=int, default=None)
+    p_pt.add_argument("--clean-state", action="store_true", help="Explicitly delete existing populated transfer state and exported harness directories")
 
     p_lt = sub.add_parser("launch-transfer", help="Launch prepared Stage 2 paired experience-transfer runs")
     p_lt.add_argument("--pair", type=int, nargs="*", default=None, help="Specific pair indices (e.g. 1 2 3); default: all")
