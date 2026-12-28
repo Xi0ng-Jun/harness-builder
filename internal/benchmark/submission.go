@@ -80,6 +80,10 @@ type entry struct {
 // strict applies submission rules; otherwise links are recorded as-is.
 func scan(root string, scopes []string, policy string, strict bool) (map[string]entry, error) {
 	out := map[string]entry{}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, err
+	}
 	refuse := func(code, rel, detail string) error { return &SubmissionError{Code: code, Path: rel, Detail: detail} }
 	visit := func(path string, d fs.DirEntry) error {
 		rel, err := filepath.Rel(root, path)
@@ -114,6 +118,12 @@ func scan(root string, scopes []string, policy string, strict bool) (map[string]
 				resolved := filepath.Join(filepath.Dir(rel), target)
 				if policy != "local" || filepath.IsAbs(target) || !filepath.IsLocal(resolved) || !utf8.ValidString(target) {
 					return refuse("SYMLINK", rel, "symlinks need symlink_policy = \"local\" and a target inside the workspace")
+				}
+				// The text may look local while a chain of links escapes:
+				// resolve the real path and require it inside the workspace.
+				real, err := filepath.EvalSymlinks(path)
+				if err != nil || !within(realRoot, real) {
+					return refuse("SYMLINK", rel, "symlink is dangling or resolves outside the workspace")
 				}
 			}
 			out[rel] = entry{Type: "symlink", Target: target}

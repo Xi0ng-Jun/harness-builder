@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -69,11 +71,39 @@ type Commands struct {
 	Oracle  []string `json:"oracle,omitempty" toml:"oracle"`
 }
 
-// ConformanceRules pre-declares the only strings conformance may normalize
-// (temporary paths, timestamps, random container names) as regexps.
+// ConformanceRules pre-declares the only strings conformance may normalize.
+// No free-form patterns are accepted: a temp prefix rewrites just the one
+// path component it starts, a container prefix just the random name after
+// it, and timestamps only RFC 3339-style instants.
 type ConformanceRules struct {
-	Normalize   []string `json:"normalize,omitempty" toml:"normalize"`
-	RequiredEnv []string `json:"required_env,omitempty" toml:"required_env"`
+	TempPrefixes      []string `json:"temp_prefixes,omitempty" toml:"temp_prefixes"`
+	ContainerPrefixes []string `json:"container_prefixes,omitempty" toml:"container_prefixes"`
+	Timestamps        bool     `json:"timestamps,omitempty" toml:"timestamps"`
+	RequiredEnv       []string `json:"required_env,omitempty" toml:"required_env"`
+}
+
+var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// Validate keeps normalization narrow enough that it cannot hide a real
+// difference in cwd, argv, mounts or service order.
+func (r *ConformanceRules) Validate() error {
+	for _, p := range r.TempPrefixes {
+		trimmed := strings.TrimRight(p, "/")
+		if !filepath.IsAbs(p) || strings.Contains(p, "..") || strings.Count(trimmed, "/") < 2 || len(trimmed) < 6 {
+			return fmt.Errorf("conformance.temp_prefixes: %q must be an absolute prefix below a top-level directory", p)
+		}
+	}
+	for _, p := range r.ContainerPrefixes {
+		if !identPattern.MatchString(p) || len(p) < 3 {
+			return fmt.Errorf("conformance.container_prefixes: %q must be an identifier of at least 3 characters", p)
+		}
+	}
+	for _, k := range r.RequiredEnv {
+		if !envNamePattern.MatchString(k) {
+			return fmt.Errorf("conformance.required_env: invalid name %q", k)
+		}
+	}
+	return nil
 }
 
 type rawManifest struct {
@@ -181,10 +211,8 @@ func ParseManifest(raw []byte) (*Manifest, error) {
 	}
 	if r.Conformance != nil {
 		m.Conformance = *r.Conformance
-		for _, pattern := range m.Conformance.Normalize {
-			if _, err := regexp.Compile(pattern); err != nil || pattern == "" {
-				return bad("conformance.normalize: invalid pattern %q", pattern)
-			}
+		if err := m.Conformance.Validate(); err != nil {
+			return bad("%v", err)
 		}
 	}
 	return m, nil
@@ -294,7 +322,6 @@ func (m *Manifest) program(name string) (string, error) {
 
 // CallOptions bounds one adapter invocation.
 type CallOptions struct {
-	Dir       string            // working directory; defaults to the adapter root
 	Env       map[string]string // extra non-credential variables
 	Timeout   time.Duration     // defaults to DefaultCallTimeout
 	MaxStdout int64             // defaults to 1 MiB
@@ -398,11 +425,13 @@ func (m *Manifest) CallCommand(ctx context.Context, op string, req map[string]an
 	if err != nil {
 		return nil, err
 	}
-	dir := opts.Dir
-	if dir == "" {
-		dir = m.Root
+	dir := m.Root // cwd is the adapter root: relative argv entries resolve inside it
+	home, err := os.MkdirTemp("", "hb-adapter-home-")
+	if err != nil {
+		return nil, err
 	}
-	env, err := cleanEnv(m, op, dir, opts.Env)
+	defer os.RemoveAll(home)
+	env, err := cleanEnv(m, op, home, opts.Env)
 	if err != nil {
 		return nil, err
 	}
@@ -416,18 +445,17 @@ func (m *Manifest) CallCommand(ctx context.Context, op string, req map[string]an
 	if maxErr <= 0 {
 		maxErr = 64 << 10
 	}
-	stdout, err := os.CreateTemp("", "hb-adapter-out-")
+	outR, outW, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
-	defer os.Remove(stdout.Name())
-	defer stdout.Close()
-	stderr, err := os.CreateTemp("", "hb-adapter-err-")
+	defer outR.Close()
+	errR, errW, err := os.Pipe()
 	if err != nil {
+		outW.Close()
 		return nil, err
 	}
-	defer os.Remove(stderr.Name())
-	defer stderr.Close()
+	defer errR.Close()
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -435,17 +463,47 @@ func (m *Manifest) CallCommand(ctx context.Context, op string, req map[string]an
 	cmd.Args[0] = argv[0]
 	cmd.Dir, cmd.Env = dir, env
 	cmd.Stdin = bytes.NewReader(reqJSON)
-	cmd.Stdout, cmd.Stderr = stdout, stderr
+	cmd.Stdout, cmd.Stderr = outW, errW
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.WaitDelay = 5 * time.Second
 	started := time.Now()
-	runErr := cmd.Run()
-	if cmd.Process != nil {
-		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // reap stragglers of the group
+	startErr := cmd.Start()
+	outW.Close()
+	errW.Close()
+	if startErr != nil {
+		return nil, infra("START", "could not start", startErr)
+	}
+	pgid := cmd.Process.Pid
+	var (
+		raw      []byte
+		overflow bool
+		tail     string
+		wg       sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if raw, overflow = readBounded(outR, maxOut); overflow {
+			syscall.Kill(-pgid, syscall.SIGKILL) // stop a flooding adapter at once
+		}
+		io.Copy(io.Discard, outR)
+	}()
+	go func() {
+		defer wg.Done()
+		tail = readTail(errR, maxErr)
+	}()
+	runErr := cmd.Wait()
+	syscall.Kill(-pgid, syscall.SIGKILL) // reap stragglers of the group
+	drained := make(chan struct{})
+	go func() { wg.Wait(); close(drained) }()
+	select {
+	case <-drained:
+	case <-time.After(2 * time.Second): // a process escaped the group yet holds a pipe
+		outR.Close()
+		errR.Close()
+		<-drained
 	}
 	ended := time.Now()
-	tail := readTail(stderr, maxErr)
 	exitCode := -1
 	if cmd.ProcessState != nil {
 		exitCode = cmd.ProcessState.ExitCode()
@@ -457,23 +515,14 @@ func (m *Manifest) CallCommand(ctx context.Context, op string, req map[string]an
 		return nil, e
 	}
 	switch {
+	case overflow:
+		return fail("STDOUT", fmt.Sprintf("response exceeds %d bytes", maxOut), nil)
 	case runCtx.Err() != nil && ctx.Err() == nil:
 		return fail("TIMEOUT", fmt.Sprintf("exceeded %s", timeout), runCtx.Err())
 	case ctx.Err() != nil:
 		return fail("CANCELED", "caller canceled", ctx.Err())
 	case runErr != nil:
 		return fail("EXIT", fmt.Sprintf("exited with %d", exitCode), runErr)
-	}
-	info, err := stdout.Stat()
-	if err != nil {
-		return fail("STDOUT", "unreadable", err)
-	}
-	if info.Size() > maxOut {
-		return fail("STDOUT", fmt.Sprintf("response exceeds %d bytes", maxOut), nil)
-	}
-	raw, err := os.ReadFile(stdout.Name())
-	if err != nil {
-		return fail("STDOUT", "unreadable", err)
 	}
 	out, err := decodeResponse(raw)
 	if err == nil {
@@ -485,22 +534,30 @@ func (m *Manifest) CallCommand(ctx context.Context, op string, req map[string]an
 	return &CallResult{Op: op, Output: out, Stdout: raw, Stderr: tail, ExitCode: exitCode, Started: started, Ended: ended}, nil
 }
 
-func readTail(f *os.File, max int64) string {
-	info, err := f.Stat()
-	if err != nil {
-		return ""
+// readBounded keeps at most max bytes and reports overflow as soon as
+// one more byte arrives; the caller drains the rest.
+func readBounded(r io.Reader, max int64) ([]byte, bool) {
+	buf, _ := io.ReadAll(io.LimitReader(r, max+1))
+	if int64(len(buf)) > max {
+		return nil, true
 	}
-	off := max64(0, info.Size()-max)
-	buf := make([]byte, info.Size()-off)
-	n, _ := f.ReadAt(buf, off)
-	return strings.ToValidUTF8(string(buf[:n]), "\uFFFD")
+	return buf, false
 }
 
-func max64(a, b int64) int64 {
-	if a > b {
-		return a
+// readTail keeps only the last max bytes of a diagnostic stream.
+func readTail(r io.Reader, max int64) string {
+	var keep []byte
+	chunk := make([]byte, 32<<10)
+	for {
+		n, err := r.Read(chunk)
+		keep = append(keep, chunk[:n]...)
+		if over := int64(len(keep)) - max; over > 0 {
+			keep = append(keep[:0], keep[over:]...)
+		}
+		if err != nil {
+			return strings.ToValidUTF8(string(keep), "\uFFFD")
+		}
 	}
-	return b
 }
 
 // decodeResponse accepts exactly one UTF-8 JSON object with unique keys and

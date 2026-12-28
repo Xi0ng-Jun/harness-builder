@@ -102,7 +102,7 @@ type ConformanceReport struct {
 	AdapterDigest string            `json:"adapter_digest"`
 	OracleDigest  string            `json:"oracle_digest"`
 	Environment   map[string]string `json:"environment"`
-	Normalize     []string          `json:"normalize"`
+	Rules         ConformanceRules  `json:"rules"`
 	Tolerance     float64           `json:"tolerance"`
 	ProofKey      string            `json:"proof_key"`
 	Coverage      Coverage          `json:"coverage"`
@@ -110,10 +110,13 @@ type ConformanceReport struct {
 	Samples       []SampleResult    `json:"samples"`
 }
 
-// Coverage counts tasks with at least one matching dual-path sample.
+// Coverage counts tasks whose every dual-path sample matched, and the
+// environments that have at least one such task.
 type Coverage struct {
-	Total   int `json:"total"`
-	Covered int `json:"covered"`
+	Total               int `json:"total"`
+	Covered             int `json:"covered"`
+	Environments        int `json:"environments"`
+	CoveredEnvironments int `json:"covered_environments"`
 }
 
 // SampleResult compares one sample's scorer and oracle runs.
@@ -200,8 +203,9 @@ func VerifyProof(proofDir string, p *Pack, opts ConformanceOptions) (*Conformanc
 // CheckConformance runs reference, wrong, nop, replay and extra samples
 // through both the scorer and the independent oracle, each in its own
 // clean workspace, and compares effective execution facts as well as the
-// score. Only HB's own temporary paths and pre-declared patterns are
-// normalized. The report is stored as proofs/<ProofKey>.json.
+// score. Only HB's own temporary paths and the narrow pre-declared rules
+// are normalized; any missing sample or uncovered environment blocks
+// verified. The report is stored as proofs/<ProofKey>.json.
 func CheckConformance(ctx context.Context, p *Pack, opts ConformanceOptions) (*ConformanceReport, error) {
 	key, err := ProofKey(p, opts)
 	if err != nil {
@@ -213,55 +217,52 @@ func CheckConformance(ctx context.Context, p *Pack, opts ConformanceOptions) (*C
 	}
 	r := &ConformanceReport{Schema: 1, InfraOK: true, Source: p.Manifest.Source, PackID: p.Lock.PackID,
 		PublicPackID: p.Lock.PublicPackID, Scope: p.Lock.Scope, AdapterDigest: p.Lock.AdapterDigest,
-		Environment: opts.Environment, Normalize: slices.Clone(p.Manifest.Conformance.Normalize), Tolerance: tol,
+		Environment: opts.Environment, Rules: p.Manifest.Conformance, Tolerance: tol,
 		ProofKey: key, Uncovered: []string{}, Samples: []SampleResult{}}
 	if r.Environment == nil {
 		r.Environment = map[string]string{}
-	}
-	if r.Normalize == nil {
-		r.Normalize = []string{}
 	}
 	if len(p.Manifest.Commands.Oracle) > 0 {
 		exe, _ := p.Manifest.program(p.Manifest.Commands.Oracle[0])
 		r.OracleDigest, _ = identity.File(exe)
 	}
 	tasks := opts.tasks(p)
-	r.Coverage.Total = len(tasks)
+	envs := slices.Sorted(mapKeys(p.Catalog.Environments))
+	r.Coverage.Total, r.Coverage.Environments = len(tasks), len(envs)
 	if len(p.Manifest.Commands.Oracle) == 0 {
 		r.Status = ConformanceUnverified
 		r.Uncovered = append(r.Uncovered, "oracle: not declared; local exploration only")
 		return r, storeProof(opts.ProofDir, r)
 	}
-	c := &checker{ctx: ctx, p: p, opts: opts, tol: tol}
-	for _, pattern := range p.Manifest.Conformance.Normalize {
-		c.patterns = append(c.patterns, regexp.MustCompile(pattern))
-	}
+	c := &checker{ctx: ctx, p: p, opts: opts, tol: tol, rewrites: rulesRewrites(p.Manifest.Conformance)}
 	if c.scratch, err = os.MkdirTemp("", "hb-conformance-"); err != nil {
 		return nil, err
 	}
 	defer func() { unseal(c.scratch); os.RemoveAll(c.scratch) }()
+	coveredEnvs := map[string]bool{}
 	for _, id := range tasks {
 		t, ok := p.Task(id)
 		if !ok {
 			return nil, fmt.Errorf("TASK_UNKNOWN: %s", id)
 		}
 		paths, _ := p.TaskPaths(id)
+		// Missing reference or wrong evidence blocks coverage of the task.
+		covered := true
 		samples := []Sample{}
-		for kind, ws := range map[string]string{"reference": paths.Reference, "wrong": paths.Wrong} {
-			if ws == "" {
-				r.Uncovered = append(r.Uncovered, fmt.Sprintf("task %s: no %s sample", id, kind))
+		for _, k := range []struct{ kind, ws string }{{"reference", paths.Reference}, {"wrong", paths.Wrong}} {
+			if k.ws == "" {
+				covered = false
+				r.Uncovered = append(r.Uncovered, fmt.Sprintf("task %s: no %s sample", id, k.kind))
 			} else {
-				samples = append(samples, Sample{Task: id, Kind: kind, Workspace: ws})
+				samples = append(samples, Sample{Task: id, Kind: k.kind, Workspace: k.ws})
 			}
 		}
-		sort.Slice(samples, func(i, j int) bool { return samples[i].Kind < samples[j].Kind })
 		samples = append(samples, Sample{Task: id, Kind: "nop", Workspace: paths.Workspace})
 		for _, s := range opts.Samples {
 			if s.Task == id {
 				samples = append(samples, s)
 			}
 		}
-		covered := false
 		var first *pairRun
 		for _, s := range samples {
 			res, run := c.sample(t, paths, s)
@@ -269,9 +270,11 @@ func CheckConformance(ctx context.Context, p *Pack, opts ConformanceOptions) (*C
 				first = run
 			}
 			r.Samples = append(r.Samples, res)
-			covered = covered || res.Status == SampleMatch
+			covered = covered && res.Status == SampleMatch
 		}
-		if first != nil { // replay the same sealed submission through both paths again
+		if first == nil {
+			covered = false
+		} else { // replay the same sealed submission through both paths again
 			res, run := c.pair(t, Sample{Task: id, Kind: "replay"}, first.sub)
 			if run != nil && res.Status == SampleMatch {
 				if d := c.compare(first.score, run.score, "replay."); len(d) > 0 {
@@ -279,11 +282,20 @@ func CheckConformance(ctx context.Context, p *Pack, opts ConformanceOptions) (*C
 				}
 			}
 			r.Samples = append(r.Samples, res)
+			covered = covered && res.Status == SampleMatch
 		}
 		if covered {
 			r.Coverage.Covered++
+			coveredEnvs[t.Environment] = true
 		} else {
-			r.Uncovered = append(r.Uncovered, fmt.Sprintf("task %s: no matching dual-path sample", id))
+			r.Uncovered = append(r.Uncovered, fmt.Sprintf("task %s: not fully verified", id))
+		}
+	}
+	for _, env := range envs {
+		if coveredEnvs[env] {
+			r.Coverage.CoveredEnvironments++
+		} else {
+			r.Uncovered = append(r.Uncovered, fmt.Sprintf("environment %s: no fully verified task", env))
 		}
 	}
 	r.Status = ConformanceVerified
@@ -293,17 +305,34 @@ func CheckConformance(ctx context.Context, p *Pack, opts ConformanceOptions) (*C
 			r.Status = ConformanceMismatch
 		case SampleInfraError:
 			r.InfraOK = false
-			fallthrough
-		case SampleUnverified:
-			if r.Status == ConformanceVerified {
-				r.Status = ConformanceUnverified
-			}
 		}
 	}
-	if r.Status == ConformanceVerified && r.Coverage.Covered < r.Coverage.Total {
+	if r.Status == ConformanceVerified && len(r.Uncovered) > 0 {
 		r.Status = ConformanceUnverified
 	}
 	return r, storeProof(opts.ProofDir, r)
+}
+
+type rewrite struct {
+	re   *regexp.Regexp
+	repl string
+}
+
+var timestampPattern = regexp.MustCompile(`\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?`)
+
+// rulesRewrites compiles the declared rules into narrow literal rewrites.
+func rulesRewrites(r ConformanceRules) []rewrite {
+	var out []rewrite
+	for _, p := range r.TempPrefixes {
+		out = append(out, rewrite{regexp.MustCompile(regexp.QuoteMeta(p) + `[^/\s"']*`), "<temp>"})
+	}
+	for _, p := range r.ContainerPrefixes {
+		out = append(out, rewrite{regexp.MustCompile(regexp.QuoteMeta(p) + `[A-Za-z0-9_.-]*`), "<container:" + p + ">"})
+	}
+	if r.Timestamps {
+		out = append(out, rewrite{timestampPattern, "<timestamp>"})
+	}
+	return out
 }
 
 type checker struct {
@@ -311,7 +340,7 @@ type checker struct {
 	p        *Pack
 	opts     ConformanceOptions
 	tol      float64
-	patterns []*regexp.Regexp
+	rewrites []rewrite
 	scratch  string
 	n        int
 }
@@ -430,8 +459,8 @@ func (c *checker) normalizer(g *Grade) func(string) string {
 				s = strings.ReplaceAll(s, v, "$"+strings.ToUpper(k))
 			}
 		}
-		for _, re := range c.patterns {
-			s = re.ReplaceAllString(s, "<normalized>")
+		for _, rw := range c.rewrites {
+			s = rw.re.ReplaceAllString(s, rw.repl)
 		}
 		return s
 	}
