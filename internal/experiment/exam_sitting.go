@@ -1,6 +1,7 @@
 package experiment
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -331,4 +332,25 @@ func intOf(v any) int {
 		return int(n)
 	}
 	return 0
+}
+
+// SitPaired executes or resumes a benchmark paired sitting on st's Runtime,
+// providing Wave 3's study exam and exam-server with a direct PairedSitting
+// entry point while keeping legacy Sit unchanged.
+func (st *Sitting) SitPaired(ctx context.Context, cfg PairedSittingConfig) (*PairedRunOutcome, error) {
+	cfg.Runtime = st.Runtime
+	if cfg.Pool == "" {
+		cfg.Pool = "exam"
+	}
+	if cfg.RowKind == "" {
+		cfg.RowKind = "exam_run"
+	}
+	ps, err := NewPairedSitting(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := ps.Recover(ctx); err != nil {
+		return nil, err
+	}
+	return ps.Run(ctx)
 }

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"harness-builder/internal/benchmark"
 	"harness-builder/internal/scenario"
 )
 
@@ -34,6 +35,9 @@ func (r *Runtime) practiceDir() string {
 }
 
 func (r *Runtime) scorePath(dir string) string {
+	if r.Plan != nil && r.Plan.IsBenchmark() {
+		return filepath.Join(dir, benchmark.GradeFile)
+	}
 	file := "score.json"
 	if r.Plan.Scenario != nil {
 		sc, err := r.frozenScenario()
@@ -52,6 +56,9 @@ func (r *Runtime) scorePath(dir string) string {
 // scored reads a run's numeric score using the scenario's declared score
 // file and key; the built-in worker always writes score/score.json:score.
 func (r *Runtime) scored(dir string) any {
+	if r.Plan != nil && r.Plan.IsBenchmark() {
+		return gradeScoreValue(dir)
+	}
 	if !regularScoreFile(r.scorePath(dir)) {
 		return nil
 	}

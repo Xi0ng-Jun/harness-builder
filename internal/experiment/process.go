@@ -120,6 +120,9 @@ func (r *Runtime) workerWindow(ctx context.Context, dir, op, task string, second
 	if !(seconds > 0) || seconds >= float64((1<<63-1)/int64(time.Second)) {
 		return nil, errors.New("invalid worker timeout")
 	}
+	if r.Plan != nil && r.Plan.IsBenchmark() {
+		return r.benchmarkWorker(ctx, dir, op, task, seconds, env, onFinish, args...)
+	}
 	if r.Plan.Scenario != nil {
 		return r.scenarioWorker(ctx, dir, op, task, seconds, env, args...)
 	}

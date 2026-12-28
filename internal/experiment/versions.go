@@ -33,6 +33,9 @@ func (s *Session) versionPath(version string) string {
 }
 
 func (s *Session) candidate(path string) (string, error) {
+	if s.Plan != nil && s.Plan.IsBenchmark() {
+		return s.benchmarkCandidate(path)
+	}
 	if s.Plan.Scenario != nil {
 		return scenarioCandidate(path)
 	}
