@@ -190,6 +190,7 @@ func TestNativeRejectsUnenforceableSpecs(t *testing.T) {
 		"mounts":     func() Spec { s := nativeSpec("true"); s.Mounts = []Mount{{Source: "/tmp", Target: "/tmp"}}; return s }(),
 		"image":      func() Spec { s := nativeSpec("true"); s.ImageID = "sha256:" + strings.Repeat("a", 64); return s }(),
 		"no id":      func() Spec { s := nativeSpec("true"); s.ID = ""; return s }(),
+		"redacted":   func() Spec { s := nativeSpec("true"); s.Env = []string{"K=" + RedactedValue}; return s }(),
 	} {
 		if _, err := (Native{}).Prepare(context.Background(), spec); err == nil {
 			t.Errorf("%s: accepted", name)

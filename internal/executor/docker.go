@@ -120,6 +120,9 @@ func validateDockerSpec(s Spec) (string, []Mount, error) {
 	}
 	// The state dir (and the ownership ledger inside it) is always protected,
 	// whatever the caller's policy says.
+	if err := refuseRedacted(s.Env); err != nil {
+		return "", nil, err
+	}
 	policy := s.Policy
 	policy.Protected = append(slices.Clone(policy.Protected), s.StateDir)
 	policy.Hidden = append(slices.Clone(policy.Hidden), filepath.Join(s.StateDir, "executor"))
@@ -412,15 +415,24 @@ func (p *dockerPrepared) Run(ctx context.Context, onStart func(time.Time) error)
 	}
 	// The role has started only once the daemon reports the entrypoint
 	// running; onStart is not fired for a container that never starts.
-	started, err := p.awaitStart(ctx, spawned, cliDone)
-	if err == nil && p.isStopped() {
-		err = ErrClosed
-	}
-	if err != nil {
-		stopAll("start not confirmed: " + err.Error())
+	started, cause, proven := p.awaitStart(ctx, spawned, cliDone)
+	if cause != nil {
+		stopAll("start not confirmed: " + cause.Error())
 		signalGroup(cli, syscall.SIGKILL)
 		res.Ended = time.Now()
-		return res, err
+		if proven {
+			return res, cause
+		}
+		// The daemon may have started the entry while it was being stopped;
+		// a start that is seen is always reported.
+		if at, ok := p.startedAt(ctx, spawned); ok {
+			res.Started = at
+			if onStart != nil {
+				cause = errors.Join(cause, onStart(at))
+			}
+			return res, cause
+		}
+		return res, errors.Join(ErrStartUnconfirmed, cause)
 	}
 	res.Started = started
 	var runErr error
@@ -516,10 +528,40 @@ func (p *dockerPrepared) isStopped() bool {
 	}
 }
 
-// awaitStart polls the daemon until it reports State.StartedAt for the
-// container. The returned time is the daemon's start time clamped to
-// [spawned, now], since the entry cannot start before `docker start` ran.
-func (p *dockerPrepared) awaitStart(ctx context.Context, spawned time.Time, cliDone <-chan struct{}) (time.Time, error) {
+// startTime converts the daemon's State.StartedAt into the role start time,
+// clamped to [spawned, now] since the entry cannot start before `docker
+// start` ran. ok is false when no start has been recorded.
+func startTime(doc inspectDoc, spawned time.Time) (time.Time, bool) {
+	if zeroTime(doc.State.StartedAt) {
+		return time.Time{}, false
+	}
+	now := time.Now()
+	at, err := time.Parse(time.RFC3339Nano, doc.State.StartedAt)
+	if err != nil || at.After(now) {
+		at = now
+	}
+	if at.Before(spawned) {
+		at = spawned
+	}
+	return at, true
+}
+
+// startedAt inspects once (on a cleanup context) for a recorded start.
+func (p *dockerPrepared) startedAt(ctx context.Context, spawned time.Time) (time.Time, bool) {
+	cctx, cancel := cleanupContext(ctx)
+	defer cancel()
+	doc, found, err := inspectContainer(cctx, p.bin, p.id)
+	if err != nil || !found {
+		return time.Time{}, false
+	}
+	return startTime(doc, spawned)
+}
+
+// awaitStart polls the daemon until it reports State.StartedAt. On failure
+// it returns the cause and whether "not started" is proven: only when the
+// `docker start` CLI has returned (so no start request is in flight) and the
+// container still has no start time.
+func (p *dockerPrepared) awaitStart(ctx context.Context, spawned time.Time, cliDone <-chan struct{}) (time.Time, error, bool) {
 	cctx, cancel := cleanupContext(ctx)
 	defer cancel()
 	tick := time.NewTicker(25 * time.Millisecond)
@@ -528,32 +570,24 @@ func (p *dockerPrepared) awaitStart(ctx context.Context, spawned time.Time, cliD
 	for {
 		doc, found, err := inspectContainer(cctx, p.bin, p.id)
 		if err != nil {
-			return time.Time{}, err
+			return time.Time{}, err, false
 		}
 		if !found {
-			return time.Time{}, errors.New("executor: container vanished before it started")
+			return time.Time{}, errors.New("executor: container vanished before its start was observed"), false
 		}
-		if !zeroTime(doc.State.StartedAt) {
-			now := time.Now()
-			at, err := time.Parse(time.RFC3339Nano, doc.State.StartedAt)
-			if err != nil || at.After(now) {
-				at = now
-			}
-			if at.Before(spawned) {
-				at = spawned
-			}
-			return at, nil
+		if at, ok := startTime(doc, spawned); ok {
+			return at, nil, false
 		}
 		if exited {
-			return time.Time{}, errors.New("executor: container never reported a start")
+			return time.Time{}, fmt.Errorf("%w: docker start returned without starting the container", ErrNotStarted), true
 		}
 		select {
 		case <-cliDone:
 			exited = true // inspect once more: a fast entry may already be done
 		case <-ctx.Done():
-			return time.Time{}, ctx.Err()
+			return time.Time{}, ctx.Err(), false
 		case <-p.stop:
-			return time.Time{}, ErrClosed
+			return time.Time{}, ErrClosed, false
 		case <-tick.C:
 		}
 	}
