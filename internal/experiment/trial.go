@@ -100,7 +100,7 @@ func Try(ctx context.Context, t *plan.Trial, accepted string) (Object, error) {
 	if accepted == "" || accepted != t.ID {
 		return nil, errors.New("PLAN_CHANGED: trial changed or already used; confirm a fresh single attempt")
 	}
-	if os.Getenv("HB_TRUSTED_NATIVE") != "1" {
+	if t.Plan.Project.RequiresTrustedNative("solver", "verifier") && os.Getenv("HB_TRUSTED_NATIVE") != "1" {
 		return nil, errors.New("Set HB_TRUSTED_NATIVE=1 explicitly to allow host execution.")
 	}
 	if len(t.Plan.Project.Station.LaunchIssues()) != 0 {

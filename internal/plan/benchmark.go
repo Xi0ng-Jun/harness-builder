@@ -28,6 +28,11 @@ import (
 
 const dockerWarning = "CONTAINER RUNTIME: executed roles run inside isolated local Docker containers with --network=none and read-only base mounts."
 
+// IsBenchmark reports whether p resolves a mode = "benchmark" project.
+func (p *Plan) IsBenchmark() bool {
+	return p != nil && p.Project != nil && p.Project.IsBenchmark()
+}
+
 func benchmarkRoleObject(p *project.Project, role string) Object {
 	cfg := p.RoleConfig(role)
 	backend := p.RoleBackend(role)

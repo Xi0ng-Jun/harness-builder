@@ -201,7 +201,7 @@ func (d *developer) baseDeveloperCommand() []string {
 // customStart returns the executable researcher start for version ("draft"
 // uses the workspace draft), or "" when there is none.
 func (d *developer) customStart(version string) string {
-	if d.Plan.Method["name"] != "research-v2" || os.Getenv("HB_TRUSTED_NATIVE") != "1" {
+	if d.Plan.Method["name"] != "research-v2" || (d.Plan.Project.RequiresTrustedNative("developer") && os.Getenv("HB_TRUSTED_NATIVE") != "1") {
 		return ""
 	}
 	folder := ""
@@ -333,6 +333,9 @@ func (d *developer) launch(key string) (int, error) {
 	defer cancel()
 	unhook := context.AfterFunc(d.stopping, cancel)
 	defer unhook()
+	if d.Plan != nil && d.Plan.IsBenchmark() {
+		return d.launchBenchmarkDeveloper(child, key, stderr)
+	}
 	if d.Plan.Project.Developer.Product != "portable" || d.hasCustomResearcherStart() {
 		return d.launchExternal(child, key, stderr)
 	}
@@ -532,7 +535,17 @@ func (r *Runtime) develop() (workflow.Response, error) {
 	var cancel context.CancelFunc
 	d.ctx, cancel = context.WithTimeout(r.ctx, time.Duration(min(d.remaining, time.Until(r.Deadline).Seconds())*float64(time.Second)))
 	defer cancel()
-	started := Object{"session": d.id, "sandbox": "trusted-native", "brief_sha256": hash, "command": d.developerCommand(), "model": model, "remaining_seconds": finiteOrNil(d.remaining)}
+	devBackend := "trusted-native"
+	devIsolation := false
+	devNetwork := "host"
+	if r.Plan != nil && r.Plan.IsBenchmark() {
+		devBackend = r.Plan.Project.RoleBackend("developer")
+		if devBackend == "docker" {
+			devIsolation = true
+			devNetwork = "none"
+		}
+	}
+	started := Object{"session": d.id, "sandbox": devBackend, "brief_sha256": hash, "command": d.developerCommand(), "model": model, "remaining_seconds": finiteOrNil(d.remaining)}
 	if d.researcher != "" {
 		started["researcher"] = d.researcher
 	}
@@ -562,7 +575,7 @@ func (r *Runtime) develop() (workflow.Response, error) {
 	if launchErr != nil {
 		result["error"] = launchErr.Error()
 	}
-	record := Object{"session": d.id, "backend": "trusted-native", "isolation": false, "network": "host", "agent_result": result, "seconds": elapsed, "usage": usage}
+	record := Object{"session": d.id, "backend": devBackend, "isolation": devIsolation, "network": devNetwork, "agent_result": result, "seconds": elapsed, "usage": usage}
 	if d.researcher != "" {
 		record["researcher"] = d.researcher
 	}

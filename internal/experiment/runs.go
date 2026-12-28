@@ -69,6 +69,9 @@ type attempt struct {
 	noModel                                  bool
 	expect                                   Object
 	completion                               func(Object) event
+	runUID                                   string
+	solver                                   *benchmarkSolverSpec
+	hooks                                    *runLifecycleHooks
 }
 
 var errRunBudget = errors.New("development pool exhausted")
@@ -96,6 +99,9 @@ func (r *Runtime) score(ctx context.Context, dir, task, product string) (Object,
 func scoreValue(dir string) any {
 	raw, err := os.ReadFile(filepath.Join(dir, "score/score.json"))
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return gradeScoreValue(dir)
+		}
 		return nil
 	}
 	v, err := identity.Decode(raw)
@@ -171,7 +177,29 @@ func (r *Runtime) solve(ctx context.Context, dir string, a attempt) (Object, Obj
 		caps = gateway.Caps{"requests": 0}
 	}
 	model := r.Plan.Project.Agent.Model
-	rules, err := r.solverRules(model)
+	var rules []gateway.Rule
+	var err error
+	solveCtx := ctx
+	if r.Plan != nil && r.Plan.IsBenchmark() {
+		spec := a.solver
+		if spec == nil {
+			spec, err = r.defaultBenchmarkSolverSpec()
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		if spec.Model != "" {
+			model = spec.Model
+		}
+		rules, err = r.solverRulesForSpec(spec)
+		solveCtx = context.WithValue(ctx, benchAttemptKey{}, benchAttemptCtx{
+			runUID: a.runUID,
+			solver: spec,
+			hooks:  a.hooks,
+		})
+	} else {
+		rules, err = r.solverRules(model)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -183,7 +211,7 @@ func (r *Runtime) solve(ctx context.Context, dir string, a attempt) (Object, Obj
 	if a.noModel {
 		env = append(env, "HB_NO_MODEL=1")
 	}
-	result, runErr := r.workerWindow(ctx, dir, "run", a.task, a.seconds, env, func(start, end time.Time) {
+	result, runErr := r.workerWindow(solveCtx, dir, "run", a.task, a.seconds, env, func(start, end time.Time) {
 		r.proxy.SealKey(key, start, end)
 	})
 	wait := 5 * time.Second

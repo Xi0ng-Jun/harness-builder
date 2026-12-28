@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	"harness-builder/internal/benchmark"
+	"harness-builder/internal/experiment"
 	"harness-builder/internal/identity"
 	"harness-builder/internal/plan"
 )
@@ -34,7 +35,17 @@ type BenchRescoreOptions struct {
 }
 
 // benchRescoreHandler is the seam wired by Wave 2B for zero-model rescoring.
-var benchRescoreHandler func(ctx context.Context, opts BenchRescoreOptions) (plan.Object, string, error)
+var benchRescoreHandler = defaultBenchRescoreHandler
+
+func defaultBenchRescoreHandler(ctx context.Context, opts BenchRescoreOptions) (plan.Object, string, error) {
+	return experiment.Rescore(ctx, experiment.RescoreOptions{
+		SourceState:      opts.SourceState,
+		ExternalManifest: opts.ImportManifest,
+		Pack:             opts.Pack,
+		Out:              opts.Out,
+		AcceptPlan:       opts.AcceptPlan,
+	})
+}
 
 var benchCodeTag = regexp.MustCompile(`^[A-Z][A-Z_0-9]+$`)
 
@@ -430,11 +441,12 @@ func decodeSampleEntries(raw []byte) ([]sampleEntryJSON, error) {
 
 func runBenchRescore(ctx context.Context, args []string, siteGiven string, jsonMode bool) int {
 	const stage = "bench_rescore"
-	const usage = "USAGE_ERROR: Use bench rescore --source-state DIR --pack DIR --out DIR [--accept-plan ID]."
+	const usage = "USAGE_ERROR: Use bench rescore --source-state DIR --pack DIR --out DIR [--accept-plan ID] [--external-manifest FILE]."
 	fs := flag.NewFlagSet("bench rescore", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	sourceState := fs.String("source-state", "", "source experiment or comparison state directory")
 	importFile := fs.String("import", "", "controlled external submission import manifest")
+	externalManifest := fs.String("external-manifest", "", "controlled external submission import manifest")
 	packArg := fs.String("pack", "", "sealed pack directory")
 	outArg := fs.String("out", "", "destination audit directory")
 	acceptPlan := fs.String("accept-plan", "", "approved rescore audit plan ID")
@@ -443,7 +455,16 @@ func runBenchRescore(ctx context.Context, args []string, siteGiven string, jsonM
 		return benchFail(jsonMode || *jsonFlag, stage, "USAGE_ERROR", usage, "resolve_issues", 2)
 	}
 	jsonMode = jsonMode || *jsonFlag
-	if strings.TrimSpace(*packArg) == "" || strings.TrimSpace(*outArg) == "" || (strings.TrimSpace(*sourceState) == "" && strings.TrimSpace(*importFile) == "") {
+	manifestArg := strings.TrimSpace(*externalManifest)
+	if imp := strings.TrimSpace(*importFile); imp != "" {
+		if manifestArg != "" && manifestArg != imp {
+			return benchFail(jsonMode, stage, "USAGE_ERROR", usage, "resolve_issues", 2)
+		}
+		manifestArg = imp
+	}
+	hasSrc := strings.TrimSpace(*sourceState) != ""
+	hasManifest := manifestArg != ""
+	if strings.TrimSpace(*packArg) == "" || strings.TrimSpace(*outArg) == "" || hasSrc == hasManifest {
 		return benchFail(jsonMode, stage, "USAGE_ERROR", usage, "resolve_issues", 2)
 	}
 	opts := BenchRescoreOptions{
@@ -451,7 +472,7 @@ func runBenchRescore(ctx context.Context, args []string, siteGiven string, jsonM
 		Pack:           *packArg,
 		Out:            *outArg,
 		AcceptPlan:     *acceptPlan,
-		ImportManifest: *importFile,
+		ImportManifest: manifestArg,
 		Site:           siteGiven,
 		JSON:           jsonMode,
 	}

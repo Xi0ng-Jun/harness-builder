@@ -321,6 +321,9 @@ func TestBenchCLI(t *testing.T) {
 			t.Fatalf("expected USAGE_ERROR (code 2), got code=%d obj=%v", code, obj)
 		}
 
+		prev := benchRescoreHandler
+		defer func() { benchRescoreHandler = prev }()
+		benchRescoreHandler = nil
 		code, obj, _ = captureStdoutJSON(t, func() int {
 			c, _ := benchCLI([]string{"--json", "bench", "rescore", "--source-state", "comparisons/ab", "--pack", "packs/repair", "--out", "audits/repair"})
 			return c
@@ -329,8 +332,6 @@ func TestBenchCLI(t *testing.T) {
 			t.Fatalf("expected NOT_IMPLEMENTED default stub, got code=%d obj=%v", code, obj)
 		}
 
-		prev := benchRescoreHandler
-		defer func() { benchRescoreHandler = prev }()
 		var gotOpts BenchRescoreOptions
 		benchRescoreHandler = func(_ context.Context, opts BenchRescoreOptions) (plan.Object, string, error) {
 			gotOpts = opts

@@ -433,7 +433,7 @@ func OpenUntil(ctx context.Context, p *plan.Plan, accepted, version string, save
 	if scopeErr != nil || accepted == "" || accepted != expected || p.Experiment == nil || p.Inputs["target"] != "deliver" {
 		return nil, changed
 	}
-	if os.Getenv("HB_TRUSTED_NATIVE") != "1" {
+	if p.Project.RequiresTrustedNative() && os.Getenv("HB_TRUSTED_NATIVE") != "1" {
 		return nil, errors.New("Set HB_TRUSTED_NATIVE=1 explicitly to allow host execution.")
 	}
 	if err := p.Recheck(ctx); err != nil {

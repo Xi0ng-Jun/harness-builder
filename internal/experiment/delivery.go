@@ -18,6 +18,9 @@ import (
 
 // deliveryUsage keeps the README wording and delivery.json usage identical.
 func deliveryUsage(report, program Object) (string, error) {
+	if program != nil && program["mode"] == "benchmark" {
+		return "Pass harness/ as the benchmark solver harness snapshot (or reference it in comparisons.toml). Restore the original harness to roll back.", nil
+	}
 	if program == nil && report["outcome"] != nil && report["outcome"].(Object)["id"] == plan.ScenarioExperimentID {
 		return "Pass harness/ (with executable harness/start and MANIFEST.md) as the solver harness directory. Restore the original harness to roll back.", nil
 	}

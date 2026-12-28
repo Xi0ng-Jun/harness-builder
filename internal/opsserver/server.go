@@ -50,6 +50,7 @@ type Option func(*options)
 type options struct {
 	pollInterval time.Duration
 	onEvent      func(Event)
+	pathMappings []PathMapping
 }
 
 // WithPollInterval overrides the directory polling interval.
@@ -205,11 +206,18 @@ func (c *core) execute(ctx context.Context, rid, op string, args map[string]any)
 				reply.Error = "internal error; consult the host log"
 			}
 		}()
-		res, err := c.handler.Handle(ctx, op, args)
+		mappedArgs := args
+		if len(c.opts.pathMappings) > 0 {
+			mappedArgs, _ = mapArgsToHost(args, c.opts.pathMappings).(map[string]any)
+		}
+		res, err := c.handler.Handle(ctx, op, mappedArgs)
 		if err != nil {
 			reply.OK = false
 			reply.Error = err.Error()
 			return
+		}
+		if len(c.opts.pathMappings) > 0 && res != nil {
+			res, _ = mapResultToContainer(res, c.opts.pathMappings).(map[string]any)
 		}
 		reply.OK = true
 		reply.Result = res
