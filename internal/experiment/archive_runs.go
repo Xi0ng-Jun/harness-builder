@@ -203,7 +203,7 @@ func writeArchiveRuns(ctx *archiveContext, stage string, withArtifacts bool) (bo
 			"shortened":      rec["shortened"],
 		}
 		if ss, ok := rec["solver_settings"].(Object); ok {
-			cfg["solver_settings"] = scrubArchiveValue("", ss)
+			cfg["solver_settings"] = ctx.scrubValue("", ss)
 		}
 		if err := writeArchiveJSON(filepath.Join(runStage, "config.json"), cfg); err != nil {
 			return skippedExternal, err
@@ -278,6 +278,9 @@ func writeArchiveRuns(ctx *archiveContext, stage string, withArtifacts bool) (bo
 			Header:  header,
 			Tail:    tail,
 		}); err != nil {
+			return skippedExternal, err
+		}
+		if err := scrubNormalizedTraceStage(ctx, runStage); err != nil {
 			return skippedExternal, err
 		}
 		// agent/ and verifier/ logs (never touch private-scoring/).
@@ -379,6 +382,9 @@ func copyArchiveRunLogs(ctx *archiveContext, runDir, runStage string) error {
 		}
 	}
 	for _, name := range []string{"score.stdout", "score.stderr", "invalid.stdout", "invalid.stderr"} {
+		if ctx.isBenchmark && !ctx.opts.AuthorizedPrivate && (name == "score.stdout" || name == "score.stderr") {
+			continue
+		}
 		src := filepath.Join(runDir, name)
 		if err := archiveCopyScrubbedLogCtx(ctx, src, filepath.Join(runStage, "verifier", name)); err != nil {
 			return err
@@ -578,9 +584,9 @@ func writeArchiveSessions(ctx *archiveContext, stage string) error {
 					rec[k] = v
 				}
 			}
-			_ = archiveCopyScrubbedLog(filepath.Join(sDir, "proposal.json"), filepath.Join(sStage, "proposal.json"))
+			_ = archiveCopyScrubbedLogCtx(ctx, filepath.Join(sDir, "proposal.json"), filepath.Join(sStage, "proposal.json"))
 		}
-		cleaned := scrubArchiveValue("", rec)
+		cleaned := ctx.scrubValue("", rec)
 		if err := writeArchiveJSON(filepath.Join(sStage, "record.json"), cleaned); err != nil {
 			return err
 		}
@@ -610,6 +616,9 @@ func writeArchiveSessions(ctx *archiveContext, stage string) error {
 			Header:  header,
 			Tail:    tail,
 		}); err != nil {
+			return err
+		}
+		if err := scrubNormalizedTraceStage(ctx, sStage); err != nil {
 			return err
 		}
 	}
@@ -1051,7 +1060,7 @@ func writeArchiveBenchmarkRunFiles(ctx *archiveContext, stage, runDir, runStage,
 				}
 			}
 		} else {
-			cleanedGrade := ctx.scrubValue("", gradeDoc).(Object)
+			cleanedGrade := scrubPublicGradeDoc(ctx, gradeDoc)
 			if err := writeArchiveJSON(filepath.Join(runStage, benchmark.GradeFile), cleanedGrade); err != nil {
 				return nil, err
 			}
@@ -1075,6 +1084,10 @@ func writeArchiveBenchmarkRunFiles(ctx *archiveContext, stage, runDir, runStage,
 			sp = benchmark.SplitReserved
 		}
 		pool := archiveString(rec, "pool")
+		isPriv := sp == benchmark.SplitReserved || archiveIsExamArea(area) || pool == "exam"
+		if isPriv {
+			ctx.hasPrivateExamRuns = true
+		}
 		entry := Object{
 			"run_uid":           uid,
 			"task_id":           task,
@@ -1094,7 +1107,78 @@ func writeArchiveBenchmarkRunFiles(ctx *archiveContext, stage, runDir, runStage,
 				entry["old_judge_hash"] = jh
 			}
 		}
-		ctx.rescoreEntries = append(ctx.rescoreEntries, entry)
+		if !isPriv {
+			ctx.rescoreEntries = append(ctx.rescoreEntries, entry)
+		}
+		ctx.allRescoreEntries = append(ctx.allRescoreEntries, entry)
 	}
 	return links, nil
+}
+
+func scrubPublicGradeDoc(ctx *archiveContext, gradeDoc Object) Object {
+	if gradeDoc == nil {
+		return nil
+	}
+	cp := cloneArchiveObject(gradeDoc)
+	cp["pack_id"] = ""
+	delete(cp, "infra")
+	delete(cp, "execution")
+	if reason := strings.TrimSpace(archiveString(cp, "reason")); reason != "" {
+		switch reason {
+		case "MAX_BYTES", "MAX_FILES":
+		default:
+			cp["reason"] = "[REDACTED]"
+		}
+	}
+	cleaned, _ := ctx.scrubValue("", cp).(Object)
+	return cleaned
+}
+
+func scrubNormalizedTraceStage(ctx *archiveContext, stageDir string) error {
+	for _, target := range []string{filepath.Join(stageDir, "trace.jsonl"), filepath.Join(stageDir, "raw")} {
+		info, err := os.Lstat(target)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			raw, rErr := archiveReadRegular(target)
+			if rErr == nil && utf8.Valid(raw) {
+				_ = os.WriteFile(target, []byte(ctx.scrubPublicText(string(raw))), 0o600)
+			}
+			continue
+		}
+		err = filepath.WalkDir(target, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil || path == target {
+				return walkErr
+			}
+			if d.IsDir() {
+				if archiveExcludedName(d.Name()) {
+					_ = os.RemoveAll(path)
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if archiveExcludedName(d.Name()) {
+				return os.Remove(path)
+			}
+			raw, rErr := archiveReadRegular(path)
+			if rErr != nil {
+				return nil
+			}
+			if utf8.Valid(raw) && bytes.IndexByte(raw, 0) < 0 {
+				return os.WriteFile(path, []byte(ctx.scrubPublicText(string(raw))), 0o600)
+			}
+			if ctx != nil && ctx.isBenchmark && !ctx.opts.AuthorizedPrivate && ctx.containsPublicForbiddenBytes(raw) {
+				return os.Remove(path)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }

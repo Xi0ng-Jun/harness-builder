@@ -69,14 +69,14 @@ const help = `hb-host [--json] COMMAND [OPTIONS]
   researcher export DIR --version rN [--experiment NUMBER]  Export a researcher package
   skill list | export NAME DIR | import DIR | promote NAME --status STATUS  Manage Agent Skills
   assets list [--experiment NUMBER]  List all exportable experiment and project assets
-  [--state DIR] study plan | run | status | seal | results | exam  Paired studies
-  study plan [--pairs N] [--experience DIR | --researcher DIR | --compare-tool TOOL]
-  study run --accept-plan ID  Run or resume approved rounds
+  [--site PATH] [--state DIR] study plan | run | status | seal [--include-baseline] | results | study exam --accept-plan ID
+  study plan [--pairs N] [--experience DIR | --researcher DIR | --compare-tool TOOL] [--min-delta X] [--max-requests N] [--include-baseline]
+  study run [--pairs N] [--experience DIR | --researcher DIR | --compare-tool TOOL] [--min-delta X] [--max-requests N] [--include-baseline] --accept-plan ID
   bench prepare --adapter DIR --source DIR --out DIR [--allow-dynamic] [--require-disjoint-groups] [--timeout DURATION]
   bench check --pack DIR [--conformance all|none] [--sample FILE] [--allow-dynamic] [--proof-dir DIR] [--out FILE] [--timeout DURATION]
   bench rescore (--source-state DIR | --external-manifest FILE | --import FILE) --pack DIR --out DIR [--accept-plan ID]
-  [--site PATH] [--state DIR] compare plan --spec FILE | compare run [--spec FILE] [--accept-plan ID] [--ack-skew BLOCK_ID] [--operator NAME] | compare status | compare results [--format json|jsonl]
-  exam-server pack | grant | serve | export  Independent blind exam domain
+  [--site PATH] [--state DIR] compare plan --spec FILE [--split practice|replay] | compare run [--spec FILE] [--split practice|replay] [--accept-plan ID] [--ack-skew BLOCK_ID] [--operator NAME] | compare status | compare results [--format json|jsonl]
+  exam-server --store DIR (init | key | pack --project DIR | grant --pack ID [--uses N] [--uid UID] [--require-approval] | approve --grant ID --request ID | export-public --pack ID --out DIR --backend unix:SOCK --grant ID --token-file FILE | status [--grant ID] | serve --socket PATH | stdio)
   --scenario DIR --state DIR plan|check|limits|add-material|baseline|develop|deliver|go
   --state DIR status|results|report|verify|export DEST|archive DEST|stop  Legacy state commands
   export DIR [--experiment NUMBER]  Export an accepted version

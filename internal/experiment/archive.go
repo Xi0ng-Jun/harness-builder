@@ -92,14 +92,11 @@ func ArchiveWithOptions(state, dest string, opts ArchiveOptions) (Object, error)
 		excluded = append(excluded,
 			Object{"pattern": "frozen/pack/data/private/**", "reason": "private_grading_materials"},
 			Object{"pattern": "runs/**/score/output/**", "reason": "private_grading_output"},
+			Object{"pattern": "runs/**/verifier/score.*", "reason": "private_grading_output"},
 		)
 	}
 
-	// 1. Ledger copy (sanitized for public benchmark archives; full chain retained for authorized private archives).
-	if err := writeArchiveLedger(ctx, absState, stage); err != nil {
-		return nil, err
-	}
-	// 2. config.json, lock.json, plan.json
+	// 1. config.json, lock.json, plan.json
 	if err := writeArchiveJSON(filepath.Join(stage, "config.json"), buildArchiveConfig(ctx)); err != nil {
 		return nil, err
 	}
@@ -109,21 +106,25 @@ func ArchiveWithOptions(state, dest string, opts ArchiveOptions) (Object, error)
 	if err := writeArchiveJSON(filepath.Join(stage, "plan.json"), buildArchivePlan(ctx)); err != nil {
 		return nil, err
 	}
-	// 3. versions/
+	// 2. versions/
 	if err := writeArchiveVersions(ctx, stage); err != nil {
 		return nil, err
 	}
-	// 4. iterations/
+	// 3. iterations/
 	if err := writeArchiveIterations(ctx, stage); err != nil {
 		return nil, err
 	}
-	// 5. runs/
+	// 4. runs/ (runs before writeArchiveLedger so ctx.hasPrivateExamRuns is known)
 	_, err = writeArchiveRuns(ctx, stage, withArtifacts)
 	if err != nil {
 		return nil, err
 	}
 	if !withArtifacts {
 		excluded = append(excluded, Object{"pattern": "artifacts/external/**", "reason": "large_artifact"})
+	}
+	// 5. Ledger copy (sanitized for public benchmark archives; full chain + domain markers retained for authorized private archives).
+	if err := writeArchiveLedger(ctx, absState, stage); err != nil {
+		return nil, err
 	}
 	// 6. sessions/
 	if err := writeArchiveSessions(ctx, stage); err != nil {
@@ -163,6 +164,16 @@ func ArchiveWithOptions(state, dest string, opts ArchiveOptions) (Object, error)
 			"submissions": ctx.rescoreEntries,
 		}
 		if err := writeArchiveJSON(filepath.Join(stage, "rescore/manifest.json"), rescoreManifest); err != nil {
+			return nil, err
+		}
+	}
+	if opts.AuthorizedPrivate && ctx.isBenchmark && len(ctx.allRescoreEntries) > len(ctx.rescoreEntries) {
+		fullRescoreManifest := Object{
+			"schema":      1,
+			"dataset_id":  ctx.datasetID,
+			"submissions": ctx.allRescoreEntries,
+		}
+		if err := writeArchiveJSON(filepath.Join(stage, "rescore/full-manifest.json"), fullRescoreManifest); err != nil {
 			return nil, err
 		}
 	}
@@ -235,34 +246,37 @@ func resolveArchiveState(state string) (string, error) {
 }
 
 type archiveContext struct {
-	state          string
-	opts           ArchiveOptions
-	experimentID   string
-	records        []deliveryRecord
-	facts          reportFacts
-	result         Object
-	report         Object
-	markdown       string
-	scenarioCfg    Object
-	split          Object
-	splitHash      string
-	evalFrozen     Object
-	planAccepted   Object
-	planSeq        int
-	expStarted     Object
-	versions       []deliveryVersion
-	isBenchmark    bool
-	isCompare      bool
-	compareSpec    Object
-	compareReg     Object
-	compareFin     Object
-	datasetID      string
-	reservedTasks  map[string]bool
-	practiceTasks  map[string]bool
-	secretStrings  []string
-	pairedSlots    []Object
-	blocksSettled  []Object
-	rescoreEntries []Object
+	state              string
+	opts               ArchiveOptions
+	experimentID       string
+	records            []deliveryRecord
+	facts              reportFacts
+	result             Object
+	report             Object
+	markdown           string
+	scenarioCfg        Object
+	split              Object
+	splitHash          string
+	evalFrozen         Object
+	planAccepted       Object
+	planSeq            int
+	expStarted         Object
+	versions           []deliveryVersion
+	isBenchmark        bool
+	isCompare          bool
+	compareSpec        Object
+	compareReg         Object
+	compareFin         Object
+	datasetID          string
+	reservedTasks      map[string]bool
+	practiceTasks      map[string]bool
+	blockTasks         map[string]string
+	secretStrings      []string
+	pairedSlots        []Object
+	blocksSettled      []Object
+	rescoreEntries     []Object
+	allRescoreEntries  []Object
+	hasPrivateExamRuns bool
 }
 
 func loadArchiveContext(state string) (*archiveContext, error) {
@@ -297,6 +311,7 @@ func loadArchiveContextWithOptions(state string, opts ArchiveOptions) (*archiveC
 		isCompare:     facts.isCompare,
 		reservedTasks: map[string]bool{},
 		practiceTasks: map[string]bool{},
+		blockTasks:    map[string]string{},
 	}
 	for _, r := range records {
 		switch r.kind {
@@ -330,9 +345,24 @@ func loadArchiveContextWithOptions(state string, opts ArchiveOptions) (*archiveC
 		case "compare_finished":
 			ctx.isBenchmark, ctx.isCompare = true, true
 			ctx.compareFin = r.data
+		case "block_reserved":
+			ctx.isBenchmark = true
+			if bid, tid := archiveString(r.data, "block_id"), archiveString(r.data, "task"); bid != "" && tid != "" {
+				ctx.blockTasks[bid] = tid
+			}
 		case "compare_run":
 			ctx.isBenchmark = true
+			if bid, tid := archiveString(r.data, "block_id"), archiveString(r.data, "task"); bid != "" && tid != "" {
+				ctx.blockTasks[bid] = tid
+			}
 			ctx.pairedSlots = append(ctx.pairedSlots, cloneArchiveObject(r.data))
+		case "exam_started", "exam_run":
+			if tid := archiveString(r.data, "task"); tid != "" {
+				ctx.hasPrivateExamRuns = true
+			}
+			if r.kind == "exam_started" {
+				ctx.hasPrivateExamRuns = true
+			}
 		case "block_settled":
 			ctx.isBenchmark = true
 			ctx.blocksSettled = append(ctx.blocksSettled, cloneArchiveObject(r.data))
@@ -506,23 +536,23 @@ func buildArchiveLock(ctx *archiveContext) Object {
 	if planInputs != nil {
 		if rawAssets, ok := planInputs["assets"].(Object); ok {
 			if res, ok := rawAssets["researcher"].(Object); ok && inputs["researcher"] == nil {
-				inputs["researcher"] = scrubArchiveValue("", res)
+				inputs["researcher"] = ctx.scrubValue("", res)
 			}
 			if exp, ok := rawAssets["experience"].([]any); ok {
-				assets["experience"] = scrubArchiveValue("", exp)
+				assets["experience"] = ctx.scrubValue("", exp)
 			}
 			if skList, ok := rawAssets["skills"].([]any); ok {
-				assets["skills"] = scrubArchiveValue("", skList)
+				assets["skills"] = ctx.scrubValue("", skList)
 			}
 			if mp, ok := rawAssets["memory_pack"].(Object); ok {
-				assets["memory_pack"] = scrubArchiveValue("", mp)
+				assets["memory_pack"] = ctx.scrubValue("", mp)
 			}
 		} else {
 			if exp, ok := planInputs["experience"].([]any); ok && len(exp) > 0 {
-				assets["experience"] = scrubArchiveValue("", exp)
+				assets["experience"] = ctx.scrubValue("", exp)
 			}
 			if skList, ok := planInputs["skills"].([]any); ok && len(skList) > 0 {
-				assets["skills"] = scrubArchiveValue("", skList)
+				assets["skills"] = ctx.scrubValue("", skList)
 			}
 		}
 	}
@@ -1131,6 +1161,9 @@ func writeArchiveEvaluations(ctx *archiveContext, stage string) error {
 		}
 		blocksOut := make([]Object, 0, len(ctx.blocksSettled))
 		for _, blk := range ctx.blocksSettled {
+			if !ctx.opts.AuthorizedPrivate && archiveBlockIsReserved(ctx, archiveString(blk, "block_id"), archiveString(blk, "task")) {
+				continue
+			}
 			blocksOut = append(blocksOut, ctx.scrubValue("", blk).(Object))
 		}
 		pairedDoc := Object{
@@ -1156,7 +1189,8 @@ func writeArchiveExperience(ctx *archiveContext, stage string) error {
 	}
 	var buf bytes.Buffer
 	for _, rec := range records {
-		raw, err := json.Marshal(rec)
+		cleaned := ctx.scrubValue("", rec)
+		raw, err := json.Marshal(cleaned)
 		if err != nil {
 			return err
 		}
@@ -1183,7 +1217,7 @@ func writeArchiveSkillsAndProposals(ctx *archiveContext, stage string) error {
 			if err := archiveCopySafeTree(srcDir, filepath.Join(stage, "skills", name)); err != nil {
 				return err
 			}
-			if err := writeArchiveJSON(filepath.Join(stage, "assets/skills", name+".json"), e); err != nil {
+			if err := writeArchiveJSON(filepath.Join(stage, "assets/skills", name+".json"), ctx.scrubValue("", e)); err != nil {
 				return err
 			}
 		}
@@ -1193,9 +1227,9 @@ func writeArchiveSkillsAndProposals(ctx *archiveContext, stage string) error {
 	for _, r := range ctx.records {
 		switch r.kind {
 		case "negative_result_recorded":
-			negativeResults = append(negativeResults, scrubArchiveValue("", r.data).(Object))
+			negativeResults = append(negativeResults, ctx.scrubValue("", r.data).(Object))
 		case "proposal_refused":
-			refusedItems = append(refusedItems, scrubArchiveValue("", r.data).(Object))
+			refusedItems = append(refusedItems, ctx.scrubValue("", r.data).(Object))
 		}
 	}
 	if len(negativeResults) > 0 || len(refusedItems) > 0 {
@@ -1283,12 +1317,13 @@ func commitArchiveStage(stage, target string, existed bool) error {
 }
 
 var (
-	archiveSafeIDPattern   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
-	archiveHex64Pattern    = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
-	archiveBearerPattern   = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._\-+/=]{8,}`)
-	archiveSKPattern       = regexp.MustCompile(`\bsk-[A-Za-z0-9_\-]{12,}`)
-	archiveHBKeyPattern    = regexp.MustCompile(`\bhb_[A-Za-z0-9_\-]{12,}`)
-	archiveKeyAssignRegexp = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|hb_model_key|password|secret)\s*([:=])\s*["']?[^\s"',;]{6,}["']?`)
+	archiveSafeIDPattern         = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
+	archiveHex64Pattern          = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+	archiveEmbeddedDigestPattern = regexp.MustCompile(`(?i)(?:sha256:)?[0-9a-f]{64}`)
+	archiveBearerPattern         = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._\-+/=]{8,}`)
+	archiveSKPattern             = regexp.MustCompile(`\bsk-[A-Za-z0-9_\-]{12,}`)
+	archiveHBKeyPattern          = regexp.MustCompile(`\bhb_[A-Za-z0-9_\-]{12,}`)
+	archiveKeyAssignRegexp       = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|hb_model_key|password|secret)\s*([:=])\s*["']?[^\s"',;]{6,}["']?`)
 )
 
 func archiveSafeID(id string) bool {
@@ -1444,6 +1479,30 @@ func collectBenchmarkSecrets(ctx *archiveContext) {
 			}
 		}
 	}
+	if catDoc := readArchiveJSONFile(filepath.Join(ctx.state, "frozen/pack/data", benchmark.CatalogFile)); catDoc != nil && ctx.isBenchmark {
+		if tasks, ok := catDoc["tasks"].([]any); ok {
+			for _, raw := range tasks {
+				t, _ := raw.(Object)
+				if priv := archiveString(t, "private"); priv != "" {
+					addSecret(priv)
+				}
+			}
+		}
+	}
+	if privDir := filepath.Join(ctx.state, "private-scoring"); ctx.isBenchmark {
+		_ = filepath.WalkDir(privDir, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil || path == privDir {
+				return nil
+			}
+			if rel, rErr := filepath.Rel(ctx.state, path); rErr == nil {
+				addSecret(filepath.ToSlash(rel))
+			}
+			if !d.IsDir() {
+				addSecret(d.Name())
+			}
+			return nil
+		})
+	}
 	collectSplit := func(splitRoot Object) {
 		if splitRoot == nil {
 			return
@@ -1503,15 +1562,123 @@ func collectBenchmarkSecrets(ctx *archiveContext) {
 	})
 }
 
-func (ctx *archiveContext) scrubPublicText(s string) string {
-	s = scrubArchiveString(s)
-	if ctx != nil && ctx.isBenchmark && !ctx.opts.AuthorizedPrivate {
-		for _, needle := range ctx.secretStrings {
-			s = strings.ReplaceAll(s, needle, "[REDACTED]")
-		}
-		s = strings.ReplaceAll(s, "private-scoring", "[REDACTED_PATH]")
+func isArchiveDigestString(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if archiveHex64Pattern.MatchString(trimmed) {
+		return true
 	}
-	return s
+	if rest, ok := strings.CutPrefix(trimmed, "sha256:"); ok && archiveHex64Pattern.MatchString(rest) {
+		return true
+	}
+	return false
+}
+
+func isArchiveASCIIAlnum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func replaceBoundedNeedle(s, needle, repl string) string {
+	if needle == "" || !strings.Contains(s, needle) {
+		return s
+	}
+	var out strings.Builder
+	i := 0
+	for {
+		idx := strings.Index(s[i:], needle)
+		if idx < 0 {
+			out.WriteString(s[i:])
+			break
+		}
+		pos := i + idx
+		end := pos + len(needle)
+		leftOK := pos == 0 || !isArchiveASCIIAlnum(s[pos-1])
+		rightOK := end == len(s) || !isArchiveASCIIAlnum(s[end])
+		if leftOK && rightOK {
+			out.WriteString(s[i:pos])
+			out.WriteString(repl)
+		} else {
+			out.WriteString(s[i:end])
+		}
+		i = end
+	}
+	return out.String()
+}
+
+func hasBoundedNeedle(s, needle string) bool {
+	if needle == "" || !strings.Contains(s, needle) {
+		return false
+	}
+	i := 0
+	for {
+		idx := strings.Index(s[i:], needle)
+		if idx < 0 {
+			return false
+		}
+		pos := i + idx
+		end := pos + len(needle)
+		leftOK := pos == 0 || !isArchiveASCIIAlnum(s[pos-1])
+		rightOK := end == len(s) || !isArchiveASCIIAlnum(s[end])
+		if leftOK && rightOK {
+			return true
+		}
+		i = end
+	}
+}
+
+func archiveBlockIsReserved(ctx *archiveContext, blockID, task string) bool {
+	if ctx == nil {
+		return false
+	}
+	if task != "" && ctx.reservedTasks[task] {
+		return true
+	}
+	if blockID == "" {
+		return false
+	}
+	if mapped := ctx.blockTasks[blockID]; mapped != "" && ctx.reservedTasks[mapped] {
+		return true
+	}
+	for _, seg := range strings.Split(blockID, "/") {
+		if ctx.reservedTasks[seg] {
+			return true
+		}
+	}
+	return false
+}
+
+func (ctx *archiveContext) scrubSegmentWithoutDigests(seg string) string {
+	for _, needle := range ctx.secretStrings {
+		seg = replaceBoundedNeedle(seg, needle, "[REDACTED]")
+	}
+	seg = strings.ReplaceAll(seg, "private-scoring", "[REDACTED_PATH]")
+	return seg
+}
+
+func (ctx *archiveContext) scrubPublicText(s string) string {
+	if isArchiveDigestString(s) {
+		return s
+	}
+	s = scrubArchiveString(s)
+	if ctx == nil || !ctx.isBenchmark || ctx.opts.AuthorizedPrivate {
+		return s
+	}
+	matches := archiveEmbeddedDigestPattern.FindAllStringIndex(s, -1)
+	if len(matches) == 0 {
+		return ctx.scrubSegmentWithoutDigests(s)
+	}
+	var out strings.Builder
+	cursor := 0
+	for _, m := range matches {
+		if m[0] > cursor {
+			out.WriteString(ctx.scrubSegmentWithoutDigests(s[cursor:m[0]]))
+		}
+		out.WriteString(s[m[0]:m[1]])
+		cursor = m[1]
+	}
+	if cursor < len(s) {
+		out.WriteString(ctx.scrubSegmentWithoutDigests(s[cursor:]))
+	}
+	return out.String()
 }
 
 func (ctx *archiveContext) scrubValue(key string, v any) any {
@@ -1548,8 +1715,10 @@ func (ctx *archiveContext) containsPublicForbiddenBytes(raw []byte) bool {
 	if archiveBearerPattern.Match(raw) || archiveSKPattern.Match(raw) || archiveHBKeyPattern.Match(raw) || archiveKeyAssignRegexp.Match(raw) {
 		return true
 	}
+	stripped := archiveEmbeddedDigestPattern.ReplaceAll(raw, []byte(" "))
+	text := string(stripped)
 	for _, needle := range ctx.secretStrings {
-		if bytes.Contains(raw, []byte(needle)) {
+		if hasBoundedNeedle(text, needle) {
 			return true
 		}
 	}
@@ -1698,6 +1867,19 @@ func writeArchiveLedger(ctx *archiveContext, absState, stage string) error {
 					return err
 				}
 			}
+			grantsDir := filepath.Join(absState, "grants")
+			if info, gErr := os.Lstat(grantsDir); gErr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+				if err := archiveCopySafeTree(grantsDir, filepath.Join(stage, "grants")); err != nil {
+					return err
+				}
+			}
+		} else if ctx.hasPrivateExamRuns {
+			// Record authorized-private archive domain marker so owner-only 0700 private
+			// archives with reserved/exam runs remain offline-rescorable via Rescore.
+			markerDoc := Object{"schema": 1, "kind": "authorized_private_archive", "experiment": ctx.experimentID}
+			if err := writeArchiveJSON(filepath.Join(stage, "exam-domain.json"), markerDoc); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
@@ -1720,12 +1902,14 @@ func writeArchiveLedger(ctx *archiveContext, absState, stage string) error {
 			area := archiveString(data, "area")
 			pool := archiveString(data, "pool")
 			task := archiveString(data, "task")
-			if archiveIsExamArea(area) || pool == "exam" || ctx.reservedTasks[task] {
+			blockID := archiveString(data, "block_id")
+			if archiveIsExamArea(area) || pool == "exam" || archiveBlockIsReserved(ctx, blockID, task) {
 				return nil
 			}
-		case "block_reserved", "block_settled", "block_requeued":
+		case "block_reserved", "block_settled", "block_requeued", "skew_breach", "skew_ack":
 			task := archiveString(data, "task")
-			if ctx.reservedTasks[task] {
+			blockID := archiveString(data, "block_id")
+			if archiveBlockIsReserved(ctx, blockID, task) {
 				return nil
 			}
 		case "split_locked":
