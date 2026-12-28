@@ -128,14 +128,21 @@ func TestBenchmarkCLIHelpVerbatim(t *testing.T) {
 		"bench prepare", "--adapter DIR", "--source DIR", "--out DIR", "--allow-dynamic", "--require-disjoint-groups", "--timeout DURATION",
 		"bench check", "--pack DIR", "--conformance all|none", "--sample FILE", "--proof-dir DIR", "--out FILE",
 		"bench rescore", "--source-state DIR", "--external-manifest FILE", "--import FILE", "--accept-plan ID",
-		"compare plan", "--spec FILE",
+		"compare plan", "--spec FILE", "--split practice|replay",
 		"compare run", "--ack-skew BLOCK_ID", "--operator NAME",
 		"compare status",
 		"compare results", "--format json|jsonl",
+		"study plan", "--include-baseline", "study exam --accept-plan ID",
+		"exam-server --store DIR", "init", "pack --project DIR", "grant --pack ID", "approve --grant ID", "export-public --pack ID", "serve --socket PATH", "stdio",
 	}
 	for _, needle := range requiredSnippets {
 		if !strings.Contains(out, needle) {
 			t.Fatalf("hb-host --help missing required CLI flag/command %q in:\n%s", needle, out)
+		}
+	}
+	for _, ln := range strings.Split(out, "\n") {
+		if strings.Contains(ln, "exam-server") && (strings.Contains(ln, "| export ") || strings.Contains(ln, "| export)") || strings.HasSuffix(strings.TrimSpace(ln), "| export")) {
+			t.Fatalf("hb-host --help exam-server line still advertises removed export subcommand: %s", ln)
 		}
 	}
 }
@@ -1024,7 +1031,7 @@ hours = 0.5
 requests = 20
 
 [limits]
-parallel_runs = 2
+parallel_runs = 4
 score_seconds = 60
 enter_seconds = 60
 
@@ -1033,8 +1040,78 @@ requests = 10
 `, imageID, imageID, imageID)
 		writeCLIBenchFile(t, filepath.Join(workDir, "project.toml"), dockerProj, 0o600)
 		protoRaw, _ := os.ReadFile(filepath.Join(workDir, "protocols/comparison.toml"))
-		writeCLIBenchFile(t, filepath.Join(workDir, "protocols/comparison.toml"),
-			strings.Replace(string(protoRaw), "repeats = 2", "repeats = 1", 1), 0o644)
+		protoDocker := strings.Replace(string(protoRaw), "repeats = 2", "repeats = 1", 1)
+		protoDocker = strings.Replace(protoDocker, "parallel_runs = 2", "parallel_runs = 4", 1)
+		writeCLIBenchFile(t, filepath.Join(workDir, "protocols/comparison.toml"), protoDocker, 0o644)
+
+		improvedSolvePy := `#!/usr/bin/env python3
+from __future__ import annotations
+import json, statistics
+from pathlib import Path
+
+def solve_item(item: dict[str, object]) -> object:
+    op = str(item.get("operation", ""))
+    params = item.get("params") or {}
+    if not isinstance(params, dict):
+        return None
+    if op == "hours_to_minutes":
+        return float(params["hours"]) * 60.0
+    if op == "mean":
+        return statistics.fmean([float(x) for x in params["values"]])
+    if op == "median":
+        return statistics.median([float(x) for x in params["values"]])
+    if op == "downtime_minutes":
+        return round(float(params["window_minutes"]) * (1.0 - float(params["availability"])), 6)
+    if op == "p95_headroom":
+        return round(float(params["capacity"]) - float(params["peak"]) * 1.05, 6)
+    if op == "format_shard":
+        return f"{params['tier']}-s{params['shard']}"
+    return None
+
+if __name__ == "__main__":
+    work_dir = Path.cwd()
+    doc = json.loads((work_dir / "input.json").read_text(encoding="utf-8"))
+    answers = {}
+    for item in doc.get("items", []):
+        val = solve_item(item)
+        if val is not None:
+            answers[str(item["id"])] = val
+    (work_dir / "answer.json").write_text(json.dumps({"answers": answers}, indent=2) + "\n", encoding="utf-8")
+`
+		writeCLIBenchFile(t, filepath.Join(workDir, "versions/improved/solve.py"), improvedSolvePy, 0o755)
+		dockerMatrixTOML := `split = "practice"
+
+[[arms]]
+id = "stock-portable"
+product = "portable-a"
+harness = "versions/stock"
+
+[[arms]]
+id = "improved-portable"
+product = "portable-a"
+harness = "versions/improved"
+
+[[arms]]
+id = "stock-script"
+product = "script-b"
+harness = "versions/stock"
+
+[[arms]]
+id = "improved-script"
+product = "script-b"
+harness = "versions/improved"
+
+[[comparisons]]
+id = "effect-portable-a"
+arms = ["stock-portable", "improved-portable"]
+pool = "pool-portable"
+
+[[comparisons]]
+id = "effect-script-b"
+arms = ["stock-script", "improved-script"]
+pool = "pool-script"
+`
+		writeCLIBenchFile(t, filepath.Join(workDir, "comparisons.toml"), dockerMatrixTOML, 0o644)
 
 		// Notice HB_TRUSTED_NATIVE=0: pure Docker roles must run without host trust!
 		untrustedEnv := []string{

@@ -181,11 +181,30 @@ hb-host experience export reviewed/experience --format jsonl
 判卷账号在 `0700` 判卷目录封存完整包，向开发账号仅导出不含预留题与隐藏测试的公开项目与签名授权：
 
 ```sh
-# [判卷账号] 封存含 reserved 题的完整考试域并签发配对盲考授权
-hb-host exam-server pack --store /srv/hb-exam/domain
-hb-host exam-server export --store /srv/hb-exam/domain --out /srv/shared/public-project
-hb-host exam-server grant --store /srv/hb-exam/domain --client-key client.pub --uses 1 --out /srv/shared/exam.grant
-hb-host exam-server serve --store /srv/hb-exam/domain --listen 127.0.0.1:9443
+# [判卷账号] 1. 在含 reserved 题的数据所有者项目目录先完成零模型离线验题
+(cd /srv/hb-exam/owner-project && HB_TRUSTED_NATIVE=1 hb-host plan --test)
+
+# 2. 初始化 0700 独立判卷存储域并封存完整考试包
+hb-host exam-server init --store /srv/hb-exam/domain
+EXAM_PACK_ID=$(hb-host --json exam-server pack --store /srv/hb-exam/domain --project /srv/hb-exam/owner-project | jq -r .pack)
+
+# 3. 签发单次配对盲考授权并将一次性令牌写入受控文件（0600）
+GRANT_JSON=$(hb-host --json exam-server grant --store /srv/hb-exam/domain --pack "$EXAM_PACK_ID" --uses 1)
+GRANT_ID=$(printf '%s' "$GRANT_JSON" | jq -r .grant_id)
+printf '%s\n' "$(printf '%s' "$GRANT_JSON" | jq -r .token)" > /srv/shared/exam.token
+chmod 0600 /srv/shared/exam.token
+
+# 4. 导出不含预留题与隐藏测试的公开项目（自动写入签名 exam-binding）
+hb-host exam-server export-public \
+  --store /srv/hb-exam/domain \
+  --pack "$EXAM_PACK_ID" \
+  --out /srv/shared/public-project \
+  --backend unix:/srv/shared/exam.sock \
+  --grant "$GRANT_ID" \
+  --token-file /srv/shared/exam.token
+
+# 5. 启动本地 Unix Socket 独立判卷服务（也可用 stdio 模式配合受控通道）
+hb-host exam-server serve --store /srv/hb-exam/domain --socket /srv/shared/exam.sock
 ```
 
 ### 3.2 跨包成对迁移实验（`fresh` vs `inherited`）
@@ -195,20 +214,24 @@ hb-host exam-server serve --store /srv/hb-exam/domain --listen 127.0.0.1:9443
 ```sh
 cd /srv/shared/public-project
 
-# 1. 预览并执行 3 对独立开发轮次（6 个隔离开发会话）
-STUDY_ID=$(hb-host --json --state studies/transfer study plan --pairs 3 --experience ../my-bench/reviewed/experience | jq -r .plan_id)
-HB_TRUSTED_NATIVE=1 hb-host --state studies/transfer study run \
+# 0. 初始化本机 site.toml 并完成公开练习题离线验题（零模型调用）
+hb-host prepare --local --apply --model YOUR_MODEL
+HB_TRUSTED_NATIVE=1 hb-host plan --test
+
+# 1. 预览并执行 3 对独立开发轮次（可选加 --include-baseline 同时纳管 stock 基线臂）
+STUDY_ID=$(hb-host --json --state .hb/studies/transfer study plan \
+  --pairs 3 --experience ../my-bench/reviewed/experience | jq -r .plan_id)
+HB_TRUSTED_NATIVE=1 hb-host --state .hb/studies/transfer study run \
   --pairs 3 --experience ../my-bench/reviewed/experience --accept-plan "$STUDY_ID"
 
-# 2. 封存各对交付物并计算评测排程摘要
-hb-host --state studies/transfer study seal
+# 2. 封存各对交付物并生成盲考排程计划 ID（若步骤 1 启用了基线臂则同步加 --include-baseline）
+SEALED_EXAM_ID=$(hb-host --json --state .hb/studies/transfer study seal | jq -r .plan_id)
 
-# 3. 单独批准并提交至独立 exam-server 执行同期配对盲考
-SEALED_EXAM_ID=$(hb-host --json --state studies/transfer study exam | jq -r .plan_id)
-hb-host --state studies/transfer study exam --accept-plan "$SEALED_EXAM_ID"
+# 3. 凭封存产出的 plan_id 提交至独立 exam-server 执行同期配对盲考
+hb-host --state .hb/studies/transfer study exam --accept-plan "$SEALED_EXAM_ID"
 
 # 4. 查看从账本重算的完整交付率与配对盲考结果
-hb-host --state studies/transfer study results
+hb-host --state .hb/studies/transfer study results
 ```
 
 ---
