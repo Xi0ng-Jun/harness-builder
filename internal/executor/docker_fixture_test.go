@@ -19,6 +19,7 @@ printf '%s\n' "$*" >> "$D/calls.log"
 for last; do :; done
 case "$1" in
 create)
+  if [ -e /dev/fd/3 ]; then cat /dev/fd/3 > "$D/create.envfile"; fi
   env > "$D/create.env"
   if [ -f "$D/create.fail" ]; then echo "create failed" >&2; exit 1; fi
   cat "$D/create.id"; echo ;;
@@ -26,7 +27,7 @@ inspect)
   if [ -f "$D/inspect-$last.json" ]; then cat "$D/inspect-$last.json"
   else echo "[]"; echo "Error: No such object: $last" >&2; exit 1; fi ;;
 start)
-  if [ -f "$D/after-$last.json" ]; then cp "$D/after-$last.json" "$D/inspect-$last.json"; fi
+  if [ -f "$D/after-$last.json" ]; then cp "$D/after-$last.json" "$D/tmp.json"; mv "$D/tmp.json" "$D/inspect-$last.json"; fi
   if [ -f "$D/start.sh" ]; then . "$D/start.sh"; fi
   exit 0 ;;
 kill) exit 0 ;;
@@ -84,6 +85,7 @@ func (f *dockerFixture) goodInspect() inspectDoc {
 	d.ID, d.Name, d.Image = f.id, "/hb-run-7", f.spec.ImageID
 	d.State.StartedAt = "0001-01-01T00:00:00Z"
 	d.Config.User = f.spec.User
+	d.Config.Entrypoint, d.Config.Cmd, d.Config.WorkingDir = f.spec.Argv[:1], f.spec.Argv[1:], f.spec.WorkDir
 	d.Config.Labels = map[string]string{LabelOwner: f.spec.Owner, LabelRun: f.spec.ID, LabelState: StateLabel(f.spec.StateDir)}
 	h := &d.HostConfig
 	h.NetworkMode, h.NanoCpus, h.Memory, h.MemorySwap, h.PidsLimit = "none", 1_500_000_000, 512<<20, 512<<20, &pids

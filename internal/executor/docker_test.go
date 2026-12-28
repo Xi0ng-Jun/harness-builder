@@ -37,7 +37,9 @@ func TestDockerMockLifecycle(t *testing.T) {
 	calls := f.calls()
 	var verbs []string
 	for _, c := range calls {
-		verbs = append(verbs, strings.Fields(c)[0])
+		if v := strings.Fields(c)[0]; len(verbs) == 0 || verbs[len(verbs)-1] != v {
+			verbs = append(verbs, v) // start-confirmation polling repeats inspect
+		}
 	}
 	want := []string{"create", "inspect", "start", "inspect", "rm", "inspect"}
 	if !slices.Equal(verbs, want) {
@@ -47,10 +49,10 @@ func TestDockerMockLifecycle(t *testing.T) {
 	for _, flag := range []string{"--pull=never", "--network=none", "--user=1000:1000", "--cpus=1.5",
 		"--memory=512m", "--memory-swap=512m", "--pids-limit=128", "--read-only", "--tmpfs=/tmp:",
 		"--cap-drop=ALL", "--security-opt=no-new-privileges", "--label=hb.owner=hb-test-owner",
-		"--label=hb.run=run-7", "--label=hb.state=" + StateLabel(f.spec.StateDir), "--env=HB_MODEL_KEY ",
-		"--workdir=/work", "--mount=type=bind,source=" + f.spec.Mounts[0].Source + ",target=/task,readonly ",
+		"--label=hb.run=run-7", "--label=hb.state=" + StateLabel(f.spec.StateDir), "--env-file=/dev/fd/3 ",
+		"--entrypoint=/bin/agent ", "--workdir=/work", "--mount=type=bind,source=" + f.spec.Mounts[0].Source + ",target=/task,readonly ",
 		"--mount=type=bind,source=" + f.spec.Mounts[1].Source + ",target=/work ",
-		f.spec.ImageID + " /bin/agent --go"} {
+		f.spec.ImageID + " --go"} {
 		if !strings.Contains(create+" ", flag) {
 			t.Errorf("create args missing %q:\n%s", flag, create)
 		}
@@ -60,11 +62,12 @@ func TestDockerMockLifecycle(t *testing.T) {
 			t.Errorf("docker argv contains %q", forbidden)
 		}
 	}
+	envFile, _ := os.ReadFile(filepath.Join(f.dir, "create.envfile"))
 	env, _ := os.ReadFile(filepath.Join(f.dir, "create.env"))
-	if !strings.Contains(string(env), "HB_MODEL_KEY=hb-secret-value") {
-		t.Error("credential not delivered through docker CLI environment")
+	if string(envFile) != "HB_MODEL_KEY=hb-secret-value\n" || strings.Contains(string(env), "hb-secret-value") {
+		t.Errorf("credential must travel only through the env-file pipe: file=%q", envFile)
 	}
-	if calls[2] != "start -a "+f.id || calls[4] != "rm -f "+f.id {
+	if calls[2] != "start -a "+f.id || f.countCalls("rm -f "+f.id) != 1 {
 		t.Errorf("unexpected start/rm calls: %q %q", calls[2], calls[4])
 	}
 	ev := p.(Evidencer).Evidence()
@@ -93,11 +96,21 @@ func TestDockerSpecRefusedBeforeDockerRuns(t *testing.T) {
 		"docker socket": func(s *Spec) {
 			s.Mounts = append(s.Mounts, Mount{Source: "/var/run/docker.sock", Target: "/s", ReadOnly: true})
 		},
-		"writable base":        func(s *Spec) { s.Mounts[0].ReadOnly = false },
-		"no state dir":         func(s *Spec) { s.StateDir = "" },
-		"no owner":             func(s *Spec) { s.Owner = "" },
-		"bad env":              func(s *Spec) { s.Env = []string{"NOEQUALS"} },
-		"bad env key":          func(s *Spec) { s.Env = []string{"1BAD=x"} },
+		"writable base": func(s *Spec) { s.Mounts[0].ReadOnly = false },
+		"no state dir":  func(s *Spec) { s.StateDir = "" },
+		"no owner":      func(s *Spec) { s.Owner = "" },
+		"bad env":       func(s *Spec) { s.Env = []string{"NOEQUALS"} },
+		"bad env key":   func(s *Spec) { s.Env = []string{"1BAD=x"} },
+		"env newline":   func(s *Spec) { s.Env = []string{"A=x\nDOCKER_HOST=tcp://evil"} },
+		"whole state dir": func(s *Spec) {
+			s.Policy.Protected = nil
+			s.Mounts = append(s.Mounts, Mount{Source: s.StateDir, Target: "/s", ReadOnly: true})
+		},
+		"ownership ledger dir": func(s *Spec) {
+			s.Policy.Protected = nil
+			os.MkdirAll(s.StateDir+"/executor", 0o700)
+			s.Mounts = append(s.Mounts, Mount{Source: s.StateDir + "/executor", Target: "/l", ReadOnly: true})
+		},
 		"relative workdir":     func(s *Spec) { s.WorkDir = "work" },
 		"empty argv":           func(s *Spec) { s.Argv = nil },
 		"wrong backend":        func(s *Spec) { s.Backend = "native" },
@@ -153,6 +166,9 @@ func TestDockerInspectRefusals(t *testing.T) {
 		}, "mount"},
 		"owner label": {func(d *inspectDoc) { d.Config.Labels[LabelOwner] = "someone-else" }, "label"},
 		"wrong id":    {func(d *inspectDoc) { d.ID = strings.Repeat("d", 64) }, "id"},
+		"entrypoint":  {func(d *inspectDoc) { d.Config.Entrypoint = []string{"/docker-entrypoint.sh"} }, "entrypoint"},
+		"cmd":         {func(d *inspectDoc) { d.Config.Cmd = []string{"--evil"} }, "entrypoint"},
+		"workdir":     {func(d *inspectDoc) { d.Config.WorkingDir = "/" }, "working dir"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -166,6 +182,10 @@ func TestDockerInspectRefusals(t *testing.T) {
 			}
 			if f.countCalls("rm -f "+f.id) != 1 || f.countCalls("start") != 0 {
 				t.Fatalf("refused container not removed exactly once / started: %v", f.calls())
+			}
+			var pe *PrepareError
+			if !errors.As(err, &pe) || !pe.Evidence.Verified || pe.Evidence.Target != f.id {
+				t.Fatalf("refusal lacks cleanup evidence: %#v", pe)
 			}
 			recs, _ := readLedger(f.spec.StateDir)
 			if len(pendingContainers(recs)) != 0 {
@@ -218,8 +238,8 @@ func TestDockerRunFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.Run(context.Background(), f.onStart); err == nil || !strings.Contains(err.Error(), "start") {
-		t.Fatalf("unobservable start accepted: %v", err)
+	if _, err := p.Run(context.Background(), f.onStart); err == nil || !strings.Contains(err.Error(), "start") || f.onStartHit.Load() != 0 {
+		t.Fatalf("unobservable start accepted or reported as started: %v (onStart=%d)", err, f.onStartHit.Load())
 	}
 	if err := p.Close(context.Background()); err != nil {
 		t.Fatal(err)

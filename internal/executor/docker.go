@@ -58,9 +58,10 @@ type inspectDoc struct {
 		StartedAt, FinishedAt string
 	}
 	Config struct {
-		User       string
-		Labels     map[string]string
-		WorkingDir string
+		User            string
+		Labels          map[string]string
+		WorkingDir      string
+		Entrypoint, Cmd []string
 	}
 	HostConfig struct {
 		NetworkMode                           string
@@ -112,12 +113,17 @@ func validateDockerSpec(s Spec) (string, []Mount, error) {
 		return "", nil, fmt.Errorf("work dir %q must be a clean absolute container path", s.WorkDir)
 	}
 	for _, kv := range s.Env {
-		k, _, ok := strings.Cut(kv, "=")
-		if !ok || !envKeyRe.MatchString(k) {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || !envKeyRe.MatchString(k) || strings.ContainsAny(v, "\n\r\x00") {
 			return "", nil, fmt.Errorf("invalid environment entry for key %q", k)
 		}
 	}
-	mounts, err := ValidateMounts(s.Mounts, s.Policy)
+	// The state dir (and the ownership ledger inside it) is always protected,
+	// whatever the caller's policy says.
+	policy := s.Policy
+	policy.Protected = append(slices.Clone(policy.Protected), s.StateDir)
+	policy.Hidden = append(slices.Clone(policy.Hidden), filepath.Join(s.StateDir, "executor"))
+	mounts, err := ValidateMounts(s.Mounts, policy)
 	return user, mounts, err
 }
 
@@ -126,7 +132,7 @@ func createArgs(s Spec, name, user string, mounts []Mount) []string {
 	args := []string{"create", "--name=" + name, "--pull=never", "--network=none", "--user=" + user,
 		"--cpus=" + strconv.FormatFloat(s.CPUs, 'f', -1, 64),
 		fmt.Sprintf("--memory=%dm", s.MemoryMiB), fmt.Sprintf("--memory-swap=%dm", s.MemoryMiB),
-		fmt.Sprintf("--pids-limit=%d", s.PIDs), "--read-only", "--tmpfs=/tmp:rw,nosuid,nodev,mode=1777",
+		fmt.Sprintf("--pids-limit=%d", s.PIDs), "--read-only", fmt.Sprintf("--tmpfs=/tmp:rw,nosuid,nodev,mode=1777,size=%dm", s.MemoryMiB),
 		"--cap-drop=ALL", "--security-opt=no-new-privileges",
 		"--label=" + LabelOwner + "=" + s.Owner, "--label=" + LabelRun + "=" + s.ID,
 		"--label=" + LabelState + "=" + StateLabel(s.StateDir)}
@@ -136,10 +142,12 @@ func createArgs(s Spec, name, user string, mounts []Mount) []string {
 	if s.WorkDir != "" {
 		args = append(args, "--workdir="+s.WorkDir)
 	}
-	for _, kv := range s.Env {
-		k, _, _ := strings.Cut(kv, "=")
-		args = append(args, "--env="+k) // value travels in the CLI environment, not argv
+	if len(s.Env) > 0 {
+		// Values travel through an inherited pipe, never argv or the CLI's
+		// own environment (which must not be able to redirect the daemon).
+		args = append(args, "--env-file=/dev/fd/3")
 	}
+	args = append(args, "--entrypoint="+s.Argv[0])
 	for _, m := range mounts {
 		a := "--mount=type=bind,source=" + m.Source + ",target=" + m.Target
 		if m.ReadOnly {
@@ -148,15 +156,28 @@ func createArgs(s Spec, name, user string, mounts []Mount) []string {
 		args = append(args, a)
 	}
 	args = append(args, s.ImageID)
-	return append(args, s.Argv...)
+	return append(args, s.Argv[1:]...)
 }
 
+// runDocker runs the docker CLI with the host environment. When env is
+// non-empty it is offered as an env-file on fd 3.
 func runDocker(ctx context.Context, bin string, env []string, args ...string) (string, string, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Env = env
 	cmd.WaitDelay = 5 * time.Second
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
+	if len(env) > 0 {
+		r, w, err := os.Pipe()
+		if err != nil {
+			return "", "", err
+		}
+		defer r.Close()
+		cmd.ExtraFiles = []*os.File{r}
+		go func() {
+			w.WriteString(strings.Join(env, "\n") + "\n")
+			w.Close()
+		}()
+	}
 	err := cmd.Run()
 	return out.String(), strings.TrimSpace(errb.String()), err
 }
@@ -188,19 +209,6 @@ func randomSuffix() string {
 		return strconv.FormatInt(time.Now().UnixNano(), 16)
 	}
 	return hex.EncodeToString(b)
-}
-
-func cliEnv(spec []string) []string {
-	keys := map[string]bool{}
-	for _, kv := range spec {
-		k, _, _ := strings.Cut(kv, "=")
-		keys[k] = true
-	}
-	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
-		k, _, _ := strings.Cut(kv, "=")
-		return keys[k]
-	})
-	return append(env, spec...)
 }
 
 func notHost(mode string) bool { return mode != "host" }
@@ -236,6 +244,10 @@ func verifyInspect(d inspectDoc, id string, s Spec, user string, mounts []Mount)
 		return errors.New("container shares a host namespace")
 	case len(h.Devices) != 0:
 		return errors.New("container has host devices")
+	case !slices.Equal(d.Config.Entrypoint, s.Argv[:1]) || !slices.Equal(d.Config.Cmd, s.Argv[1:]) && len(d.Config.Cmd)+len(s.Argv[1:]) > 0:
+		return fmt.Errorf("container entrypoint %q %q differs from approved argv", d.Config.Entrypoint, d.Config.Cmd)
+	case s.WorkDir != "" && d.Config.WorkingDir != s.WorkDir:
+		return fmt.Errorf("container working dir %q differs from approved %q", d.Config.WorkingDir, s.WorkDir)
 	}
 	for k, v := range want {
 		if d.Config.Labels[k] != v {
@@ -246,6 +258,9 @@ func verifyInspect(d inspectDoc, id string, s Spec, user string, mounts []Mount)
 		return fmt.Errorf("container has %d mounts, approved %d", len(d.Mounts), len(mounts))
 	}
 	for _, m := range mounts {
+		if now, err := filepath.EvalSymlinks(m.Source); err != nil || now != m.Source {
+			return fmt.Errorf("mount source %s changed after validation", m.Source)
+		}
 		ok := slices.ContainsFunc(d.Mounts, func(im inspectMount) bool {
 			return im.Type == "bind" && im.Source == m.Source && im.Destination == m.Target && im.RW == !m.ReadOnly
 		})
@@ -285,20 +300,20 @@ func (d Docker) Prepare(ctx context.Context, s Spec) (Prepared, error) {
 	if err := appendRecord(s.StateDir, rec); err != nil {
 		return nil, fmt.Errorf("executor: record container intent: %w", err)
 	}
-	stdout, stderr, err := runDocker(ctx, bin, cliEnv(s.Env), createArgs(s, name, user, mounts)...)
+	stdout, stderr, err := runDocker(ctx, bin, s.Env, createArgs(s, name, user, mounts)...)
 	lines := strings.Fields(stdout)
 	if err == nil && (len(lines) == 0 || !cidRe.MatchString(lines[len(lines)-1])) {
 		err = fmt.Errorf("unexpected container id %q", stdout)
 	}
 	if err != nil {
 		p.id = name // remove by name in case create got far enough to register it
-		return nil, errors.Join(fmt.Errorf("executor: docker create: %v: %s", err, stderr), p.Close(ctx))
+		return nil, p.fail(ctx, fmt.Errorf("executor: docker create: %v: %s", err, stderr))
 	}
 	p.id = lines[len(lines)-1]
 	p.ev.ev.Target = p.id
 	rec.Event, rec.ID = "created", p.id
 	if err := appendRecord(s.StateDir, rec); err != nil {
-		return nil, errors.Join(fmt.Errorf("executor: record container: %w", err), p.Close(ctx))
+		return nil, p.fail(ctx, fmt.Errorf("executor: record container: %w", err))
 	}
 	doc, found, err := inspectContainer(ctx, bin, p.id)
 	if err == nil && !found {
@@ -308,7 +323,7 @@ func (d Docker) Prepare(ctx context.Context, s Spec) (Prepared, error) {
 		err = verifyInspect(doc, p.id, s, user, mounts)
 	}
 	if err != nil {
-		return nil, errors.Join(fmt.Errorf("executor: container refused: %w", err), p.Close(ctx))
+		return nil, p.fail(ctx, fmt.Errorf("executor: container refused: %w", err))
 	}
 	return p, nil
 }
@@ -363,6 +378,9 @@ func (p *dockerPrepared) Run(ctx context.Context, onStart func(time.Time) error)
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
+	if p.isStopped() { // Close raced with Run before the role started
+		return Result{}, ErrClosed
+	}
 	args := []string{"start", "-a"}
 	if p.spec.Stdin != nil {
 		args = append(args, "-i")
@@ -370,7 +388,7 @@ func (p *dockerPrepared) Run(ctx context.Context, onStart func(time.Time) error)
 	cmd := exec.Command(p.bin, append(args, p.id)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = p.spec.Stdin, p.spec.Stdout, p.spec.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
-	startCh, waitCh := make(chan error, 1), make(chan error, 1)
+	startCh, cliDone := make(chan error, 1), make(chan struct{})
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
@@ -379,17 +397,32 @@ func (p *dockerPrepared) Run(ctx context.Context, onStart func(time.Time) error)
 			return
 		}
 		startCh <- nil
-		waitCh <- cmd.Wait()
+		cmd.Wait()
+		close(cliDone)
 	}()
+	spawned := time.Now()
 	if err := <-startCh; err != nil {
 		return Result{}, fmt.Errorf("executor: docker start: %w", err)
 	}
-	res := Result{Started: time.Now()}
+	var res Result
 	cli := cmd.Process.Pid
 	stopAll := func(why string) {
 		p.kill(ctx, why)
-		terminateGroup(cli, killGrace(p.spec), waitCh) // the attached CLI follows the container
+		terminateGroup(cli, killGrace(p.spec), cliDone) // the attached CLI follows the container
 	}
+	// The role has started only once the daemon reports the entrypoint
+	// running; onStart is not fired for a container that never starts.
+	started, err := p.awaitStart(ctx, spawned, cliDone)
+	if err == nil && p.isStopped() {
+		err = ErrClosed
+	}
+	if err != nil {
+		stopAll("start not confirmed: " + err.Error())
+		signalGroup(cli, syscall.SIGKILL)
+		res.Ended = time.Now()
+		return res, err
+	}
+	res.Started = started
 	var runErr error
 	if onStart != nil {
 		if err := onStart(res.Started); err != nil {
@@ -401,7 +434,7 @@ func (p *dockerPrepared) Run(ctx context.Context, onStart func(time.Time) error)
 	t := time.NewTimer(p.spec.Timeout - time.Since(res.Started)) // measured from actual start
 	defer t.Stop()
 	select {
-	case <-waitCh:
+	case <-cliDone:
 	case <-t.C:
 		res.TimedOut = true
 		stopAll("timeout after " + p.spec.Timeout.String())
@@ -472,4 +505,63 @@ func (p *dockerPrepared) Close(ctx context.Context) error {
 		p.ev.verified(p.closeErr == nil)
 	})
 	return p.closeErr
+}
+
+func (p *dockerPrepared) isStopped() bool {
+	select {
+	case <-p.stop:
+		return true
+	default:
+		return false
+	}
+}
+
+// awaitStart polls the daemon until it reports State.StartedAt for the
+// container. The returned time is the daemon's start time clamped to
+// [spawned, now], since the entry cannot start before `docker start` ran.
+func (p *dockerPrepared) awaitStart(ctx context.Context, spawned time.Time, cliDone <-chan struct{}) (time.Time, error) {
+	cctx, cancel := cleanupContext(ctx)
+	defer cancel()
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	exited := false
+	for {
+		doc, found, err := inspectContainer(cctx, p.bin, p.id)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if !found {
+			return time.Time{}, errors.New("executor: container vanished before it started")
+		}
+		if !zeroTime(doc.State.StartedAt) {
+			now := time.Now()
+			at, err := time.Parse(time.RFC3339Nano, doc.State.StartedAt)
+			if err != nil || at.After(now) {
+				at = now
+			}
+			if at.Before(spawned) {
+				at = spawned
+			}
+			return at, nil
+		}
+		if exited {
+			return time.Time{}, errors.New("executor: container never reported a start")
+		}
+		select {
+		case <-cliDone:
+			exited = true // inspect once more: a fast entry may already be done
+		case <-ctx.Done():
+			return time.Time{}, ctx.Err()
+		case <-p.stop:
+			return time.Time{}, ErrClosed
+		case <-tick.C:
+		}
+	}
+}
+
+// fail releases a partially prepared container and returns a PrepareError
+// carrying the cleanup evidence.
+func (p *dockerPrepared) fail(ctx context.Context, err error) error {
+	cerr := p.Close(ctx)
+	return &PrepareError{Err: errors.Join(err, cerr), Evidence: p.Evidence()}
 }
