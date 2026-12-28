@@ -16,30 +16,67 @@ import (
 	"syscall"
 	"unicode/utf8"
 
+	"harness-builder/internal/benchmark"
 	"harness-builder/internal/trace"
 )
 
 const archiveInlineArtifactLimit = 64 * 1024
 
+func archiveIsExamArea(area string) bool {
+	return area == "exam" || strings.HasPrefix(area, "exam/") || strings.HasPrefix(area, "exams/")
+}
+
+func archiveRunIDForArea(area, runID string) string {
+	if !archiveSafeID(runID) {
+		return ""
+	}
+	switch {
+	case area == "" || area == "dev":
+		return runID
+	case area == "delivery":
+		return "delivery-" + runID
+	case area == "compare":
+		return "compare-" + runID
+	default:
+		clean := strings.NewReplacer("/", "-", "_", "-").Replace(area)
+		if !archiveSafeID(clean) {
+			return ""
+		}
+		return clean + "-" + runID
+	}
+}
+
 func writeArchiveRuns(ctx *archiveContext, stage string, withArtifacts bool) (bool, error) {
 	skippedExternal := false
-	// Collect run records from ledger (area == "dev" only; never touch exam).
 	ledgerRuns := map[string]Object{}
 	ledgerOrder := []string{}
+	type ledgerKey struct{ area, runID string }
+	ledgerKeys := map[string]ledgerKey{}
 	for _, r := range ctx.records {
 		if r.kind != "run_finished" && r.kind != "run_aborted" {
 			continue
 		}
 		area, _ := r.data["area"].(string)
-		if area != "dev" {
+		pool, _ := r.data["pool"].(string)
+		task, _ := r.data["task"].(string)
+		if !ctx.opts.AuthorizedPrivate {
+			if archiveIsExamArea(area) || pool == "exam" || ctx.reservedTasks[task] {
+				continue
+			}
+			if area != "dev" && area != "delivery" && area != "compare" {
+				continue
+			}
+		} else if area == "" {
 			continue
 		}
 		runID, _ := r.data["run"].(string)
 		if !archiveSafeID(runID) {
 			continue
 		}
-		if _, seen := ledgerRuns[runID]; !seen {
-			ledgerOrder = append(ledgerOrder, runID)
+		k := area + "\x00" + runID
+		if _, seen := ledgerRuns[k]; !seen {
+			ledgerOrder = append(ledgerOrder, k)
+			ledgerKeys[k] = ledgerKey{area: area, runID: runID}
 		}
 		cp := cloneArchiveObject(r.data)
 		if r.kind == "run_finished" {
@@ -48,10 +85,10 @@ func writeArchiveRuns(ctx *archiveContext, stage string, withArtifacts bool) (bo
 			cp["_status"] = "aborted"
 		}
 		cp["_seq"] = r.seq
-		ledgerRuns[runID] = cp
+		ledgerRuns[k] = cp
 	}
 
-	// Discover disk directories under state/dev/runs and state/delivery/runs.
+	// Discover disk directories under state/{dev,delivery,compare}/runs (and exam/*/runs when authorized private).
 	type runEntry struct {
 		archiveID string
 		area      string
@@ -61,7 +98,7 @@ func writeArchiveRuns(ctx *archiveContext, stage string, withArtifacts bool) (bo
 	}
 	entries := []runEntry{}
 	seen := map[string]bool{}
-	addDir := func(sub, area, prefix string) {
+	addDir := func(sub, area string) {
 		base := filepath.Join(ctx.state, sub)
 		items, err := os.ReadDir(base)
 		if err != nil {
@@ -73,15 +110,18 @@ func writeArchiveRuns(ctx *archiveContext, stage string, withArtifacts bool) (bo
 			if !item.IsDir() || item.Type()&os.ModeSymlink != 0 || !strings.HasPrefix(name, "r") || !archiveSafeID(name) {
 				continue
 			}
-			aid := prefix + name
-			if seen[aid] {
+			aid := archiveRunIDForArea(area, name)
+			if aid == "" || seen[aid] {
+				continue
+			}
+			rec := ledgerRuns[area+"\x00"+name]
+			merged := mergeArchiveRunRecord(filepath.Join(base, name), rec)
+			task, _ := merged["task"].(string)
+			pool, _ := merged["pool"].(string)
+			if !ctx.opts.AuthorizedPrivate && (archiveIsExamArea(area) || pool == "exam" || ctx.reservedTasks[task]) {
 				continue
 			}
 			seen[aid] = true
-			var rec Object
-			if area == "dev" {
-				rec = ledgerRuns[name]
-			}
 			entries = append(entries, runEntry{
 				archiveID: aid,
 				area:      area,
@@ -91,20 +131,33 @@ func writeArchiveRuns(ctx *archiveContext, stage string, withArtifacts bool) (bo
 			})
 		}
 	}
-	addDir("dev/runs", "dev", "")
-	addDir("delivery/runs", "delivery", "delivery-")
+	addDir("dev/runs", "dev")
+	addDir("delivery/runs", "delivery")
+	addDir("compare/runs", "compare")
+	if ctx.opts.AuthorizedPrivate {
+		if exams, err := os.ReadDir(filepath.Join(ctx.state, "exam")); err == nil {
+			sort.Slice(exams, func(i, j int) bool { return exams[i].Name() < exams[j].Name() })
+			for _, ex := range exams {
+				if ex.IsDir() && ex.Type()&os.ModeSymlink == 0 && archiveSafeID(ex.Name()) {
+					addDir(filepath.Join("exam", ex.Name(), "runs"), "exam/"+ex.Name())
+				}
+			}
+		}
+	}
 	sort.Strings(ledgerOrder)
-	for _, runID := range ledgerOrder {
-		if seen[runID] {
+	for _, k := range ledgerOrder {
+		lk := ledgerKeys[k]
+		aid := archiveRunIDForArea(lk.area, lk.runID)
+		if aid == "" || seen[aid] {
 			continue
 		}
-		seen[runID] = true
+		seen[aid] = true
 		entries = append(entries, runEntry{
-			archiveID: runID,
-			area:      "dev",
-			runID:     runID,
+			archiveID: aid,
+			area:      lk.area,
+			runID:     lk.runID,
 			dir:       "",
-			ledger:    ledgerRuns[runID],
+			ledger:    ledgerRuns[k],
 		})
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].archiveID < entries[j].archiveID })
@@ -167,9 +220,24 @@ func writeArchiveRuns(ctx *archiveContext, stage string, withArtifacts bool) (bo
 		if cond, _ := rec["condition_id"].(string); cond != "" {
 			lock["condition_id"] = cond
 		}
+		for _, k := range []string{"run_uid", "submission_hash", "judge_hash", "grade_digest"} {
+			if s := archiveString(rec, k); s != "" {
+				lock[k] = s
+			}
+		}
 		if err := writeArchiveJSON(filepath.Join(runStage, "lock.json"), lock); err != nil {
 			return skippedExternal, err
 		}
+
+		var links Object
+		if e.dir != "" {
+			var bErr error
+			links, bErr = writeArchiveBenchmarkRunFiles(ctx, stage, e.dir, runStage, e.archiveID, e.area, e.runID, task, rec, withArtifacts)
+			if bErr != nil {
+				return skippedExternal, bErr
+			}
+		}
+
 		result := Object{
 			"schema_version": 1,
 			"run":            e.archiveID,
@@ -177,10 +245,21 @@ func writeArchiveRuns(ctx *archiveContext, stage string, withArtifacts bool) (bo
 			"version":        version,
 			"status":         status,
 			"score":          rec["score"],
-			"run_result":     rec["run_result"],
-			"score_result":   rec["score_result"],
-			"invalid":        rec["invalid"],
-			"usage":          rec["usage"],
+			"run_result":     ctx.scrubValue("", rec["run_result"]),
+			"score_result":   ctx.scrubValue("", rec["score_result"]),
+			"invalid":        ctx.scrubValue("", rec["invalid"]),
+			"usage":          ctx.scrubValue("", rec["usage"]),
+		}
+		for _, k := range []string{"run_uid", "block_id", "comparison", "repeat", "arm", "pair_id", "submission_hash", "judge_hash", "grade_digest"} {
+			if v, ok := rec[k]; ok && v != nil && v != "" {
+				result[k] = v
+			}
+		}
+		if len(links) > 0 {
+			if seq, ok := rec["_seq"]; ok && seq != nil {
+				links["ledger_seq"] = seq
+			}
+			result["links"] = links
 		}
 		if err := writeArchiveJSON(filepath.Join(runStage, "result.json"), result); err != nil {
 			return skippedExternal, err
@@ -203,10 +282,10 @@ func writeArchiveRuns(ctx *archiveContext, stage string, withArtifacts bool) (bo
 		}
 		// agent/ and verifier/ logs (never touch private-scoring/).
 		if e.dir != "" {
-			if err := copyArchiveRunLogs(e.dir, runStage); err != nil {
+			if err := copyArchiveRunLogs(ctx, e.dir, runStage); err != nil {
 				return skippedExternal, err
 			}
-			skipped, err := writeArchiveRunArtifacts(e.dir, runStage, e.archiveID, withArtifacts)
+			skipped, err := writeArchiveRunArtifacts(ctx, e.dir, runStage, e.archiveID, withArtifacts)
 			if err != nil {
 				return skippedExternal, err
 			}
@@ -248,6 +327,10 @@ func mergeArchiveRunRecord(runDir string, ledgerRec Object) Object {
 			if val, ok := sc["score"]; ok {
 				out["score"] = val
 			}
+		} else if ev := readArchiveJSONFile(filepath.Join(runDir, benchmark.GradeFile)); ev != nil {
+			if ev["infra_ok"] == true && ev["grade_status"] == benchmark.GradeGraded && ev["validity"] == benchmark.ValidityValid && ev["raw_score"] != nil {
+				out["score"] = ev["raw_score"]
+			}
 		}
 	}
 	return out
@@ -283,33 +366,33 @@ func detectRunTraceSource(runDir, fallbackProduct string) (string, string) {
 	return "raw-only", ""
 }
 
-func copyArchiveRunLogs(runDir, runStage string) error {
+func copyArchiveRunLogs(ctx *archiveContext, runDir, runStage string) error {
 	for _, name := range []string{"run.stdout", "run.stderr"} {
 		src := filepath.Join(runDir, name)
-		if err := archiveCopyScrubbedLog(src, filepath.Join(runStage, "agent", name)); err != nil {
+		if err := archiveCopyScrubbedLogCtx(ctx, src, filepath.Join(runStage, "agent", name)); err != nil {
 			return err
 		}
 	}
 	if meta := readArchiveJSONFile(filepath.Join(runDir, "out/meta.json")); meta != nil {
-		if err := writeArchiveJSON(filepath.Join(runStage, "agent/meta.json"), scrubArchiveValue("", meta)); err != nil {
+		if err := writeArchiveJSON(filepath.Join(runStage, "agent/meta.json"), ctx.scrubValue("", meta)); err != nil {
 			return err
 		}
 	}
 	for _, name := range []string{"score.stdout", "score.stderr", "invalid.stdout", "invalid.stderr"} {
 		src := filepath.Join(runDir, name)
-		if err := archiveCopyScrubbedLog(src, filepath.Join(runStage, "verifier", name)); err != nil {
+		if err := archiveCopyScrubbedLogCtx(ctx, src, filepath.Join(runStage, "verifier", name)); err != nil {
 			return err
 		}
 	}
 	if sc := readArchiveJSONFile(filepath.Join(runDir, "score/score.json")); sc != nil {
-		if err := writeArchiveJSON(filepath.Join(runStage, "verifier/score.json"), scrubArchiveValue("", sc)); err != nil {
+		if err := writeArchiveJSON(filepath.Join(runStage, "verifier/score.json"), ctx.scrubValue("", sc)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func writeArchiveRunArtifacts(runDir, runStage, archiveID string, withArtifacts bool) (bool, error) {
+func writeArchiveRunArtifacts(ctx *archiveContext, runDir, runStage, archiveID string, withArtifacts bool) (bool, error) {
 	outDir := filepath.Join(runDir, "out")
 	manifestArtifacts := []Object{}
 	skippedExternal := false
@@ -340,7 +423,8 @@ func writeArchiveRunArtifacts(runDir, runStage, archiveID string, withArtifacts 
 		relSlash := filepath.ToSlash(rel)
 		if d.IsDir() {
 			if name == ".git" || name == "__pycache__" || archiveExcludedName(name) ||
-				relSlash == "claude-config" || relSlash == "codex-home" || relSlash == "dsh-home" {
+				relSlash == "claude-config" || relSlash == "codex-home" || relSlash == "dsh-home" ||
+				(ctx.isBenchmark && relSlash == "submission") {
 				return filepath.SkipDir
 			}
 			return nil
@@ -357,6 +441,9 @@ func writeArchiveRunArtifacts(runDir, runStage, archiveID string, withArtifacts 
 		}
 		raw, err := archiveReadRegular(path)
 		if err != nil {
+			return nil
+		}
+		if ctx.isBenchmark && !ctx.opts.AuthorizedPrivate && ctx.containsPublicForbiddenBytes(raw) {
 			return nil
 		}
 		sum := sha256.Sum256(raw)
@@ -747,4 +834,267 @@ func archiveDeveloperProduct(cfg Object) string {
 		return p
 	}
 	return archiveString(cfg, "developer_product")
+}
+
+func archiveCopyScrubbedLogCtx(ctx *archiveContext, src, dst string) error {
+	info, err := os.Lstat(src)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Nlink != 1 {
+		return nil
+	}
+	raw, err := archiveReadRegular(src)
+	if err != nil {
+		return err
+	}
+	if utf8.Valid(raw) {
+		raw = []byte(ctx.scrubPublicText(string(raw)))
+	}
+	return writeArchiveBytes(dst, raw)
+}
+
+func scrubPublicExecutionDoc(ctx *archiveContext, execDoc Object) Object {
+	cleaned, _ := ctx.scrubValue("", execDoc).(Object)
+	if cleaned == nil {
+		return nil
+	}
+	if spec, ok := cleaned["spec"].(Object); ok {
+		if wd, _ := spec["WorkDir"].(string); wd != "" && wd != "/work" {
+			spec["WorkDir"] = "[REDACTED_HOST_PATH]"
+		}
+		if mounts, ok := spec["Mounts"].([]any); ok {
+			sanitized := make([]any, 0, len(mounts))
+			for _, m := range mounts {
+				if mo, isObj := m.(Object); isObj {
+					cp := cloneArchiveObject(mo)
+					cp["Source"] = "[REDACTED_HOST_PATH]"
+					sanitized = append(sanitized, cp)
+				}
+			}
+			spec["Mounts"] = sanitized
+		}
+	}
+	return cleaned
+}
+
+func copyImmutableSubmissionTree(src, dst string) error {
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		return err
+	}
+	return filepath.WalkDir(src, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if path == src {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return errors.New("unexpected symlink in frozen submission")
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o700)
+		}
+		info, err := d.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			return errors.New("unexpected special file in frozen submission")
+		}
+		raw, err := archiveReadRegular(path)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+			return err
+		}
+		mode := os.FileMode(0o600)
+		if info.Mode().Perm()&0o111 != 0 {
+			mode = 0o700
+		}
+		return os.WriteFile(target, raw, mode)
+	})
+}
+
+func copyPublicSubmissionContent(ctx *archiveContext, srcContent, dstContent string, subManifest Object, withArtifacts bool) error {
+	info, err := os.Lstat(srcContent)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return nil
+	}
+	var totalBytes int64
+	if bNum, ok := subManifest["bytes"].(json.Number); ok {
+		totalBytes, _ = bNum.Int64()
+	} else if bf, ok := subManifest["bytes"].(float64); ok {
+		totalBytes = int64(bf)
+	}
+	if !withArtifacts && totalBytes > archiveInlineArtifactLimit {
+		return nil
+	}
+	return filepath.WalkDir(srcContent, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || path == srcContent {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if name == ".git" || name == "__pycache__" || archiveExcludedName(name) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if archiveExcludedName(name) {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil || !fi.Mode().IsRegular() {
+			return nil
+		}
+		raw, err := archiveReadRegular(path)
+		if err != nil || ctx.containsPublicForbiddenBytes(raw) {
+			return nil
+		}
+		if !withArtifacts && (int64(len(raw)) > archiveInlineArtifactLimit || !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0) {
+			return nil
+		}
+		rel, err := filepath.Rel(srcContent, path)
+		if err != nil {
+			return nil
+		}
+		target := filepath.Join(dstContent, rel)
+		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+			return err
+		}
+		mode := os.FileMode(0o600)
+		if fi.Mode().Perm()&0o111 != 0 {
+			mode = 0o700
+		}
+		return os.WriteFile(target, raw, mode)
+	})
+}
+
+func writeArchiveBenchmarkRunFiles(ctx *archiveContext, stage, runDir, runStage, archiveID, area, runID, task string, rec Object, withArtifacts bool) (Object, error) {
+	links := Object{}
+	if execDoc := readArchiveJSONFile(filepath.Join(runDir, "execution.json")); execDoc != nil {
+		outExec := execDoc
+		if !ctx.opts.AuthorizedPrivate {
+			outExec = scrubPublicExecutionDoc(ctx, execDoc)
+		}
+		if err := writeArchiveJSON(filepath.Join(runStage, "execution.json"), outExec); err != nil {
+			return nil, err
+		}
+		links["execution"] = "execution.json"
+	}
+
+	if usageDoc := readArchiveJSONFile(filepath.Join(runDir, "usage.json")); usageDoc != nil {
+		if err := writeArchiveJSON(filepath.Join(runStage, "usage.json"), ctx.scrubValue("", usageDoc)); err != nil {
+			return nil, err
+		}
+		links["usage_receipt"] = "usage.json"
+	}
+
+	subDir := filepath.Join(runDir, "submission")
+	subManifestPath := filepath.Join(subDir, benchmark.SubmissionManifestFile)
+	hasSub := false
+	if subDoc := readArchiveJSONFile(subManifestPath); subDoc != nil {
+		hasSub = true
+		links["submission_manifest"] = "submission/manifest.json"
+		if ctx.opts.AuthorizedPrivate {
+			if err := copyImmutableSubmissionTree(subDir, filepath.Join(runStage, "submission")); err != nil {
+				return nil, err
+			}
+			if err := os.MkdirAll(filepath.Join(runStage, "submission/content"), 0o700); err != nil {
+				return nil, err
+			}
+			stateMirrorSub := filepath.Join(stage, filepath.FromSlash(area), "runs", runID, "submission")
+			if err := copyImmutableSubmissionTree(subDir, stateMirrorSub); err != nil {
+				return nil, err
+			}
+			if err := os.MkdirAll(filepath.Join(stateMirrorSub, "content"), 0o700); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := writeArchiveJSON(filepath.Join(runStage, "submission/manifest.json"), ctx.scrubValue("", subDoc)); err != nil {
+				return nil, err
+			}
+			if err := copyPublicSubmissionContent(ctx, filepath.Join(subDir, "content"), filepath.Join(runStage, "submission/content"), subDoc, withArtifacts); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	gradePath := filepath.Join(runDir, benchmark.GradeFile)
+	var gradeDoc Object
+	if gradeDoc = readArchiveJSONFile(gradePath); gradeDoc != nil {
+		links["grade_evidence"] = benchmark.GradeFile
+		if ctx.opts.AuthorizedPrivate {
+			if err := archiveCopyRegularFile(gradePath, filepath.Join(runStage, benchmark.GradeFile)); err != nil {
+				return nil, err
+			}
+			stateMirrorGrade := filepath.Join(stage, filepath.FromSlash(area), "runs", runID, benchmark.GradeFile)
+			if err := archiveCopyRegularFile(gradePath, stateMirrorGrade); err != nil {
+				return nil, err
+			}
+			if info, err := os.Lstat(filepath.Join(runDir, "score/output")); err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+				if err := archiveCopySafeTree(filepath.Join(runDir, "score/output"), filepath.Join(runStage, "score/output")); err != nil {
+					return nil, err
+				}
+			}
+		} else {
+			cleanedGrade := ctx.scrubValue("", gradeDoc).(Object)
+			if err := writeArchiveJSON(filepath.Join(runStage, benchmark.GradeFile), cleanedGrade); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if ctx.opts.AuthorizedPrivate && ctx.isBenchmark && hasSub && task != "" {
+		uid := archiveString(rec, "run_uid")
+		if uid == "" {
+			uid = area + "/runs/" + runID
+		}
+		arm := archiveString(rec, "arm")
+		if arm == "" {
+			arm = archiveString(rec, "version")
+		}
+		if arm == "" {
+			arm = "default"
+		}
+		sp := benchmark.SplitPractice
+		if ctx.reservedTasks[task] {
+			sp = benchmark.SplitReserved
+		}
+		pool := archiveString(rec, "pool")
+		entry := Object{
+			"run_uid":           uid,
+			"task_id":           task,
+			"submission_dir":    filepath.ToSlash(filepath.Join("..", "runs", archiveID, "submission")),
+			"arm":               arm,
+			"split":             sp,
+			"practice_feedback": area == "dev" && (pool == "dev" || pool == "baseline"),
+		}
+		if gradeDoc != nil {
+			if gradeDoc["raw_score"] != nil {
+				entry["old_score"] = gradeDoc["raw_score"]
+			}
+			if v := archiveString(gradeDoc, "validity"); v != "" {
+				entry["old_validity"] = v
+			}
+			if jh := archiveString(gradeDoc, "judge_hash"); jh != "" {
+				entry["old_judge_hash"] = jh
+			}
+		}
+		ctx.rescoreEntries = append(ctx.rescoreEntries, entry)
+	}
+	return links, nil
 }

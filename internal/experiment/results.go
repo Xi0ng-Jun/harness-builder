@@ -7,9 +7,11 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
+	"harness-builder/internal/benchmark"
 	"harness-builder/internal/configfile"
 	"harness-builder/internal/identity"
 	"harness-builder/internal/ledger"
@@ -83,8 +85,8 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 	if real, err := filepath.EvalSymlinks(filepath.Join(state, "ledger")); err != nil || real != filepath.Join(state, "ledger") {
 		return nil, errors.New("invalid experiment location")
 	}
-	check, base, dev, agent, trial := totals(), totals(), totals(), totals(), totals()
-	pools := map[string]Object{"check": check, "baseline": base, "dev": dev, "delivery": trial}
+	check, base, dev, agent, trial, cmpPool := totals(), totals(), totals(), totals(), totals(), totals()
+	pools := map[string]Object{"check": check, "baseline": base, "dev": dev, "delivery": trial, "compare": cmpPool}
 	var tasks []string
 	var rows []observation
 	var deadline int64
@@ -101,6 +103,91 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 	var stop, code any
 	var stoppedAt, staged string
 	var timedOut, interrupted, checkFailed bool
+	var (
+		isBenchmark      bool
+		isCompareState   bool
+		benchConditionID string
+		benchEvalID      string
+		benchPubPackID   string
+		benchConformance Object
+		compareReg       Object
+		compareFin       Object
+		gradedCount      int
+		notGradedCount   int
+		infraErrCount    int
+		validGradeCount  int
+		invalidGradeCnt  int
+		violationCnt     int
+		judgeHashes      = []string{}
+		seenGrades       = map[string]bool{}
+		blocksReserved   int
+		blocksSettled    int
+		pairedRunsCount  int
+		skewBreaches     int
+		skewAcks         int
+	)
+	recordGradeStats := func(uid, gs, val, jh string, infraOK bool) {
+		if uid != "" {
+			if seenGrades[uid] {
+				return
+			}
+			seenGrades[uid] = true
+		}
+		switch gs {
+		case benchmark.GradeGraded, "scored":
+			gradedCount++
+		case benchmark.GradeNotGraded, "no_score":
+			notGradedCount++
+		case benchmark.GradeInfraError, "unavailable":
+			infraErrCount++
+		}
+		if !infraOK && gs != benchmark.GradeInfraError && gs != "unavailable" {
+			infraErrCount++
+		}
+		switch val {
+		case benchmark.ValidityValid:
+			validGradeCount++
+		case benchmark.ValidityInvalid:
+			invalidGradeCnt++
+		case benchmark.ValidityViolation:
+			violationCnt++
+		}
+		if jh != "" && !slices.Contains(judgeHashes, jh) {
+			judgeHashes = append(judgeHashes, jh)
+		}
+	}
+	buildBenchSummary := func() Object {
+		if !isBenchmark {
+			return nil
+		}
+		paired := Object{
+			"blocks_reserved": blocksReserved,
+			"blocks_settled":  blocksSettled,
+			"runs":            pairedRunsCount,
+			"skew_breaches":   skewBreaches,
+			"skew_acks":       skewAcks,
+		}
+		if compareFin != nil && compareFin["report"] != nil {
+			paired["report"] = compareFin["report"]
+		}
+		return Object{
+			"mode":           benchmark.ProjectMode,
+			"condition_id":   emptyToNil(benchConditionID),
+			"evaluation_id":  emptyToNil(benchEvalID),
+			"public_pack_id": emptyToNil(benchPubPackID),
+			"conformance":    benchConformance,
+			"grades": Object{
+				"graded":       gradedCount,
+				"not_graded":   notGradedCount,
+				"infra_error":  infraErrCount,
+				"valid":        validGradeCount,
+				"invalid":      invalidGradeCnt,
+				"violation":    violationCnt,
+				"judge_hashes": judgeHashes,
+			},
+			"paired": paired,
+		}
+	}
 	head, err := ledger.Read(filepath.Join(state, "ledger"), func(e ledger.Record) error {
 		value, err := identity.Decode(e.Data)
 		if err != nil {
@@ -142,6 +229,14 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 			}
 			number, deadline, limit, limitSet = start.Experiment.ID, start.Deadline, start.Experiment.Dev, true
 		case "scenario":
+			if cfg, ok := data["config"].(Object); ok {
+				if cfg["mode"] == benchmark.ProjectMode {
+					isBenchmark = true
+				}
+				if benchPubPackID == "" {
+					benchPubPackID, _ = cfg["public_pack_id"].(string)
+				}
+			}
 			if len(tasks) == 0 {
 				var sc struct {
 					Config struct {
@@ -176,8 +271,29 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 		case "evaluation_frozen":
 			frozen = e.Hash
 			program, _ = data["program"].(Object)
+			if program != nil && program["mode"] == benchmark.ProjectMode {
+				isBenchmark = true
+			}
+			if benchEvalID == "" {
+				benchEvalID, _ = data["evaluation_id"].(string)
+			}
 		case "plan_accepted":
 			inputs, _ := data["inputs"].(Object)
+			if inputs != nil && inputs["mode"] == benchmark.ProjectMode {
+				isBenchmark = true
+				if cid, _ := inputs["condition_id"].(string); cid != "" {
+					benchConditionID = cid
+				}
+				if eid, _ := inputs["evaluation_id"].(string); eid != "" {
+					benchEvalID = eid
+				}
+				if pid, _ := inputs["public_pack_id"].(string); pid != "" {
+					benchPubPackID = pid
+				}
+				if cp, ok := inputs["conformance_proof"].(Object); ok {
+					benchConformance = cp
+				}
+			}
 			approvedImport, _ = inputs["baseline_import"].(Object)
 			limits, _ := inputs["limits"].(Object)
 			if _, ok := limits["dev_budget"]; !ok {
@@ -224,6 +340,45 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 			}
 			seconds += session.Seconds
 			return addCost(agent, data, e.Seq)
+		case "compare_registered":
+			isBenchmark, isCompareState = true, true
+			compareReg = data
+			if eid, _ := data["evaluation_id"].(string); eid != "" {
+				benchEvalID = eid
+			}
+		case "compare_finished":
+			isBenchmark, isCompareState = true, true
+			compareFin = data
+		case "block_reserved":
+			isBenchmark = true
+			blocksReserved++
+		case "block_settled":
+			isBenchmark = true
+			blocksSettled++
+		case "compare_run":
+			isBenchmark = true
+			pairedRunsCount++
+		case "skew_breach":
+			isBenchmark = true
+			skewBreaches++
+		case "skew_ack":
+			isBenchmark = true
+			skewAcks++
+		case "score_saved":
+			isBenchmark = true
+			uid, _ := data["run_uid"].(string)
+			if uid == "" {
+				area, _ := data["area"].(string)
+				runName, _ := data["run"].(string)
+				if area != "" && runName != "" {
+					uid = area + "/" + runName
+				}
+			}
+			gs, _ := data["grade_status"].(string)
+			val, _ := data["validity"].(string)
+			jh, _ := data["judge_hash"].(string)
+			infraOK := data["infra_ok"] != false
+			recordGradeStats(uid, gs, val, jh, infraOK)
 		case "score_finished":
 			if data["area"] == "dev" {
 				scorings++
@@ -252,10 +407,22 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 				}
 			}
 			if e.Kind == "run_finished" {
-				if row.Pool == "dev" {
-					runs++
+				uid, _ := data["run_uid"].(string)
+				if uid == "" && row.Area != "" && row.Run != "" {
+					uid = row.Area + "/" + row.Run
 				}
-				rows = append(rows, row)
+				if !seenGrades[uid] && row.Area != "" && row.Run != "" {
+					if g, gErr := benchmark.ReadGrade(filepath.Join(state, row.Area, "runs", row.Run, benchmark.GradeFile)); gErr == nil {
+						isBenchmark = true
+						recordGradeStats(uid, g.GradeStatus, g.Validity, g.JudgeHash, g.InfraOK)
+					}
+				}
+				if row.Pool != "compare" {
+					if row.Pool == "dev" {
+						runs++
+					}
+					rows = append(rows, row)
+				}
 				if row.Invalid.Verdict == "invalid" {
 					invalid = append(invalid, Object{"record": e.Seq, "run": row.Area + "/runs/" + row.Run, "task": row.Task, "reason": row.Invalid.Reason})
 				}
@@ -299,9 +466,47 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 	}
 	if frozen == "" {
 		if number == "" {
+			costs := Object{"development": Object{"developer_agent": agent, "runs": dev, "total": dev}, "baseline": base, "delivery_trials": trial, "access_checks": check}
+			if len(cmpPool["records"].([]any)) > 0 {
+				costs["compare"] = cmpPool
+			}
+			if isCompareState {
+				stage := "compare_incomplete"
+				nextAct := "compare_run"
+				if compareFin != nil {
+					stage = "compare_finished"
+					nextAct = "compare_results"
+				}
+				var cmpPlanID any
+				if compareReg != nil {
+					cmpPlanID = compareReg["plan_id"]
+				}
+				return Object{
+					"schema_version":                1,
+					"stage":                         stage,
+					"experiment":                    emptyToNil(benchEvalID),
+					"plan_id":                       cmpPlanID,
+					"candidate":                     nil,
+					"baseline_import":               nil,
+					"baseline":                      nil,
+					"practice":                      nil,
+					"output":                        nil,
+					"next_action":                   nextAct,
+					"delivery":                      Object{"designations": []any{}, "checks": []any{}, "delivered": nil},
+					"costs":                         costs,
+					"outcome":                       Object{"id": emptyToNil(benchEvalID), "deadline": nil, "remaining_seconds": nil, "reason": nil, "budget_exhausted": false, "code": nil, "activity": nil},
+					"exams":                         []any{},
+					"invalid":                       invalid,
+					"remaining_after_settled_usage": Object{},
+					"development_runs":              0,
+					"scorings":                      0,
+					"last_activity":                 last,
+					"ledger":                        Object{"entries": head.Count, "last_hash": head.Hash, "problems": []any{}},
+					"benchmark":                     buildBenchSummary(),
+				}, nil
+			}
 			// Historical Python state without experiment_started or evaluation_frozen:
 			// return read-only summary instead of refusing.
-			costs := Object{"development": Object{"developer_agent": agent, "runs": dev, "total": dev}, "baseline": base, "delivery_trials": trial, "access_checks": check}
 			budget := Object{}
 			if limitSet {
 				budget["seconds"] = max(0, float64(limit)-seconds)
@@ -348,6 +553,9 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 		facts.seconds = seconds
 	}
 	costs := Object{"development": Object{"developer_agent": agent, "runs": dev, "total": total}, "baseline": base, "delivery_trials": trial, "access_checks": check}
+	if len(cmpPool["records"].([]any)) > 0 {
+		costs["compare"] = cmpPool
+	}
 	budget := Object{}
 	if limitSet {
 		budget["seconds"] = max(0, float64(limit)-seconds)
@@ -459,6 +667,9 @@ func readResults(state string, running bool, facts *reportFacts) (Object, error)
 	if output != nil && program != nil {
 		program["harness"], program["rollback"] = filepath.Join(output.(string), "harness"), "restore_original_arguments"
 		result["program"] = program
+	}
+	if isBenchmark {
+		result["benchmark"] = buildBenchSummary()
 	}
 	return result, nil
 }

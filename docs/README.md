@@ -4,6 +4,8 @@
 
 | 问题 | 阅读 |
 | --- | --- |
+| 如何用外部 Adapter 接入任意 Agent Benchmark、跑同期对照与零模型重判？ | [通用 Benchmark 契约](benchmark-contract.md) |
+| 如何从零接入任务包、跨包迁移经验、独立盲考并导出离线统计？ | [Benchmark 接入教程](../website/tutorials/benchmark.md) |
 | 目标服务器没有 Go 或 Docker，如何验证离线包？ | [服务器验收](server-acceptance.md) |
 | 如何让开发账号确实看不到考试题？ | [独立判卷](exam-domain.md) |
 | 上一次开发积累的经验，对新任务还有用吗？ | [成组对照实验](research-v2.md) |
