@@ -627,6 +627,9 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 			if errors.Is(err, qualification.ErrBusy) {
 				return problem("BUSY", err.Error(), 1)
 			}
+			if p.Project.IsBenchmark() {
+				return problem(errorCode(err), err.Error(), 1)
+			}
 			return problem("CONFIG_INVALID", err.Error(), 1)
 		}
 	}
@@ -722,7 +725,13 @@ func runStandalone(args []string, reader *bufio.Reader, prepareOnly bool, approv
 		if optimize {
 			id = approval
 		}
-		fmt.Printf("%s\n%s | %d practice, %d reserved | %s\nPlan: %s\n", result["warning"], p.Project.Name, len(p.Project.Tasks.Practice), len(p.Project.ExamTasks()), p.Project.Evaluation.Rule, id)
+		ruleLabel := p.Project.Evaluation.Rule
+		if p.Project.IsBenchmark() {
+			if scoring, ok := result["scoring"].(plan.Object); ok {
+				ruleLabel, _ = scoring["rule"].(string)
+			}
+		}
+		fmt.Printf("%s\n%s | %d practice, %d reserved | %s\nPlan: %s\n", result["warning"], p.Project.Name, len(p.Project.Tasks.Practice), len(p.Project.ExamTasks()), ruleLabel, id)
 		if optimize && opts.target != "deliver" {
 			fmt.Printf("Scope: stops after %s; continuing needs a separate approval.\n", opts.target)
 		}
@@ -758,7 +767,8 @@ func errorCode(err error) string {
 	}
 	tag, _, _ := strings.Cut(err.Error(), ":")
 	switch tag {
-	case "PYTHON_REQUIRED", "EXAM_EXPOSED", "SPLIT_REQUIRED", "PLAN_CHANGED", "ALREADY_RUNNING", "ALREADY_DELIVERED", "TIME_LIMIT", "MODEL_ENV_REQUIRED", "BUDGET_EXHAUSTED":
+	case "PYTHON_REQUIRED", "EXAM_EXPOSED", "SPLIT_REQUIRED", "PLAN_CHANGED", "ALREADY_RUNNING", "ALREADY_DELIVERED", "TIME_LIMIT", "MODEL_ENV_REQUIRED", "BUDGET_EXHAUSTED",
+		"ADAPTER_INVALID", "CATALOG_INVALID", "CATALOG_GROUP_OVERLAP", "PACK_INVALID", "PACK_TAMPERED", "PROTOCOL_INVALID", "PROTOCOL_CONFLICT", "BENCHMARK_CONFIG", "RUNTIME_CONFIG", "DOCKER_UNAVAILABLE", "SAMPLES_REQUIRED", "PROOF_INVALID":
 		return tag
 	default:
 		return "CONFIG_INVALID"
