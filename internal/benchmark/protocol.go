@@ -198,10 +198,11 @@ const ProjectMode = "benchmark"
 // Paths are relative to project.toml. Tasks and scoring come from the pack,
 // so [tasks] and [evaluation] must not be configured alongside it.
 type ProjectBenchmarkConfig struct {
-	Adapter  string                            `json:"adapter" toml:"adapter"`
-	Pack     string                            `json:"pack" toml:"pack"`
-	Protocol string                            `json:"protocol,omitempty" toml:"protocol"`
-	Products map[string]BenchmarkProductConfig `json:"products,omitempty" toml:"products"`
+	Adapter            string                            `json:"adapter" toml:"adapter"`
+	Pack               string                            `json:"pack" toml:"pack"`
+	Protocol           string                            `json:"protocol,omitempty" toml:"protocol"`
+	RequireConformance bool                              `json:"require_conformance,omitempty" toml:"require_conformance"`
+	Products           map[string]BenchmarkProductConfig `json:"products,omitempty" toml:"products"`
 }
 
 // BenchmarkProductConfig is [benchmark.products.<id>]: an approved mapping

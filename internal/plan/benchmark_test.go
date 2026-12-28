@@ -797,3 +797,197 @@ func strconvQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
+
+func TestBenchmarkConformanceGate(t *testing.T) {
+	t.Setenv("HB_TRUSTED_NATIVE", "1")
+	t.Setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "stub-key")
+	method := testMethod(t)
+	nativeRuntime := `[runtime.solver]
+backend = "trusted-native"
+[runtime.developer]
+backend = "trusted-native"
+[runtime.verifier]
+backend = "trusted-native"`
+
+	t.Run("mismatch proof blocks Preview and Freeze even after Qualify passes", func(t *testing.T) {
+		f := newBenchPlanFixture(t, nativeRuntime)
+		origOfficial, _ := os.ReadFile(filepath.Join(f.adapterSrc, "official"))
+		writePlanBenchFile(t, filepath.Join(f.adapterSrc, "official"), strings.Replace(string(origOfficial), `"cwd":"%s"`, `"cwd":"/mismatch%s"`, 1), 0o755)
+		pk := f.reprepare(t)
+		proofDir := filepath.Join(filepath.Dir(f.packDir), "proofs")
+		rep, err := benchmark.CheckConformance(context.Background(), pk, benchmark.ConformanceOptions{ProofDir: proofDir})
+		if err != nil || rep.Status != benchmark.ConformanceMismatch {
+			t.Fatalf("expected mismatch report, got err=%v rep=%+v", err, rep)
+		}
+
+		pl, err := Resolve(f.root, "", method)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pl.Qualify(context.Background(), "", nil); err != nil {
+			t.Fatalf("Qualify: %v", err)
+		}
+		preview, code := pl.Preview("", nil)
+		if code == 0 || preview["ready"] != false || preview["launch_ready"] != false {
+			t.Fatalf("mismatch proof must block Preview: code=%d preview=%v", code, preview)
+		}
+		issues := preview["issues"].([]Object)
+		if len(issues) == 0 || issues[0]["code"] != "CONFORMANCE_MISMATCH" {
+			t.Fatalf("expected CONFORMANCE_MISMATCH issue, got %v", issues)
+		}
+
+		optPlan, err := Resolve(f.root, "", method)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := optPlan.Configure("10m", "5m"); err != nil {
+			t.Fatal(err)
+		}
+		state := t.TempDir()
+		t.Cleanup(func() { makeWritableBench(state) })
+		if _, err := optPlan.Freeze(context.Background(), state, optPlan.ID); err == nil || !strings.HasPrefix(err.Error(), "CONFORMANCE_MISMATCH:") {
+			t.Fatalf("expected Freeze to block with CONFORMANCE_MISMATCH, got %v", err)
+		}
+	})
+
+	t.Run("infra_ok=false proof blocks Preview and Freeze even after Qualify passes", func(t *testing.T) {
+		f := newBenchPlanFixture(t, nativeRuntime)
+		writePlanBenchFile(t, filepath.Join(f.adapterSrc, "official"), "#!/bin/sh\ncat >/dev/null\necho oracle-crash >&2\nexit 2\n", 0o755)
+		pk := f.reprepare(t)
+		proofDir := filepath.Join(filepath.Dir(f.packDir), "proofs")
+		rep, err := benchmark.CheckConformance(context.Background(), pk, benchmark.ConformanceOptions{ProofDir: proofDir})
+		if err != nil || rep.InfraOK {
+			t.Fatalf("expected infra_ok=false report, got err=%v rep=%+v", err, rep)
+		}
+
+		pl, err := Resolve(f.root, "", method)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pl.Qualify(context.Background(), "", nil); err != nil {
+			t.Fatalf("Qualify: %v", err)
+		}
+		preview, code := pl.Preview("", nil)
+		if code == 0 || preview["ready"] != false || preview["launch_ready"] != false {
+			t.Fatalf("infra_ok=false proof must block Preview: code=%d preview=%v", code, preview)
+		}
+		issues := preview["issues"].([]Object)
+		if len(issues) == 0 || issues[0]["code"] != "CONFORMANCE_INFRA_ERROR" {
+			t.Fatalf("expected CONFORMANCE_INFRA_ERROR issue, got %v", issues)
+		}
+
+		optPlan, err := Resolve(f.root, "", method)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := optPlan.Configure("10m", "5m"); err != nil {
+			t.Fatal(err)
+		}
+		state := t.TempDir()
+		t.Cleanup(func() { makeWritableBench(state) })
+		if _, err := optPlan.Freeze(context.Background(), state, optPlan.ID); err == nil || !strings.HasPrefix(err.Error(), "CONFORMANCE_INFRA_ERROR:") {
+			t.Fatalf("expected Freeze to block with CONFORMANCE_INFRA_ERROR, got %v", err)
+		}
+	})
+
+	t.Run("require_conformance=true and source=adapted enforce verified proof and bind into condition and ExamBinding", func(t *testing.T) {
+		f := newBenchPlanFixture(t, nativeRuntime)
+		basePlan, err := Resolve(f.root, "", method)
+		if err != nil {
+			t.Fatal(err)
+		}
+		baseBind, err := basePlan.ExamBinding()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Enable require_conformance = true in project.toml.
+		rawTOML, _ := os.ReadFile(filepath.Join(f.root, "project.toml"))
+		reqTOML := strings.Replace(string(rawTOML), "[benchmark]\n", "[benchmark]\nrequire_conformance = true\n", 1)
+		writePlanBenchFile(t, filepath.Join(f.root, "project.toml"), reqTOML, 0o600)
+
+		reqPlan, err := Resolve(f.root, "", method)
+		if err != nil {
+			t.Fatalf("Resolve with require_conformance=true: %v", err)
+		}
+		if reqPlan.Inputs["condition_id"] == basePlan.Inputs["condition_id"] {
+			t.Fatal("require_conformance=true must alter condition_id")
+		}
+		reqBind, err := reqPlan.ExamBinding()
+		if err != nil || reqBind["digest"] == baseBind["digest"] {
+			t.Fatal("require_conformance=true must alter ExamBinding digest")
+		}
+		if _, err := reqPlan.Qualify(context.Background(), "", nil); err != nil {
+			t.Fatalf("Qualify: %v", err)
+		}
+		preview, code := reqPlan.Preview("", nil)
+		if code == 0 || preview["ready"] != false || preview["launch_ready"] != false {
+			t.Fatalf("unverified require_conformance=true must block Preview: code=%d preview=%v", code, preview)
+		}
+		issues := preview["issues"].([]Object)
+		if len(issues) == 0 || issues[0]["code"] != "CONFORMANCE_REQUIRED" {
+			t.Fatalf("expected CONFORMANCE_REQUIRED, got %v", issues)
+		}
+		nextCmd, _ := preview["next_command"].([]string)
+		wantNext := []string{"hb-host", "bench", "check", "--pack", "packs/repair", "--conformance", "all"}
+		if strings.Join(nextCmd, " ") != strings.Join(wantNext, " ") {
+			t.Fatalf("unexpected next_command: got %v want %v", nextCmd, wantNext)
+		}
+
+		optPlan, err := Resolve(f.root, "", method)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := optPlan.Configure("10m", "5m"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := optPlan.Freeze(context.Background(), t.TempDir(), optPlan.ID); err == nil || !strings.HasPrefix(err.Error(), "CONFORMANCE_REQUIRED:") {
+			t.Fatalf("expected Freeze to block with CONFORMANCE_REQUIRED, got %v", err)
+		}
+
+		// Also check source = "adapted" without require_conformance = true in project.toml.
+		f.writeProjectTOML(t, nativeRuntime, "hours_per_task = 0.5")
+		origManifest, _ := os.ReadFile(filepath.Join(f.adapterSrc, "adapter.toml"))
+		writePlanBenchFile(t, filepath.Join(f.adapterSrc, "adapter.toml"), strings.Replace(string(origManifest), `source = "custom"`, `source = "adapted"`, 1), 0o644)
+		pk := f.reprepare(t)
+
+		adaptedPlan, err := Resolve(f.root, "", method)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := adaptedPlan.Qualify(context.Background(), "", nil); err != nil {
+			t.Fatal(err)
+		}
+		preview, code = adaptedPlan.Preview("", nil)
+		if code == 0 || preview["ready"] != false || preview["issues"].([]Object)[0]["code"] != "CONFORMANCE_REQUIRED" {
+			t.Fatalf("adapted adapter without verified proof must block Preview: code=%d preview=%v", code, preview)
+		}
+
+		// Now produce a verified proof: both Preview and Freeze must succeed!
+		proofDir := filepath.Join(filepath.Dir(f.packDir), "proofs")
+		rep, err := benchmark.CheckConformance(context.Background(), pk, benchmark.ConformanceOptions{ProofDir: proofDir})
+		if err != nil || rep.Status != benchmark.ConformanceVerified || !rep.InfraOK {
+			t.Fatalf("CheckConformance: %v %+v", err, rep)
+		}
+		verifiedPlan, err := Resolve(f.root, "", method)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := verifiedPlan.Qualify(context.Background(), "", nil); err != nil {
+			t.Fatal(err)
+		}
+		preview, code = verifiedPlan.Preview("", nil)
+		if code != 0 || preview["ready"] != true || preview["launch_ready"] != true {
+			t.Fatalf("verified proof should unlock Preview: code=%d preview=%v", code, preview)
+		}
+		if err := verifiedPlan.Configure("10m", "5m"); err != nil {
+			t.Fatal(err)
+		}
+		vState := t.TempDir()
+		t.Cleanup(func() { makeWritableBench(vState) })
+		if _, err := verifiedPlan.Freeze(context.Background(), vState, verifiedPlan.ID); err != nil {
+			t.Fatalf("Freeze with verified proof failed: %v", err)
+		}
+	})
+}

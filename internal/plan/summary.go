@@ -67,6 +67,11 @@ func (p *Plan) preview(given string, sample Object) (Object, int) {
 		}
 		return result, 0
 	}
+	if code, msg, action, cmd, blocked := p.benchmarkConformanceGate(prefix); blocked {
+		result["issues"] = []Object{Issue(code, "conformance", msg)}
+		result["next_action"], result["next_command"] = action, cmd
+		return result, 1
+	}
 	if report.Reason != "" {
 		messages := map[string]string{"VALIDATION_REQUIRED": "Run hb-host plan --test.", "VALIDATION_INCOMPLETE": "Validation is in progress or was interrupted. Check the original process and remaining time before retrying --test.", "VALIDATION_COVERAGE": "Include a sample for every distinct verifier.", "VALIDATION_FAILED": "Check the failed step and expected scores.", "VALIDATION_DAMAGED": "Validation evidence is incomplete or damaged. Run hb-host plan --test."}
 		result["issues"] = []Object{Issue(report.Reason, "evaluation", messages[report.Reason])}

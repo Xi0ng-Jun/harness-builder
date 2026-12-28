@@ -149,10 +149,15 @@ func validateBenchmarkSchema(data Object) error {
 	if err := fields(data, "", "mode benchmark agent developer", "format name runtime materials limits exam"); err != nil {
 		return fmt.Errorf("BENCHMARK_CONFIG: %w", err)
 	}
-	if err := fields(data, "benchmark", "adapter pack", "protocol products"); err != nil {
+	if err := fields(data, "benchmark", "adapter pack", "protocol products require_conformance"); err != nil {
 		return fmt.Errorf("BENCHMARK_CONFIG: %w", err)
 	}
 	benchSec := data["benchmark"].(Object)
+	if rc, ok := benchSec["require_conformance"]; ok {
+		if _, isBool := rc.(bool); !isBool {
+			return errors.New("BENCHMARK_CONFIG: benchmark.require_conformance must be a boolean")
+		}
+	}
 	if prodsRaw, ok := benchSec["products"]; ok {
 		prods, isObj := prodsRaw.(Object)
 		if !isObj {

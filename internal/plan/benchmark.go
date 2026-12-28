@@ -430,15 +430,17 @@ func buildBenchmarkPlan(
 	solverName, devName string, solverBase, solver, developer, settings, runLimits, limits, grading, exam Object,
 ) (*Plan, error) {
 	initial := editable.hash
+	requireConformance := p.Benchmark.RequireConformance || pack.Manifest.Source == "adapted"
 	envsObj := Object{}
 	for k, v := range pack.Lock.Environments {
 		envsObj[k] = v
 	}
 	condition := Object{
-		"schema":         1,
-		"mode":           benchmark.ProjectMode,
-		"pack_id":        pack.Lock.PackID,
-		"public_pack_id": pack.Lock.PublicPackID,
+		"schema":              1,
+		"mode":                benchmark.ProjectMode,
+		"pack_id":             pack.Lock.PackID,
+		"public_pack_id":      pack.Lock.PublicPackID,
+		"require_conformance": requireConformance,
 		"pack_meta": Object{
 			"scope":                   pack.Lock.Scope,
 			"blind":                   pack.Lock.Blind,
@@ -553,28 +555,29 @@ func buildBenchmarkPlan(
 	split := Object{"practice": p.Tasks.Practice, "exam": p.ExamTasks()}
 	arms := []any{Object{"id": "initial", "product": solverName, "harness": initial}}
 	evaluation := Object{
-		"mode":            benchmark.ProjectMode,
-		"condition_id":    conditionID,
-		"pack_id":         pack.Lock.PackID,
-		"public_pack_id":  pack.Lock.PublicPackID,
-		"pack_scope":      pack.Lock.Scope,
-		"adapter_digest":  pack.Lock.AdapterDigest,
-		"adapter":         adapterVal,
-		"station_adapter": stationAdapter,
-		"direction":       pack.Manifest.Score.Direction,
-		"grading":         grading,
-		"tasks":           tasksObj,
-		"split":           split,
-		"groups":          groups,
-		"environments":    envsObj,
-		"runtime":         runtimeObj,
-		"protocol":        protocolVal,
-		"model":           p.Agent.Model,
-		"settings":        settings,
-		"limits":          runLimits,
-		"arms":            arms,
-		"score_seconds":   p.Limits.ScoreSeconds,
-		"engine":          engine,
+		"mode":                benchmark.ProjectMode,
+		"condition_id":        conditionID,
+		"pack_id":             pack.Lock.PackID,
+		"public_pack_id":      pack.Lock.PublicPackID,
+		"pack_scope":          pack.Lock.Scope,
+		"require_conformance": requireConformance,
+		"adapter_digest":      pack.Lock.AdapterDigest,
+		"adapter":             adapterVal,
+		"station_adapter":     stationAdapter,
+		"direction":           pack.Manifest.Score.Direction,
+		"grading":             grading,
+		"tasks":               tasksObj,
+		"split":               split,
+		"groups":              groups,
+		"environments":        envsObj,
+		"runtime":             runtimeObj,
+		"protocol":            protocolVal,
+		"model":               p.Agent.Model,
+		"settings":            settings,
+		"limits":              runLimits,
+		"arms":                arms,
+		"score_seconds":       p.Limits.ScoreSeconds,
+		"engine":              engine,
 	}
 	eid, err := identity.Digest(evaluation)
 	if err != nil {
@@ -599,29 +602,30 @@ func buildBenchmarkPlan(
 	}
 	scope := Object{"sandbox": sandbox, "tasks": nil, "repeats": 1}
 	inputs := Object{
-		"mode":              benchmark.ProjectMode,
-		"condition_id":      conditionID,
-		"evaluation_id":     eid,
-		"pack_id":           pack.Lock.PackID,
-		"public_pack_id":    pack.Lock.PublicPackID,
-		"products":          Object{"solver": solver, "developer": developer, "benchmark": benchProducts},
-		"runtime":           runtimeObj,
-		"protocol":          protocolVal,
-		"harness":           initial,
-		"method_id":         method["method_id"],
-		"materials":         hashes,
-		"settings":          settings,
-		"developer":         p.Station.Raw["developer"],
-		"limits":            limits,
-		"exam":              exam,
-		"target":            target,
-		"checks":            checksObj,
-		"conformance_proof": proofObj,
-		"new_verifier":      true,
-		"model_service":     service,
-		"scope":             scope,
-		"material_files":    files,
-		"registered":        []any{},
+		"mode":                benchmark.ProjectMode,
+		"condition_id":        conditionID,
+		"evaluation_id":       eid,
+		"pack_id":             pack.Lock.PackID,
+		"public_pack_id":      pack.Lock.PublicPackID,
+		"require_conformance": requireConformance,
+		"products":            Object{"solver": solver, "developer": developer, "benchmark": benchProducts},
+		"runtime":             runtimeObj,
+		"protocol":            protocolVal,
+		"harness":             initial,
+		"method_id":           method["method_id"],
+		"materials":           hashes,
+		"settings":            settings,
+		"developer":           p.Station.Raw["developer"],
+		"limits":              limits,
+		"exam":                exam,
+		"target":              target,
+		"checks":              checksObj,
+		"conformance_proof":   proofObj,
+		"new_verifier":        true,
+		"model_service":       service,
+		"scope":               scope,
+		"material_files":      files,
+		"registered":          []any{},
 	}
 	var examBackendSummary Object
 	if p.RemoteExam() {
@@ -796,6 +800,7 @@ func (p *Plan) benchmarkExamBinding() (Object, error) {
 	binding := Object{
 		"mode":                  benchmark.ProjectMode,
 		"public_pack_id":        pack.Lock.PublicPackID,
+		"require_conformance":   in["require_conformance"],
 		"adapter_digest":        ev["adapter_digest"],
 		"adapter":               ev["adapter"],
 		"direction":             ev["direction"],
@@ -877,9 +882,46 @@ func copyBenchmarkTree(ctx context.Context, src, dst string) error {
 	})
 }
 
+func (p *Plan) benchmarkConformanceGate(prefix []string) (code, message, nextAction string, nextCommand []string, blocked bool) {
+	if p == nil || p.Project == nil || !p.Project.IsBenchmark() {
+		return "", "", "", nil, false
+	}
+	packRel := filepath.Clean(p.Project.Benchmark.Pack)
+	if filepath.Base(packRel) == benchmark.LockFile {
+		packRel = filepath.Dir(packRel)
+	}
+	checkCmd := append(slices.Clone(prefix), "bench", "check", "--pack", packRel, "--conformance", "all")
+	proofObj, _ := p.Inputs["conformance_proof"].(Object)
+	if proofObj != nil {
+		if infraOK, ok := proofObj["infra_ok"].(bool); ok && !infraOK {
+			return "CONFORMANCE_INFRA_ERROR",
+				"CONFORMANCE_INFRA_ERROR: stored conformance proof recorded an adapter or oracle infrastructure failure; fix the adapter and re-run hb-host bench check --conformance all.",
+				"resolve_issues", checkCmd, true
+		}
+		if proofObj["status"] == benchmark.ConformanceMismatch {
+			return "CONFORMANCE_MISMATCH",
+				"CONFORMANCE_MISMATCH: stored conformance proof shows scorer and independent oracle diverged; resolve the mismatch and re-run hb-host bench check --conformance all.",
+				"resolve_issues", checkCmd, true
+		}
+	}
+	req, _ := p.Inputs["require_conformance"].(bool)
+	if !req && p.Project.Benchmark != nil && p.Project.Pack != nil && p.Project.Pack.Manifest != nil {
+		req = p.Project.Benchmark.RequireConformance || p.Project.Pack.Manifest.Source == "adapted"
+	}
+	if req && (proofObj == nil || proofObj["status"] != benchmark.ConformanceVerified || proofObj["infra_ok"] != true) {
+		return "CONFORMANCE_REQUIRED",
+			fmt.Sprintf("CONFORMANCE_REQUIRED: verified conformance proof is required; run hb-host bench check --pack %s --conformance all.", packRel),
+			"bench_check", checkCmd, true
+	}
+	return "", "", "", nil, false
+}
+
 func (p *Plan) freezeBenchmark(ctx context.Context, state, accepted string, examPack bool) (string, error) {
 	if p.ID != accepted || p.Inputs["target"] != "deliver" {
 		return "", errors.New("PLAN_CHANGED: expected an approved optimization")
+	}
+	if _, msg, _, _, blocked := p.benchmarkConformanceGate([]string{"hb-host"}); blocked {
+		return "", errors.New(msg)
 	}
 	roles := []string{"solver", "developer", "verifier"}
 	if examPack {
