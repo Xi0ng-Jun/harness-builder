@@ -70,8 +70,21 @@ if os.path.isfile(stderr_note):
     sys.stderr.write(open(stderr_note, encoding="utf-8").read() + "\n")
     sys.stderr.flush()
 inv_note = os.path.join(priv, "invalid_reason.txt")
+exc_note = os.path.join(priv, "exception_note.txt")
+exc_err_note = os.path.join(priv, "exception_err_note.txt")
 ans_file = os.path.join(sub, "answer.txt")
 got = open(ans_file, encoding="utf-8").read().strip() if os.path.isfile(ans_file) else ""
+if os.path.isfile(exc_note) and got == "TRIGGER_EXCEPTION":
+    msg = open(exc_note, encoding="utf-8").read().strip()
+    sys.stderr.write("Traceback: ScorerCrashError: " + msg + "\n")
+    sys.stderr.flush()
+    sys.stdout.write(msg + "\n")
+    sys.stdout.flush()
+    sys.exit(2)
+if os.path.isfile(exc_err_note) and got == "TRIGGER_PROTOCOL_EXCEPTION":
+    msg = open(exc_err_note, encoding="utf-8").read().strip()
+    json.dump({"schema": 1, "status": "scored", "score": 0, msg: "boom"}, sys.stdout)
+    sys.exit(0)
 if os.path.isfile(inv_note) and got == "TRIGGER_INVALID":
     reason = open(inv_note, encoding="utf-8").read().strip()
     json.dump({"schema": 1, "status": "invalid", "reason": reason}, sys.stdout)
@@ -108,6 +121,12 @@ json.dump({"schema": 1, "status": "scored", "score": score, "evidence": ["verdic
 		}
 		if id == "holdout_alpha" && canaries["stderr"] != "" {
 			writeCLIBenchFile(t, filepath.Join(srcDir, "private", id, "stderr_note.txt"), canaries["stderr"], 0o644)
+		}
+		if id == "holdout_alpha" && canaries["exception"] != "" {
+			writeCLIBenchFile(t, filepath.Join(srcDir, "private", id, "exception_note.txt"), canaries["exception"], 0o644)
+		}
+		if id == "holdout_alpha" && canaries["exception_err"] != "" {
+			writeCLIBenchFile(t, filepath.Join(srcDir, "private", id, "exception_err_note.txt"), canaries["exception_err"], 0o644)
 		}
 		if id == "holdout_beta" && canaries["reason"] != "" {
 			writeCLIBenchFile(t, filepath.Join(srcDir, "private", id, "invalid_reason.txt"), canaries["reason"], 0o644)
@@ -466,13 +485,16 @@ func joinCanary(parts ...string) string {
 
 func TestBenchmarkExamLeak(t *testing.T) {
 	canaries := map[string]string{
-		"input":  joinCanary("CANARY", "BENCH", "PRIV", "INPUT", "88a1f0"),
-		"test":   joinCanary("CANARY", "BENCH", "PRIV", "TEST", "44b2e9"),
-		"stderr": joinCanary("CANARY", "BENCH", "SCORER", "STDERR", "77c3d8"),
-		"reason": joinCanary("CANARY", "BENCH", "INVALID", "REASON", "22d4c7"),
+		"input":         joinCanary("CANARY", "BENCH", "PRIV", "INPUT", "88a1f0"),
+		"test":          joinCanary("CANARY", "BENCH", "PRIV", "TEST", "44b2e9"),
+		"stderr":        joinCanary("CANARY", "BENCH", "SCORER", "STDERR", "77c3d8"),
+		"reason":        joinCanary("CANARY", "BENCH", "INVALID", "REASON", "22d4c7"),
+		"exception":     joinCanary("CANARY", "BENCH", "SCORER", "EXCEPTION", "11e5b6"),
+		"exception_err": joinCanary("CANARY", "BENCH", "SCORE", "ERRTEXT", "99f6a5"),
 	}
 	canaryList := []string{
 		canaries["input"], canaries["test"], canaries["stderr"], canaries["reason"],
+		canaries["exception"], canaries["exception_err"],
 		joinCanary("holdout", "alpha"), joinCanary("holdout", "beta"),
 	}
 
@@ -490,15 +512,22 @@ func TestBenchmarkExamLeak(t *testing.T) {
 		if body.System == "BENCH_DEV_AGENT" {
 			var msg struct {
 				Turn int `json:"turn"`
+				Obs  struct {
+					Workspace string `json:"workspace"`
+				} `json:"obs"`
 			}
 			if len(body.Messages) > 0 {
 				_ = json.Unmarshal([]byte(body.Messages[0].Content), &msg)
 			}
 			var action map[string]any
 			if msg.Turn == 1 {
+				promptText := "IMPROVED_BENCH_SOLVER\n"
+				if strings.Contains(msg.Obs.Workspace, "r001") {
+					promptText = "IMPROVED_STUDY_R001\n"
+				}
 				action = map[string]any{
 					"steps": []map[string]any{
-						{"write": []string{"harness/harness/PROMPT.md", "IMPROVED_BENCH_SOLVER\n"}},
+						{"write": []string{"harness/harness/PROMPT.md", promptText}},
 						{"cmd": []string{"hb", "run", "p1"}, "want_code": 0},
 						{"cmd": []string{"hb", "deliver"}, "want_code": 0},
 					},
@@ -523,10 +552,17 @@ func TestBenchmarkExamLeak(t *testing.T) {
 				}
 			}
 			ans := "wrong\n"
-			if taskID == "holdout_beta" && !strings.Contains(body.System, "IMPROVED_BENCH_SOLVER") {
+			switch {
+			case taskID == "holdout_alpha" && !strings.Contains(body.System, "IMPROVED_"):
+				// Baseline triggers non-zero scorer exit (sys.exit(2), InfraError) on holdout_alpha.
+				ans = "TRIGGER_EXCEPTION\n"
+			case taskID == "holdout_alpha" && strings.Contains(body.System, "IMPROVED_STUDY_R001"):
+				// Study arm r001 triggers ADAPTER_PROTOCOL error embedding exception_err canary directly in score_result.error.
+				ans = "TRIGGER_PROTOCOL_EXCEPTION\n"
+			case taskID == "holdout_beta" && !strings.Contains(body.System, "IMPROVED_"):
 				// Baseline triggers invalid reason canary on holdout_beta so invalid reason stripping is exercised live!
 				ans = "TRIGGER_INVALID\n"
-			} else if strings.Contains(body.System, "IMPROVED_BENCH_SOLVER") {
+			case strings.Contains(body.System, "IMPROVED_"):
 				ans = "ANS_" + taskID + "\n"
 			}
 			reply = fmt.Sprintf(`{"files":{"answer.txt":%q},"done":true}`, ans)
@@ -763,11 +799,41 @@ func runBenchmarkLeakDevAndExamFlow(
 		t.Fatalf("withArtifacts Archive failed: %v", err)
 	}
 
-	// Positive controls: ALL 4 canaries MUST exist inside the grader's private store / sitting run logs!
+	// Positive controls: ALL canaries MUST exist inside the grader's private store, AND runtime stderr/reason/exception canaries MUST appear in sitting logs!
 	for kind, marker := range canaries {
 		if !treeHas(t, storeDir, marker) {
-			t.Fatalf("positive control failed: %s canary %q was never materialized/executed in grader store!", kind, marker)
+			t.Fatalf("positive control failed: %s canary %q was never materialized in grader store!", kind, marker)
 		}
+	}
+	for _, runtimeKind := range []string{"stderr", "reason", "exception", "exception_err"} {
+		marker := canaries[runtimeKind]
+		if !treeHas(t, filepath.Join(storeDir, "sittings"), marker) && !treeHas(t, filepath.Join(storeDir, "packs"), marker) {
+			t.Fatalf("positive control failed: runtime %s canary %q missing!", runtimeKind, marker)
+		}
+	}
+	// Specifically verify sitting run logs recorded the live non-zero scorer crash AND score_result.error canary!
+	foundExit2Stderr := false
+	foundErrTextInRecord := false
+	_ = filepath.WalkDir(storeDir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		base := filepath.Base(path)
+		if base == "score.stderr" {
+			if raw, rErr := os.ReadFile(path); rErr == nil && bytes.Contains(raw, []byte(canaries["exception"])) {
+				foundExit2Stderr = true
+			}
+		}
+		if base == "record.json" {
+			if raw, rErr := os.ReadFile(path); rErr == nil && bytes.Contains(raw, []byte(canaries["exception_err"])) {
+				foundErrTextInRecord = true
+			}
+		}
+		return nil
+	})
+	if !foundExit2Stderr || !foundErrTextInRecord {
+		t.Fatalf("positive control failed: expected live non-zero scorer stderr (%v) and score_result.error canary in record.json (%v)",
+			foundExit2Stderr, foundErrTextInRecord)
 	}
 
 	// Negative controls: ZERO canary or raw reserved ID anywhere in public project/pack, developer traces/states, study state, archive, CLI JSON, or signed wire bytes!
@@ -1092,5 +1158,157 @@ func TestBenchmarkExamOSIsolation(t *testing.T) {
 		if treeHas(t, devDir, c) {
 			t.Fatalf("holdout canary %q leaked to developer directory", c)
 		}
+	}
+}
+
+func TestCompareCLISealedStudyReplaySplit(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			System   string `json:"system"`
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		reply := `{}`
+		if body.System == "BENCH_DEV_AGENT" {
+			var msg struct {
+				Turn int `json:"turn"`
+			}
+			if len(body.Messages) > 0 {
+				_ = json.Unmarshal([]byte(body.Messages[0].Content), &msg)
+			}
+			var action map[string]any
+			if msg.Turn == 1 {
+				action = map[string]any{
+					"steps": []map[string]any{
+						{"write": []string{"harness/harness/PROMPT.md", "REPLAY_SOLVER\n"}},
+						{"cmd": []string{"hb", "run", "p1"}, "want_code": 0},
+						{"cmd": []string{"hb", "deliver"}, "want_code": 0},
+					},
+					"done": true,
+				}
+			} else {
+				action = map[string]any{"done": true}
+			}
+			raw, _ := json.Marshal(action)
+			reply = string(raw)
+		} else {
+			var udoc struct {
+				Instruction string `json:"instruction"`
+			}
+			if len(body.Messages) > 0 {
+				_ = json.Unmarshal([]byte(body.Messages[0].Content), &udoc)
+			}
+			taskID := "p1"
+			for _, id := range []string{"p2", "holdout_alpha", "holdout_beta"} {
+				if strings.Contains(udoc.Instruction, "task "+id) {
+					taskID = id
+				}
+			}
+			reply = fmt.Sprintf(`{"files":{"answer.txt":%q},"done":true}`, "ANS_"+taskID+"\n")
+		}
+		_ = json.NewEncoder(w).Encode(plan.Object{
+			"model":   "mock-model",
+			"content": []plan.Object{{"type": "text", "text": reply}},
+			"usage":   plan.Object{"input_tokens": 8, "output_tokens": 4},
+		})
+	}))
+	defer upstream.Close()
+
+	t.Setenv("HB_TRUSTED_NATIVE", "1")
+	t.Setenv("ANTHROPIC_BASE_URL", upstream.URL)
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "compare-cli-replay")
+
+	devRT := buildMockDrivenClaudeDevRuntime(t)
+	root := filepath.Join(t.TempDir(), "owner-replay-cli")
+	ownerPlan, ownerPack := createOwnerBenchmarkExamFixture(t, root, upstream.URL, nil, "claude-code", map[string]string{"claude-code": devRT})
+	if _, err := ownerPlan.Qualify(t.Context(), "", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Chdir(root)
+	studyDir := filepath.Join(t.TempDir(), "sealed-study-cli")
+	t.Cleanup(func() { makeWritableCLITree(studyDir) })
+	expDir := filepath.Join(t.TempDir(), "exp-cli")
+	writeCLIBenchFile(t, filepath.Join(expDir, "GUIDE.md"), "Replay guide\n", 0o644)
+
+	runStudy := func(args ...string) map[string]any {
+		t.Helper()
+		c, obj, raw := captureStdoutJSON(t, func() int {
+			rc, _ := studyCLI(append([]string{"--state", studyDir, "study"}, args...), "", true)
+			return rc
+		})
+		if c != 0 {
+			t.Fatalf("study %v failed: code=%d raw=%s", args, c, raw)
+		}
+		return obj
+	}
+	stProp := runStudy("plan", "--pairs", "1", "--experience", expDir)
+	runStudy("run", "--pairs", "1", "--experience", expDir, "--accept-plan", stProp["plan_id"].(string))
+	runStudy("seal")
+
+	// Derive a ScopeReplay pack containing ONLY historical reserved tasks (0 practice tasks!).
+	replayPackDir := filepath.Join(root, "packs", "replay-v1")
+	if _, err := benchmark.DeriveReplayPack(ownerPack, replayPackDir, benchmark.ReplayOptions{
+		Tasks: []string{"holdout_alpha", "holdout_beta"}, Purpose: "cli_replay_audit",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rawToml := mustReadText(t, filepath.Join(root, "project.toml"))
+	writeCLIBenchFile(t, filepath.Join(root, "project.toml"),
+		strings.Replace(rawToml, `pack = "packs/v1"`, `pack = "packs/replay-v1"`, 1), 0o600)
+
+	// 1. `hb-host compare plan --spec <sealed-study>` WITHOUT --split on a ScopeReplay pack must auto-select "replay".
+	cmpAuto := filepath.Join(t.TempDir(), "cmp-cli-auto")
+	t.Cleanup(func() { makeWritableCLITree(cmpAuto) })
+	codeAuto, objAuto, rawAuto := captureStdoutJSON(t, func() int {
+		c, _ := compareCLI([]string{"--json", "--state", cmpAuto, "compare", "plan", "--spec", studyDir})
+		return c
+	})
+	if codeAuto != 0 || objAuto["split"] != "replay" || objAuto["blind"] != false || objAuto["previously_used"] != true {
+		t.Fatalf("compare plan without --split on ScopeReplay pack failed: code=%d raw=%s", codeAuto, rawAuto)
+	}
+
+	// 2. `hb-host compare plan --spec <sealed-study> --split replay` must accept --split and propagate it into next_command.
+	cmpExp := filepath.Join(t.TempDir(), "cmp-cli-explicit")
+	t.Cleanup(func() { makeWritableCLITree(cmpExp) })
+	codeExp, objExp, rawExp := captureStdoutJSON(t, func() int {
+		c, _ := compareCLI([]string{"--json", "--state", cmpExp, "compare", "plan", "--spec", studyDir, "--split", "replay"})
+		return c
+	})
+	if codeExp != 0 || objExp["ready"] != true || objExp["blind"] != false || objExp["previously_used"] != true {
+		t.Fatalf("compare plan --split replay failed: code=%d raw=%s", codeExp, rawExp)
+	}
+	rawNext, _ := objExp["next_command"].([]any)
+	nextArgs := make([]string, 0, len(rawNext))
+	hasSplitFlag := false
+	for i, item := range rawNext {
+		s := fmt.Sprint(item)
+		nextArgs = append(nextArgs, s)
+		if s == "--split" && i+1 < len(rawNext) && fmt.Sprint(rawNext[i+1]) == "replay" {
+			hasSplitFlag = true
+		}
+	}
+	if !hasSplitFlag || len(nextArgs) < 2 {
+		t.Fatalf("expected next_command to preserve --split replay, got %v", nextArgs)
+	}
+	// Run the exact next_command produced by preview!
+	codeRun, objRun, rawRun := captureStdoutJSON(t, func() int {
+		c, _ := compareCLI(append([]string{"--json"}, nextArgs[1:]...))
+		return c
+	})
+	if codeRun != 0 || objRun["ready"] != true {
+		t.Fatalf("compare run from next_command failed: code=%d raw=%s", codeRun, rawRun)
+	}
+
+	// 3. `--split reserved` via CLI must be refused with RESERVED_FORBIDDEN!
+	cmpRes := filepath.Join(t.TempDir(), "cmp-cli-reserved")
+	codeRes, _, rawRes := captureStdoutJSON(t, func() int {
+		c, _ := compareCLI([]string{"--json", "--state", cmpRes, "compare", "plan", "--spec", studyDir, "--split", "reserved"})
+		return c
+	})
+	if codeRes == 0 || !strings.Contains(rawRes, "RESERVED_FORBIDDEN") {
+		t.Fatalf("expected RESERVED_FORBIDDEN for --split reserved, got code=%d raw=%s", codeRes, rawRes)
 	}
 }

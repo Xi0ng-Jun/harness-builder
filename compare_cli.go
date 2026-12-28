@@ -93,7 +93,7 @@ func parseCompareArgs(args []string) (compareInvocation, error) {
 		}
 		key, val, inline := strings.Cut(arg, "=")
 		switch key {
-		case "--state", "--site", "--spec", "--accept-plan", "--ack-skew", "--format", "--operator":
+		case "--state", "--site", "--spec", "--split", "--accept-plan", "--ack-skew", "--format", "--operator":
 		default:
 			return inv, fmt.Errorf("unknown compare option %s", key)
 		}
@@ -112,6 +112,8 @@ func parseCompareArgs(args []string) (compareInvocation, error) {
 			inv.site = v
 		case "--spec":
 			inv.opts.Spec = v
+		case "--split":
+			inv.opts.Split = v
 		case "--accept-plan":
 			inv.opts.AcceptPlan = v
 		case "--ack-skew":

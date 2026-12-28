@@ -210,7 +210,7 @@ func (h *examHistory) exam(s *examSitting) Object {
 				if len(slotRows) > 0 {
 					last := slotRows[len(slotRows)-1].(Object)
 					lastOutcome = last["outcome"]
-					if lastOutcome != "invalid" || len(slotRows) > examInt(settings["invalid_reruns"]) {
+					if isBenchmarkExamStart(start) || lastOutcome != "invalid" || len(slotRows) > examInt(settings["invalid_reruns"]) {
 						completed++
 					}
 					if lastOutcome == "scored" {
@@ -240,6 +240,23 @@ func (h *examHistory) exam(s *examSitting) Object {
 		results, changed = examReq(s.end, "results"), examReq(s.end, "changed_since_start")
 		if results != nil {
 			resultsObj = results.(Object)
+		}
+	}
+	if isBenchmarkExamStart(start) {
+		if spec, _, rErr := ReconstructBenchmarkExamSpec(start); rErr == nil && len(spec.Comparisons) > 0 {
+			slotTotal = exam.PlannedSlots(spec)
+			settled := map[string]bool{}
+			for _, rec := range s.runs {
+				bid := fmt.Sprint(rec.data["block_id"])
+				arm := fmt.Sprint(rec.data["object"])
+				if arm == "<nil>" || arm == "" {
+					arm = fmt.Sprint(rec.data["arm"])
+				}
+				if bid != "<nil>" && bid != "" && arm != "<nil>" && arm != "" {
+					settled[bid+"\x00"+arm] = true
+				}
+			}
+			completed = len(settled)
 		}
 	}
 	row := Object{"exam": examReq(start, "exam"), "record": s.seq, "progress": Object{"finished": completed, "total": slotTotal, "attempts": len(s.runs)}, "time": s.time, "status": status, "objects": examReq(start, "objects"), "tasks": examReq(start, "tasks"), "settings": examReq(start, "settings"), "limits": examReq(start, "limits"), "solver_model": examReq(start, "solver_model"), "solver_settings": examReq(start, "solver_settings"), "scores": scores, "results": results, "results_record": resultsRecord, "changed_since_start": changed, "costs": costs, "upstream_errors": upstream, "request_params": requestParams}
