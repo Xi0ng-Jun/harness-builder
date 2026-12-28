@@ -180,6 +180,8 @@ class TestHarborSubprocessProtocolEndToEnd(unittest.TestCase):
         script = f"""#!/usr/bin/env python3
 import json, os, subprocess, sys
 args = sys.argv[1:]
+if args[:2] == ["image", "inspect"]:
+    raise SystemExit(1)
 assert args[:2] == ["run", "--rm"], args
 assert "--pull=never" in args, args
 net_idx = args.index("--network")
@@ -194,8 +196,11 @@ for i, token in enumerate(args):
         parts = args[i + 1].split(",")
         kv = dict(p.split("=", 1) for p in parts if "=" in p)
         mounts[kv["dst"]] = {{"src": kv["src"], "ro": "readonly" in parts}}
+ws_stat = os.stat(mounts[workdir]["src"]).st_mode & 0o777
+logs_stat = os.stat(mounts["/logs/verifier"]["src"]).st_mode & 0o777
+parent_stat = os.stat(os.path.dirname(mounts[workdir]["src"])).st_mode & 0o777
 with open({str(record_file)!r}, "w", encoding="utf-8") as fh:
-    json.dump({{"workdir": workdir, "user": user, "mounts": mounts, "args": args}}, fh)
+    json.dump({{"workdir": workdir, "user": user, "mounts": mounts, "args": args, "modes": {{"parent": parent_stat, "ws": ws_stat, "logs": logs_stat}}}}, fh)
 env = dict(os.environ)
 env["HARBOR_WORKDIR"] = mounts[workdir]["src"]
 env["HARBOR_VERIFIER_LOGS"] = mounts["/logs/verifier"]["src"]
@@ -212,9 +217,16 @@ raise SystemExit(proc.returncode)
             dest_data = td / "prepared_data"
             dest_data.mkdir()
 
+            fake_bin = td / "fake_bin"
+            fake_bin.mkdir()
+            rec_file = td / "docker_call.json"
+            self._write_fake_docker(fake_bin, rec_file)
+            env = dict(os.environ, PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
+
             prep = subprocess.run(
                 [sys.executable, "-B", str(ADAPTER_DIR / "prepare")],
                 input=json.dumps({"schema": 1, "op": "prepare", "source": str(FIXTURE_DIR), "dest": str(dest_data)}),
+                env=env,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -225,60 +237,63 @@ raise SystemExit(proc.returncode)
 
             cat = harbor_spec.strict_json_loads((dest_data / "catalog.json").read_text(encoding="utf-8"))
             self.assertEqual(len(cat["tasks"]), 1)
-            self.assertEqual(cat["tasks"][0]["id"], "hello-container")
-
-            fake_bin = td / "fake_bin"
-            fake_bin.mkdir()
-            rec_file = td / "docker_call.json"
-            self._write_fake_docker(fake_bin, rec_file)
-            env = dict(os.environ, PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
+            task_entry = cat["tasks"][0]
+            self.assertEqual(task_entry["id"], "hello-container")
+            self.assertEqual(
+                task_entry.get("checks"),
+                {
+                    "reference": "checks/hello-container/reference",
+                    "wrong": "checks/hello-container/wrong",
+                },
+            )
 
             ws_buggy = dest_data / "tasks" / "hello-container" / "workspace"
+            ws_ref = dest_data / "checks" / "hello-container" / "reference"
+            ws_wrong = dest_data / "checks" / "hello-container" / "wrong"
             priv = dest_data / "private" / "hello-container"
+            self.assertTrue((ws_ref / "app.py").is_file())
+            self.assertTrue((ws_wrong / "app.py").is_file())
 
-            # 1) Buggy initial workspace gets partial reward 0.5 (valid averages + +x pass; malformed & negative fail)
-            out_buggy = td / "out_buggy"
-            out_buggy.mkdir()
-            sc_buggy = subprocess.run(
-                [sys.executable, "-B", str(ADAPTER_DIR / "score")],
-                input=json.dumps({
-                    "schema": 1,
-                    "op": "score",
-                    "task_id": "hello-container",
-                    "base": str(ws_buggy),
-                    "submission": str(ws_buggy),
-                    "private": str(priv),
-                    "output": str(out_buggy),
-                }),
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(sc_buggy.returncode, 0, sc_buggy.stderr)
-            buggy_resp = harbor_spec.strict_json_loads(sc_buggy.stdout)
-            self.assertEqual(buggy_resp["status"], "scored")
-            self.assertEqual(buggy_resp["score"], 0.5)
-            self.assertEqual(buggy_resp["failure_class"], "verifier_below_pass")
+            # 1) Prepared checks/wrong sample scores identically (< 1.0) on BOTH score and official
+            wrong_scores = []
+            for op, prog in [("score", "score"), ("oracle", "official")]:
+                out_w = td / f"out_wrong_{op}"
+                out_w.mkdir()
+                proc_w = subprocess.run(
+                    [sys.executable, "-B", str(ADAPTER_DIR / prog)],
+                    input=json.dumps({
+                        "schema": 1,
+                        "op": op,
+                        "task_id": "hello-container",
+                        "base": str(ws_buggy),
+                        "submission": str(ws_wrong),
+                        "private": str(priv),
+                        "output": str(out_w),
+                    }),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc_w.returncode, 0, proc_w.stderr)
+                w_resp = harbor_spec.strict_json_loads(proc_w.stdout)
+                self.assertEqual(w_resp["status"], "scored")
+                self.assertLess(w_resp["score"], 1.0)
+                self.assertEqual(w_resp["failure_class"], "verifier_below_pass")
+                wrong_scores.append(w_resp["score"])
+            self.assertEqual(wrong_scores, [0.5, 0.5])
+
             docker_cap = json.loads(rec_file.read_text(encoding="utf-8"))
             self.assertEqual(docker_cap["workdir"], "/app")
             self.assertEqual(docker_cap["user"], "1000:1000")
             self.assertTrue(docker_cap["mounts"]["/tests"]["ro"])
+            self.assertEqual(docker_cap["modes"]["parent"], 0o755)
+            self.assertEqual(docker_cap["modes"]["ws"], 0o777)
+            self.assertEqual(docker_cap["modes"]["logs"], 0o777)
 
-            # 2) Apply solution/solve.sh to a clean workspace copy -> both score and official return 1.0!
-            ws_solved = td / "ws_solved"
-            shutil.copytree(ws_buggy, ws_solved)
-            solve_proc = subprocess.run(
-                ["/bin/sh", str(FIXTURE_DIR / "solution" / "solve.sh")],
-                env=dict(os.environ, HARBOR_WORKDIR=str(ws_solved)),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(solve_proc.returncode, 0, solve_proc.stderr)
-
+            # 2) Prepared checks/reference sample scores 1.0 identically on BOTH score and official
             for op, prog in [("score", "score"), ("oracle", "official")]:
-                op_out = td / f"out_{op}"
+                op_out = td / f"out_ref_{op}"
                 op_out.mkdir()
                 proc = subprocess.run(
                     [sys.executable, "-B", str(ADAPTER_DIR / prog)],
@@ -287,7 +302,7 @@ raise SystemExit(proc.returncode)
                         "op": op,
                         "task_id": "hello-container",
                         "base": str(ws_buggy),
-                        "submission": str(ws_solved),
+                        "submission": str(ws_ref),
                         "private": str(priv),
                         "output": str(op_out),
                     }),
