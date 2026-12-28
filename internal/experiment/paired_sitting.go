@@ -55,6 +55,12 @@ type PairedSittingConfig struct {
 	Since            int
 	VerifierRunner   benchmark.Runner
 
+	// Pinned execution parameters for hermetic frozen compare resumes.
+	PinnedRunSeconds   float64
+	PinnedScoreSeconds float64
+	PinnedRunBudget    map[string]int64
+	PinnedSolverSpecs  map[string]*benchmarkSolverSpec
+
 	// Deterministic test hooks for C1 fault injection and skew simulation.
 	BoundaryHook     func(boundary, blockID, arm string) error
 	InjectStartError func(blockID, arm string) error
@@ -96,6 +102,14 @@ func (c *switchableClock) ClearOverride() {
 	c.mu.Unlock()
 }
 
+type incompleteArmInfo struct {
+	execStatus string
+	reason     string
+	runUID     string
+	startedAt  time.Time
+	startOrder int
+}
+
 // PairedSitting executes and recovers a deterministic block schedule under the
 // C1 persistence contract using a single-writer ledger and exam.Dispatcher.
 type PairedSitting struct {
@@ -109,10 +123,11 @@ type PairedSitting struct {
 	results          []SlotResult
 	recovered        bool
 	incompleteBlocks map[string]string
+	incompleteArms   map[string]incompleteArmInfo
 	emittedAlerts    int
 
-	waitMu  sync.Mutex
-	waitCh  chan struct{}
+	waitMu sync.Mutex
+	waitCh chan struct{}
 }
 
 // NewPairedSitting validates the schedule and arm specifications and builds a
@@ -154,9 +169,25 @@ func NewPairedSitting(cfg PairedSittingConfig) (*PairedSitting, error) {
 		if arm.HarnessDir == "" || len(arm.HarnessHash) != 64 {
 			return nil, fmt.Errorf("COMPARISON_INVALID: arm %q requires a verified harness directory and hash", id)
 		}
-		spec, err := cfg.Runtime.resolveBenchmarkSolverSpec(arm.Product, arm.FrozenRoot)
-		if err != nil {
-			return nil, err
+		var spec *benchmarkSolverSpec
+		if pinned := cfg.PinnedSolverSpecs[id]; pinned != nil {
+			cp := *pinned
+			cp.Settings = maps.Clone(pinned.Settings)
+			cp.Entrypoint = slices.Clone(pinned.Entrypoint)
+			cp.FileCommand = slices.Clone(pinned.FileCommand)
+			cp.ProgramArgs = slices.Clone(pinned.ProgramArgs)
+			cp.ProgramEnv = maps.Clone(pinned.ProgramEnv)
+			var pErr error
+			spec, pErr = cfg.Runtime.populateSolverRuntime(&cp, arm.FrozenRoot)
+			if pErr != nil {
+				return nil, pErr
+			}
+		} else {
+			var rErr error
+			spec, rErr = cfg.Runtime.resolveBenchmarkSolverSpec(arm.Product, arm.FrozenRoot)
+			if rErr != nil {
+				return nil, rErr
+			}
 		}
 		solverMap[id] = spec
 	}
@@ -174,6 +205,7 @@ func NewPairedSitting(cfg PairedSittingConfig) (*PairedSitting, error) {
 		blocksByID:       blocksByID,
 		solverMap:        solverMap,
 		incompleteBlocks: map[string]string{},
+		incompleteArms:   map[string]incompleteArmInfo{},
 		waitCh:           make(chan struct{}),
 	}, nil
 }
@@ -223,15 +255,21 @@ func (ps *PairedSitting) fireBoundary(boundary, blockID, arm string) error {
 // CheckWatchdog triggers an immediate start-skew watchdog check across in-flight
 // blocks whose first arm started while a sibling has not yet started.
 func (ps *PairedSitting) CheckWatchdog() {
+	ps.ledgerMu.Lock()
 	ps.dispatcher.CheckWatchdog()
-	ps.persistNewAlerts()
+	ps.persistNewAlertsLocked()
+	ps.ledgerMu.Unlock()
 	ps.notifyChanged()
 }
 
 func (ps *PairedSitting) persistNewAlerts() {
-	st := ps.dispatcher.Status()
 	ps.ledgerMu.Lock()
-	defer ps.ledgerMu.Unlock()
+	ps.persistNewAlertsLocked()
+	ps.ledgerMu.Unlock()
+}
+
+func (ps *PairedSitting) persistNewAlertsLocked() {
+	st := ps.dispatcher.Status()
 	for ps.emittedAlerts < len(st.Alerts) {
 		al := st.Alerts[ps.emittedAlerts]
 		ps.emittedAlerts++
@@ -254,16 +292,19 @@ func (ps *PairedSitting) AckSkew(blockID, operator string) error {
 	if operator == "" {
 		operator = "operator"
 	}
+	ps.ledgerMu.Lock()
 	now := ps.clock.Now()
 	if err := ps.dispatcher.AckSkew(blockID, operator); err != nil {
+		ps.ledgerMu.Unlock()
 		return wrapScheduleError(err)
 	}
-	err := ps.appendEvents(event{"skew_acknowledged", Object{
+	err := ps.cfg.Runtime.append(event{"skew_acknowledged", Object{
 		"evaluation_id": ps.cfg.Spec.EvaluationID,
 		"block_id":      blockID,
 		"operator":      operator,
 		"at":            now.UTC().Format(time.RFC3339Nano),
 	}})
+	ps.ledgerMu.Unlock()
 	ps.notifyChanged()
 	return err
 }
@@ -369,6 +410,13 @@ func (ps *PairedSitting) Run(ctx context.Context) (*PairedRunOutcome, error) {
 	return ps.finalizeOutcome(firstErr)
 }
 
+func (ps *PairedSitting) hasIncompleteBlocks() bool {
+	ps.ledgerMu.Lock()
+	n := len(ps.incompleteBlocks)
+	ps.ledgerMu.Unlock()
+	return n > 0
+}
+
 func (ps *PairedSitting) isBlockIncomplete(blockID string) bool {
 	ps.ledgerMu.Lock()
 	_, ok := ps.incompleteBlocks[blockID]
@@ -385,17 +433,53 @@ func (ps *PairedSitting) markBlockIncomplete(blockID, reason string) {
 	ps.notifyChanged()
 }
 
+func (ps *PairedSitting) recordIncompleteArm(blockID, armID string, info incompleteArmInfo) {
+	ps.ledgerMu.Lock()
+	ps.incompleteArms[blockID+"\x00"+armID] = info
+	ps.ledgerMu.Unlock()
+}
+
 func (ps *PairedSitting) runPool(ctx context.Context, poolName string) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if ps.hasIncompleteBlocks() {
+			return nil
+		}
 		next, ok := ps.dispatcher.NextBlock(poolName)
 		if !ok || ps.isBlockIncomplete(next.ID) {
 			return nil
 		}
+		if over := ps.cfg.Runtime.proxy.Exceeded(ps.cfg.Pool); len(over) > 0 {
+			return fmt.Errorf("BUDGET_EXHAUSTED: budget of pool %q reached: %s", ps.cfg.Pool, strings.Join(over, "; "))
+		}
 		waitCh := ps.changedChan()
+		ps.ledgerMu.Lock()
 		lease, err := ps.dispatcher.TryAcquire(next.ID)
+		var reserveErr error
+		if err == nil {
+			b := lease.Block
+			reserveErr = ps.cfg.Runtime.append(event{"block_reserved", Object{
+				"evaluation_id": ps.cfg.Spec.EvaluationID,
+				"block_id":      b.ID,
+				"pool":          b.Pool,
+				"comparison":    b.Comparison,
+				"task":          b.Task,
+				"repeat":        b.Repeat,
+				"position":      b.Position,
+				"ordered_arms":  b.OrderedArms,
+				"acquired_at":   lease.AcquiredAt.UTC().Format(time.RFC3339Nano),
+			}})
+			if reserveErr != nil {
+				_ = ps.dispatcher.CompleteBlock(b.ID)
+			}
+		}
+		ps.ledgerMu.Unlock()
+		if reserveErr != nil {
+			ps.notifyChanged()
+			return reserveErr
+		}
 		if err == nil {
 			if bErr := ps.executeBlock(ctx, lease); bErr != nil {
 				return bErr
@@ -438,6 +522,7 @@ type preparedPairedArm struct {
 	errFile     *os.File
 	scratchDir  string
 	workDir     string
+	binDir      string
 	markerHost  string
 	backendName string
 	isDocker    bool
@@ -471,9 +556,11 @@ func (pa *preparedPairedArm) closeResources(ctx context.Context, rt *Runtime) {
 		if pa.errFile != nil {
 			_ = pa.errFile.Close()
 		}
-		if pa.scratchDir != "" {
-			makeWritableTreeLocal(pa.scratchDir)
-			_ = os.RemoveAll(pa.scratchDir)
+		for _, p := range []string{pa.scratchDir, pa.workDir, pa.binDir} {
+			if p != "" {
+				makeWritableTreeLocal(p)
+				_ = os.RemoveAll(p)
+			}
 		}
 	})
 }
@@ -492,7 +579,10 @@ func (ps *PairedSitting) prepareOneArm(ctx context.Context, pack *benchmark.Pack
 	if err != nil {
 		return nil, err
 	}
-	runSeconds := rt.Plan.Inputs["limits"].(Object)["run_seconds"].(float64)
+	runSeconds := ps.cfg.PinnedRunSeconds
+	if runSeconds <= 0 {
+		runSeconds = rt.Plan.Inputs["limits"].(Object)["run_seconds"].(float64)
+	}
 	runDir, err := allocate(rt.State, filepath.Join(ps.cfg.Area, "runs"), "r")
 	if err != nil {
 		return nil, err
@@ -532,7 +622,11 @@ func (ps *PairedSitting) prepareOneArm(ctx context.Context, pack *benchmark.Pack
 		return nil, err
 	}
 
-	caps := gateway.Caps(rt.Plan.Project.Limits.RunBudget)
+	budgetSrc := rt.Plan.Project.Limits.RunBudget
+	if ps.cfg.PinnedRunBudget != nil {
+		budgetSrc = ps.cfg.PinnedRunBudget
+	}
+	caps := gateway.Caps(budgetSrc)
 	if arm.NoModel {
 		caps = gateway.Caps{"requests": 0}
 	}
@@ -569,7 +663,8 @@ func (ps *PairedSitting) prepareOneArm(ctx context.Context, pack *benchmark.Pack
 	logsDir := filepath.Join(runDir, "out", "logs")
 	publicDir := filepath.Join(runDir, "public")
 	pa.scratchDir = filepath.Join(runDir, "scratch")
-	pa.workDir = filepath.Join(pa.scratchDir, "workdir")
+	pa.workDir = filepath.Join(runDir, ".workdir")
+	pa.binDir = filepath.Join(runDir, ".bin-ro")
 	for _, d := range []string{logsDir, publicDir, filepath.Join(pa.scratchDir, "home"), filepath.Join(pa.scratchDir, "tmp")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, err
@@ -591,8 +686,7 @@ func (ps *PairedSitting) prepareOneArm(ctx context.Context, pack *benchmark.Pack
 	if err != nil {
 		return nil, err
 	}
-	binDir := filepath.Join(pa.scratchDir, "bin")
-	if _, err := stageHostBin(rt.Plan.Executable, binDir, pa.isDocker, false); err != nil {
+	if _, err := stageHostBin(rt.Plan.Executable, pa.binDir, pa.isDocker, false); err != nil {
 		return nil, err
 	}
 	vars := map[string]string{"HB_HARNESS": arm.HarnessDir, "HB_MODEL_KEY": key}
@@ -600,7 +694,7 @@ func (ps *PairedSitting) prepareOneArm(ctx context.Context, pack *benchmark.Pack
 		vars["HB_NO_MODEL"] = "1"
 	}
 	timeout := time.Duration(runSeconds * float64(time.Second))
-	pa.spec, pa.markerHost, err = rt.buildSolverExecSpec(ctx, pack, solver, backendName, runDir, runUID, vars, pa.lease, leaseDir, pa.workDir, logsDir, publicDir, pa.scratchDir, binDir, pa.instrFile, pa.outFile, pa.errFile, timeout)
+	pa.spec, pa.markerHost, err = rt.buildSolverExecSpec(ctx, pack, solver, backendName, runDir, runUID, vars, pa.lease, leaseDir, pa.workDir, logsDir, publicDir, pa.scratchDir, pa.binDir, pa.instrFile, pa.outFile, pa.errFile, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -621,24 +715,15 @@ func (ps *PairedSitting) executeBlock(ctx context.Context, lease exam.Lease) err
 	b := lease.Block
 	pack, err := rt.benchmarkPack()
 	if err != nil {
-		return err
-	}
-	if over := rt.proxy.Exceeded(ps.cfg.Pool); len(over) > 0 {
+		ps.ledgerMu.Lock()
 		_ = ps.dispatcher.CompleteBlock(b.ID)
+		_ = rt.append(event{"block_requeued", Object{
+			"evaluation_id": ps.cfg.Spec.EvaluationID,
+			"block_id":      b.ID,
+			"reason":        "pack_load_failed",
+		}})
+		ps.ledgerMu.Unlock()
 		ps.notifyChanged()
-		return fmt.Errorf("BUDGET_EXHAUSTED: budget of pool %q reached: %s", ps.cfg.Pool, strings.Join(over, "; "))
-	}
-	if err := ps.appendEvents(event{"block_reserved", Object{
-		"evaluation_id": ps.cfg.Spec.EvaluationID,
-		"block_id":      b.ID,
-		"pool":          b.Pool,
-		"comparison":    b.Comparison,
-		"task":          b.Task,
-		"repeat":        b.Repeat,
-		"position":      b.Position,
-		"ordered_arms":  b.OrderedArms,
-		"acquired_at":   lease.AcquiredAt.UTC().Format(time.RFC3339Nano),
-	}}); err != nil {
 		return err
 	}
 
@@ -711,7 +796,7 @@ func (ps *PairedSitting) executeBlock(ctx context.Context, lease exam.Lease) err
 		go func(armPrep *preparedPairedArm) {
 			defer wg.Done()
 			close(gate)
-			ps.runPreparedArm(ctx, pack, b, armPrep)
+			ps.runPreparedArm(ctx, pack, b, lease.AcquiredAt, armPrep)
 		}(pa)
 		<-gate
 	}
@@ -719,7 +804,21 @@ func (ps *PairedSitting) executeBlock(ctx context.Context, lease exam.Lease) err
 	closeAllUnsettled()
 
 	if launchAbortErr != nil {
-		_ = ps.dispatcher.CompleteBlock(b.ID)
+		// Only release block slot if no arm started and none has unconfirmed start;
+		// otherwise hold global incomplete state so RoundBarrier cannot advance.
+		anyStarted := false
+		for _, pa := range prepared {
+			if pa.started {
+				anyStarted = true
+			}
+		}
+		if !anyStarted && errors.Is(launchAbortErr, executor.ErrNotStarted) {
+			_ = ps.dispatcher.CompleteBlock(b.ID)
+		} else if anyStarted || errors.Is(launchAbortErr, executor.ErrStartUnconfirmed) {
+			ps.markBlockIncomplete(b.ID, launchAbortErr.Error())
+		} else {
+			_ = ps.dispatcher.CompleteBlock(b.ID)
+		}
 		ps.persistNewAlerts()
 		ps.notifyChanged()
 		return launchAbortErr
@@ -728,7 +827,7 @@ func (ps *PairedSitting) executeBlock(ctx context.Context, lease exam.Lease) err
 	return ps.settleExecutedBlock(b, prepared)
 }
 
-func (ps *PairedSitting) runPreparedArm(ctx context.Context, pack *benchmark.Pack, b exam.Block, pa *preparedPairedArm) {
+func (ps *PairedSitting) runPreparedArm(ctx context.Context, pack *benchmark.Pack, b exam.Block, blockAcquiredAt time.Time, pa *preparedPairedArm) {
 	rt := ps.cfg.Runtime
 	tp, err := pack.TaskPaths(b.Task)
 	if err != nil {
@@ -770,19 +869,21 @@ func (ps *PairedSitting) runPreparedArm(ctx context.Context, pack *benchmark.Pac
 			pa.started = true
 			pa.startedAt = now
 			pa.startOrder = order
+			monoOffsetNS := max(int64(0), now.Sub(blockAcquiredAt).Nanoseconds())
 			wErr := rt.append(event{"agent_started", Object{
-				"evaluation_id": ps.cfg.Spec.EvaluationID,
-				"block_id":      b.ID,
-				"arm":           pa.arm.ID,
-				"run":           pa.runID,
-				"run_uid":       pa.runUID,
-				"started_at":    now.UTC().Format(time.RFC3339Nano),
-				"bridge_utc":    bridgeUTC,
-				"clock_source":  clockSource,
-				"start_order":   order,
+				"evaluation_id":  ps.cfg.Spec.EvaluationID,
+				"block_id":       b.ID,
+				"arm":            pa.arm.ID,
+				"run":            pa.runID,
+				"run_uid":        pa.runUID,
+				"started_at":     now.UTC().Format(time.RFC3339Nano),
+				"mono_offset_ns": monoOffsetNS,
+				"bridge_utc":     bridgeUTC,
+				"clock_source":   clockSource,
+				"start_order":    order,
 			}})
+			ps.persistNewAlertsLocked()
 			ps.ledgerMu.Unlock()
-			ps.persistNewAlerts()
 			ps.notifyChanged()
 			if wErr != nil {
 				return wErr
@@ -949,7 +1050,11 @@ func (ps *PairedSitting) scoreSavedSubmissionOnly(ctx context.Context, pack *ben
 			return nil, nil, nil, "", err
 		}
 	}
-	timeout := time.Duration(rt.Plan.Project.Limits.ScoreSeconds * float64(time.Second))
+	scoreSecs := ps.cfg.PinnedScoreSeconds
+	if scoreSecs <= 0 {
+		scoreSecs = rt.Plan.Project.Limits.ScoreSeconds
+	}
+	timeout := time.Duration(scoreSecs * float64(time.Second))
 	if timeout <= 0 {
 		timeout = benchmark.DefaultCallTimeout
 	}
@@ -1061,6 +1166,21 @@ func (ps *PairedSitting) settleExecutedBlock(b exam.Block, prepared []*preparedP
 			if firstArmErr == nil {
 				firstArmErr = pa.armErr
 			}
+			execStatus := "crashed"
+			if !pa.started {
+				execStatus = "start_unconfirmed"
+			}
+			reason := "arm_execution_failed"
+			if pa.armErr != nil {
+				reason = pa.armErr.Error()
+			}
+			ps.recordIncompleteArm(b.ID, pa.arm.ID, incompleteArmInfo{
+				execStatus: execStatus,
+				reason:     reason,
+				runUID:     pa.runUID,
+				startedAt:  pa.startedAt,
+				startOrder: pa.startOrder,
+			})
 			continue
 		}
 		if err := ps.commitArmBatch(b, pa.arm, pa.runDir, pa.record, startRec.SkewMS); err != nil {
@@ -1070,24 +1190,32 @@ func (ps *PairedSitting) settleExecutedBlock(b exam.Block, prepared []*preparedP
 		}
 	}
 
-	_ = ps.dispatcher.CompleteBlock(b.ID)
-	ps.persistNewAlerts()
-	ps.notifyChanged()
-
 	if firstArmErr != nil {
+		// C1 Row 2: Do NOT CompleteBlock on an incomplete/failed block so
+		// RoundBarrier is never falsely released to downstream rounds/pools.
+		ps.markBlockIncomplete(b.ID, firstArmErr.Error())
+		ps.persistNewAlerts()
+		ps.notifyChanged()
 		return firstArmErr
 	}
+
+	ps.ledgerMu.Lock()
+	_ = ps.dispatcher.CompleteBlock(b.ID)
+	ps.persistNewAlertsLocked()
 	stAfter := ps.dispatcher.Status()
 	sr := stAfter.Starts[b.ID]
-	if err := ps.appendEvents(event{"block_settled", Object{
+	settleErr := ps.cfg.Runtime.append(event{"block_settled", Object{
 		"evaluation_id": ps.cfg.Spec.EvaluationID,
 		"block_id":      b.ID,
 		"pool":          b.Pool,
 		"actual_order":  sr.ActualOrder,
 		"skew_ms":       sr.SkewMS,
 		"reversed":      sr.Reversed,
-	}}); err != nil {
-		return err
+	}})
+	ps.ledgerMu.Unlock()
+	ps.notifyChanged()
+	if settleErr != nil {
+		return settleErr
 	}
 	return ps.fireBoundary("after_block_settled", b.ID, "")
 }
@@ -1303,13 +1431,50 @@ func (ps *PairedSitting) Observations() ([]exam.Observation, exam.DispatchStatus
 	st := ps.dispatcher.Status()
 	ps.ledgerMu.Lock()
 	results := slices.Clone(ps.results)
+	incArms := maps.Clone(ps.incompleteArms)
 	ps.ledgerMu.Unlock()
 
-	obs := make([]exam.Observation, 0, len(results))
+	seen := map[string]bool{}
+	obs := make([]exam.Observation, 0, len(results)+len(incArms))
 	for _, sr := range results {
 		bid := practiceText(sr.Exam, "block_id")
 		skew := st.Starts[bid].SkewMS
-		obs = append(obs, rowToObservation(sr.Exam, skew))
+		o := rowToObservation(sr.Exam, skew)
+		if o.Attempt == 1 {
+			seen[o.BlockID+"\x00"+o.Arm] = true
+		}
+		obs = append(obs, o)
+	}
+	for _, b := range ps.cfg.Blocks {
+		for _, armID := range b.OrderedArms {
+			key := b.ID + "\x00" + armID
+			if seen[key] {
+				continue
+			}
+			info, ok := incArms[key]
+			if !ok {
+				continue
+			}
+			arm := ps.cfg.Arms[armID]
+			obs = append(obs, exam.Observation{
+				BlockID:         b.ID,
+				Comparison:      b.Comparison,
+				Task:            b.Task,
+				Repeat:          b.Repeat,
+				Arm:             armID,
+				TaskGroup:       ps.cfg.Spec.TaskGroups[b.Task],
+				PairID:          arm.PairID,
+				RunUID:          info.runUID,
+				Attempt:         1,
+				StartedAt:       info.startedAt,
+				StartOrder:      info.startOrder,
+				ExecutionStatus: info.execStatus,
+				GradeStatus:     "unavailable",
+				InfraOK:         false,
+				Reason:          info.reason,
+				StartSkewMS:     st.Starts[b.ID].SkewMS,
+			})
+		}
 	}
 	return obs, st, nil
 }
@@ -1423,7 +1588,7 @@ func (ps *PairedSitting) finalizeOutcome(execErr error) (*PairedRunOutcome, erro
 	}
 	settledSlots := 0
 	for _, o := range obs {
-		if o.Attempt == 1 && o.ExecutionStatus != "not_started" {
+		if o.Attempt == 1 && o.ExecutionStatus == "completed" {
 			settledSlots++
 		}
 	}

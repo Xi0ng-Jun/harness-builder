@@ -547,7 +547,10 @@ func (p *Project) BenchmarkSolverBaseProduct() string {
 	if p.Agent.Runtime == "@portable" {
 		return "portable"
 	}
-	return p.SolverProduct()
+	if name, ok := strings.CutPrefix(p.Agent.Runtime, "@"); ok && products.Builtin(name) {
+		return name
+	}
+	return ""
 }
 
 func coerceProductSettings(prod string, raw map[string]string) (Object, error) {

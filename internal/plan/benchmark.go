@@ -33,6 +33,30 @@ func (p *Plan) IsBenchmark() bool {
 	return p != nil && p.Project != nil && p.Project.IsBenchmark()
 }
 
+// CheckBenchmarkConformance enforces the benchmark conformance gate before
+// starting optimization or comparison sittings.
+func (p *Plan) CheckBenchmarkConformance() error {
+	if _, msg, _, _, blocked := p.benchmarkConformanceGate([]string{"hb-host"}); blocked {
+		return errors.New(msg)
+	}
+	return nil
+}
+
+// StageAgentRuntime materializes only the declared Agent.Runtime and Agent.Files
+// projection into dest without copying unrelated project-root files.
+func (p *Plan) StageAgentRuntime(dest string) (bool, error) {
+	if p == nil || p.runtime == nil {
+		return false, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+		return false, err
+	}
+	if err := p.runtime.stage(dest); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func benchmarkRoleObject(p *project.Project, role string) Object {
 	cfg := p.RoleConfig(role)
 	backend := p.RoleBackend(role)

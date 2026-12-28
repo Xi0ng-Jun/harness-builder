@@ -1,6 +1,7 @@
 package opsserver
 
 import (
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -31,58 +32,116 @@ func WithPathMappings(mappings ...PathMapping) Option {
 	}
 }
 
-func translatePrefix(val, from, to string) (string, bool) {
-	if val == from {
-		return to, true
+func withinCleanPrefix(path, prefix string) bool {
+	if prefix == "/" {
+		return strings.HasPrefix(path, "/")
 	}
-	prefix := from + "/"
-	if from == "/" {
-		prefix = "/"
-	}
-	if strings.HasPrefix(val, prefix) {
-		rest := strings.TrimPrefix(val, from)
-		if to == "/" {
-			return rest, true
-		}
-		return to + rest, true
-	}
-	return val, false
+	return path == prefix || strings.HasPrefix(path, prefix+"/")
 }
 
-func mapArgsToHost(v any, mappings []PathMapping) any {
-	if len(mappings) == 0 {
-		return v
+func translatePrefixChecked(val, from, to string) (mapped string, matched bool, escaped bool) {
+	if !strings.HasPrefix(val, "/") {
+		return val, false, false
+	}
+	rawMatches := withinCleanPrefix(val, from)
+	cleaned := filepath.Clean(val)
+	cleanMatches := withinCleanPrefix(cleaned, from)
+	if rawMatches && !cleanMatches {
+		return val, false, true
+	}
+	if !cleanMatches {
+		return val, false, false
+	}
+	rest := strings.TrimPrefix(cleaned, from)
+	var candidate string
+	if to == "/" {
+		if rest == "" {
+			candidate = "/"
+		} else {
+			candidate = filepath.Clean(rest)
+		}
+	} else {
+		candidate = filepath.Clean(to + rest)
+	}
+	if !withinCleanPrefix(candidate, to) {
+		return val, false, true
+	}
+	return candidate, true, false
+}
+
+func translatePrefix(val, from, to string) (string, bool) {
+	mapped, matched, escaped := translatePrefixChecked(val, from, to)
+	if escaped || !matched {
+		return val, false
+	}
+	return mapped, true
+}
+
+func mapArgsToHost(op string, args map[string]any, mappings []PathMapping) (map[string]any, error) {
+	if len(mappings) == 0 || args == nil {
+		return args, nil
 	}
 	ordered := slices.Clone(mappings)
 	slices.SortFunc(ordered, func(a, b PathMapping) int {
 		return len(b.ContainerPrefix) - len(a.ContainerPrefix)
 	})
-	return rewriteValue(v, func(s string) string {
+	var escapeErr error
+	mapStr := func(s string) string {
 		for _, m := range ordered {
-			if out, ok := translatePrefix(s, m.ContainerPrefix, m.HostPrefix); ok {
+			out, matched, escaped := translatePrefixChecked(s, m.ContainerPrefix, m.HostPrefix)
+			if escaped {
+				if escapeErr == nil {
+					escapeErr = fmt.Errorf("path %q escapes container mount %s", s, m.ContainerPrefix)
+				}
+				return s
+			}
+			if matched {
 				return out
 			}
 		}
 		return s
-	})
+	}
+	out := make(map[string]any, len(args))
+	for k, item := range args {
+		// Preserve enter's command argv slice verbatim so container commands
+		// execute against container mount paths rather than host paths.
+		if op == "enter" && k == "command" {
+			out[k] = item
+			continue
+		}
+		out[k] = rewriteValue(item, mapStr)
+	}
+	if escapeErr != nil {
+		return nil, escapeErr
+	}
+	return out, nil
 }
 
-func mapResultToContainer(v any, mappings []PathMapping) any {
-	if len(mappings) == 0 {
-		return v
+func mapResultToContainer(op string, res map[string]any, mappings []PathMapping) map[string]any {
+	if len(mappings) == 0 || res == nil {
+		return res
 	}
 	ordered := slices.Clone(mappings)
 	slices.SortFunc(ordered, func(a, b PathMapping) int {
 		return len(b.HostPrefix) - len(a.HostPrefix)
 	})
-	return rewriteValue(v, func(s string) string {
+	mapStr := func(s string) string {
 		for _, m := range ordered {
 			if out, ok := translatePrefix(s, m.HostPrefix, m.ContainerPrefix); ok {
 				return out
 			}
 		}
 		return s
-	})
+	}
+	out := make(map[string]any, len(res))
+	for k, item := range res {
+		if op == "enter" && k == "command" {
+			out[k] = item
+			continue
+		}
+		out[k] = rewriteValue(item, mapStr)
+	}
+	return out
 }
 
 func rewriteValue(v any, fn func(string) string) any {

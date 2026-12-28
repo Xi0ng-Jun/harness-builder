@@ -358,3 +358,118 @@ func TestBenchmarkWorkerIsolationUnifiedGradeAndEditableGuard(t *testing.T) {
 		t.Fatal("enter mutated frozen practice projection")
 	}
 }
+
+func TestPureDockerDeveloperBlocksHostWorkerAndVerifierProtocolValidation(t *testing.T) {
+	// 1. Pure-Docker developer without HB_TRUSTED_NATIVE=1 MUST NOT run host researcher/start or op=="worker".
+	t.Setenv("HB_TRUSTED_NATIVE", "")
+	root := t.TempDir()
+	pl := buildBenchTestProject(t, root, "http://127.0.0.1:1", `[benchmark.products.clean-prod]
+product = "portable"
+
+[agent]
+runtime = "@portable"
+model = "mock-model"
+editable = ["harness/PROMPT.md"]
+hours_per_task = 0.1
+`)
+	pl.Method = Object{"name": "research-v2"}
+	pl.Project.Runtime.Developer = &benchmark.RuntimeRoleConfig{Backend: benchmark.BackendDocker, Image: "sha256:" + strings.Repeat("a", 64)}
+
+	state := t.TempDir()
+	ws := filepath.Join(state, "workspace")
+	draftRes := filepath.Join(ws, "researcher")
+	if err := os.MkdirAll(draftRes, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	canaryFile := filepath.Join(state, "rce-canary")
+	if err := os.WriteFile(filepath.Join(draftRes, "start"), []byte("#!/bin/sh\ntouch "+canaryFile+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(draftRes, "GUIDE.md"), []byte("notes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stopping, stop := context.WithCancel(context.Background())
+	defer stop()
+	rt := &Runtime{Session: &Session{Plan: pl, State: state, Log: filepath.Join(state, "ledger")}, stopping: stopping}
+	d := &developer{
+		Runtime:    rt,
+		ctx:        t.Context(),
+		id:         "s0001",
+		workspace:  ws,
+		researcher: "draft",
+		workerKey:  "hb-key",
+		slots:      make(chan struct{}, 1),
+	}
+	if got := d.customStart("draft"); got != "" {
+		t.Fatalf("expected customStart to return empty for docker/untrusted-native developer, got %q", got)
+	}
+	if _, err := d.Handle(t.Context(), "worker", Object{"researcher": "draft", "brief": "attempt rce"}); err == nil || !strings.Contains(err.Error(), "TRUSTED_NATIVE_REQUIRED") {
+		t.Fatalf("expected TRUSTED_NATIVE_REQUIRED on docker/untrusted worker delegation, got %v", err)
+	}
+	if _, err := os.Stat(canaryFile); !os.IsNotExist(err) {
+		t.Fatal("host RCE canary was executed!")
+	}
+
+	// 2. Docker verifier response validation: reject self-declared infra_ok, out-of-range score, non-string evidence, missing score, and overflow.
+	m := pl.Project.Pack.Manifest
+	for _, bad := range []string{
+		`{"schema":1,"status":"scored","score":1,"infra_ok":true}`,
+		`{"schema":1,"status":"scored","score":2.5}`,
+		`{"schema":1,"status":"scored"}`,
+		`{"schema":1,"status":"scored","score":1,"evidence":[123]}`,
+		`{"schema":1,"status":"scored","score":1,"evidence":["../escape"]}`,
+	} {
+		if _, err := decodeAndValidateVerifierResponse(m, "score", []byte(bad)); err == nil {
+			t.Fatalf("expected invalid verifier payload %s to be rejected", bad)
+		}
+	}
+	if _, err := decodeAndValidateVerifierResponse(m, "score", []byte(`{"schema":1,"status":"scored","score":1,"evidence":["verdict.json"]}`)); err != nil {
+		t.Fatalf("valid verifier payload rejected: %v", err)
+	}
+	bb := &boundedVerifierBuffer{max: 16}
+	_, _ = bb.Write([]byte("0123456789abcdefX"))
+	if !bb.overflow {
+		t.Fatal("expected boundedVerifierBuffer to flag overflow")
+	}
+
+	// 3. Multi-product settings isolation: [agent].settings must NOT leak onto [benchmark.products.<id>].
+	pl.Project.Agent.Settings = Object{"leaked_key": "must_not_appear"}
+	spec, err := rt.resolveBenchmarkSolverSpec("clean-prod", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(spec.Settings) != 0 {
+		t.Fatalf("expected empty settings on clean-prod, got leaked settings %v", spec.Settings)
+	}
+
+	// 4. Project-root Python solver (runtime = "solver.py") must stage ONLY program.py and NEVER leak project root or packs!
+	t.Setenv("HB_TRUSTED_NATIVE", "1")
+	pyRoot := t.TempDir()
+	writeBenchFixtureFile(t, filepath.Join(pyRoot, "solver.py"), "print('ok')\n", 0o644)
+	writeBenchFixtureFile(t, filepath.Join(pyRoot, "ROOT_CANARY.txt"), "MUST_NOT_LEAK\n", 0o600)
+	pyPlan := buildBenchTestProject(t, pyRoot, "http://127.0.0.1:1", `[agent]
+runtime = "solver.py"
+model = "mock-model"
+editable = ["harness/PROMPT.md"]
+hours_per_task = 0.1
+`)
+	pyState := t.TempDir()
+	pyRt := &Runtime{Session: &Session{Plan: pyPlan, State: pyState}}
+	pySpec, err := pyRt.defaultBenchmarkSolverSpec()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pySpec.RuntimeDir == "" || pySpec.RuntimeDir == pyRoot {
+		t.Fatalf("RuntimeDir leaked project root or missing: %q (root=%q)", pySpec.RuntimeDir, pyRoot)
+	}
+	if _, err := os.Stat(filepath.Join(pySpec.RuntimeDir, "program.py")); err != nil {
+		t.Fatalf("expected staged program.py in %s: %v", pySpec.RuntimeDir, err)
+	}
+	if _, err := os.Stat(filepath.Join(pySpec.RuntimeDir, "ROOT_CANARY.txt")); !os.IsNotExist(err) {
+		t.Fatal("project root canary leaked into staged solver RuntimeDir!")
+	}
+	if _, err := os.Stat(filepath.Join(pySpec.RuntimeDir, "packs")); !os.IsNotExist(err) {
+		t.Fatal("project packs directory leaked into staged solver RuntimeDir!")
+	}
+}

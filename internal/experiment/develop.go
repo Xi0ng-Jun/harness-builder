@@ -199,9 +199,14 @@ func (d *developer) baseDeveloperCommand() []string {
 }
 
 // customStart returns the executable researcher start for version ("draft"
-// uses the workspace draft), or "" when there is none.
+// uses the workspace draft), or "" when there is none. Custom researcher start
+// scripts execute on the host, so they strictly require HB_TRUSTED_NATIVE=1 and
+// a non-Docker developer backend.
 func (d *developer) customStart(version string) string {
-	if d.Plan.Method["name"] != "research-v2" || (d.Plan.Project.RequiresTrustedNative("developer") && os.Getenv("HB_TRUSTED_NATIVE") != "1") {
+	if d.Plan.Method["name"] != "research-v2" || os.Getenv("HB_TRUSTED_NATIVE") != "1" {
+		return ""
+	}
+	if d.Plan.IsBenchmark() && d.Plan.Project.RoleBackend("developer") == "docker" {
 		return ""
 	}
 	folder := ""

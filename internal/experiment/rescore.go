@@ -174,6 +174,103 @@ func Rescore(ctx context.Context, opts RescoreOptions) (Object, string, error) {
 	return executeApprovedRescore(ctx, opts, pack, outReal, auditID, sourceDigest, items)
 }
 
+func checkCompatibleSubmissionSpec(label string, srcSpec, targetSpec benchmark.SubmissionSpec) error {
+	if srcSpec.SymlinkPolicy == "" {
+		srcSpec.SymlinkPolicy = "refuse"
+	}
+	if targetSpec.SymlinkPolicy == "" {
+		targetSpec.SymlinkPolicy = "refuse"
+	}
+	if srcSpec.Kind != targetSpec.Kind {
+		return fmt.Errorf("RESCORE_INCOMPATIBLE: %s submission kind %q differs from target pack %q", label, srcSpec.Kind, targetSpec.Kind)
+	}
+	if !slices.Equal(srcSpec.Paths, targetSpec.Paths) {
+		return fmt.Errorf("RESCORE_INCOMPATIBLE: %s submission paths %v differ from target pack %v", label, srcSpec.Paths, targetSpec.Paths)
+	}
+	if srcSpec.MaxBytes != targetSpec.MaxBytes || srcSpec.MaxFiles != targetSpec.MaxFiles || srcSpec.SymlinkPolicy != targetSpec.SymlinkPolicy {
+		return fmt.Errorf("RESCORE_INCOMPATIBLE: %s submission limits/policy (%d bytes, %d files, symlinks=%q) differ from target pack (%d bytes, %d files, symlinks=%q)",
+			label, srcSpec.MaxBytes, srcSpec.MaxFiles, srcSpec.SymlinkPolicy, targetSpec.MaxBytes, targetSpec.MaxFiles, targetSpec.SymlinkPolicy)
+	}
+	return nil
+}
+
+func isAuthorizedExamDomainState(srcReal string) bool {
+	if srcReal == "" {
+		return false
+	}
+	info, err := os.Lstat(srcReal)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != uint32(os.Geteuid()) {
+		return false
+	}
+	for _, marker := range []string{"domain.json", "exam-domain.json", "grants"} {
+		if _, mErr := os.Lstat(filepath.Join(srcReal, marker)); mErr == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func canRescoreReservedOrExam(srcReal string, pack *benchmark.Pack) bool {
+	if pack != nil && pack.Lock.Scope == benchmark.ScopeReplay && !pack.Lock.Blind {
+		return true
+	}
+	return isAuthorizedExamDomainState(srcReal)
+}
+
+func detectSourceVerifierRole(srcReal string) *benchmark.RuntimeRoleConfig {
+	if srcReal == "" {
+		return nil
+	}
+	decodeRole := func(raw any) *benchmark.RuntimeRoleConfig {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			return nil
+		}
+		backend, _ := m["backend"].(string)
+		if backend == "" {
+			return nil
+		}
+		img, _ := m["image"].(string)
+		cpus, _ := practiceNumber(m["cpus"])
+		mem, _ := int64Of(m["memory_mib"])
+		pids, _ := int64Of(m["pids"])
+		netMode, _ := m["network"].(string)
+		return &benchmark.RuntimeRoleConfig{
+			Backend: backend, Image: img, CPUs: cpus, MemoryMiB: mem, PIDs: pids, Network: netMode,
+		}
+	}
+	for _, p := range []struct {
+		file string
+		key  string
+	}{
+		{filepath.Join(srcReal, "frozen", "scenario", "scenario.json"), "runtime"},
+		{filepath.Join(srcReal, "frozen", "spec.json"), "roles"},
+	} {
+		raw, err := os.ReadFile(p.file)
+		if err != nil {
+			continue
+		}
+		val, err := identity.Decode(raw)
+		obj, _ := val.(map[string]any)
+		if err != nil || obj == nil {
+			continue
+		}
+		if rolesMap, ok := obj[p.key].(map[string]any); ok {
+			if cfg := decodeRole(rolesMap["verifier"]); cfg != nil {
+				return cfg
+			}
+		}
+	}
+	return nil
+}
+
 func discoverStateRescoreItems(srcReal string, pack *benchmark.Pack) (string, []rescoreItem, error) {
 	info, err := os.Stat(srcReal)
 	if err != nil || !info.IsDir() {
@@ -192,11 +289,12 @@ func discoverStateRescoreItems(srcReal string, pack *benchmark.Pack) (string, []
 		if srcPack.Lock.DatasetID != pack.Lock.DatasetID {
 			return "", nil, fmt.Errorf("RESCORE_INCOMPATIBLE: source dataset %q differs from pack dataset %q", srcPack.Lock.DatasetID, pack.Lock.DatasetID)
 		}
-		if srcPack.Manifest.Submission.Kind != pack.Manifest.Submission.Kind {
-			return "", nil, fmt.Errorf("RESCORE_INCOMPATIBLE: source submission kind %q differs from pack %q", srcPack.Manifest.Submission.Kind, pack.Manifest.Submission.Kind)
+		if err := checkCompatibleSubmissionSpec("source", srcPack.Manifest.Submission, pack.Manifest.Submission); err != nil {
+			return "", nil, err
 		}
 	}
 
+	allowExamOrReserved := canRescoreReservedOrExam(srcReal, pack)
 	var order []string
 	byUID := map[string]*rescoreItem{}
 	head, err := ledger.Read(ledgerDir, func(rec ledger.Record) error {
@@ -209,12 +307,19 @@ func discoverStateRescoreItems(srcReal string, pack *benchmark.Pack) (string, []
 			return nil
 		}
 		switch rec.Kind {
+		case "exam_remote_started", "exam_remote_run", "exam_remote_finished":
+			return errors.New("EXAM_DOMAIN_UNAUTHORIZED: client state mirrors remote blind-exam records only; run rescore inside the owner-verified 0700 exam-server domain or with an unblinded replay pack")
 		case "run_finished":
 			area, _ := data["area"].(string)
 			runName, _ := data["run"].(string)
 			taskID, _ := data["task"].(string)
 			if area == "" || runName == "" || taskID == "" {
 				return nil
+			}
+			pool, _ := data["pool"].(string)
+			isExamPool := pool == "exam" || area == "exam" || strings.HasPrefix(area, "exam/") || strings.HasPrefix(area, "exams/")
+			if isExamPool && !allowExamOrReserved {
+				return errors.New("EXAM_DOMAIN_UNAUTHORIZED: rescoring private exam runs requires an unblinded replay pack (scope=\"replay\", blind=false) or the owner-verified 0700 exam-server domain")
 			}
 			uid, _ := data["run_uid"].(string)
 			if uid == "" {
@@ -223,6 +328,9 @@ func discoverStateRescoreItems(srcReal string, pack *benchmark.Pack) (string, []
 			catTask, ok := pack.Task(taskID)
 			if !ok {
 				return fmt.Errorf("RESCORE_INCOMPATIBLE: source task %q is not present in target pack", taskID)
+			}
+			if catTask.Split == benchmark.SplitReserved && !allowExamOrReserved {
+				return fmt.Errorf("EXAM_DOMAIN_UNAUTHORIZED: rescoring reserved-split task %q requires an unblinded replay pack (scope=\"replay\", blind=false) or the owner-verified 0700 exam-server domain", taskID)
 			}
 			newJH, jErr := benchmark.JudgeHash(pack, taskID, "score")
 			if jErr != nil {
@@ -235,7 +343,6 @@ func discoverStateRescoreItems(srcReal string, pack *benchmark.Pack) (string, []
 			if arm == "" {
 				arm = "default"
 			}
-			pool, _ := data["pool"].(string)
 			runDir := filepath.Join(srcReal, area, "runs", runName)
 			it := &rescoreItem{
 				SourceRunUID:     uid,
@@ -258,6 +365,9 @@ func discoverStateRescoreItems(srcReal string, pack *benchmark.Pack) (string, []
 			}
 			byUID[uid] = it
 		case "compare_run", "exam_run":
+			if rec.Kind == "exam_run" && !allowExamOrReserved {
+				return errors.New("EXAM_DOMAIN_UNAUTHORIZED: rescoring exam_run records requires an unblinded replay pack (scope=\"replay\", blind=false) or the owner-verified 0700 exam-server domain")
+			}
 			area, _ := data["area"].(string)
 			runName, _ := data["run"].(string)
 			uid, _ := data["run_uid"].(string)
@@ -318,6 +428,10 @@ func populateOldRunGrade(it *rescoreItem, runDir string, data Object) {
 }
 
 func attachFrozenSubmission(it *rescoreItem, subDir string, pack *benchmark.Pack) error {
+	wantBase, err := pack.BaselineHash(it.TaskID)
+	if err != nil {
+		return err
+	}
 	if _, err := os.Lstat(filepath.Join(subDir, benchmark.SubmissionManifestFile)); errors.Is(err, os.ErrNotExist) {
 		it.Available = false
 		return nil
@@ -328,15 +442,11 @@ func attachFrozenSubmission(it *rescoreItem, subDir string, pack *benchmark.Pack
 	if err != nil {
 		return fmt.Errorf("RESCORE_INCOMPATIBLE: %s: %w", it.SourceRunUID, err)
 	}
-	wantBase, err := pack.BaselineHash(it.TaskID)
-	if err != nil {
-		return err
-	}
 	if sub.BaseHash != wantBase {
 		return fmt.Errorf("RESCORE_INCOMPATIBLE: %s submission baseline hash %s differs from target pack baseline %s", it.SourceRunUID, sub.BaseHash, wantBase)
 	}
-	if sub.Spec.Kind != pack.Manifest.Submission.Kind {
-		return fmt.Errorf("RESCORE_INCOMPATIBLE: %s submission kind %q differs from target pack %q", it.SourceRunUID, sub.Spec.Kind, pack.Manifest.Submission.Kind)
+	if err := checkCompatibleSubmissionSpec(it.SourceRunUID, sub.Spec, pack.Manifest.Submission); err != nil {
+		return err
 	}
 	it.Available = true
 	it.SubmissionDir = subDir
@@ -416,6 +526,9 @@ func discoverExternalRescoreItems(extReal, outReal string, pack *benchmark.Pack)
 		catTask, ok := pack.Task(taskID)
 		if !ok {
 			return "", nil, fmt.Errorf("RESCORE_INCOMPATIBLE: manifest task %q is not in target pack", taskID)
+		}
+		if catTask.Split == benchmark.SplitReserved && !canRescoreReservedOrExam("", pack) {
+			return "", nil, fmt.Errorf("EXAM_DOMAIN_UNAUTHORIZED: rescoring reserved-split task %q requires an unblinded replay pack (scope=\"replay\", blind=false)", taskID)
 		}
 		if e.Split != "" && e.Split != catTask.Split {
 			return "", nil, fmt.Errorf("RESCORE_INCOMPATIBLE: manifest split %q disagrees with catalog split %q for %s", e.Split, catTask.Split, taskID)
@@ -574,10 +687,28 @@ func rescoreTripleDigest(uid, subHash, judgeHash string) string {
 func executeApprovedRescore(ctx context.Context, opts RescoreOptions, pack *benchmark.Pack, outReal, auditID, sourceDigest string, items []rescoreItem) (Object, string, error) {
 	runner := opts.Runner
 	if runner == nil {
-		if os.Getenv("HB_TRUSTED_NATIVE") != "1" {
-			return nil, "", errors.New("TRUSTED_NATIVE_REQUIRED: Set HB_TRUSTED_NATIVE=1 explicitly to allow host scorer execution during bench rescore.")
+		var srcReal string
+		if strings.TrimSpace(opts.SourceState) != "" {
+			srcReal, _ = resolveRealAllowMissing(opts.SourceState)
 		}
-		runner = benchmark.NativeRunner{}
+		roleCfg := detectSourceVerifierRole(srcReal)
+		if roleCfg != nil && roleCfg.Backend == benchmark.BackendDocker {
+			dockerBin, imageID, dErr := resolveLocalImageID(ctx, "verifier", roleCfg.Image)
+			if dErr != nil {
+				return nil, "", dErr
+			}
+			runner = &dockerBenchVerifierRunner{
+				dockerBin: dockerBin,
+				imageID:   imageID,
+				roleCfg:   roleCfg,
+				stateDir:  outReal,
+			}
+		} else {
+			if os.Getenv("HB_TRUSTED_NATIVE") != "1" {
+				return nil, "", errors.New("TRUSTED_NATIVE_REQUIRED: Set HB_TRUSTED_NATIVE=1 explicitly to allow host scorer execution during bench rescore.")
+			}
+			runner = benchmark.NativeRunner{}
+		}
 	}
 	if err := os.MkdirAll(outReal, 0o700); err != nil {
 		return nil, "", err

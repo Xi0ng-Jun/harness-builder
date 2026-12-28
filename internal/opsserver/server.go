@@ -208,7 +208,13 @@ func (c *core) execute(ctx context.Context, rid, op string, args map[string]any)
 		}()
 		mappedArgs := args
 		if len(c.opts.pathMappings) > 0 {
-			mappedArgs, _ = mapArgsToHost(args, c.opts.pathMappings).(map[string]any)
+			var mapErr error
+			mappedArgs, mapErr = mapArgsToHost(op, args, c.opts.pathMappings)
+			if mapErr != nil {
+				reply.OK = false
+				reply.Error = mapErr.Error()
+				return
+			}
 		}
 		res, err := c.handler.Handle(ctx, op, mappedArgs)
 		if err != nil {
@@ -217,7 +223,7 @@ func (c *core) execute(ctx context.Context, rid, op string, args map[string]any)
 			return
 		}
 		if len(c.opts.pathMappings) > 0 && res != nil {
-			res, _ = mapResultToContainer(res, c.opts.pathMappings).(map[string]any)
+			res = mapResultToContainer(op, res, c.opts.pathMappings)
 		}
 		reply.OK = true
 		reply.Result = res

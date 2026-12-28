@@ -14,6 +14,7 @@ import (
 
 	"harness-builder/internal/benchmark"
 	"harness-builder/internal/identity"
+	"harness-builder/internal/ledger"
 	"harness-builder/internal/plan"
 )
 
@@ -314,5 +315,61 @@ func verifyRescoreApprovalAndIdempotency(
 	})
 	if err != nil || extRunner.calls.Load() != 1 || len(extRes["runs"].([]any)) != 1 {
 		t.Fatalf("external manifest rescore failed: err=%v calls=%d res=%v", err, extRunner.calls.Load(), extRes)
+	}
+}
+
+func TestRescoreExamDomainAndSubmissionSpecGuards(t *testing.T) {
+	t.Setenv("HB_TRUSTED_NATIVE", "1")
+	root := t.TempDir()
+	pl := buildBenchTestProject(t, root, "http://127.0.0.1:1", "")
+
+	// 1. Reserved split in external manifest must be refused unless ScopeReplay + blind=false.
+	extReserved := filepath.Join(t.TempDir(), "reserved-manifest.json")
+	rawExt, _ := json.Marshal(Object{
+		"schema":     1,
+		"dataset_id": "patch-demo",
+		"submissions": []Object{
+			{"run_uid": "exam-r1", "task_id": "r1", "split": "reserved"},
+		},
+	})
+	if err := os.WriteFile(extReserved, rawExt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Rescore(t.Context(), RescoreOptions{
+		ExternalManifest: extReserved,
+		Pack:             pl.Project.Pack.Root,
+		Out:              filepath.Join(t.TempDir(), "out-reserved"),
+	}); err == nil || !strings.Contains(err.Error(), "EXAM_DOMAIN_UNAUTHORIZED") {
+		t.Fatalf("expected EXAM_DOMAIN_UNAUTHORIZED on reserved split with blind pack, got %v", err)
+	}
+
+	// 2. Client state mirroring remote blind-exam records must be refused with EXAM_DOMAIN_UNAUTHORIZED.
+	mirroredState := t.TempDir()
+	ledgerDir := filepath.Join(mirroredState, "ledger")
+	if err := os.MkdirAll(ledgerDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.Append(ledgerDir, []ledger.Entry{
+		{Kind: "exam_remote_started", Data: json.RawMessage(`{"exam":"x0001"}`)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Rescore(t.Context(), RescoreOptions{
+		SourceState: mirroredState,
+		Pack:        pl.Project.Pack.Root,
+		Out:         filepath.Join(t.TempDir(), "out-mirrored"),
+	}); err == nil || !strings.Contains(err.Error(), "EXAM_DOMAIN_UNAUTHORIZED") {
+		t.Fatalf("expected EXAM_DOMAIN_UNAUTHORIZED on mirrored remote exam state, got %v", err)
+	}
+
+	// 3. Full SubmissionSpec check must reject MaxBytes / Paths / MaxFiles mismatches.
+	specA := benchmark.SubmissionSpec{Kind: "tree", Paths: []string{"a.txt"}, MaxBytes: 1024, MaxFiles: 5}
+	specB := benchmark.SubmissionSpec{Kind: "tree", Paths: []string{"b.txt"}, MaxBytes: 1024, MaxFiles: 5}
+	if err := checkCompatibleSubmissionSpec("test", specA, specB); err == nil || !strings.Contains(err.Error(), "RESCORE_INCOMPATIBLE") {
+		t.Fatalf("expected RESCORE_INCOMPATIBLE on Paths mismatch, got %v", err)
+	}
+	specC := benchmark.SubmissionSpec{Kind: "tree", Paths: []string{"a.txt"}, MaxBytes: 2048, MaxFiles: 5}
+	if err := checkCompatibleSubmissionSpec("test", specA, specC); err == nil || !strings.Contains(err.Error(), "RESCORE_INCOMPATIBLE") {
+		t.Fatalf("expected RESCORE_INCOMPATIBLE on MaxBytes mismatch, got %v", err)
 	}
 }

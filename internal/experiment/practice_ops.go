@@ -201,6 +201,18 @@ func (d *developer) prepareProbe(args Object) (*preparedProbe, error) {
 		if err = os.CopyFS(p.stageProduct, source.FS()); err != nil {
 			return nil, err
 		}
+	} else if d.Plan != nil && d.Plan.IsBenchmark() {
+		pack := d.Plan.Project.Pack
+		if pack == nil || pack.Manifest == nil || pack.Manifest.Submission.Kind != "file" || len(pack.Manifest.Submission.Paths) != 1 {
+			return nil, errors.New("inline submission score probe requires submission.kind = \"file\" with a single path; pass a directory to hb score instead")
+		}
+		rel := filepath.Clean(pack.Manifest.Submission.Paths[0])
+		if err := os.MkdirAll(filepath.Join(p.stageProduct, filepath.Dir(rel)), 0o700); err != nil {
+			return nil, err
+		}
+		if err := configfile.Create(filepath.Join(p.stageProduct, rel), []byte(text)); err != nil {
+			return nil, err
+		}
 	} else {
 		work, err := ensure(stageDir, "product/artifacts/work")
 		if err != nil {
