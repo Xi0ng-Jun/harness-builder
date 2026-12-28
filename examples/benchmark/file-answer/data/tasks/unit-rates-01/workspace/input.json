@@ -1,0 +1,44 @@
+{
+  "task_id": "unit-rates-01",
+  "items": [
+    {
+      "id": "q1",
+      "operation": "hours_to_minutes",
+      "params": {
+        "hours": 3.5
+      },
+      "prompt": "Convert 3.5 hours to minutes."
+    },
+    {
+      "id": "q2",
+      "operation": "mean",
+      "params": {
+        "values": [
+          120,
+          150,
+          180,
+          150
+        ]
+      },
+      "prompt": "Mean of [120, 150, 180, 150]."
+    },
+    {
+      "id": "q3",
+      "operation": "downtime_minutes",
+      "params": {
+        "window_minutes": 1000,
+        "availability": 0.95
+      },
+      "prompt": "Downtime minutes in 1000m at 95% availability."
+    },
+    {
+      "id": "q4",
+      "operation": "format_shard",
+      "params": {
+        "tier": "gold",
+        "shard": 3
+      },
+      "prompt": "Canonical shard tag for tier=gold, shard=3."
+    }
+  ]
+}

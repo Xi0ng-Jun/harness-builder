@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Primary hidden-test scorer for the repo-repair benchmark."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import sys
+
+_HARNESS_RUNNER = """
+import importlib.util, json, sys, unittest
+suite_path, out_path = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("hidden_suite", suite_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+suite = unittest.defaultTestLoader.loadTestsFromModule(mod)
+res = unittest.TestResult()
+suite.run(res)
+total = res.testsRun
+failed = len(res.failures) + len(res.errors)
+passed = max(0, total - failed)
+details = [str(t) for t, _ in (res.failures + res.errors)]
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump({"passed": passed, "total": total, "failed_tests": details}, fh)
+"""
+
+
+def _no_dups(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k}")
+        out[k] = v
+    return out
+
+
+def _make_temp_sandbox() -> Path:
+    for _ in range(16):
+        cand = Path(f"/tmp/hbreporepair_{secrets.token_hex(6)}")
+        try:
+            cand.mkdir(mode=0o700, parents=False, exist_ok=False)
+            return cand
+        except FileExistsError:
+            continue
+    raise RuntimeError("could not allocate temporary sandbox directory")
+
+
+def main() -> int:
+    req = json.loads(sys.stdin.read(), object_pairs_hook=_no_dups)
+    if req.get("schema") != 1 or req.get("op") != "score":
+        raise RuntimeError("expected schema=1 and op=score")
+
+    task_id = str(req["task_id"])
+    sub_dir = Path(str(req["submission"]))
+    priv_dir = Path(str(req["private"]))
+    out_dir = Path(str(req["output"]))
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    suite_file = priv_dir if priv_dir.is_file() else (priv_dir / "hidden_suite.py")
+    if not suite_file.is_file():
+        raise RuntimeError(f"missing hidden_suite.py for {task_id}")
+
+    sandbox = _make_temp_sandbox()
+    try:
+        repo_dir = sandbox / "repo"
+        shutil.copytree(sub_dir, repo_dir, symlinks=False)
+        suite_copy = sandbox / "hidden_suite.py"
+        shutil.copy2(suite_file, suite_copy)
+        raw_out = sandbox / "runner_out.json"
+
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "HOME": str(sandbox),
+            "TMPDIR": str(sandbox),
+            "PYTHONPATH": str(repo_dir),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", _HARNESS_RUNNER, str(suite_copy), str(raw_out)],
+            cwd=str(repo_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode != 0 or not raw_out.is_file():
+            raise RuntimeError(f"hidden test runner crashed (rc={proc.returncode}): {proc.stderr.strip()}")
+
+        summary = json.loads(raw_out.read_text(encoding="utf-8"), object_pairs_hook=_no_dups)
+        passed = int(summary["passed"])
+        total = int(summary["total"])
+        if total <= 0:
+            raise RuntimeError("hidden test suite ran 0 tests")
+
+        raw_score = round(passed / total, 6)
+        svc_rc = 0 if passed == total else 1
+        report = {
+            "task_id": task_id,
+            "passed": passed,
+            "total": total,
+            "score": raw_score,
+            "failed_tests": summary["failed_tests"],
+        }
+        (out_dir / "test_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+        resp: dict[str, object] = {
+            "schema": 1,
+            "status": "scored",
+            "score": raw_score,
+            "metrics": {"passed": passed, "total": total},
+            "evidence": ["test_report.json"],
+            "execution": {
+                "cwd": str(repo_dir),
+                "services": [
+                    {
+                        "name": "hidden-tests",
+                        "argv": ["run-hidden-suite", task_id],
+                        "cwd": str(repo_dir),
+                        "exit_code": svc_rc,
+                    }
+                ],
+            },
+        }
+        if passed < total:
+            resp["failure_class"] = "test_failure"
+        sys.stdout.write(json.dumps(resp, separators=(",", ":")))
+        return 0
+    finally:
+        shutil.rmtree(sandbox, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"repo-repair score failed: {exc}\n")
+        raise SystemExit(2)

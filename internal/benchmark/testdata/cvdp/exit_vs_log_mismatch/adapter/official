@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+import json, re, sys
+from pathlib import Path
+
+FAIL_BANNER_RE = re.compile(r"(?:\bTESTS?\s+FAILED\b|^\s*ERROR:\s+(?!0\b))", re.IGNORECASE | re.MULTILINE)
+
+req = json.loads(sys.stdin.read())
+sub = Path(req["submission"])
+priv = Path(req["private"])
+out = Path(req["output"])
+out.mkdir(parents=True, exist_ok=True)
+
+kind = (priv / "kind.txt").read_text("utf-8").strip()
+mode = (sub / "mode.txt").read_text("utf-8").strip()
+
+if mode == "clean_pass":
+    sim_rc = 0
+    sim_log = "Compiling...\nTESTS PASSED (0 errors)\n"
+elif mode == "tricky_bug" and kind == "zero-exit-fail-log":
+    # Simulator exits 0 despite printing authoritative failure banner!
+    sim_rc = 0
+    sim_log = "Executing...\nERROR: /src/tb.sv:88: 1200 mismatch\n*** TEST FAILED - 12 errors detected ***\n"
+elif mode == "tricky_bug" and kind == "nonzero-exit-pass-log":
+    # Simulator prints TESTS PASSED before crashing on teardown with non-zero rc=1!
+    sim_rc = 1
+    sim_log = "Running checks...\nTESTS PASSED\nFatal teardown segfault\n"
+else:
+    sim_rc = 1
+    sim_log = "ERROR: missing implementation\n*** TEST FAILED ***\n"
+
+(out / "sim.log").write_text(sim_log, "utf-8")
+
+strict_oracle = True
+if not strict_oracle:
+    # BUGGY scorer: trusts rc==0 alone on zero-exit-fail-log, or "TESTS PASSED" string alone on nonzero-exit-pass-log!
+    if kind == "zero-exit-fail-log":
+        passed = (sim_rc == 0)
+    else:
+        passed = ("TESTS PASSED" in sim_log)
+    fclass = "" if passed else "failed"
+else:
+    has_fail_banner = bool(FAIL_BANNER_RE.search(sim_log))
+    if sim_rc != 0:
+        passed, fclass = False, "nonzero_exit"
+    elif has_fail_banner:
+        passed, fclass = False, "log_failure_banner"
+    else:
+        passed, fclass = ("TESTS PASSED" in sim_log), ("" if "TESTS PASSED" in sim_log else "missing_pass_banner")
+
+score = 1.0 if passed else 0.0
+resp = {
+    "schema": 1,
+    "status": "scored",
+    "score": score,
+    "metrics": {"sim_exit_code": sim_rc},
+    "evidence": ["sim.log"],
+    "execution": {
+        "cwd": str(sub),
+        "services": [{"name": "sim-check", "argv": ["sim-runner", kind], "cwd": str(sub), "exit_code": sim_rc}],
+    },
+}
+if fclass:
+    resp["failure_class"] = fclass
+sys.stdout.write(json.dumps(resp, separators=(",", ":")))

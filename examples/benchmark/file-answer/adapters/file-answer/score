@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Primary scorer for the file-answer continuous-score benchmark."""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import sys
+
+
+def _reject_dup_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k}")
+        out[k] = v
+    return out
+
+
+def _check_item(got: object, spec: dict[str, object]) -> bool:
+    kind = spec["type"]
+    want = spec["value"]
+    if kind == "number":
+        if isinstance(got, bool) or not isinstance(got, (int, float)):
+            return False
+        val = float(got)
+        if not math.isfinite(val):
+            return False
+        tol = float(spec.get("abs_tol", 1e-6))
+        return abs(val - float(want)) <= tol
+    if kind == "string":
+        return isinstance(got, str) and got.strip() == str(want)
+    raise RuntimeError(f"unsupported rubric item type: {kind}")
+
+
+def main() -> int:
+    req = json.loads(sys.stdin.read(), object_pairs_hook=_reject_dup_keys)
+    if req.get("schema") != 1 or req.get("op") != "score":
+        raise RuntimeError("expected schema=1 and op=score")
+
+    sub_str = str(req["submission"])
+    sub_dir = Path(sub_str)
+    priv_dir = Path(str(req["private"]))
+    out_dir = Path(str(req["output"]))
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    rubric_file = priv_dir / "rubric.json"
+    if priv_dir.is_file():
+        rubric_file = priv_dir
+    rubric = json.loads(rubric_file.read_text(encoding="utf-8"), object_pairs_hook=_reject_dup_keys)
+    expected = rubric["expected"]
+    if not isinstance(expected, dict) or not expected:
+        raise RuntimeError("rubric expected map must be non-empty")
+
+    total = len(expected)
+    ans_path = sub_dir / "answer.json"
+    matched = 0
+    failure_class = ""
+    per_item: dict[str, bool] = {}
+
+    if not ans_path.is_file():
+        failure_class = "missing_answer"
+    else:
+        try:
+            doc = json.loads(ans_path.read_text(encoding="utf-8"), object_pairs_hook=_reject_dup_keys)
+            answers = doc.get("answers") if isinstance(doc, dict) else None
+            if not isinstance(answers, dict):
+                failure_class = "malformed_answer"
+            else:
+                for key, item_spec in expected.items():
+                    ok = key in answers and _check_item(answers[key], item_spec)
+                    per_item[key] = ok
+                    if ok:
+                        matched += 1
+                if matched < total:
+                    failure_class = "wrong_answer"
+        except (ValueError, UnicodeDecodeError):
+            failure_class = "malformed_answer"
+
+    raw_score = round(matched / total, 6)
+    evidence_doc = {
+        "task_id": req.get("task_id"),
+        "matched": matched,
+        "total": total,
+        "score": raw_score,
+        "failure_class": failure_class,
+        "items": per_item,
+    }
+    (out_dir / "result.json").write_text(json.dumps(evidence_doc, indent=2) + "\n", encoding="utf-8")
+
+    resp: dict[str, object] = {
+        "schema": 1,
+        "status": "scored",
+        "score": raw_score,
+        "metrics": {"matched": matched, "total": total},
+        "evidence": ["result.json"],
+        "execution": {
+            "cwd": sub_str,
+            "services": [
+                {
+                    "name": "verify-answer",
+                    "argv": ["verify-file-answer", "answer.json"],
+                    "cwd": sub_str,
+                    "exit_code": 0,
+                }
+            ],
+        },
+    }
+    if failure_class:
+        resp["failure_class"] = failure_class
+    sys.stdout.write(json.dumps(resp, separators=(",", ":")))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"file-answer score failed: {exc}\n")
+        raise SystemExit(2)

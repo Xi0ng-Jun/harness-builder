@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Independent oracle for file-answer conformance verification.
+
+Evaluates submissions using Decimal/Fraction exact arithmetic in an isolated
+temporary scratch context without importing or invoking ./score.
+"""
+from __future__ import annotations
+
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+
+def _strict_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    acc: dict[str, object] = {}
+    for key, val in pairs:
+        if key in acc:
+            raise ValueError(f"duplicate key {key!r}")
+        acc[key] = val
+    return acc
+
+
+def _verify_entry_exact(candidate: object, rule: dict[str, object]) -> bool:
+    rtype = rule["type"]
+    target = rule["value"]
+    if rtype == "number":
+        if isinstance(candidate, bool) or not isinstance(candidate, (int, float)):
+            return False
+        try:
+            dec_got = Decimal(str(candidate))
+            dec_want = Decimal(str(target))
+            dec_tol = Decimal(str(rule.get("abs_tol", "0.000001")))
+        except InvalidOperation:
+            return False
+        if not dec_got.is_finite():
+            return False
+        return abs(dec_got - dec_want) <= dec_tol
+    if rtype == "string":
+        return isinstance(candidate, str) and candidate.strip() == str(target)
+    raise RuntimeError(f"unknown oracle rule type {rtype!r}")
+
+
+def main() -> int:
+    payload = json.loads(sys.stdin.read(), object_pairs_hook=_strict_pairs)
+    if payload.get("schema") != 1 or payload.get("op") != "oracle":
+        raise RuntimeError("oracle requires schema=1 and op=oracle")
+
+    sub_arg = str(payload["submission"])
+    priv_arg = Path(str(payload["private"]))
+    out_arg = Path(str(payload["output"]))
+    out_arg.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="hb-file-oracle-") as scratch:
+        work_copy = Path(scratch) / "workspace"
+        shutil.copytree(sub_arg, work_copy, symlinks=False)
+        os.chdir(work_copy)
+
+        rubric_src = priv_arg if priv_arg.is_file() else (priv_arg / "rubric.json")
+        rubric_doc = json.loads(rubric_src.read_text(encoding="utf-8"), object_pairs_hook=_strict_pairs)
+        rules = rubric_doc["expected"]
+        if not isinstance(rules, dict) or len(rules) == 0:
+            raise RuntimeError("empty oracle rubric")
+
+        denom = len(rules)
+        numer = 0
+        fail_tag = ""
+        details: dict[str, bool] = {}
+
+        candidate_file = work_copy / "answer.json"
+        if not candidate_file.is_file():
+            fail_tag = "missing_answer"
+        else:
+            try:
+                parsed = json.loads(candidate_file.read_text(encoding="utf-8"), object_pairs_hook=_strict_pairs)
+                ans_map = parsed.get("answers") if isinstance(parsed, dict) else None
+                if not isinstance(ans_map, dict):
+                    fail_tag = "malformed_answer"
+                else:
+                    for item_id in sorted(rules):
+                        verdict = item_id in ans_map and _verify_entry_exact(ans_map[item_id], rules[item_id])
+                        details[item_id] = verdict
+                        if verdict:
+                            numer += 1
+                    if numer < denom:
+                        fail_tag = "wrong_answer"
+            except (ValueError, UnicodeDecodeError):
+                fail_tag = "malformed_answer"
+
+        exact_ratio = Fraction(numer, denom)
+        score_val = float(round(Decimal(exact_ratio.numerator) / Decimal(exact_ratio.denominator), 6))
+
+        audit_record = {
+            "oracle": "independent-decimal-v1",
+            "task_id": payload.get("task_id"),
+            "numerator": numer,
+            "denominator": denom,
+            "score": score_val,
+            "failure_class": fail_tag,
+            "verdicts": details,
+        }
+        (out_arg / "oracle_result.json").write_text(json.dumps(audit_record, indent=2) + "\n", encoding="utf-8")
+
+    response: dict[str, object] = {
+        "schema": 1,
+        "status": "scored",
+        "score": score_val,
+        "metrics": {"matched": numer, "total": denom},
+        "evidence": ["oracle_result.json"],
+        "execution": {
+            "cwd": sub_arg,
+            "services": [
+                {
+                    "name": "verify-answer",
+                    "argv": ["verify-file-answer", "answer.json"],
+                    "cwd": sub_arg,
+                    "exit_code": 0,
+                }
+            ],
+        },
+    }
+    if fail_tag:
+        response["failure_class"] = fail_tag
+    sys.stdout.write(json.dumps(response, separators=(",", ":")))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"file-answer oracle failed: {exc}\n")
+        raise SystemExit(2)

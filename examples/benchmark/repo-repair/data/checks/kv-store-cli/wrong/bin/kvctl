@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.kvstore import KVStore
+
+if __name__ == "__main__":
+    db, cmd, *rest = sys.argv[1:]
+    store = KVStore(Path(db))
+    if cmd == "set":
+        store.put_assignment(rest[0])
+    elif cmd == "del":
+        store.delete(rest[0])
+    elif cmd == "get":
+        val = store.get(rest[0])
+        if val is None:
+            # BUG: missing key should exit with code 1, not 0!
+            sys.exit(0)
+        print(val)

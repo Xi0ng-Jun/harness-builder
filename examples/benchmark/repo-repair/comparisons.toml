@@ -1,0 +1,16 @@
+split = "practice"
+
+[[arms]]
+id = "stock"
+product = "portable"
+harness = "versions/stock"
+
+[[arms]]
+id = "improved"
+product = "portable"
+harness = "versions/improved"
+
+[[comparisons]]
+id = "repo-repair-ab"
+arms = ["stock", "improved"]
+pool = "local"

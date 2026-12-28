@@ -1,0 +1,25 @@
+schema = 1
+id = "file-answer"
+revision = "1.0.0"
+source = "custom"
+capabilities = ["workspace", "offline", "replayable"]
+
+[submission]
+kind = "file"
+paths = ["answer.json"]
+max_bytes = 65536
+max_files = 1
+symlink_policy = "refuse"
+
+[score]
+direction = "higher"
+min = 0.0
+max = 1.0
+failure = 0.0
+pass_at = 1.0
+tolerance = 0.000001
+
+[commands]
+prepare = ["./prepare"]
+score = ["./score"]
+oracle = ["./official"]

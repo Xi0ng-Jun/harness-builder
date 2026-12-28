@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Prepare command for the Docker-free file-answer benchmark adapter."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+
+
+def _reject_dup_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k}")
+        out[k] = v
+    return out
+
+
+def _copy_plain_tree(src: Path, dst: Path) -> None:
+    for root, dirs, files in os.walk(src, followlinks=False):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        rel_root = Path(root).relative_to(src)
+        target_root = dst / rel_root
+        target_root.mkdir(parents=True, exist_ok=True)
+        for d in dirs:
+            p = Path(root) / d
+            if p.is_symlink():
+                raise RuntimeError(f"refusing symlink directory: {p}")
+        for f in files:
+            sp = Path(root) / f
+            if sp.is_symlink() or not sp.is_file():
+                raise RuntimeError(f"refusing non-regular file: {sp}")
+            if sp.stat().st_nlink != 1:
+                raise RuntimeError(f"refusing hard-linked file: {sp}")
+            dp = target_root / f
+            shutil.copyfile(sp, dp)
+            mode = 0o755 if (sp.stat().st_mode & 0o111) else 0o644
+            os.chmod(dp, mode)
+
+
+def main() -> int:
+    raw = sys.stdin.read()
+    req = json.loads(raw, object_pairs_hook=_reject_dup_keys)
+    if req.get("schema") != 1 or req.get("op") != "prepare":
+        raise RuntimeError("unsupported schema or op for prepare")
+    source = Path(str(req["source"])).resolve(strict=True)
+    dest = Path(str(req["dest"])).resolve(strict=True)
+    cat_path = source / "catalog.json"
+    if not cat_path.is_file():
+        raise RuntimeError(f"missing catalog.json in {source}")
+    cat = json.loads(cat_path.read_text(encoding="utf-8"), object_pairs_hook=_reject_dup_keys)
+    if cat.get("schema") != 1 or not isinstance(cat.get("tasks"), list) or not cat["tasks"]:
+        raise RuntimeError("invalid source catalog.json")
+    _copy_plain_tree(source, dest)
+    resp = {"schema": 1, "catalog": "catalog.json"}
+    sys.stdout.write(json.dumps(resp, separators=(",", ":")))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"file-answer prepare failed: {exc}\n")
+        raise SystemExit(2)

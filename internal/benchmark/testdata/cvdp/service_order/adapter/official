@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+req = json.loads(sys.stdin.read())
+sub = Path(req["submission"])
+priv = Path(req["private"])
+out = Path(req["output"])
+out.mkdir(parents=True, exist_ok=True)
+
+declared = []
+for ln in (priv / "services.conf").read_text("utf-8").splitlines():
+    if ":" in ln:
+        name, cmd = ln.split(":", 1)
+        declared.append((name.strip(), cmd.strip().split()))
+
+if False:
+    # BUG: dictionary key sorting reorders z_elaborate after a_verify!
+    declared = sorted(declared, key=lambda item: item[0])
+
+ok = (sub / "module.txt").read_text("utf-8").strip() == "ready"
+score = 1.0 if ok else 0.0
+services = [
+    {"name": name, "argv": argv, "cwd": str(sub), "exit_code": 0 if ok else 1}
+    for name, argv in declared
+]
+(out / "order.json").write_text(json.dumps({"order": [s["name"] for s in services], "score": score}) + "\n", "utf-8")
+resp = {
+    "schema": 1,
+    "status": "scored",
+    "score": score,
+    "metrics": {"services": len(services)},
+    "evidence": ["order.json"],
+    "execution": {"cwd": str(sub), "services": services},
+}
+if not ok:
+    resp["failure_class"] = "service_failed"
+sys.stdout.write(json.dumps(resp, separators=(",", ":")))

@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Score command for the standalone Harbor external process adapter."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from harbor_spec import (  # noqa: E402
+    HarborRefusalError,
+    extract_submission_artifacts,
+    parse_and_validate_task,
+    parse_verifier_reward,
+    strict_json_loads,
+)
+
+
+def _alloc_sandbox() -> Path:
+    for _ in range(16):
+        cand = Path(f"/tmp/hbharbor_{secrets.token_hex(6)}")
+        try:
+            cand.mkdir(mode=0o700, parents=False, exist_ok=False)
+            return cand
+        except FileExistsError:
+            continue
+    raise RuntimeError("unable to allocate temporary Harbor sandbox")
+
+
+def _load_resolved_task(priv_dir: Path, task_id: str) -> dict[str, object]:
+    resolved_path = priv_dir / "resolved_task.json"
+    if resolved_path.is_file():
+        doc = strict_json_loads(resolved_path.read_text(encoding="utf-8"))
+        # Re-validate task.toml capability gates on disk so tampered packs fail closed.
+        lock_stub = {
+            priv_dir.name: {
+                "docker_image": doc["docker_image"],
+                "image_id": doc["image_id"],
+                "platform": doc.get("platform", "linux/amd64"),
+                "dockerfile_sha256": doc.get("dockerfile_sha256", ""),
+            }
+        }
+        if (priv_dir / "task.toml").is_file() and (priv_dir / "tests").is_dir():
+            check_dir = priv_dir
+            # Temporarily verify task.toml capability gates if full private layout present.
+            _verify_private_task_toml(check_dir, task_id, lock_stub[priv_dir.name])
+        return doc
+    raise RuntimeError(f"missing resolved_task.json in {priv_dir}")
+
+
+def _verify_private_task_toml(priv_dir: Path, task_id: str, lock_entry: dict[str, object]) -> None:
+    tmp_check = _alloc_sandbox()
+    try:
+        tdir = tmp_check / task_id
+        tdir.mkdir(parents=True)
+        shutil.copy2(priv_dir / "task.toml", tdir / "task.toml")
+        (tdir / "instruction.md").write_text("sealed\n", encoding="utf-8")
+        shutil.copytree(priv_dir / "tests", tdir / "tests", symlinks=False)
+        if (priv_dir / "Dockerfile").is_file():
+            (tdir / "environment").mkdir()
+            shutil.copy2(priv_dir / "Dockerfile", tdir / "environment" / "Dockerfile")
+        parse_and_validate_task(tdir, {task_id: lock_entry})
+    finally:
+        shutil.rmtree(tmp_check, ignore_errors=True)
+
+
+def main() -> int:
+    req = strict_json_loads(sys.stdin.read())
+    if req.get("schema") != 1 or req.get("op") != "score":
+        raise RuntimeError("expected schema=1 and op=score")
+
+    task_id = str(req["task_id"])
+    sub_dir = Path(str(req["submission"]))
+    priv_dir = Path(str(req["private"]))
+    out_dir = Path(str(req["output"]))
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    spec = _load_resolved_task(priv_dir, task_id)
+    workdir = str(spec["workdir"])
+    user = str(spec["user"])
+    image_id = str(spec["image_id"])
+    verifier_argv = [str(x) for x in spec["verifier_argv"]]
+    timeout_sec = int(spec["timeout_sec"])
+    cpus = float(spec["cpus"])
+    memory_mb = int(spec["memory_mb"])
+    artifacts_cfg = [str(x) for x in spec.get("artifacts", [])]
+
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        raise RuntimeError("docker CLI not found on PATH; Harbor container tasks require offline Docker runtime")
+
+    sandbox = _alloc_sandbox()
+    try:
+        ws_stage = sandbox / "workspace"
+        shutil.copytree(sub_dir, ws_stage, symlinks=False)
+        logs_dir = sandbox / "logs_verifier"
+        logs_dir.mkdir(mode=0o755)
+        tests_dir = (priv_dir / "tests").resolve(strict=True)
+
+        extracted = extract_submission_artifacts(ws_stage, artifacts_cfg)
+        container_name = f"hb-harbor-{secrets.token_hex(6)}"
+
+        docker_cmd = [
+            docker_bin,
+            "run",
+            "--rm",
+            "--pull=never",
+            "--network",
+            "none",
+            "--name",
+            container_name,
+            "--workdir",
+            workdir,
+            "--user",
+            user,
+            "--cpus",
+            str(cpus),
+            "--memory",
+            f"{memory_mb}m",
+            "--pids-limit",
+            "256",
+            "--security-opt",
+            "no-new-privileges",
+            "--cap-drop",
+            "ALL",
+            "--mount",
+            f"type=bind,src={ws_stage},dst={workdir}",
+            "--mount",
+            f"type=bind,src={tests_dir},dst=/tests,readonly",
+            "--mount",
+            f"type=bind,src={logs_dir},dst=/logs/verifier",
+        ]
+        env_map = spec.get("env") if isinstance(spec.get("env"), dict) else {}
+        for k, v in sorted(env_map.items()):
+            docker_cmd.extend(["-e", f"{k}={v}"])
+        docker_cmd.append(image_id)
+        docker_cmd.extend(verifier_argv)
+
+        proc = subprocess.run(
+            docker_cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        log_text = f"=== stdout ===\n{proc.stdout}\n=== stderr ===\n{proc.stderr}\n"
+        (out_dir / "verifier.log").write_text(log_text, encoding="utf-8")
+
+        reward, extra_metrics = parse_verifier_reward(logs_dir, proc.returncode)
+        metrics: dict[str, object] = {
+            "verifier_exit_code": proc.returncode,
+            "artifacts_present": sum(1 for v in extracted.values() if v is not None),
+            "artifacts_declared": len(artifacts_cfg),
+        }
+        metrics.update(extra_metrics)
+
+        (out_dir / "verifier_result.json").write_text(
+            json.dumps(
+                {
+                    "task_id": task_id,
+                    "reward": reward,
+                    "verifier_exit_code": proc.returncode,
+                    "artifacts": extracted,
+                    "metrics": metrics,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        mounts = [
+            {"source": str(ws_stage), "target": workdir, "read_only": False},
+            {"source": str(tests_dir), "target": "/tests", "read_only": True},
+            {"source": str(logs_dir), "target": "/logs/verifier", "read_only": False},
+        ]
+        resp: dict[str, object] = {
+            "schema": 1,
+            "status": "scored",
+            "score": reward,
+            "metrics": metrics,
+            "evidence": ["verifier_result.json", "verifier.log"],
+            "execution": {
+                "cwd": workdir,
+                "image_id": image_id,
+                "mounts": mounts,
+                "services": [
+                    {
+                        "name": "harbor-verifier",
+                        "container": container_name,
+                        "argv": verifier_argv,
+                        "cwd": workdir,
+                        "image_id": image_id,
+                        "mounts": mounts,
+                        "exit_code": proc.returncode,
+                    }
+                ],
+            },
+        }
+        if reward < 1.0:
+            resp["failure_class"] = "verifier_below_pass"
+        sys.stdout.write(json.dumps(resp, separators=(",", ":")))
+        return 0
+    finally:
+        shutil.rmtree(sandbox, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except HarborRefusalError as exc:
+        sys.stderr.write(json.dumps({"error": exc.to_dict()}, separators=(",", ":")) + "\n")
+        raise SystemExit(3)
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(
+            json.dumps({"error": {"code": "HARBOR_SCORE_ERROR", "reason": str(exc)}}, separators=(",", ":")) + "\n"
+        )
+        raise SystemExit(2)

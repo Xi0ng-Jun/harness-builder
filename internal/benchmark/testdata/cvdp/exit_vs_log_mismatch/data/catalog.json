@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "dataset_id": "cvdp-exit-vs-log-regression",
+  "revision": "v1",
+  "environments": {
+    "sim-env": {
+      "kind": "local",
+      "network": "none"
+    }
+  },
+  "tasks": [
+    {
+      "id": "zero-exit-fail-log",
+      "split": "practice",
+      "group": "log-diag-group",
+      "public": {
+        "instruction": "tasks/zero-exit-fail-log/instruction.md",
+        "workspace": "tasks/zero-exit-fail-log/workspace"
+      },
+      "private": "private/zero-exit-fail-log",
+      "environment": "sim-env",
+      "checks": {
+        "reference": "checks/zero-exit-fail-log/reference",
+        "wrong": "checks/zero-exit-fail-log/wrong"
+      }
+    },
+    {
+      "id": "nonzero-exit-pass-log",
+      "split": "practice",
+      "group": "exit-diag-group",
+      "public": {
+        "instruction": "tasks/nonzero-exit-pass-log/instruction.md",
+        "workspace": "tasks/nonzero-exit-pass-log/workspace"
+      },
+      "private": "private/nonzero-exit-pass-log",
+      "environment": "sim-env",
+      "checks": {
+        "reference": "checks/nonzero-exit-pass-log/reference",
+        "wrong": "checks/nonzero-exit-pass-log/wrong"
+      }
+    }
+  ]
+}

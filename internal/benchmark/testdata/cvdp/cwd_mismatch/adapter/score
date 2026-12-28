@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+req = json.loads(sys.stdin.read())
+sub = Path(req["submission"])
+priv = Path(req["private"])
+out = Path(req["output"])
+out.mkdir(parents=True, exist_ok=True)
+
+got = (sub / "src/unit.txt").read_text("utf-8").strip()
+want = (priv / "expected.txt").read_text("utf-8").strip()
+ok = (got == want)
+score = 1.0 if ok else 0.0
+eff_cwd = str(sub / 'code/rundir')
+(out / "evidence.json").write_text(json.dumps({"cwd": eff_cwd, "score": score}) + "\n", "utf-8")
+resp = {
+    "schema": 1,
+    "status": "scored",
+    "score": score,
+    "metrics": {"passed": int(ok)},
+    "evidence": ["evidence.json"],
+    "execution": {
+        "cwd": eff_cwd,
+        "services": [{"name": "sim", "argv": ["run-sim"], "cwd": eff_cwd, "exit_code": 0 if ok else 1}],
+    },
+}
+if not ok:
+    resp["failure_class"] = "mismatch"
+sys.stdout.write(json.dumps(resp, separators=(",", ":")))

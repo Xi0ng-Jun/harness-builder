@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+from pathlib import Path
+import json, sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.rollup import rollup_events
+
+if __name__ == "__main__":
+    lines = Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+    print(json.dumps(rollup_events(lines), sort_keys=True))
