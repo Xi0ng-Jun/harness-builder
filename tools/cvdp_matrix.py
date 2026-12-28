@@ -874,16 +874,18 @@ def cmd_export_bundle(args):
         exp_root, out_dir,
         extra_exp_roots=extras,
         only=args.only, max_lines=args.max_lines,
-        line_width=args.line_width, with_rtl=args.with_rtl,
+        line_width=args.line_width, max_kb=args.max_kb,
+        with_rtl=args.with_rtl, compact=(not args.full),
     )
-    print(f"=== Exported CVDP Fine-Grained Analysis Bundle ({res['num_chunks']} chunk file(s), <= {res['max_lines_per_chunk']} lines each) ===")
+    print(f"=== Exported CVDP Fine-Grained Analysis Bundle ({res['num_chunks']} chunk file(s), <= {res['max_lines_per_chunk']} lines, max {res['max_chunk_bytes']:,} bytes each) ===")
     print(f"  Experiments packed : {res['experiments']} ({res['runs_packed']} runs)")
     print(f"  Compression        : {res['raw_tar_bytes']:,} bytes -> {res['xz_bytes']:,} bytes (.tar.xz)")
     print(f"  Archive SHA-256    : {res['archive_sha256']}")
     print(f"  Chunk directory    : {out_dir}")
     for fp in res["files"]:
-        n_ln = sum(1 for _ in Path(fp).open("r", encoding="utf-8"))
-        print(f"    - {fp}  ({n_ln} lines)")
+        p = Path(fp)
+        n_ln = sum(1 for _ in p.open("r", encoding="utf-8"))
+        print(f"    - {fp}  ({n_ln} lines, {p.stat().st_size:,} bytes)")
 
 
 def cmd_import_bundle(args):
@@ -968,12 +970,14 @@ def main():
     sub.add_parser("status", help="Inspect live status across all prepared experiments and transfer pairs")
     sub.add_parser("report", help="Print full Practice Pass@1, Exam Mean±Std, Exam Pass@3, versions, and invalid breakdown")
 
-    p_exp = sub.add_parser("export-bundle", help="Compress & split fine-grained experiment details into <=250-line text chunks")
+    p_exp = sub.add_parser("export-bundle", help="Compress & split fine-grained experiment details into small <=250-line text chunks")
     p_exp.add_argument("--extra-exp-root", action="append", default=[], help="Additional exp-root(s) to pack together (e.g. ~/hb_cvdp_s1)")
     p_exp.add_argument("--out-dir", default=None, help="Output folder for chunk files (default: <exp-root>/export_chunks)")
     p_exp.add_argument("--only", nargs="+", choices=tuple(EXPERIMENTS.keys()), default=None, help="Optional subset of experiments")
-    p_exp.add_argument("--max-lines", type=int, default=240, help="Maximum lines per text chunk (default: 240, max: 250)")
-    p_exp.add_argument("--line-width", type=int, default=800, help="Base64 characters per payload line (default: 800)")
+    p_exp.add_argument("--max-lines", type=int, default=220, help="Maximum lines per text chunk (default: 220, max: 250)")
+    p_exp.add_argument("--line-width", type=int, default=64, help="Base64 characters per payload line (default: 64)")
+    p_exp.add_argument("--max-kb", type=float, default=12.0, help="Maximum KB per chunk file (default: 12.0 KB)")
+    p_exp.add_argument("--full", action="store_true", help="Disable compact SHA-stripping & intermediate version summarization")
     p_exp.add_argument("--with-rtl", action="store_true", help="Also pack every run's submitted .v/.sv RTL files")
 
     p_imp = sub.add_parser("import-bundle", help="Verify, reassemble, and extract chunked text files back into a local folder")
