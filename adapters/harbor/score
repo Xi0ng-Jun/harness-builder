@@ -24,11 +24,23 @@ def _alloc_sandbox() -> Path:
     for _ in range(16):
         cand = Path(f"/tmp/hbharbor_{secrets.token_hex(6)}")
         try:
-            cand.mkdir(mode=0o700, parents=False, exist_ok=False)
+            cand.mkdir(mode=0o755, parents=False, exist_ok=False)
+            os.chmod(cand, 0o755)
             return cand
         except FileExistsError:
             continue
     raise RuntimeError("unable to allocate temporary Harbor sandbox")
+
+
+def _make_container_accessible(ws_root: Path) -> None:
+    os.chmod(ws_root, 0o777)
+    for cur, dirs, files in os.walk(ws_root, followlinks=False):
+        for d in dirs:
+            os.chmod(Path(cur) / d, 0o777)
+        for f in files:
+            fp = Path(cur) / f
+            is_exec = bool(fp.stat().st_mode & 0o111)
+            os.chmod(fp, 0o777 if is_exec else 0o666)
 
 
 def _load_resolved_task(priv_dir: Path, task_id: str) -> dict[str, object]:
@@ -97,8 +109,10 @@ def main() -> int:
     try:
         ws_stage = sandbox / "workspace"
         shutil.copytree(sub_dir, ws_stage, symlinks=False)
+        _make_container_accessible(ws_stage)
         logs_dir = sandbox / "logs_verifier"
-        logs_dir.mkdir(mode=0o755)
+        logs_dir.mkdir(mode=0o777)
+        os.chmod(logs_dir, 0o777)
         tests_dir = (priv_dir / "tests").resolve(strict=True)
 
         extracted = extract_submission_artifacts(ws_stage, artifacts_cfg)

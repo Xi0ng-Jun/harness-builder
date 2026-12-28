@@ -33,7 +33,8 @@ def _new_oracle_box() -> Path:
     for _ in range(16):
         box = Path(f"/tmp/hbharbor_{secrets.token_hex(6)}")
         try:
-            box.mkdir(mode=0o700, parents=False, exist_ok=False)
+            box.mkdir(mode=0o755, parents=False, exist_ok=False)
+            os.chmod(box, 0o755)
             return box
         except FileExistsError:
             continue
@@ -44,12 +45,14 @@ def _copy_tree_exact(src: Path, dst: Path) -> None:
     for root, dirs, files in os.walk(src, followlinks=False):
         dirs[:] = [d for d in dirs if d != "__pycache__"]
         rel = Path(root).relative_to(src)
-        (dst / rel).mkdir(parents=True, exist_ok=True)
+        tdir = dst / rel
+        tdir.mkdir(parents=True, exist_ok=True)
+        os.chmod(tdir, 0o777)
         for fname in files:
             sp = Path(root) / fname
-            dp = dst / rel / fname
+            dp = tdir / fname
             dp.write_bytes(sp.read_bytes())
-            os.chmod(dp, 0o755 if (sp.stat().st_mode & 0o111) else 0o644)
+            os.chmod(dp, 0o777 if (sp.stat().st_mode & 0o111) else 0o666)
 
 
 def _read_oracle_reward(logs_dir: Path) -> tuple[float, dict[str, object]]:
@@ -134,7 +137,8 @@ def main() -> int:
         ws_copy = box / "workspace"
         _copy_tree_exact(sub_dir, ws_copy)
         logs_dir = box / "logs_verifier"
-        logs_dir.mkdir(mode=0o755)
+        logs_dir.mkdir(mode=0o777)
+        os.chmod(logs_dir, 0o777)
         container_name = f"hb-harbor-{secrets.token_hex(6)}"
 
         cmd = [

@@ -5,13 +5,17 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harbor_spec import (  # noqa: E402
     HarborRefusalError,
     IDENT_RE,
+    ResolvedHarborTask,
     discover_harbor_tasks,
     load_image_locks,
     parse_and_validate_task,
@@ -33,6 +37,105 @@ def _copy_regular(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(src, dst)
     os.chmod(dst, 0o755 if (src.stat().st_mode & 0o111) else 0o644)
+
+
+def _make_world_accessible(root: Path) -> None:
+    os.chmod(root, 0o777)
+    for cur, dirs, files in os.walk(root, followlinks=False):
+        for d in dirs:
+            os.chmod(Path(cur) / d, 0o777)
+        for f in files:
+            fp = Path(cur) / f
+            os.chmod(fp, 0o777 if (fp.stat().st_mode & 0o111) else 0o666)
+
+
+def _materialize_solution_checks(
+    tdir: Path,
+    ws_dir: Path,
+    dest: Path,
+    resolved: ResolvedHarborTask,
+) -> dict[str, str]:
+    tid = resolved.task_id
+    solve_sh = (tdir / "solution" / "solve.sh").resolve(strict=True)
+    sol_dir = solve_sh.parent
+    tmp_box = Path(tempfile.mkdtemp(prefix="hbharbor_prep_"))
+    os.chmod(tmp_box, 0o755)
+    try:
+        ref_stage = tmp_box / "reference"
+        _copy_tree(ws_dir, ref_stage)
+
+        docker_bin = shutil.which("docker")
+        use_docker = False
+        if docker_bin:
+            insp = subprocess.run(
+                [docker_bin, "image", "inspect", resolved.image_id],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            use_docker = insp.returncode == 0
+
+        if use_docker and docker_bin:
+            _make_world_accessible(ref_stage)
+            cmd = [
+                docker_bin, "run", "--rm", "--pull=never", "--network", "none",
+                "--workdir", resolved.workdir, "--user", resolved.user,
+                "--cpus", str(resolved.cpus), "--memory", f"{resolved.memory_mb}m",
+                "--pids-limit", "256", "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
+                "-e", f"HARBOR_WORKDIR={resolved.workdir}",
+                "--mount", f"type=bind,src={ref_stage},dst={resolved.workdir}",
+                "--mount", f"type=bind,src={sol_dir},dst=/solution,readonly",
+            ]
+            for k, v in sorted(resolved.env.items()):
+                cmd.extend(["-e", f"{k}={v}"])
+            cmd.extend([resolved.image_id, "/bin/sh", "/solution/solve.sh"])
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=resolved.timeout_sec, check=False)
+        else:
+            clean_env = {
+                "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+                "HOME": str(tmp_box),
+                "TMPDIR": str(tmp_box),
+                "LANG": "C.UTF-8",
+                "LC_ALL": "C.UTF-8",
+                "HARBOR_WORKDIR": str(ref_stage),
+            }
+            clean_env.update(resolved.env)
+            proc = subprocess.run(
+                ["/bin/sh", str(solve_sh)],
+                cwd=str(ref_stage),
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                timeout=resolved.timeout_sec,
+                check=False,
+            )
+        if proc.returncode != 0:
+            raise RuntimeError(f"solution/solve.sh failed for {tid} (rc={proc.returncode}): {proc.stderr.strip()}")
+
+        ref_dst = dest / "checks" / tid / "reference"
+        _copy_tree(ref_stage, ref_dst)
+
+        wrong_dst = dest / "checks" / tid / "wrong"
+        _copy_tree(ws_dir, wrong_dst)
+        for cur, _, files in os.walk(ref_dst, followlinks=False):
+            rel_dir = Path(cur).relative_to(ref_dst)
+            for fname in files:
+                rel_file = rel_dir / fname
+                if not (ws_dir / rel_file).exists():
+                    wtarget = wrong_dst / rel_file
+                    wtarget.parent.mkdir(parents=True, exist_ok=True)
+                    wtarget.write_text("HARBOR_WRONG_SAMPLE\n", encoding="utf-8")
+                    os.chmod(wtarget, 0o644)
+        marker = wrong_dst / ".harbor_wrong_sample"
+        marker.write_text("harbor-wrong-sample\n", encoding="utf-8")
+        os.chmod(marker, 0o644)
+        return {
+            "reference": f"checks/{tid}/reference",
+            "wrong": f"checks/{tid}/wrong",
+        }
+    finally:
+        shutil.rmtree(tmp_box, ignore_errors=True)
 
 
 def _copy_tree(src: Path, dst: Path, *, skip_root_names: set[str] | None = None) -> None:
@@ -146,6 +249,8 @@ def main() -> int:
                 "reference": f"checks/{tid}/reference",
                 "wrong": f"checks/{tid}/wrong",
             }
+        elif (tdir / "solution" / "solve.sh").is_file():
+            entry["checks"] = _materialize_solution_checks(tdir, ws_dir, dest, resolved)
         catalog_tasks.append(entry)
 
     raw_ds_name = re.sub(r"[^A-Za-z0-9._-]+", "-", source.name).strip("-") or "harbor-pack"
@@ -164,7 +269,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    import re
     try:
         raise SystemExit(main())
     except HarborRefusalError as exc:
