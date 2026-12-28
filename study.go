@@ -115,12 +115,18 @@ func parseStudy(args []string, given string) (studyInvocation, error) {
 		}
 		key, value, inline := strings.Cut(arg, "=")
 		switch key {
-		case "--sandbox", "--experience", "--researcher", "--compare-tool", "--pairs", "--min-delta", "--max-requests", "--accept-plan":
+		case "--sandbox", "--experience", "--researcher", "--compare-tool", "--pairs", "--min-delta", "--max-requests", "--accept-plan", "--include-baseline":
 		default:
 			return inv, fmt.Errorf("unknown study option %s", key)
 		}
 		if seen[key] {
 			return inv, fmt.Errorf("%s specified more than once", key)
+		}
+		if key == "--include-baseline" && !inline {
+			inv.options.IncludeBaseline = true
+			seen[key] = true
+			i++
+			continue
 		}
 		allowDash := key == "--pairs" || key == "--min-delta" || key == "--max-requests"
 		value, err := studyFlagValue(args, &i, key, value, inline, allowDash)
@@ -128,6 +134,12 @@ func parseStudy(args []string, given string) (studyInvocation, error) {
 			return inv, err
 		}
 		switch key {
+		case "--include-baseline":
+			b, err := strconv.ParseBool(value)
+			if err != nil {
+				return inv, fmt.Errorf("invalid --include-baseline value %q: expected true or false", value)
+			}
+			inv.options.IncludeBaseline = b
 		case "--sandbox":
 			if value != "local" {
 				return inv, errors.New("study --sandbox only supports local")

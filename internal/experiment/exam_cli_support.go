@@ -143,10 +143,14 @@ func studyExam(ctx context.Context, p *plan.Plan, o StudyOptions) (Object, error
 		return nil, err
 	}
 	out := Object{"stage": "study", "action": "exam", "ready": true, "exam": start["exam"], "results": final["results"]}
+	if final["paired_report"] != nil {
+		out["paired_report"] = final["paired_report"]
+	}
 	isolation := parent.ExamIsolation()
-	out["isolation"], out["blind"] = isolation, isolation != "" && isolation != "same-user-test"
-	if isolation == "same-user-test" {
-		out["notice"] = "未隔离（同用户测试，非盲考） / Not isolated (same-user test, not a blind exam)"
+	blind := parent.ExamBlind()
+	out["isolation"], out["blind"] = isolation, blind
+	if !blind {
+		out["notice"] = parent.ExamNonBlindNotice()
 	}
 	return out, nil
 }

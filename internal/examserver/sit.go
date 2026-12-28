@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"harness-builder/internal/benchmark"
 	"harness-builder/internal/examproto"
 	"harness-builder/internal/experiment"
 	"harness-builder/internal/identity"
@@ -119,16 +120,31 @@ func (h *session) sitExam(ctx context.Context, r examproto.SitRequest, emit func
 			return nil, examproto.Errorf(examproto.CodeObjectMismatch, "stored object %s missing", name)
 		}
 	}
-	final, err := st.Sit(realStart, rec.ObjectDirs, int(r.Since), func(res experiment.SlotResult) error {
-		return h.emitSlot(rec.ExamRef, res, emit)
-	})
-	if err != nil {
-		if strings.Contains(err.Error(), "EXAM_CHANGED") {
-			return nil, examproto.Errorf(examproto.CodeExamChanged, "%s", err.Error())
+	var cleanFinal map[string]any
+	if h.meta.Mode == benchmark.ProjectMode {
+		paired := isBenchmarkPairedRec(rec)
+		final, sErr := st.SitBenchmark(ctx, realStart, rec.StartAlias, h.meta.AliasToReal, h.meta.RealToAlias, rec.ObjectDirs, int(r.Since), func(res experiment.SlotResult) error {
+			return h.emitBenchmarkSlot(rec.ExamRef, res, paired, emit)
+		})
+		if sErr != nil {
+			if strings.Contains(sErr.Error(), "EXAM_CHANGED") {
+				return nil, examproto.Errorf(examproto.CodeExamChanged, "%s", sErr.Error())
+			}
+			return nil, examproto.Errorf(examproto.CodeInternal, "benchmark exam sitting failed")
 		}
-		return nil, examproto.Errorf(examproto.CodeInternal, "exam sitting failed")
+		cleanFinal = final
+	} else {
+		final, sErr := st.Sit(realStart, rec.ObjectDirs, int(r.Since), func(res experiment.SlotResult) error {
+			return h.emitSlot(rec.ExamRef, res, emit)
+		})
+		if sErr != nil {
+			if strings.Contains(sErr.Error(), "EXAM_CHANGED") {
+				return nil, examproto.Errorf(examproto.CodeExamChanged, "%s", sErr.Error())
+			}
+			return nil, examproto.Errorf(examproto.CodeInternal, "exam sitting failed")
+		}
+		cleanFinal = h.translateFinalToAlias(final)
 	}
-	cleanFinal := h.translateFinalToAlias(final)
 	_ = h.srv.Store.withLock("state", func() error {
 		cur, lerr := h.loadExam(rec.ExamRef)
 		if lerr != nil {
@@ -175,22 +191,37 @@ func (h *session) closeExam(ctx context.Context, r examproto.CloseRequest, emit 
 		return nil, examproto.Errorf(examproto.CodeInternal, "cannot open sitting")
 	}
 	defer st.Close()
-	final, err := st.CloseExam(rec.ObjectDirs)
-	if err != nil {
-		return nil, examproto.Errorf(examproto.CodeNotFound, "no sitting to close")
-	}
-	// Replay every recorded slot the client has not mirrored, so the client
-	// closes over exactly the rows the server's results were computed from.
-	recorded, err := st.Recorded()
-	if err != nil {
-		return nil, examproto.Errorf(examproto.CodeInternal, "cannot read sitting")
-	}
-	for _, res := range recorded.Results[min(int(r.Since), len(recorded.Results)):] {
-		if err := h.emitSlot(rec.ExamRef, res, emit); err != nil {
-			return nil, err
+	var cleanFinal map[string]any
+	if h.meta.Mode == benchmark.ProjectMode {
+		paired := isBenchmarkPairedRec(rec)
+		final, recordedResults, cErr := st.CloseBenchmarkExam(ctx, rec.StartAlias, h.meta.AliasToReal, h.meta.RealToAlias, rec.ObjectDirs)
+		if cErr != nil {
+			return nil, examproto.Errorf(examproto.CodeNotFound, "no sitting to close")
 		}
+		for _, res := range recordedResults[min(int(r.Since), len(recordedResults)):] {
+			if err := h.emitBenchmarkSlot(rec.ExamRef, res, paired, emit); err != nil {
+				return nil, err
+			}
+		}
+		cleanFinal = final
+	} else {
+		final, cErr := st.CloseExam(rec.ObjectDirs)
+		if cErr != nil {
+			return nil, examproto.Errorf(examproto.CodeNotFound, "no sitting to close")
+		}
+		// Replay every recorded slot the client has not mirrored, so the client
+		// closes over exactly the rows the server's results were computed from.
+		recorded, rErr := st.Recorded()
+		if rErr != nil {
+			return nil, examproto.Errorf(examproto.CodeInternal, "cannot read sitting")
+		}
+		for _, res := range recorded.Results[min(int(r.Since), len(recorded.Results)):] {
+			if err := h.emitSlot(rec.ExamRef, res, emit); err != nil {
+				return nil, err
+			}
+		}
+		cleanFinal = h.translateFinalToAlias(final)
 	}
-	cleanFinal := h.translateFinalToAlias(final)
 	_ = h.srv.Store.withLock("state", func() error {
 		cur, lerr := h.loadExam(rec.ExamRef)
 		if lerr != nil {
@@ -226,4 +257,27 @@ func (h *session) statusExam(r examproto.StatusRequest) (any, error) {
 		}
 	}
 	return examproto.StatusOK{Progress: progress}, nil
+}
+
+func isBenchmarkPairedRec(rec ExamRecord) bool {
+	if pm, ok := rec.StartAlias["protocol"].(map[string]any); ok {
+		if s, ok := pm["schedule"].(string); ok {
+			return s == "paired"
+		}
+	}
+	return true
+}
+
+func (h *session) emitBenchmarkSlot(ref string, res experiment.SlotResult, paired bool, emit func(examproto.SignedRecord) error) error {
+	runClean, examClean := experiment.DisclosedBenchmarkSlot(res.Run, res.Exam, h.meta.RealToAlias, paired)
+	sr, err := h.srv.Store.SignRecord("slot_result", map[string]any{
+		"exam_ref":   ref,
+		"slot_index": json.Number(strconv.Itoa(res.Index)),
+		"run":        runClean,
+		"exam_run":   examClean,
+	})
+	if err != nil {
+		return err
+	}
+	return emit(sr)
 }

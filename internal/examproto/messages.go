@@ -38,6 +38,9 @@ const (
 	CodeInternal        = "INTERNAL"
 )
 
+// Benchmark exam protocol identifier negotiated explicitly over Hello and Start.
+const ExamProtocolBenchmarkV1 = "benchmark-paired-v1"
+
 // MaxChunk bounds put_chunk data so the base64 body stays far below MaxFrame.
 const MaxChunk = 4 << 20
 
@@ -89,7 +92,8 @@ func (e Error) validate() error {
 // Request bodies.
 type (
 	HelloRequest struct {
-		ClientNonce string `json:"client_nonce"`
+		ClientNonce  string `json:"client_nonce"`
+		ExamProtocol string `json:"exam_protocol,omitempty"`
 	}
 	AuthRequest struct {
 		Grant string `json:"grant"`
@@ -139,12 +143,13 @@ type (
 		Machine string `json:"machine"`
 	}
 	HelloOK struct {
-		ServerKey   string `json:"server_key"`
-		Fingerprint string `json:"fingerprint"`
-		Engine      string `json:"engine"`
-		Domain      Domain `json:"domain"`
-		ServerNonce string `json:"server_nonce"`
-		Sig         string `json:"sig"`
+		ServerKey    string `json:"server_key"`
+		Fingerprint  string `json:"fingerprint"`
+		Engine       string `json:"engine"`
+		ExamProtocol string `json:"exam_protocol,omitempty"`
+		Domain       Domain `json:"domain"`
+		ServerNonce  string `json:"server_nonce"`
+		Sig          string `json:"sig"`
 	}
 	AuthOK struct {
 		Grant           string `json:"grant"`
@@ -170,6 +175,9 @@ type (
 func (r HelloRequest) validate() error {
 	if _, err := decodeNonce(r.ClientNonce); err != nil {
 		return err
+	}
+	if r.ExamProtocol != "" && !namePattern.MatchString(r.ExamProtocol) {
+		return errBadFields
 	}
 	return nil
 }

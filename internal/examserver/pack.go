@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"harness-builder/internal/benchmark"
 	"harness-builder/internal/examproto"
 	"harness-builder/internal/experiment"
 	"harness-builder/internal/identity"
@@ -18,6 +19,11 @@ import (
 // PackMeta stores the owner-side metadata for a registered exam pack.
 type PackMeta struct {
 	ID            string                 `json:"id"`
+	Mode          string                 `json:"mode,omitempty"`
+	ExamProtocol  string                 `json:"exam_protocol,omitempty"`
+	PublicPackID  string                 `json:"public_pack_id,omitempty"`
+	Protocol      map[string]any         `json:"protocol,omitempty"`
+	ScoreSpec     map[string]any         `json:"score_spec,omitempty"`
 	ProjectRoot   string                 `json:"project_root"`
 	PlanID        string                 `json:"plan_id"`
 	Binding       string                 `json:"binding"`
@@ -48,6 +54,11 @@ func (s *Store) AddPack(ctx context.Context, p *plan.Plan, version string) (Pack
 	}
 	if r := p.Session.Read(); r.Reason != "" {
 		return PackMeta{}, fmt.Errorf("owner project must pass full qualification before packing: %s", r.Reason)
+	}
+	if p.IsBenchmark() {
+		if p.Project.Protocol == nil || p.Project.Pack == nil {
+			return PackMeta{}, errors.New("PROTOCOL_INVALID: configure [benchmark] protocol and pack in project.toml before packing")
+		}
 	}
 	binding, err := p.ExamBinding()
 	if err != nil {
@@ -115,12 +126,45 @@ func (s *Store) AddPack(ctx context.Context, p *plan.Plan, version string) (Pack
 		"settings":      examSettings,
 		"limits":        limits,
 	}
+	var modeStr, examProtoStr, pubPackID string
+	var benchProto, scoreSpec map[string]any
+	if p.IsBenchmark() {
+		modeStr = benchmark.ProjectMode
+		examProtoStr = examproto.ExamProtocolBenchmarkV1
+		pubPackID = p.Project.Pack.Lock.PublicPackID
+		if pm, ok := p.Inputs["protocol"].(map[string]any); ok {
+			benchProto = maps.Clone(pm)
+		}
+		sc := p.Project.Pack.Manifest.Score
+		scoreSpec = map[string]any{
+			"direction": sc.Direction,
+			"failure":   sc.Failure,
+			"min":       sc.Min,
+			"max":       sc.Max,
+		}
+		if sc.PassAt != nil {
+			scoreSpec["pass_at"] = *sc.PassAt
+		}
+		descRec["mode"] = modeStr
+		descRec["exam_protocol"] = examProtoStr
+		descRec["public_pack_id"] = pubPackID
+		descRec["reserved_commitment"] = map[string]any{
+			"count":      p.Project.Pack.Lock.Reserved.Count,
+			"commitment": p.Project.Pack.Lock.Reserved.Commitment,
+		}
+		descRec["comparison_protocol"] = benchProto
+	}
 	desc, err := examproto.Sign(s.Key, descRec)
 	if err != nil {
 		return PackMeta{}, err
 	}
 	meta := PackMeta{
 		ID:            packID,
+		Mode:          modeStr,
+		ExamProtocol:  examProtoStr,
+		PublicPackID:  pubPackID,
+		Protocol:      benchProto,
+		ScoreSpec:     scoreSpec,
 		ProjectRoot:   p.Project.Root,
 		PlanID:        p.ID,
 		Binding:       binding["digest"].(string),

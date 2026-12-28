@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"harness-builder/internal/benchmark"
+	"harness-builder/internal/examproto"
 	"harness-builder/internal/executor"
 	"harness-builder/internal/identity"
 	"harness-builder/internal/products"
@@ -660,6 +661,9 @@ func buildBenchmarkPlan(
 	if p.RemoteExam() {
 		eb, err := verifyRemoteExamDescriptor(p, inputs, evaluation)
 		if err != nil {
+			return nil, err
+		}
+		if err := verifyBenchmarkRemoteDescriptor(p, pack); err != nil {
 			return nil, err
 		}
 		inputs["exam_backend"] = eb
@@ -1507,4 +1511,22 @@ func decodeVerifierOutput(m *benchmark.Manifest, raw []byte) (map[string]any, er
 		return nil, errors.New("status must be scored or invalid")
 	}
 	return obj, nil
+}
+
+func verifyBenchmarkRemoteDescriptor(p *project.Project, pack *benchmark.Pack) error {
+	raw, err := os.ReadFile(filepath.Join(p.Root, p.Exam.Descriptor))
+	if err != nil {
+		return errors.New("PLAN_CHANGED: exam descriptor unreadable")
+	}
+	desc, err := examproto.VerifyDescriptor(raw, p.Exam.ServerKey)
+	if err != nil {
+		return fmt.Errorf("PLAN_CHANGED: %w", err)
+	}
+	if desc["mode"] != benchmark.ProjectMode || desc["exam_protocol"] != examproto.ExamProtocolBenchmarkV1 {
+		return errors.New("EXAM_PROTOCOL_MISMATCH: remote exam descriptor does not use benchmark paired protocol")
+	}
+	if desc["public_pack_id"] != pack.Lock.PublicPackID {
+		return errors.New("PLAN_CHANGED: public pack identity differs from signed exam descriptor")
+	}
+	return nil
 }

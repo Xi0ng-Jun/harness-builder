@@ -3,6 +3,7 @@ package experiment
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"math/big"
 	"os"
@@ -866,44 +867,67 @@ func StudyStatus(root string) (Object, error) {
 				examRuns = append(examRuns, record.data)
 			}
 		}
-		groups := map[studyStatusExamSlot][]Object{}
-		for _, run := range examRuns {
-			repeatValue, err := studyStatusRequire(run, "repeat")
-			if err != nil {
-				return nil, errors.New("Invalid exam run")
-			}
-			taskValue, err := studyStatusRequire(run, "task")
-			if err != nil {
-				return nil, errors.New("Invalid exam run")
-			}
-			objectValue, err := studyStatusRequire(run, "object")
-			if err != nil {
-				return nil, errors.New("Invalid exam run")
-			}
-			repeat, err := studyStatusScalarKey(repeatValue)
-			if err != nil {
-				return nil, err
-			}
-			task, err := studyStatusScalarKey(taskValue)
-			if err != nil {
-				return nil, err
-			}
-			object, err := studyStatusScalarKey(objectValue)
-			if err != nil {
-				return nil, err
-			}
-			key := studyStatusExamSlot{repeat: repeat, task: task, object: object}
-			groups[key] = append(groups[key], run)
-		}
 		finishedSlots := 0
-		for _, group := range groups {
-			last := group[len(group)-1]
-			outcome, err := studyStatusRequire(last, "outcome")
-			if err != nil {
-				return nil, errors.New("Invalid exam run")
+		if start["mode"] == "benchmark" {
+			blockGroups := map[string][]Object{}
+			for _, run := range examRuns {
+				bid := fmt.Sprint(run["block_id"])
+				arm := fmt.Sprint(run["object"])
+				if arm == "<nil>" || arm == "" {
+					arm = fmt.Sprint(run["arm"])
+				}
+				key := bid + "\x00" + arm
+				blockGroups[key] = append(blockGroups[key], run)
 			}
-			if !studyStatusEqual(outcome, "invalid") || float64(len(group)) > limit {
-				finishedSlots++
+			for _, group := range blockGroups {
+				last := group[len(group)-1]
+				outcome, err := studyStatusRequire(last, "outcome")
+				if err != nil {
+					return nil, errors.New("Invalid exam run")
+				}
+				if !studyStatusEqual(outcome, "invalid") || float64(len(group)) > limit {
+					finishedSlots++
+				}
+			}
+		} else {
+			groups := map[studyStatusExamSlot][]Object{}
+			for _, run := range examRuns {
+				repeatValue, err := studyStatusRequire(run, "repeat")
+				if err != nil {
+					return nil, errors.New("Invalid exam run")
+				}
+				taskValue, err := studyStatusRequire(run, "task")
+				if err != nil {
+					return nil, errors.New("Invalid exam run")
+				}
+				objectValue, err := studyStatusRequire(run, "object")
+				if err != nil {
+					return nil, errors.New("Invalid exam run")
+				}
+				repeat, err := studyStatusScalarKey(repeatValue)
+				if err != nil {
+					return nil, err
+				}
+				task, err := studyStatusScalarKey(taskValue)
+				if err != nil {
+					return nil, err
+				}
+				object, err := studyStatusScalarKey(objectValue)
+				if err != nil {
+					return nil, err
+				}
+				key := studyStatusExamSlot{repeat: repeat, task: task, object: object}
+				groups[key] = append(groups[key], run)
+			}
+			for _, group := range groups {
+				last := group[len(group)-1]
+				outcome, err := studyStatusRequire(last, "outcome")
+				if err != nil {
+					return nil, errors.New("Invalid exam run")
+				}
+				if !studyStatusEqual(outcome, "invalid") || float64(len(group)) > limit {
+					finishedSlots++
+				}
 			}
 		}
 		result["exam"] = Object{"finished": finishedSlots, "total": runsValue, "attempts": len(examRuns)}
@@ -953,7 +977,7 @@ func StudyStatus(root string) (Object, error) {
 		}
 		if end != nil {
 			started, ok := log.last["exam_started"]
-			if !ok || !studyStatusEqual(started, start) {
+			if !ok || !studyStatusEqual(stripBackend(started), start) {
 				return nil, errors.New("Unexpected study exam")
 			}
 			sitting := Object{}
@@ -969,15 +993,22 @@ func StudyStatus(root string) (Object, error) {
 			if err != nil {
 				return nil, errors.New("Invalid exam record")
 			}
-			baseline, err := studyStatusFieldObject(results, "baseline")
-			if err != nil {
+			if rawBase, hasBase := results["baseline"]; hasBase && studyStatusTruthy(rawBase) {
+				baseline, err := studyStatusFieldObject(results, "baseline")
+				if err != nil {
+					return nil, errors.New("Invalid exam record")
+				}
+				baselineMissing, err := studyStatusRequire(baseline, "without_valid_run")
+				if err != nil {
+					return nil, errors.New("Invalid exam record")
+				}
+				result["exam"].(Object)["baseline_missing"] = baselineMissing
+			} else if start["mode"] != "benchmark" {
 				return nil, errors.New("Invalid exam record")
 			}
-			baselineMissing, err := studyStatusRequire(baseline, "without_valid_run")
-			if err != nil {
-				return nil, errors.New("Invalid exam record")
+			if pr, hasPR := end["paired_report"]; hasPR && pr != nil {
+				result["exam"].(Object)["paired_report"] = pr
 			}
-			result["exam"].(Object)["baseline_missing"] = baselineMissing
 			var changed any
 			changedLoaded := false
 			for _, row := range rows {
