@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -93,6 +94,30 @@ id -u`}
 	}
 	if err != nil || !res.TimedOut {
 		t.Fatalf("timeout not enforced: res=%+v err=%v", res, err)
+	}
+	// A second role with its own workspace copy cannot see the first role's
+	// files, and a forced cancellation leaves nothing behind.
+	other := filepath.Join(state, "runs", "r2")
+	if err := os.MkdirAll(other, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	var isoOut bytes.Buffer
+	iso := base
+	iso.ID, iso.Stdout, iso.Stderr = "live-cancel", &isoOut, &isoOut
+	iso.Mounts = []Mount{{Source: task, Target: "/task", ReadOnly: true}, {Source: other, Target: "/work"}}
+	iso.Argv = []string{"/bin/sh", "-c", "if [ -e /work/copied.txt ]; then echo LEAK; fi; echo ready; sleep 300"}
+	p, err = Docker{}.Prepare(ctx, iso)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cctx, ccancel := context.WithCancel(ctx)
+	time.AfterFunc(3*time.Second, ccancel)
+	_, err = p.Run(cctx, func(time.Time) error { return nil })
+	if cerr := p.Close(ctx); cerr != nil {
+		t.Error(cerr)
+	}
+	if !errors.Is(err, context.Canceled) || strings.Contains(isoOut.String(), "LEAK") {
+		t.Fatalf("cancel/isolation failed: err=%v out=%q", err, isoOut.String())
 	}
 	left, err := exec.CommandContext(ctx, bin, "ps", "-aq", "--filter", "label="+LabelOwner+"="+owner).Output()
 	if err != nil || len(bytes.TrimSpace(left)) != 0 {

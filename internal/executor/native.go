@@ -61,6 +61,7 @@ type nativePrepared struct {
 	started bool // Run was entered
 	closed  bool
 	pgid    int
+	reaped  bool          // Run verified the process group is gone
 	stop    chan struct{} // closed by Close to stop a running role
 	done    chan struct{} // closed when Run has reaped the role
 
@@ -70,6 +71,15 @@ type nativePrepared struct {
 }
 
 func (p *nativePrepared) Evidence() CleanupEvidence { return p.ev.snapshot() }
+
+func (p *nativePrepared) isStopped() bool {
+	select {
+	case <-p.stop:
+		return true
+	default:
+		return false
+	}
+}
 
 func (p *nativePrepared) Run(ctx context.Context, onStart func(time.Time) error) (Result, error) {
 	if ctx == nil {
@@ -98,8 +108,11 @@ func (p *nativePrepared) Run(ctx context.Context, onStart func(time.Time) error)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = s.Stdin, s.Stdout, s.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
 
+	if p.isStopped() { // Close raced with Run before the role started
+		return Result{}, ErrClosed
+	}
 	// Lock the OS thread across Start and Wait so Linux Pdeathsig tracks it.
-	startCh, waitCh := make(chan error, 1), make(chan error, 1)
+	startCh, waitCh := make(chan error, 1), make(chan struct{})
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
@@ -108,7 +121,8 @@ func (p *nativePrepared) Run(ctx context.Context, onStart func(time.Time) error)
 			return
 		}
 		startCh <- nil
-		waitCh <- cmd.Wait()
+		cmd.Wait()
+		close(waitCh)
 	}()
 	if err := <-startCh; err != nil {
 		return Result{}, fmt.Errorf("executor: start %s: %w", s.Argv[0], err)
@@ -123,8 +137,23 @@ func (p *nativePrepared) Run(ctx context.Context, onStart func(time.Time) error)
 		p.ev.action("SIGKILL process group %d after role exit", pgid)
 		res.Ended = time.Now()
 		res.ExitCode = exitCode(cmd.ProcessState)
+		// Verify now, while the group ID cannot yet have been reused.
+		for i := 0; i < 100 && groupAlive(pgid); i++ {
+			time.Sleep(10 * time.Millisecond)
+		}
+		gone := !groupAlive(pgid)
+		p.mu.Lock()
+		p.reaped = gone
+		p.mu.Unlock()
 	}
 	if onStart != nil {
+		if p.isStopped() {
+			signalGroup(pgid, syscall.SIGKILL)
+			<-waitCh
+			p.ev.action("SIGKILL process group %d: closed before start callback", pgid)
+			finish()
+			return res, ErrClosed
+		}
 		if err := onStart(res.Started); err != nil {
 			signalGroup(pgid, syscall.SIGKILL)
 			<-waitCh
@@ -182,14 +211,20 @@ func (p *nativePrepared) Close(ctx context.Context) error {
 			p.ev.fail(p.closeErr)
 		}
 		p.mu.Lock()
-		pgid := p.pgid
+		pgid, reaped := p.pgid, p.reaped
 		p.mu.Unlock()
 		if pgid <= 0 {
 			p.ev.action("role never started")
 			p.ev.verified(p.closeErr == nil)
 			return
 		}
-		signalGroup(pgid, syscall.SIGKILL)
+		if reaped {
+			// Run verified the group gone right after reaping; touching the
+			// ID again could hit a reused process group.
+			p.ev.action("verified process group %d is gone", pgid)
+			p.ev.verified(p.closeErr == nil)
+			return
+		}
 		for groupAlive(pgid) {
 			select {
 			case <-cctx.Done():
@@ -207,7 +242,7 @@ func (p *nativePrepared) Close(ctx context.Context) error {
 	return p.closeErr
 }
 
-func terminateGroup(pgid int, grace time.Duration, waitCh <-chan error) {
+func terminateGroup(pgid int, grace time.Duration, waitCh <-chan struct{}) {
 	if grace > 0 {
 		signalGroup(pgid, syscall.SIGTERM)
 		t := time.NewTimer(grace)

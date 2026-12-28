@@ -7,9 +7,11 @@ package executor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 )
@@ -86,6 +88,36 @@ type CleanupEvidence struct {
 
 // Evidencer is implemented by every Prepared returned from this package.
 type Evidencer interface{ Evidence() CleanupEvidence }
+
+// PrepareError is returned when Prepare fails after allocating resources;
+// Evidence records how they were released.
+type PrepareError struct {
+	Err      error
+	Evidence CleanupEvidence
+}
+
+func (e *PrepareError) Error() string { return e.Err.Error() }
+func (e *PrepareError) Unwrap() error { return e.Err }
+
+// Redacted returns a copy safe to persist: environment values are replaced
+// (keys are kept) and process plumbing is dropped.
+func (s Spec) Redacted() Spec {
+	out := Spec{ID: s.ID, Role: s.Role, Backend: s.Backend, ImageID: s.ImageID, WorkDir: s.WorkDir,
+		Argv: append([]string(nil), s.Argv...), Mounts: append([]Mount(nil), s.Mounts...),
+		CPUs: s.CPUs, MemoryMiB: s.MemoryMiB, PIDs: s.PIDs, Timeout: s.Timeout}
+	for _, kv := range s.Env {
+		k, _, _ := strings.Cut(kv, "=")
+		out.Env = append(out.Env, k+"=<redacted>")
+	}
+	return out
+}
+
+// MarshalJSON always encodes the redacted form, so persisting a Spec can
+// never write per-run credentials.
+func (s Spec) MarshalJSON() ([]byte, error) {
+	type plain Spec
+	return json.Marshal(plain(s.Redacted()))
+}
 
 const (
 	// DefaultKillGrace mirrors scenario.KillGraceSeconds.

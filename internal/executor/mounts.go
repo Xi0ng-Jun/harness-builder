@@ -30,8 +30,10 @@ type MountPolicy struct {
 
 var (
 	dockerSockets   = []string{"/var/run/docker.sock", "/run/docker.sock"}
+	runtimeSockets  = map[string]bool{"docker.sock": true, "containerd.sock": true, "podman.sock": true, "buildkitd.sock": true, "crio.sock": true}
 	forbiddenTarget = []string{"/proc", "/sys", "/dev"}
-	secretDirs      = map[string]bool{".ssh": true, ".gnupg": true, ".aws": true, ".azure": true, ".kube": true, ".docker": true, ".password-store": true}
+	secretDirs      = map[string]bool{".ssh": true, ".gnupg": true, ".aws": true, ".azure": true, ".kube": true, ".docker": true, ".password-store": true, "gcloud": true}
+	secretFiles     = map[string]bool{".netrc": true, ".git-credentials": true, ".npmrc": true, ".pypirc": true}
 	secretPrefixes  = []string{"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"}
 	secretSuffixes  = []string{".pem", ".key", ".p12", ".pfx"}
 )
@@ -68,7 +70,7 @@ func resolveAll(paths []string) []string {
 func badChars(p string) bool { return strings.ContainsAny(p, ",\"\n\r\x00") }
 
 func isSecretName(name string) bool {
-	if secretDirs[name] || name == ".netrc" {
+	if secretDirs[name] || secretFiles[name] {
 		return true
 	}
 	for _, p := range secretPrefixes {
@@ -84,6 +86,8 @@ func isSecretName(name string) bool {
 	return false
 }
 
+// hasSecret checks the path's components and the directory's top level
+// (one level only; deeper trees are the caller's copy responsibility).
 func hasSecret(src string) bool {
 	for _, part := range strings.Split(src, "/") {
 		if isSecretName(part) {
@@ -102,9 +106,18 @@ func hasSecret(src string) bool {
 	return false
 }
 
+// touchesDockerSocket refuses container-runtime sockets, directories that
+// hold one at their top level, and ancestors of the standard socket paths.
 func touchesDockerSocket(p string) bool {
-	if filepath.Base(p) == "docker.sock" {
+	if runtimeSockets[filepath.Base(p)] {
 		return true
+	}
+	if entries, err := os.ReadDir(p); err == nil {
+		for _, e := range entries {
+			if runtimeSockets[e.Name()] {
+				return true
+			}
+		}
 	}
 	for _, s := range dockerSockets {
 		if within(s, p) {
@@ -122,7 +135,7 @@ func checkTarget(t string) error {
 		return fmt.Errorf("mount target %q must be absolute", t)
 	case filepath.Clean(t) != t || t == "/":
 		return fmt.Errorf("mount target %q is not allowed", t)
-	case filepath.Base(t) == "docker.sock":
+	case runtimeSockets[filepath.Base(t)]:
 		return fmt.Errorf("mount target %q is a docker socket", t)
 	}
 	for _, f := range forbiddenTarget {

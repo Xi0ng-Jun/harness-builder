@@ -55,11 +55,20 @@ func TestValidateMountsAcceptsApprovedLayout(t *testing.T) {
 
 func TestValidateMountsRefusals(t *testing.T) {
 	f := newMountFixture(t)
-	sock := filepath.Join(f.scratch, "docker.sock")
+	sock := filepath.Join(f.root, "socks", "docker.sock")
+	os.MkdirAll(filepath.Dir(sock), 0o755)
 	if err := os.WriteFile(sock, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	key := filepath.Join(f.root, "loose", "id_ed25519")
+	csock := filepath.Join(f.root, "socks", "containerd.sock")
+	rsock := filepath.Join(f.root, "rt", "docker.sock")
+	creds := filepath.Join(f.root, "loose", ".git-credentials")
+	os.MkdirAll(filepath.Dir(rsock), 0o755)
+	os.MkdirAll(filepath.Dir(creds), 0o755)
+	for _, p := range []string{csock, rsock, creds} {
+		os.WriteFile(p, nil, 0o600)
+	}
 	os.MkdirAll(filepath.Dir(key), 0o755)
 	if err := os.WriteFile(key, []byte("k"), 0o600); err != nil {
 		t.Fatal(err)
@@ -79,6 +88,9 @@ func TestValidateMountsRefusals(t *testing.T) {
 		"host docker socket":        {ro("/var/run/docker.sock", "/s"), "docker socket"},
 		"run dir holding socket":    {ro("/var/run", "/s"), "docker socket"},
 		"named docker socket":       {ro(sock, "/s"), "docker socket"},
+		"containerd socket":         {ro(csock, "/s"), "docker socket"},
+		"dir holding socket":        {ro(filepath.Dir(rsock), "/s"), "docker socket"},
+		"git credentials":           {ro(creds, "/c"), "private key"},
 		"docker socket target":      {ro(filepath.Join(f.project, "public"), "/var/run/docker.sock"), "docker socket"},
 		"whole project":             {ro(f.project, "/p"), "protected"},
 		"whole state":               {ro(f.state, "/p"), "protected"},
