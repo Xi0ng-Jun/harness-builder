@@ -140,6 +140,7 @@ mode = "benchmark"
 adapter = "adapters/repo-repair/adapter.toml"
 pack = "packs/repair/pack.lock.json"
 protocol = "protocols/comparison.toml"
+require_conformance = true
 
 [benchmark.products.solver-a]
 product = "claude-code"
@@ -193,8 +194,8 @@ paths = ["notes"]
 	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
 		t.Fatal("adapter script was executed during project.Load")
 	}
-	if p.Pack == nil || p.Benchmark == nil || p.Protocol == nil || p.Runtime == nil {
-		t.Fatalf("missing benchmark/pack/protocol/runtime fields: %+v", p)
+	if p.Pack == nil || p.Benchmark == nil || p.Protocol == nil || p.Runtime == nil || !p.Benchmark.RequireConformance {
+		t.Fatalf("missing benchmark/pack/protocol/runtime/require_conformance fields: %+v", p)
 	}
 	if len(p.Tasks.Practice) != 1 || p.Tasks.Practice[0] != "p1" || len(p.Tasks.Exam) != 1 || p.Tasks.Exam[0] != "r1" {
 		t.Fatalf("unexpected tasks split: practice=%v exam=%v", p.Tasks.Practice, p.Tasks.Exam)
@@ -233,17 +234,18 @@ paths = ["notes"]
 
 	t.Run("rejects conflicting sections and invalid runtime or product configs", func(t *testing.T) {
 		badCases := map[string]string{
-			"conflicting tasks":      validTOML + "\n[tasks]\npath = \"cases\"\npractice = [\"p1\"]\nexam = [\"r1\"]\n",
-			"conflicting evaluation": validTOML + "\n[evaluation]\nrule = \"r.md\"\n",
-			"official-runner solver": strings.Replace(validTOML, "[runtime.solver]\nbackend = \"docker\"", "[runtime.solver]\nbackend = \"official-runner\"", 1),
-			"docker without image":   strings.Replace(validTOML, "image = \"sha256:2222222222222222222222222222222222222222222222222222222222222222\"\n", "", 1),
-			"docker bridge network":  strings.Replace(validTOML, "network = \"none\"", "network = \"host\"", 1),
-			"unknown bench product":  strings.Replace(validTOML, "product = \"claude-code\"", "product = \"nonexistent-prod\"", 1),
-			"invalid bench setting":  strings.Replace(validTOML, "reasoning_effort = \"high\"", "effort = \"high\"", 1),
-			"missing product config": strings.Replace(validTOML, "config = \"configs/solver-a.json\"", "config = \"configs/missing.json\"", 1),
-			"protocol limit clash":   validTOML + "\n[limits]\nparallel_runs = 2\n",
-			"protocol exam clash":    validTOML + "\n[exam]\nrepeats = 1\n",
-			"editable overlaps pack": strings.Replace(validTOML, "editable = [\"harness\"]", "editable = [\"packs/repair\"]", 1),
+			"conflicting tasks":       validTOML + "\n[tasks]\npath = \"cases\"\npractice = [\"p1\"]\nexam = [\"r1\"]\n",
+			"conflicting evaluation":  validTOML + "\n[evaluation]\nrule = \"r.md\"\n",
+			"official-runner solver":  strings.Replace(validTOML, "[runtime.solver]\nbackend = \"docker\"", "[runtime.solver]\nbackend = \"official-runner\"", 1),
+			"docker without image":    strings.Replace(validTOML, "image = \"sha256:2222222222222222222222222222222222222222222222222222222222222222\"\n", "", 1),
+			"docker bridge network":   strings.Replace(validTOML, "network = \"none\"", "network = \"host\"", 1),
+			"unknown bench product":   strings.Replace(validTOML, "product = \"claude-code\"", "product = \"nonexistent-prod\"", 1),
+			"invalid bench setting":   strings.Replace(validTOML, "reasoning_effort = \"high\"", "effort = \"high\"", 1),
+			"missing product config":  strings.Replace(validTOML, "config = \"configs/solver-a.json\"", "config = \"configs/missing.json\"", 1),
+			"protocol limit clash":    validTOML + "\n[limits]\nparallel_runs = 2\n",
+			"protocol exam clash":     validTOML + "\n[exam]\nrepeats = 1\n",
+			"editable overlaps pack":  strings.Replace(validTOML, "editable = [\"harness\"]", "editable = [\"packs/repair\"]", 1),
+			"bad require_conformance": strings.Replace(validTOML, "require_conformance = true", "require_conformance = \"yes\"", 1),
 		}
 		for name, doc := range badCases {
 			writeBenchFile(t, filepath.Join(root, "project.toml"), doc, 0o600)
