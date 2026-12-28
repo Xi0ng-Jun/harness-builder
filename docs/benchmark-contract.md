@@ -112,12 +112,13 @@ timestamps = true
 required_env = ["APP_ENV"]
 ```
 
-- **`prepare` 请求 / 响应**：
+- **`commands.prepare` 请求 / 响应**（`op = "prepare"`）：
   - stdin：`{"schema":1,"op":"prepare","source":"/abs/raw","dest":"/abs/stage/data"}`
   - stdout：`{"schema":1,"catalog":"catalog.json"}`
-- **`score` / `oracle` 请求 / 响应**：
-  - stdin：`{"schema":1,"op":"score","task_id":"csv-ledger-cli","base":"/tmp/.../base","submission":"/tmp/.../submission","private":"/abs/pack/data/private/csv-ledger-cli","output":"/tmp/.../score/output","empty":false}`
-  - stdout：`{"schema":1,"status":"scored","score":0.75,"metrics":{"passed":3,"total":4},"evidence":["verdict.json"],"execution":{"cwd":"/work","services":[{"name":"pytest","argv":["python3","-m","unittest"],"exit_code":0}]}}`
+- **`commands.score` 与 `commands.oracle` 请求 / 响应**（**注意 `op` 字段区分调用路径**：调用 `commands.score` 时传入 `"op": "score"`，调用 `commands.oracle` 做等价性对拍时传入 `"op": "oracle"`；若脚本复用同一实现，须同时接受 `"score"` 与 `"oracle"`）：
+  - `score` stdin：`{"schema":1,"op":"score","task_id":"csv-ledger-cli","base":"/tmp/.../base","submission":"/tmp/.../submission","private":"/abs/pack/data/private/csv-ledger-cli","output":"/tmp/.../score/output","empty":false}`
+  - `oracle` stdin：`{"schema":1,"op":"oracle","task_id":"csv-ledger-cli","base":"/tmp/.../base","submission":"/tmp/.../submission","private":"/abs/pack/data/private/csv-ledger-cli","output":"/tmp/.../score/output","empty":false}`
+  - stdout（两者格式一致）：`{"schema":1,"status":"scored","score":0.75,"metrics":{"passed":3,"total":4},"evidence":["verdict.json"],"execution":{"cwd":"/work","services":[{"name":"pytest","argv":["python3","-m","unittest"],"exit_code":0}]}}`
   - 注：Adapter **不得**自行声明 `infra_ok`（返回未知键即判协议错误）。进程非零退出、超时、输出超限或证据路径越界均由宿主标记 `infra_ok = false, grade_status = "infra_error"`，绝不静默记为 `0` 分。
 
 ### 4.2 `catalog.json`（数据集任务目录）
