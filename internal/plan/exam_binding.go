@@ -14,6 +14,9 @@ import (
 // machine identity and upstream endpoints are deliberately excluded, so the
 // owner's complete project and the exported public project bind equally.
 func (p *Plan) ExamBinding() (Object, error) {
+	if p.Project != nil && p.Project.IsBenchmark() {
+		return p.benchmarkExamBinding()
+	}
 	ev, in := p.Evaluation, p.Inputs
 	if ev == nil || in == nil {
 		return nil, errors.New("unresolved plan")
@@ -52,6 +55,9 @@ func (p *Plan) ExamBinding() (Object, error) {
 // FreezePack snapshots the complete project, holdout tasks included, for the
 // exam domain's private store. Development experiments use Freeze instead.
 func (p *Plan) FreezePack(ctx context.Context, state string) (string, error) {
+	if p.Project != nil && p.Project.IsBenchmark() {
+		return p.freezeBenchmarkPack(ctx, state)
+	}
 	if p.Experiment != nil || p.studyBase != nil || len(p.Project.Tasks.Exam) == 0 {
 		return "", errors.New("an exam pack needs a complete project with reserved tasks")
 	}

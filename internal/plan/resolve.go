@@ -135,6 +135,9 @@ func resolveProject(p *project.Project, method Object) (*Plan, error) {
 	if method["name"] != p.Developer.Method {
 		return nil, errors.New("PLAN_CHANGED: developer method changed")
 	}
+	if p.IsBenchmark() {
+		return resolveBenchmark(p, method)
+	}
 	root := p.Root
 	layout, err := p.Layout()
 	if err != nil {

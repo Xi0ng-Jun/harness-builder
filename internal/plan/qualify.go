@@ -36,6 +36,9 @@ func (p *Plan) Qualify(ctx context.Context, only string, notify func(int, string
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
+	if p.Project != nil && p.Project.IsBenchmark() {
+		return p.qualifyBenchmark(ctx, only, notify)
+	}
 	if os.Getenv("HB_TRUSTED_NATIVE") != "1" {
 		return nil, errors.New("Set HB_TRUSTED_NATIVE=1 explicitly to allow host execution.")
 	}

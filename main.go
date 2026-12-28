@@ -71,6 +71,9 @@ const help = `hb-host [--json] COMMAND [OPTIONS]
   [--state DIR] study plan | run | status | seal | results | exam  Paired studies
   study plan [--pairs N] [--experience DIR | --researcher DIR | --compare-tool TOOL]
   study run --accept-plan ID  Run or resume approved rounds
+  bench prepare --adapter DIR --source DIR --out DIR [--allow-dynamic] [--require-disjoint-groups]
+  bench check --pack DIR [--conformance all|none] [--sample FILE] [--allow-dynamic]
+  bench rescore --source-state DIR --pack DIR --out DIR [--accept-plan ID]
   exam-server pack | grant | serve | export  Independent blind exam domain
   --scenario DIR --state DIR plan|check|limits|add-material|baseline|develop|deliver|go
   --state DIR status|results|report|verify|export DEST|archive DEST|stop  Legacy state commands
@@ -311,6 +314,9 @@ func main() {
 		}
 	}
 	if standalone() {
+		if code, handled := benchCLI(os.Args[1:]); handled {
+			os.Exit(code)
+		}
 		if code, handled := experienceCLI(os.Args[1:]); handled {
 			os.Exit(code)
 		}

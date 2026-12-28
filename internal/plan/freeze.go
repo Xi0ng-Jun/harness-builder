@@ -176,6 +176,9 @@ func (p *Plan) Freeze(ctx context.Context, state, accepted string) (string, erro
 }
 
 func (p *Plan) freeze(ctx context.Context, state, accepted string) (string, error) {
+	if p.Project != nil && p.Project.IsBenchmark() {
+		return p.freezeBenchmark(ctx, state, accepted, false)
+	}
 	if p.ID != accepted || p.Inputs["target"] != "deliver" {
 		return "", errors.New("PLAN_CHANGED: expected an approved optimization")
 	}

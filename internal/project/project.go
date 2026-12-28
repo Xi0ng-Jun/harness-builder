@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
+	"harness-builder/internal/benchmark"
 	"harness-builder/internal/identity"
 	"harness-builder/internal/knowledge"
 	"harness-builder/internal/products"
@@ -26,13 +27,17 @@ type Project struct {
 	Interpreter  worker.Python `json:"-"`
 	Deadline     int64         `json:"-"`
 	prior        int
-	SourceDigest string     `json:"-"`
-	Root         string     `json:"-"`
-	Station      *site.Site `json:"-"`
-	Cases        []Case     `json:"-"`
-	Format       int        `json:"format"`
-	Name         string     `json:"name"`
-	Mode         string     `json:"mode"`
+	SourceDigest string                            `json:"-"`
+	Root         string                            `json:"-"`
+	Station      *site.Site                        `json:"-"`
+	Cases        []Case                            `json:"-"`
+	Format       int                               `json:"format"`
+	Name         string                            `json:"name"`
+	Mode         string                            `json:"mode"`
+	Benchmark    *benchmark.ProjectBenchmarkConfig `json:"benchmark,omitempty"`
+	Runtime      *benchmark.RuntimeConfig          `json:"runtime,omitempty"`
+	Pack         *benchmark.Pack                   `json:"-"`
+	Protocol     *benchmark.ComparisonProtocol     `json:"-"`
 	Tasks        struct {
 		Path        string            `json:"path"`
 		Table       *Table            `json:"table"`
@@ -172,6 +177,9 @@ func parseProject(root, given string, raw []byte, deadline int64, standalone boo
 		return nil, nil, err
 	}
 	data, _ := value.(Object)
+	if data["mode"] == benchmark.ProjectMode || data["benchmark"] != nil || data["runtime"] != nil {
+		return parseBenchmarkProject(root, given, raw, data, deadline, standalone)
+	}
 	tasks, _ := data["tasks"].(Object)
 	agent, _ := data["agent"].(Object)
 	dev, _ := data["developer"].(Object)
@@ -379,6 +387,12 @@ func (p *Project) FileProgram() bool { return p.Agent.Command != nil }
 // SolverProduct returns the built-in external solver product name when configured
 // via agent.product or paired agent.runtime ("@claude-code", "@codex", "@dsh").
 func (p *Project) SolverProduct() string {
+	if p.IsBenchmark() {
+		if base := p.BenchmarkSolverBaseProduct(); products.Builtin(base) {
+			return base
+		}
+		return ""
+	}
 	if p.Agent.Product != "" {
 		return p.Agent.Product
 	}
