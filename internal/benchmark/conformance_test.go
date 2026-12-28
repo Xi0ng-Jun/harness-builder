@@ -150,6 +150,17 @@ func TestConformanceIndependentOracle(t *testing.T) {
 		if r := checkPack(t, preparePack(t, g), ""); r.Status != ConformanceVerified {
 			t.Fatalf("declared temp prefix not normalized: %s %+v", r.Status, r.Samples)
 		}
+		// Container prefixes rewrite only services[].container, whole names.
+		withBox := strings.Replace(withJudge, `{"name":"build",`, `{"name":"build","container":"hb-box-'$$'",`, 1)
+		g2 := withScripts(t, f, withBox, withBox)
+		flipByte(t, filepath.Join(g2.adapter, "adapter.toml"), "[commands]", "[conformance]\ntemp_prefixes = [\"/tmp/judge-\"]\n[commands]")
+		if r := checkPack(t, preparePack(t, g2), ""); r.Status != ConformanceMismatch || !hasDiff(r, "services[0") {
+			t.Fatalf("undeclared container name normalized: %s", r.Status)
+		}
+		flipByte(t, filepath.Join(g2.adapter, "adapter.toml"), "[commands]", "container_prefixes = [\"hb-box-\"]\n[commands]")
+		if r := checkPack(t, preparePack(t, g2), ""); r.Status != ConformanceVerified {
+			t.Fatalf("declared container prefix not normalized: %s %+v", r.Status, r.Samples)
+		}
 		// The declared prefix cannot hide a different cwd.
 		wrongCwd := strings.Replace(withJudge, `"cwd":"%s"`, `"cwd":"/tmp/judge-x%s"`, 1)
 		writeFile(t, filepath.Join(g.adapter, "official"), wrongCwd, 0o755)

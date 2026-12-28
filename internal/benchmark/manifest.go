@@ -72,9 +72,10 @@ type Commands struct {
 }
 
 // ConformanceRules pre-declares the only strings conformance may normalize.
-// No free-form patterns are accepted: a temp prefix rewrites just the one
-// path component it starts, a container prefix just the random name after
-// it, and timestamps only RFC 3339-style instants.
+// No free-form patterns are accepted. A temp prefix is a path stem ending in
+// '-', '_' or '.' whose alphanumeric random suffix is rewritten; a container
+// prefix likewise, but only inside services[].container; timestamps only
+// rewrite RFC 3339-style instants.
 type ConformanceRules struct {
 	TempPrefixes      []string `json:"temp_prefixes,omitempty" toml:"temp_prefixes"`
 	ContainerPrefixes []string `json:"container_prefixes,omitempty" toml:"container_prefixes"`
@@ -87,15 +88,16 @@ var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // Validate keeps normalization narrow enough that it cannot hide a real
 // difference in cwd, argv, mounts or service order.
 func (r *ConformanceRules) Validate() error {
+	stem := func(p string) bool { return len(p) >= 3 && strings.ContainsRune("-_.", rune(p[len(p)-1])) }
 	for _, p := range r.TempPrefixes {
-		trimmed := strings.TrimRight(p, "/")
-		if !filepath.IsAbs(p) || strings.Contains(p, "..") || strings.Count(trimmed, "/") < 2 || len(trimmed) < 6 {
-			return fmt.Errorf("conformance.temp_prefixes: %q must be an absolute prefix below a top-level directory", p)
+		base := filepath.Base(p)
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p || strings.Count(p, "/") < 2 || !stem(base) {
+			return fmt.Errorf("conformance.temp_prefixes: %q must be an absolute path stem below a top-level directory ending in '-', '_' or '.'", p)
 		}
 	}
 	for _, p := range r.ContainerPrefixes {
-		if !identPattern.MatchString(p) || len(p) < 3 {
-			return fmt.Errorf("conformance.container_prefixes: %q must be an identifier of at least 3 characters", p)
+		if !identPattern.MatchString(p) || !stem(p) {
+			return fmt.Errorf("conformance.container_prefixes: %q must be an identifier stem ending in '-', '_' or '.'", p)
 		}
 	}
 	for _, k := range r.RequiredEnv {

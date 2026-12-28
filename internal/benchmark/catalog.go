@@ -126,6 +126,15 @@ func ParseCatalog(raw []byte) (*Catalog, error) {
 		}
 	}
 	c.GroupOverlap = groupOverlap(c.Tasks)
+	used := map[string]bool{}
+	for _, t := range c.Tasks {
+		used[t.Environment] = true
+	}
+	for id := range c.Environments {
+		if !used[id] {
+			return bad("environment %q is declared but no task uses it", id)
+		}
+	}
 	// Private material (tests, references, wrong samples) must never sit
 	// inside, or contain, any task's solver-visible files.
 	for _, t := range c.Tasks {

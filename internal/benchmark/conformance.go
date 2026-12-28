@@ -32,6 +32,7 @@ type Execution struct {
 // Service is one step of a (possibly multi-service) official grading run.
 type Service struct {
 	Name       string            `json:"name"`
+	Container  string            `json:"container,omitempty"`
 	Argv       []string          `json:"argv"`
 	Entrypoint string            `json:"entrypoint,omitempty"`
 	Cwd        string            `json:"cwd,omitempty"`
@@ -314,8 +315,9 @@ func CheckConformance(ctx context.Context, p *Pack, opts ConformanceOptions) (*C
 }
 
 type rewrite struct {
-	re   *regexp.Regexp
-	repl string
+	re        *regexp.Regexp
+	repl      string
+	container bool // applies only to services[].container
 }
 
 var timestampPattern = regexp.MustCompile(`\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?`)
@@ -324,13 +326,13 @@ var timestampPattern = regexp.MustCompile(`\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2
 func rulesRewrites(r ConformanceRules) []rewrite {
 	var out []rewrite
 	for _, p := range r.TempPrefixes {
-		out = append(out, rewrite{regexp.MustCompile(regexp.QuoteMeta(p) + `[^/\s"']*`), "<temp>"})
+		out = append(out, rewrite{re: regexp.MustCompile(regexp.QuoteMeta(p) + `[A-Za-z0-9]*`), repl: p + "<temp>"})
 	}
 	for _, p := range r.ContainerPrefixes {
-		out = append(out, rewrite{regexp.MustCompile(regexp.QuoteMeta(p) + `[A-Za-z0-9_.-]*`), "<container:" + p + ">"})
+		out = append(out, rewrite{re: regexp.MustCompile(`^` + regexp.QuoteMeta(p) + `[A-Za-z0-9]*$`), repl: p + "<random>", container: true})
 	}
 	if r.Timestamps {
-		out = append(out, rewrite{timestampPattern, "<timestamp>"})
+		out = append(out, rewrite{re: timestampPattern, repl: "<timestamp>"})
 	}
 	return out
 }
@@ -460,10 +462,22 @@ func (c *checker) normalizer(g *Grade) func(string) string {
 			}
 		}
 		for _, rw := range c.rewrites {
-			s = rw.re.ReplaceAllString(s, rw.repl)
+			if !rw.container {
+				s = rw.re.ReplaceAllString(s, rw.repl)
+			}
 		}
 		return s
 	}
+}
+
+// containerName rewrites only a whole declared random container name.
+func (c *checker) containerName(s string) string {
+	for _, rw := range c.rewrites {
+		if rw.container {
+			s = rw.re.ReplaceAllString(s, rw.repl)
+		}
+	}
+	return s
 }
 
 func (c *checker) compare(a, b *Grade, prefix string) []string {
@@ -488,6 +502,11 @@ func (c *checker) compare(a, b *Grade, prefix string) []string {
 		return append(diffs, prefix+"execution: missing execution record")
 	}
 	ea, eb := normalizeExec(a.Execution, na), normalizeExec(b.Execution, nb)
+	for _, e := range []*Execution{ea, eb} {
+		for i := range e.Services {
+			e.Services[i].Container = c.containerName(e.Services[i].Container)
+		}
+	}
 	if required := c.p.Manifest.Conformance.RequiredEnv; len(required) > 0 {
 		ea.Env, eb.Env = pick(ea.Env, required), pick(eb.Env, required)
 		for i := range ea.Services {
@@ -563,7 +582,7 @@ func normalizeExec(e *Execution, f func(string) string) *Execution {
 		for i, a := range s.Argv {
 			argv[i] = f(a)
 		}
-		n.Services = append(n.Services, Service{Name: f(s.Name), Argv: argv, Entrypoint: f(s.Entrypoint), Cwd: f(s.Cwd),
+		n.Services = append(n.Services, Service{Name: f(s.Name), Container: s.Container, Argv: argv, Entrypoint: f(s.Entrypoint), Cwd: f(s.Cwd),
 			Env: mapEnv(s.Env), Mounts: mapMounts(s.Mounts), ImageID: f(s.ImageID), ExitCode: s.ExitCode})
 	}
 	return n
