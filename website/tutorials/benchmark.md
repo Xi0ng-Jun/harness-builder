@@ -29,7 +29,7 @@ hb-host prepare --local --apply --model YOUR_MODEL
 
 ### 1.2 编写 Adapter（`adapters/my-task/`）与原始数据（`raw-data/`）
 
-Adapter 只需一个 `adapter.toml` 和可执行脚本（命令均为 `argv` 数组，不拼 shell；stdin 读入单行 JSON，stdout 输出有界单行 JSON）：
+Adapter 只需一个 `adapter.toml` 和可执行脚本（命令均为 `argv` 数组，不拼 shell；stdin 读入单行 JSON，stdout 输出有界单行 JSON；其中 `commands.prepare` 收到 `"op": "prepare"`，`commands.score` 收到 `"op": "score"`，`commands.oracle` 收到 `"op": "oracle"`）：
 
 ```toml
 # adapters/my-task/adapter.toml
@@ -184,13 +184,13 @@ hb-host experience export reviewed/experience --format jsonl
 # [判卷账号] 1. 在含 reserved 题的数据所有者项目目录先完成零模型离线验题
 (cd /srv/hb-exam/owner-project && HB_TRUSTED_NATIVE=1 hb-host plan --test)
 
-# 2. 初始化 0700 独立判卷存储域并封存完整考试包
+# 2. 初始化 0700 独立判卷存储域并封存完整考试包（若验证器为 trusted-native 需带 HB_TRUSTED_NATIVE=1）
 hb-host exam-server init --store /srv/hb-exam/domain
-EXAM_PACK_ID=$(hb-host --json exam-server pack --store /srv/hb-exam/domain --project /srv/hb-exam/owner-project | jq -r .pack)
+EXAM_PACK_ID=$(HB_TRUSTED_NATIVE=1 hb-host --json exam-server pack --store /srv/hb-exam/domain --project /srv/hb-exam/owner-project | jq -r .pack)
 
 # 3. 签发单次配对盲考授权并将一次性令牌写入受控文件（0600）
 GRANT_JSON=$(hb-host --json exam-server grant --store /srv/hb-exam/domain --pack "$EXAM_PACK_ID" --uses 1)
-GRANT_ID=$(printf '%s' "$GRANT_JSON" | jq -r .grant_id)
+GRANT_ID=$(printf '%s' "$GRANT_JSON" | jq -r .grant)
 printf '%s\n' "$(printf '%s' "$GRANT_JSON" | jq -r .token)" > /srv/shared/exam.token
 chmod 0600 /srv/shared/exam.token
 
@@ -204,8 +204,11 @@ hb-host exam-server export-public \
   --token-file /srv/shared/exam.token
 
 # 5. 启动本地 Unix Socket 独立判卷服务（也可用 stdio 模式配合受控通道）
-hb-host exam-server serve --store /srv/hb-exam/domain --socket /srv/shared/exam.sock
+HB_TRUSTED_NATIVE=1 hb-host exam-server serve --store /srv/hb-exam/domain --socket /srv/shared/exam.sock
 ```
+
+> [!NOTE]
+> 正式盲考必须由独立判卷 OS 账号运行 `exam-server`（此时 `blind = true`）；若在同一 OS 账号下做本机联调测试，需显式设置 `HB_EXAM_SAME_USER_TEST=1`，账本与结果会如实标注 `isolation = "same-user-test"` 且 `blind = false`，绝不冒充跨账号盲考。
 
 ### 3.2 跨包成对迁移实验（`fresh` vs `inherited`）
 
@@ -214,8 +217,9 @@ hb-host exam-server serve --store /srv/hb-exam/domain --socket /srv/shared/exam.
 ```sh
 cd /srv/shared/public-project
 
-# 0. 初始化本机 site.toml 并完成公开练习题离线验题（零模型调用）
+# 0. 初始化本机 site.toml，为导出的公开包生成等价性证明（当 require_conformance = true 时必做），并完成零模型离线验题
 hb-host prepare --local --apply --model YOUR_MODEL
+HB_TRUSTED_NATIVE=1 hb-host bench check --pack packs/v1 --conformance all
 HB_TRUSTED_NATIVE=1 hb-host plan --test
 
 # 1. 预览并执行 3 对独立开发轮次（可选加 --include-baseline 同时纳管 stock 基线臂）
@@ -227,8 +231,8 @@ HB_TRUSTED_NATIVE=1 hb-host --state .hb/studies/transfer study run \
 # 2. 封存各对交付物并生成盲考排程计划 ID（若步骤 1 启用了基线臂则同步加 --include-baseline）
 SEALED_EXAM_ID=$(hb-host --json --state .hb/studies/transfer study seal | jq -r .plan_id)
 
-# 3. 凭封存产出的 plan_id 提交至独立 exam-server 执行同期配对盲考
-hb-host --state .hb/studies/transfer study exam --accept-plan "$SEALED_EXAM_ID"
+# 3. 凭封存产出的 plan_id 提交至独立 exam-server 执行同期配对盲考（本机单账号联调时额外加 HB_EXAM_SAME_USER_TEST=1）
+HB_TRUSTED_NATIVE=1 hb-host --state .hb/studies/transfer study exam --accept-plan "$SEALED_EXAM_ID"
 
 # 4. 查看从账本重算的完整交付率与配对盲考结果
 hb-host --state .hb/studies/transfer study results

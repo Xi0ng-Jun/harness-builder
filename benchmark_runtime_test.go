@@ -1069,10 +1069,12 @@ pool = "pool-b"
 			t.Fatal(err)
 		}
 		clk := &rootFakeClock{now: time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)}
-		wdTicks := make(chan time.Time, 4)
+		wdTicks := make(chan time.Time)
 		releaseSecondA := make(chan struct{})
 		var mu sync.Mutex
 		poolACount := 0
+		firstBlockA := ""
+		firstArmA := ""
 		var sawWatchdogBeforeSecondStart atomic.Bool
 
 		_, err = experiment.Compare(t.Context(), p, experiment.CompareOptions{
@@ -1085,16 +1087,12 @@ pool = "pool-b"
 				mu.Lock()
 				poolACount++
 				n := poolACount
-				mu.Unlock()
 				if n == 1 {
-					go func() {
-						time.Sleep(80 * time.Millisecond)
-						clk.Advance(6500 * time.Millisecond)
-						wdTicks <- clk.Now() // fires watchdog WHILE sibling arm has NOT started yet!
-						time.Sleep(120 * time.Millisecond)
-						close(releaseSecondA)
-					}()
-				} else if n == 2 {
+					firstBlockA = blockID
+					firstArmA = arm
+				}
+				mu.Unlock()
+				if n == 2 {
 					<-releaseSecondA
 					// Check ledger already recorded skew_breach from watchdog before second arm started!
 					_, _ = ledger.Read(filepath.Join(stateWD, "ledger"), func(rec ledger.Record) error {
@@ -1104,6 +1102,23 @@ pool = "pool-b"
 						return nil
 					})
 				}
+			},
+			BoundaryHook: func(boundary, blockID, arm string) error {
+				if boundary != "after_agent_started" {
+					return nil
+				}
+				mu.Lock()
+				isFirstA := blockID == firstBlockA && arm == firstArmA
+				mu.Unlock()
+				if isFirstA {
+					clk.Advance(6500 * time.Millisecond)
+					// First unbuffered send triggers ps.CheckWatchdog() after arm 1 is deterministically marked started;
+					// second unbuffered send blocks until tick 1's CheckWatchdog() finishes persisting skew_breach.
+					wdTicks <- clk.Now()
+					wdTicks <- clk.Now()
+					close(releaseSecondA)
+				}
+				return nil
 			},
 		})
 		if err == nil || !strings.Contains(err.Error(), "INFRA_PAUSED") {
