@@ -153,7 +153,23 @@ def _summarize_stream_file(stream_path: Path, *, max_events: int | None = None, 
     return res
 
 
-def _pack_harness_tree(tf: tarfile.TarFile, hdir: Path, arc_prefix: str, dsh_stock_prod: Path | None) -> None:
+def _collect_stock_hashes(dsh_stock_prod: Path | None) -> set[str]:
+    hashes: set[str] = set()
+    if not dsh_stock_prod or not dsh_stock_prod.is_dir():
+        return hashes
+    for p in dsh_stock_prod.rglob("*"):
+        try:
+            if p.is_file() and not p.is_symlink():
+                hashes.add(hashlib.sha256(p.read_bytes()).hexdigest())
+        except OSError:
+            continue
+    return hashes
+
+
+def _pack_harness_tree(
+    tf: tarfile.TarFile, hdir: Path, arc_prefix: str,
+    dsh_stock_prod: Path | None, stock_hashes: set[str] | None = None,
+) -> None:
     if not hdir.is_dir():
         return
     stock_prod = dsh_stock_prod if (dsh_stock_prod and dsh_stock_prod.is_dir()) else None
@@ -165,12 +181,14 @@ def _pack_harness_tree(tf: tarfile.TarFile, hdir: Path, arc_prefix: str, dsh_sto
             rel = p.relative_to(hdir)
             if any(part in SKIP_DIRS for part in rel.parts) or p.suffix.lower() in SKIP_EXTS:
                 continue
+            cur_bytes = p.read_bytes()
+            if stock_hashes and hashlib.sha256(cur_bytes).hexdigest() in stock_hashes:
+                continue
             if rel.parts[0] == "product" and stock_prod is not None:
                 sub_rel = Path(*rel.parts[1:])
                 orig = stock_prod / sub_rel
-                cur_bytes = p.read_bytes()
                 if orig.is_file() and orig.read_bytes() == cur_bytes:
-                    continue  # unchanged stock DSH file; omit bloat
+                    continue
                 orig_lines = orig.read_text("utf-8", errors="replace").splitlines(True) if orig.is_file() else []
                 cur_lines = cur_bytes.decode("utf-8", errors="replace").splitlines(True)
                 diff_chunks.extend(difflib.unified_diff(
@@ -183,9 +201,13 @@ def _pack_harness_tree(tf: tarfile.TarFile, hdir: Path, arc_prefix: str, dsh_sto
         _add_bytes(tf, f"{arc_prefix}/_product_vs_stock.patch", "".join(diff_chunks).encode("utf-8"))
 
 
-def _pack_workspace_notes(tf: tarfile.TarFile, ws: Path, arc_prefix: str) -> None:
+def _pack_workspace_notes(
+    tf: tarfile.TarFile, ws: Path, arc_prefix: str,
+    stock_hashes: set[str] | None = None, max_total_bytes: int = 1_572_864,
+) -> None:
     if not ws.is_dir():
         return
+    cands: list[tuple[int, Path, Path]] = []
     for p in sorted(ws.rglob("*")):
         try:
             if not p.is_file() or p.is_symlink():
@@ -196,15 +218,29 @@ def _pack_workspace_notes(tf: tarfile.TarFile, ws: Path, arc_prefix: str) -> Non
             st_size = p.stat().st_size
             if st_size == 0 or st_size > 98304:
                 continue
-            if p.suffix.lower() in TEXT_EXTS or p.name in ("MANIFEST.md", "CLAUDE.md", "start", "Dockerfile"):
-                _add_file_if_exists(tf, p, f"{arc_prefix}/{rel.as_posix()}", max_bytes=98304)
+            if p.suffix.lower() in TEXT_EXTS or p.name in ("MANIFEST.md", "CLAUDE.md", "GUIDE.md", "start", "Dockerfile"):
+                prio = 0 if rel.parts[0] in ("experience", "research", "harness", "researcher", "tools") else 1
+                cands.append((prio, rel, p))
+        except OSError:
+            continue
+    cands.sort(key=lambda item: (item[0], item[1].as_posix()))
+    used = 0
+    for _, rel, p in cands:
+        if used >= max_total_bytes:
+            break
+        try:
+            raw = p.read_bytes()
+            if stock_hashes and hashlib.sha256(raw).hexdigest() in stock_hashes:
+                continue
+            _add_bytes(tf, f"{arc_prefix}/{rel.as_posix()}", raw)
+            used += len(raw)
         except OSError:
             continue
 
 
 def _pack_state_dir(
     tf: tarfile.TarFile, state_dir: Path, arc_prefix: str, *,
-    is_dev: bool, dsh_stock_prod: Path | None, with_rtl: bool,
+    is_dev: bool, dsh_stock_prod: Path | None, stock_hashes: set[str] | None, with_rtl: bool,
 ) -> int:
     if not state_dir.is_dir():
         return 0
@@ -218,28 +254,44 @@ def _pack_state_dir(
                 if vp.is_file() and vp.suffix == ".json":
                     _add_file_if_exists(tf, vp, f"{arc_prefix}/harness_versions/{vp.name}")
                 elif vp.is_dir():
-                    _pack_harness_tree(tf, vp, f"{arc_prefix}/harness_versions/{vp.name}", dsh_stock_prod)
+                    _pack_harness_tree(tf, vp, f"{arc_prefix}/harness_versions/{vp.name}", dsh_stock_prod, stock_hashes)
+        rroot = state_dir / "researcher/versions"
+        if rroot.is_dir():
+            for rp in sorted(rroot.iterdir()):
+                if rp.is_file() and rp.suffix == ".json":
+                    _add_file_if_exists(tf, rp, f"{arc_prefix}/researcher_versions/{rp.name}")
+                elif rp.is_dir():
+                    _pack_harness_tree(tf, rp, f"{arc_prefix}/researcher_versions/{rp.name}", dsh_stock_prod, stock_hashes)
         kroot = state_dir / "knowledge/versions"
         if kroot.is_dir():
             for kp in sorted(kroot.rglob("*")):
                 if kp.is_file() and not kp.is_symlink():
                     _add_file_if_exists(tf, kp, f"{arc_prefix}/knowledge/{kp.relative_to(kroot).as_posix()}", 98304)
+        mroot = state_dir / "frozen/materials"
+        if mroot.is_dir():
+            for mp in sorted(mroot.rglob("*")):
+                if mp.is_file() and not mp.is_symlink():
+                    _add_file_if_exists(tf, mp, f"{arc_prefix}/frozen_materials/{mp.relative_to(mroot).as_posix()}", 98304)
         sroot = state_dir / "sessions"
         if sroot.is_dir():
             for sp in sorted(sroot.glob("s*")):
-                for fn in ("record.json", "usage.json", "brief.md"):
+                for fn in ("record.json", "usage.json", "brief.md", "BRIEF.md"):
                     _add_file_if_exists(tf, sp / fn, f"{arc_prefix}/sessions/{sp.name}/{fn}", 65536)
-        _pack_workspace_notes(tf, state_dir / "workspace", f"{arc_prefix}/workspace")
+        _pack_workspace_notes(tf, state_dir / "workspace", f"{arc_prefix}/workspace", stock_hashes)
+        stream_files: list[Path] = []
         ws_sess = state_dir / "workspace/sessions"
         if ws_sess.is_dir():
-            digests = [
-                _summarize_stream_file(fp, max_events=220)
-                for fp in sorted(ws_sess.iterdir())
+            stream_files.extend(
+                fp for fp in sorted(ws_sess.iterdir())
                 if fp.is_file() and fp.suffix in (".jsonl", ".ndjson")
-            ]
-            if digests:
-                _add_bytes(tf, f"{arc_prefix}/dev_session_streams_digest.json",
-                           (json.dumps(digests, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+            )
+        dsh_sess = state_dir / "workspace/.home/.dsh"
+        if dsh_sess.is_dir():
+            stream_files.extend(sorted(p for p in dsh_sess.rglob("*.jsonl") if p.is_file())[:12])
+        if stream_files:
+            digests = [_summarize_stream_file(fp, max_events=220) for fp in stream_files]
+            _add_bytes(tf, f"{arc_prefix}/dev_session_streams_digest.json",
+                       (json.dumps(digests, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
 
     runs_dir = state_dir / "dev/runs"
     if not runs_dir.is_dir():
@@ -293,57 +345,121 @@ def _pack_state_dir(
     return len(rows)
 
 
-def export_experiment_chunks(
-    exp_root: Path, out_dir: Path, *,
-    only: list[str] | None = None, max_lines: int = 240,
-    line_width: int = 240, with_rtl: bool = False,
-) -> dict:
-    if not 20 <= max_lines <= 250:
-        raise ValueError("--max-lines must be between 20 and 250")
+def _pack_one_exp_root(
+    tf: tarfile.TarFile, exp_root: Path, root_prefix: str, *,
+    only: list[str] | None, with_rtl: bool,
+) -> tuple[list[str], int]:
     pf_path = exp_root / "PREFLIGHT.json"
-    if not pf_path.is_file():
-        raise RuntimeError(f"Missing {pf_path}")
-    manifest = json.loads(pf_path.read_text("utf-8"))
-    dsh_stock_prod = exp_root / "shared/dsh-v0-stock/product"
+    tf_path = exp_root / "TRANSFER_PREFLIGHT.json"
+    if not pf_path.is_file() and not tf_path.is_file():
+        raise RuntimeError(f"Neither PREFLIGHT.json nor TRANSFER_PREFLIGHT.json found in {exp_root}")
 
-    tar_buf = io.BytesIO()
+    pfx = f"{root_prefix}/" if root_prefix else ""
+    dsh_stock_prod = exp_root / "shared/dsh-v0-stock/product"
+    stock_hashes = _collect_stock_hashes(dsh_stock_prod)
+
+    for top_fn in ("PREFLIGHT.json", "TRANSFER_PREFLIGHT.json", "WEEKEND_QUEUE.json"):
+        _add_file_if_exists(tf, exp_root / top_fn, f"{pfx}{top_fn}")
+    if (exp_root / "logs").is_dir():
+        for lp in sorted((exp_root / "logs").glob("*.log")):
+            _add_file_if_exists(tf, lp, f"{pfx}logs/{lp.name}", max_bytes=98304)
+    for aux_dir in ("stage1_exports", "stage1_memory_pack"):
+        ad = exp_root / aux_dir
+        if ad.is_dir():
+            for ap in sorted(ad.rglob("*")):
+                if ap.is_file() and not ap.is_symlink():
+                    _add_file_if_exists(tf, ap, f"{pfx}{aux_dir}/{ap.relative_to(ad).as_posix()}", max_bytes=131072)
+
+    packed_labels: list[str] = []
     total_runs = 0
-    selected = only or list((manifest.get("experiments") or {}).keys())
-    with tarfile.open(fileobj=tar_buf, mode="w") as tf:
-        _add_file_if_exists(tf, pf_path, "PREFLIGHT.json")
-        _add_file_if_exists(tf, exp_root / "TRANSFER_PREFLIGHT.json", "TRANSFER_PREFLIGHT.json")
-        if (exp_root / "logs").is_dir():
-            for lp in sorted((exp_root / "logs").glob("*.log")):
-                _add_file_if_exists(tf, lp, f"logs/{lp.name}", max_bytes=65536)
+
+    if pf_path.is_file():
+        manifest = json.loads(pf_path.read_text("utf-8"))
+        selected = only or list((manifest.get("experiments") or {}).keys())
         for key in selected:
             e = (manifest.get("experiments") or {}).get(key)
             if not e:
                 continue
+            packed_labels.append(f"{root_prefix}:{key}" if root_prefix else key)
             if e["kind"] == "baseline":
                 for part in ("practice", "exam"):
                     for fn in ("scenario.json", "site.json", "evaluation.toml"):
-                        _add_file_if_exists(tf, Path(e[part]["scenario"]) / fn, f"experiments/{key}/{part}-scenario/{fn}")
+                        _add_file_if_exists(tf, Path(e[part]["scenario"]) / fn, f"{pfx}experiments/{key}/{part}-scenario/{fn}")
                     total_runs += _pack_state_dir(
-                        tf, Path(e[part]["state"]), f"experiments/{key}/{part}-state",
-                        is_dev=False, dsh_stock_prod=dsh_stock_prod, with_rtl=with_rtl,
+                        tf, Path(e[part]["state"]), f"{pfx}experiments/{key}/{part}-state",
+                        is_dev=False, dsh_stock_prod=dsh_stock_prod, stock_hashes=stock_hashes, with_rtl=with_rtl,
                     )
             else:
                 for fn in ("scenario.json", "site.json", "evaluation.toml"):
-                    _add_file_if_exists(tf, Path(e["dev"]["scenario"]) / fn, f"experiments/{key}/dev-scenario/{fn}")
+                    _add_file_if_exists(tf, Path(e["dev"]["scenario"]) / fn, f"{pfx}experiments/{key}/dev-scenario/{fn}")
                 exp_harness = Path(e["dev"]["scenario"]).parent / "exported/harness"
-                _pack_harness_tree(tf, exp_harness, f"experiments/{key}/exported_harness", dsh_stock_prod)
+                _pack_harness_tree(tf, exp_harness, f"{pfx}experiments/{key}/exported_harness", dsh_stock_prod, stock_hashes)
                 total_runs += _pack_state_dir(
-                    tf, Path(e["dev"]["state"]), f"experiments/{key}/dev-state",
-                    is_dev=True, dsh_stock_prod=dsh_stock_prod, with_rtl=with_rtl,
+                    tf, Path(e["dev"]["state"]), f"{pfx}experiments/{key}/dev-state",
+                    is_dev=True, dsh_stock_prod=dsh_stock_prod, stock_hashes=stock_hashes, with_rtl=with_rtl,
                 )
                 total_runs += _pack_state_dir(
-                    tf, Path(e["practice_eval_state"]), f"experiments/{key}/practice-eval-state",
-                    is_dev=False, dsh_stock_prod=dsh_stock_prod, with_rtl=with_rtl,
+                    tf, Path(e["practice_eval_state"]), f"{pfx}experiments/{key}/practice-eval-state",
+                    is_dev=False, dsh_stock_prod=dsh_stock_prod, stock_hashes=stock_hashes, with_rtl=with_rtl,
                 )
                 total_runs += _pack_state_dir(
-                    tf, Path(e["exam_state"]), f"experiments/{key}/exam-state",
-                    is_dev=False, dsh_stock_prod=dsh_stock_prod, with_rtl=with_rtl,
+                    tf, Path(e["exam_state"]), f"{pfx}experiments/{key}/exam-state",
+                    is_dev=False, dsh_stock_prod=dsh_stock_prod, stock_hashes=stock_hashes, with_rtl=with_rtl,
                 )
+
+    if tf_path.is_file() and not only:
+        tm = json.loads(tf_path.read_text("utf-8"))
+        for pkey in sorted((tm.get("pairs") or {}).keys()):
+            for arm in ("control", "treatment"):
+                cell = (tm["pairs"][pkey] or {}).get(arm)
+                if not cell:
+                    continue
+                tlabel = f"{pkey}/{arm}"
+                packed_labels.append(f"{root_prefix}:{tlabel}" if root_prefix else tlabel)
+                t_arc = f"{pfx}transfer/{pkey}/{arm}"
+                for fn in ("scenario.json", "site.json", "evaluation.toml"):
+                    _add_file_if_exists(tf, Path(cell["scenario"]) / fn, f"{t_arc}/dev-scenario/{fn}")
+                exp_harness = Path(cell["scenario"]).parent / "exported/harness"
+                _pack_harness_tree(tf, exp_harness, f"{t_arc}/exported_harness", dsh_stock_prod, stock_hashes)
+                total_runs += _pack_state_dir(
+                    tf, Path(cell["state"]), f"{t_arc}/dev-state",
+                    is_dev=True, dsh_stock_prod=dsh_stock_prod, stock_hashes=stock_hashes, with_rtl=with_rtl,
+                )
+                p_eval_st = cell.get("practice_eval_state")
+                if p_eval_st:
+                    total_runs += _pack_state_dir(
+                        tf, Path(p_eval_st), f"{t_arc}/practice-eval-state",
+                        is_dev=False, dsh_stock_prod=dsh_stock_prod, stock_hashes=stock_hashes, with_rtl=with_rtl,
+                    )
+                total_runs += _pack_state_dir(
+                    tf, Path(cell["exam_state"]), f"{t_arc}/exam-state",
+                    is_dev=False, dsh_stock_prod=dsh_stock_prod, stock_hashes=stock_hashes, with_rtl=with_rtl,
+                )
+
+    return packed_labels, total_runs
+
+
+def export_experiment_chunks(
+    exp_root: Path, out_dir: Path, *,
+    extra_exp_roots: list[Path] | None = None,
+    only: list[str] | None = None, max_lines: int = 240,
+    line_width: int = 800, with_rtl: bool = False,
+) -> dict:
+    if not 20 <= max_lines <= 250:
+        raise ValueError("--max-lines must be between 20 and 250")
+    roots = [exp_root.resolve()] + [Path(p).expanduser().resolve() for p in (extra_exp_roots or [])]
+    multi = len(roots) > 1
+
+    tar_buf = io.BytesIO()
+    selected: list[str] = []
+    total_runs = 0
+    with tarfile.open(fileobj=tar_buf, mode="w") as tf:
+        for r in roots:
+            lbls, n_runs = _pack_one_exp_root(
+                tf, r, (r.name if multi else ""), only=only, with_rtl=with_rtl,
+            )
+            selected.extend(lbls)
+            total_runs += n_runs
 
     raw_tar = tar_buf.getvalue()
     xz_bytes = lzma.compress(raw_tar, format=lzma.FORMAT_XZ, preset=9 | lzma.PRESET_EXTREME)

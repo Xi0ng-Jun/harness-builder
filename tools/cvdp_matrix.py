@@ -869,8 +869,10 @@ def cmd_report(args):
 def cmd_export_bundle(args):
     exp_root, _, _, _ = resolve_paths(args)
     out_dir = Path(args.out_dir or (exp_root / "export_chunks")).resolve()
+    extras = [Path(p).expanduser().resolve() for p in (args.extra_exp_root or [])]
     res = export_experiment_chunks(
         exp_root, out_dir,
+        extra_exp_roots=extras,
         only=args.only, max_lines=args.max_lines,
         line_width=args.line_width, with_rtl=args.with_rtl,
     )
@@ -967,10 +969,11 @@ def main():
     sub.add_parser("report", help="Print full Practice Pass@1, Exam Mean±Std, Exam Pass@3, versions, and invalid breakdown")
 
     p_exp = sub.add_parser("export-bundle", help="Compress & split fine-grained experiment details into <=250-line text chunks")
+    p_exp.add_argument("--extra-exp-root", action="append", default=[], help="Additional exp-root(s) to pack together (e.g. ~/hb_cvdp_s1)")
     p_exp.add_argument("--out-dir", default=None, help="Output folder for chunk files (default: <exp-root>/export_chunks)")
     p_exp.add_argument("--only", nargs="+", choices=tuple(EXPERIMENTS.keys()), default=None, help="Optional subset of experiments")
     p_exp.add_argument("--max-lines", type=int, default=240, help="Maximum lines per text chunk (default: 240, max: 250)")
-    p_exp.add_argument("--line-width", type=int, default=240, help="Base64 characters per payload line (default: 240)")
+    p_exp.add_argument("--line-width", type=int, default=800, help="Base64 characters per payload line (default: 800)")
     p_exp.add_argument("--with-rtl", action="store_true", help="Also pack every run's submitted .v/.sv RTL files")
 
     p_imp = sub.add_parser("import-bundle", help="Verify, reassemble, and extract chunked text files back into a local folder")
