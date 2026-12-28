@@ -295,6 +295,9 @@ func run(args []string) error {
 }
 
 func main() {
+	if code, handled := bridgeCLI(os.Args[1:]); handled {
+		os.Exit(code)
+	}
 	if code, handled := hbMain(); handled {
 		os.Exit(code)
 	}
