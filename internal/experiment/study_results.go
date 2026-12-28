@@ -604,6 +604,12 @@ func studyResults(registration, sealed, sitting Object) (Object, error) {
 		"exam":        examValue,
 		"next_action": "review_results",
 	}
+	if sealed["mode"] == "benchmark" {
+		result["mode"] = "benchmark"
+		if sitting != nil && sitting["paired_report"] != nil {
+			result["paired_report"] = sitting["paired_report"]
+		}
+	}
 	if transfer {
 		result["arms"] = methods
 		paired, err := studyPaired(rows, sitting)

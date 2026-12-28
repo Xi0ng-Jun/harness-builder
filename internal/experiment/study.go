@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"harness-builder/internal/benchmark"
 	"harness-builder/internal/identity"
 	"harness-builder/internal/ledger"
 	"harness-builder/internal/plan"
@@ -58,6 +59,7 @@ func validateStudyTool(p *plan.Plan, tool string) error {
 type StudyOptions struct {
 	Root, Action, Accept, Experience, Researcher, CompareTool, Version string
 	Pairs                                                              int
+	IncludeBaseline                                                    bool
 	MinDelta, MaxRequests                                              any
 	Method                                                             func(string) (Object, error)
 }
@@ -161,6 +163,17 @@ func (o StudyOptions) proposal(p *plan.Plan, prior Object) (Object, error) {
 	if maxRequests, ok := o.MaxRequests.(int); ok && maxRequests < 0 {
 		return nil, errors.New("expected a nonnegative request threshold")
 	}
+	if !p.IsBenchmark() && o.IncludeBaseline {
+		return nil, errors.New("--include-baseline applies only to mode = \"benchmark\" studies")
+	}
+	if p.IsBenchmark() {
+		if err := p.CheckBenchmarkConformance(); err != nil {
+			return nil, err
+		}
+		if p.Project.Protocol == nil {
+			return nil, errors.New("PROTOCOL_INVALID: configure [benchmark] protocol in project.toml before running a benchmark study")
+		}
+	}
 	rounds, transfer, _, err := planStudyRounds(p, o, prior)
 	if err != nil {
 		return nil, err
@@ -178,6 +191,11 @@ func (o StudyOptions) proposal(p *plan.Plan, prior Object) (Object, error) {
 	}
 	budget["wall_seconds"] = first.Experiment["seconds"]
 	data := Object{"state": o.Root, "rounds": rounds, "inputs": p.Inputs, "models": p.Summary["models"], "budget_per_round": budget, "missing": "count as undelivered, no score", "min_delta": o.MinDelta, "max_requests": o.MaxRequests}
+	if p.IsBenchmark() {
+		incBase := o.IncludeBaseline || prior["include_baseline"] == true
+		data["mode"] = benchmark.ProjectMode
+		data["include_baseline"] = incBase
+	}
 	maps.Copy(data, transfer)
 	id, err := identity.Digest(data)
 	if err != nil {
@@ -279,7 +297,7 @@ func (o StudyOptions) stage(ctx context.Context, dest *Session, reg Object, mark
 }
 
 func Study(ctx context.Context, p *plan.Plan, o StudyOptions) (Object, error) {
-	if o.Action != "plan" && o.Action != "run" && (o.Experience != "" || o.Researcher != "" || o.CompareTool != "") {
+	if o.Action != "plan" && o.Action != "run" && (o.Experience != "" || o.Researcher != "" || o.CompareTool != "" || o.IncludeBaseline) {
 		return nil, errors.New("transfer and compare-tool options apply only to study plan and run")
 	}
 	if err := studyLocation(p, o.Root); err != nil {
@@ -370,7 +388,7 @@ func Study(ctx context.Context, p *plan.Plan, o StudyOptions) (Object, error) {
 			return nil, errors.New("PLAN_CHANGED: confirm study plan")
 		}
 		reg = proposal
-		if os.Getenv("HB_TRUSTED_NATIVE") != "1" {
+		if p.Project.RequiresTrustedNative() && os.Getenv("HB_TRUSTED_NATIVE") != "1" {
 			return nil, errors.New("set HB_TRUSTED_NATIVE=1 to allow host execution")
 		}
 		if len(p.Project.Station.LaunchIssues()) != 0 {

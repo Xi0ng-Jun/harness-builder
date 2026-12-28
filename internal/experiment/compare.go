@@ -25,7 +25,8 @@ import (
 type CompareOptions struct {
 	State      string
 	Action     string // plan | run | status | results
-	Spec       string // comparisons.toml path
+	Spec       string // comparisons.toml path or sealed study root / deliveries/manifest.json
+	Split      string // optional split override ("practice" | "replay") when reading a sealed study manifest
 	AcceptPlan string
 	AckSkew    string // BLOCK_ID
 	Operator   string
@@ -120,6 +121,9 @@ func resolveArmSourceDir(rawPath string) (string, error) {
 			return subHarness, nil
 		}
 	}
+	if err := verifyIfInsideStudyVersions(real); err != nil {
+		return "", err
+	}
 	return real, nil
 }
 
@@ -137,11 +141,7 @@ func resolveComparePreview(p *plan.Plan, opts CompareOptions) (*resolvedCompareP
 		return nil, err
 	}
 	pack := p.Project.Pack
-	cmpSpec, err := benchmark.LoadComparisonSpec(opts.Spec)
-	if err != nil {
-		return nil, err
-	}
-	specReal, err := resolveRealAllowMissing(opts.Spec)
+	cmpSpec, specReal, err := loadCompareSpecOrSealedStudy(p, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -158,14 +158,14 @@ func resolveComparePreview(p *plan.Plan, opts CompareOptions) (*resolvedCompareP
 	case benchmark.SplitPractice:
 		tasks = slices.Clone(pack.Lock.Split[benchmark.SplitPractice])
 	case benchmark.SplitReplay:
-		if pack.Lock.Scope != benchmark.ScopeReplay || pack.Lock.Blind {
-			return nil, errors.New("REPLAY_UNAUTHORIZED: split = \"replay\" requires an unblinded derived replay pack (scope = \"replay\", blind = false)")
+		if !allowDerivedReplayPack(pack, "compare") {
+			return nil, errors.New("REPLAY_UNAUTHORIZED: split = \"replay\" requires an unblinded derived replay pack (scope = \"replay\", previously_used = true, blind = false)")
 		}
 		for _, t := range pack.Lock.Tasks {
 			tasks = append(tasks, t.ID)
 		}
 	default:
-		return nil, fmt.Errorf("COMPARISON_INVALID: unsupported split %q", cmpSpec.Split)
+		return nil, fmt.Errorf("COMPARISON_INVALID: unsupported split %q; compare only permits non-blind practice or replay (never reserved)", cmpSpec.Split)
 	}
 	if len(tasks) == 0 {
 		return nil, fmt.Errorf("COMPARISON_INVALID: no tasks available in split %q", cmpSpec.Split)
@@ -746,7 +746,7 @@ func runCompare(ctx context.Context, p *plan.Plan, opts CompareOptions) (Object,
 		return nil, fmt.Errorf("PLAN_CHANGED: project configuration changed since compare plan %s was frozen", meta.PlanID)
 	}
 	if strings.TrimSpace(opts.Spec) != "" {
-		specReal, rErr := resolveRealAllowMissing(opts.Spec)
+		specReal, rErr := resolveCompareSpecFilePath(opts.Spec)
 		if rErr != nil {
 			return nil, fmt.Errorf("COMPARISON_INVALID: %w", rErr)
 		}
@@ -1008,4 +1008,153 @@ func resultsCompare(p *plan.Plan, opts CompareOptions) (Object, error) {
 		res["previously_used"] = true
 	}
 	return wire(res)
+}
+
+func resolveCompareSpecFilePath(rawSpec string) (string, error) {
+	real, err := resolveRealAllowMissing(rawSpec)
+	if err != nil {
+		return "", err
+	}
+	if info, sErr := os.Lstat(real); sErr == nil && info.IsDir() {
+		cand := filepath.Join(real, "deliveries", "manifest.json")
+		if mInfo, mErr := os.Lstat(cand); mErr == nil && mInfo.Mode().IsRegular() {
+			return cand, nil
+		}
+		return "", fmt.Errorf("study directory %s is not sealed or has no deliveries/manifest.json", rawSpec)
+	}
+	return real, nil
+}
+
+func verifyIfInsideStudyVersions(realArmDir string) error {
+	versionsDir := filepath.Dir(realArmDir)
+	harnessDir := filepath.Dir(versionsDir)
+	if filepath.Base(versionsDir) != "versions" || filepath.Base(harnessDir) != "harness" {
+		return nil
+	}
+	studyRoot := filepath.Dir(harnessDir)
+	if _, err := os.Lstat(filepath.Join(studyRoot, "deliveries", "manifest.json")); err != nil {
+		return nil
+	}
+	_, err := verifySealedStudyDeliveries(studyRoot)
+	return err
+}
+
+func verifySealedStudyDeliveries(studyRoot string) (Object, error) {
+	h, err := studySession(nil, studyRoot).studyLog()
+	if err != nil {
+		return nil, fmt.Errorf("PLAN_CHANGED: unreadable sealed study ledger: %w", err)
+	}
+	reg, sealed := h.last["study_registered"], h.last["study_sealed"]
+	if reg == nil || sealed == nil || sealed["registration"] != reg["plan_id"] {
+		return nil, errors.New("COMPARISON_INVALID: study must be sealed before reading its delivery manifest")
+	}
+	manifestPath := filepath.Join(studyRoot, "deliveries", "manifest.json")
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return nil, fmt.Errorf("PLAN_CHANGED: missing sealed study delivery manifest: %w", err)
+	}
+	val, err := identity.Decode(raw)
+	manifest, ok := val.(Object)
+	if err != nil || !ok || manifest["kind"] != "study_delivery_manifest" {
+		return nil, errors.New("PLAN_CHANGED: invalid sealed study delivery manifest")
+	}
+	start, _ := sealed["start"].(Object)
+	if !sameStudy(manifest["deliveries"], sealed["deliveries"]) || (start != nil && !sameStudy(manifest["comparisons"], start["comparisons"])) {
+		return nil, errors.New("PLAN_CHANGED: sealed study delivery manifest disagrees with study ledger")
+	}
+	delivList, _ := manifest["deliveries"].([]any)
+	for _, item := range delivList {
+		d, _ := item.(Object)
+		if d["delivered"] != true {
+			continue
+		}
+		ver, _ := d["version"].(string)
+		wantHash, _ := d["hash"].(string)
+		relDir, _ := d["harness_dir"].(string)
+		absDir := filepath.Join(studyRoot, filepath.FromSlash(relDir))
+		gotHash, tErr := identity.Tree(absDir)
+		if tErr != nil || gotHash != wantHash || !validMeta(absDir, ver, wantHash) {
+			return nil, fmt.Errorf("PLAN_CHANGED: sealed study version %s (%s) tampered after seal", ver, d["id"])
+		}
+	}
+	return manifest, nil
+}
+
+func loadCompareSpecOrSealedStudy(p *plan.Plan, opts CompareOptions) (*benchmark.ComparisonSpec, string, error) {
+	specReal, err := resolveCompareSpecFilePath(opts.Spec)
+	if err != nil {
+		return nil, "", fmt.Errorf("COMPARISON_INVALID: %w", err)
+	}
+	if strings.HasSuffix(strings.ToLower(specReal), ".json") {
+		raw, rErr := os.ReadFile(specReal)
+		if rErr != nil {
+			return nil, "", fmt.Errorf("COMPARISON_INVALID: %w", rErr)
+		}
+		val, dErr := identity.Decode(raw)
+		if obj, ok := val.(Object); dErr == nil && ok && obj["kind"] == "study_delivery_manifest" {
+			studyRoot := filepath.Dir(filepath.Dir(specReal))
+			manifest, vErr := verifySealedStudyDeliveries(studyRoot)
+			if vErr != nil {
+				return nil, "", vErr
+			}
+			split := strings.TrimSpace(opts.Split)
+			if split == "" {
+				split = benchmark.SplitPractice
+			}
+			if split == benchmark.SplitReserved {
+				return nil, "", errors.New("RESERVED_FORBIDDEN: compare cannot access reserved tasks from a sealed study; only practice or authorized replay packs are permitted")
+			}
+			if split != benchmark.SplitPractice && split != benchmark.SplitReplay {
+				return nil, "", fmt.Errorf("COMPARISON_INVALID: unsupported split %q", split)
+			}
+			prod, _ := manifest["product"].(string)
+			if prod == "" {
+				prod = benchmarkDefaultSolverProductID(p)
+			}
+			byID := map[string]string{}
+			for _, item := range manifest["deliveries"].([]any) {
+				d := item.(Object)
+				if d["delivered"] == true {
+					id, _ := d["id"].(string)
+					rel, _ := d["harness_dir"].(string)
+					byID[id] = filepath.Join(studyRoot, filepath.FromSlash(rel))
+				}
+			}
+			rawComps, _ := manifest["comparisons"].([]any)
+			if len(rawComps) == 0 {
+				return nil, "", errors.New("COMPARISON_INVALID: sealed study has no complete delivered pairs to compare")
+			}
+			var arms []benchmark.Arm
+			seenArm := map[string]bool{}
+			var comps []benchmark.Comparison
+			for _, rc := range rawComps {
+				co := rc.(Object)
+				cid, _ := co["id"].(string)
+				cpool, _ := co["pool"].(string)
+				var cArms []string
+				for _, ra := range co["arms"].([]any) {
+					aid := fmt.Sprint(ra)
+					cArms = append(cArms, aid)
+					if !seenArm[aid] {
+						hDir, ok := byID[aid]
+						if !ok {
+							return nil, "", fmt.Errorf("COMPARISON_INVALID: sealed study comparison %s references missing arm %s", cid, aid)
+						}
+						seenArm[aid] = true
+						arms = append(arms, benchmark.Arm{ID: aid, Product: prod, Harness: hDir, HarnessPath: hDir})
+					}
+				}
+				comps = append(comps, benchmark.Comparison{ID: cid, Pool: cpool, Arms: cArms})
+			}
+			return &benchmark.ComparisonSpec{Split: split, Arms: arms, Comparisons: comps}, specReal, nil
+		}
+	}
+	cmpSpec, err := benchmark.LoadComparisonSpec(opts.Spec)
+	if err != nil {
+		return nil, "", err
+	}
+	if opts.Split != "" && opts.Split != cmpSpec.Split {
+		return nil, "", fmt.Errorf("COMPARISON_INVALID: Split %q disagrees with spec split %q", opts.Split, cmpSpec.Split)
+	}
+	return cmpSpec, specReal, nil
 }

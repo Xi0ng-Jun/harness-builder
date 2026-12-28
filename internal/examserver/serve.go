@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 
+	"harness-builder/internal/benchmark"
 	"harness-builder/internal/examproto"
 	"harness-builder/internal/identity"
 	"harness-builder/internal/plan"
@@ -98,32 +99,37 @@ type upload struct {
 }
 
 type session struct {
-	srv         *Server
-	domain      examproto.Domain
-	peerUID     int
-	hasPeer     bool
-	clientNonce string
-	serverNonce string
-	helloDone   bool
-	grant       Grant
-	meta        PackMeta
-	authed      bool
-	uploads     map[string]*upload
+	srv          *Server
+	domain       examproto.Domain
+	peerUID      int
+	hasPeer      bool
+	examProtocol string
+	clientNonce  string
+	serverNonce  string
+	helloDone    bool
+	grant        Grant
+	meta         PackMeta
+	authed       bool
+	uploads      map[string]*upload
 }
 
 func (h *session) Handle(ctx context.Context, req examproto.Request, emit func(examproto.SignedRecord) error) (any, error) {
 	switch req.Type {
 	case examproto.TypeHello:
 		r := req.Body.(examproto.HelloRequest)
+		if r.ExamProtocol != "" && r.ExamProtocol != examproto.ExamProtocolBenchmarkV1 {
+			return nil, examproto.Errorf(examproto.CodeProtocol, "unsupported exam_protocol %q", r.ExamProtocol)
+		}
 		sn, err := examproto.NewNonce()
 		if err != nil {
 			return nil, err
 		}
-		h.clientNonce, h.serverNonce, h.helloDone = r.ClientNonce, sn, true
+		h.clientNonce, h.serverNonce, h.examProtocol, h.helloDone = r.ClientNonce, sn, r.ExamProtocol, true
 		ok := examproto.HelloOK{
-			Engine:      EngineVersion,
-			Domain:      h.domain,
-			ServerNonce: sn,
+			Engine:       EngineVersion,
+			ExamProtocol: r.ExamProtocol,
+			Domain:       h.domain,
+			ServerNonce:  sn,
 		}
 		if err := examproto.SignHello(h.srv.Store.Key, &ok, r.ClientNonce); err != nil {
 			return nil, err
@@ -144,6 +150,12 @@ func (h *session) Handle(ctx context.Context, req examproto.Request, emit func(e
 		meta, err := h.srv.Store.LoadPack(g.Pack)
 		if err != nil {
 			return nil, examproto.Errorf(examproto.CodeInternal, "pack unavailable")
+		}
+		if meta.Mode == benchmark.ProjectMode && h.examProtocol != examproto.ExamProtocolBenchmarkV1 {
+			return nil, examproto.Errorf(examproto.CodeProtocol, "benchmark pack requires exam_protocol %q", examproto.ExamProtocolBenchmarkV1)
+		}
+		if meta.Mode == "" && h.examProtocol != "" {
+			return nil, examproto.Errorf(examproto.CodeProtocol, "pack does not support exam_protocol %q", h.examProtocol)
 		}
 		h.grant, h.meta, h.authed = g, meta, true
 		return examproto.AuthOK{
@@ -256,7 +268,7 @@ func (h *session) startExam(r examproto.StartRequest) (any, error) {
 		}
 		// Check the whole request against the approved frozen pack before
 		// any approval or use is consumed.
-		purpose, err := validateStart(h.meta, r)
+		purpose, err := validateStartForPack(h.meta, h.examProtocol, r)
 		if err != nil {
 			return err
 		}

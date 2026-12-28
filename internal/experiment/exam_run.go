@@ -9,10 +9,12 @@ import (
 	"slices"
 	"strings"
 
+	"harness-builder/internal/benchmark"
 	"harness-builder/internal/exam"
 	"harness-builder/internal/examproto"
 	"harness-builder/internal/identity"
 	"harness-builder/internal/ledger"
+	"harness-builder/internal/plan"
 )
 
 type localExamState struct {
@@ -151,23 +153,31 @@ func (s *Session) RunExam(ctx context.Context, common Object, closeOnly bool) (O
 				return nil, errors.New("DELIVERY_REQUIRED: experiment has not passed a delivery check")
 			}
 			examID := fmt.Sprintf("x%04d", len(st.sittings)+1)
-			v0Hash, _ := s.Plan.Inputs["harness"].(string)
-			objects := []any{
-				Object{"name": "delivered", "version": st.deliveredVer, "hash": st.deliveredHsh},
-				Object{"name": "baseline", "version": "v0", "hash": v0Hash},
-			}
-			if s.Plan.Project.Exam.WithoutModel {
-				objects = append(objects, Object{"name": "delivered-without-model", "version": st.deliveredVer, "hash": st.deliveredHsh, "model": false})
-			}
-			start = Object{
-				"exam":            examID,
-				"objects":         objects,
-				"tasks":           s.Plan.Project.ExamTasks(),
-				"settings":        s.Plan.Inputs["exam"],
-				"limits":          s.Plan.Inputs["limits"],
-				"solver_model":    s.Plan.Project.Agent.Model,
-				"solver_settings": s.Plan.Inputs["settings"],
-				"scenario_hash":   sceneHash,
+			if s.Plan.IsBenchmark() {
+				var bErr error
+				start, bErr = BuildBenchmarkExamStart(s.Plan, examID, st.deliveredVer, st.deliveredHsh)
+				if bErr != nil {
+					return nil, bErr
+				}
+			} else {
+				v0Hash, _ := s.Plan.Inputs["harness"].(string)
+				objects := []any{
+					Object{"name": "delivered", "version": st.deliveredVer, "hash": st.deliveredHsh},
+					Object{"name": "baseline", "version": "v0", "hash": v0Hash},
+				}
+				if s.Plan.Project.Exam.WithoutModel {
+					objects = append(objects, Object{"name": "delivered-without-model", "version": st.deliveredVer, "hash": st.deliveredHsh, "model": false})
+				}
+				start = Object{
+					"exam":            examID,
+					"objects":         objects,
+					"tasks":           s.Plan.Project.ExamTasks(),
+					"settings":        s.Plan.Inputs["exam"],
+					"limits":          s.Plan.Inputs["limits"],
+					"solver_model":    s.Plan.Project.Agent.Model,
+					"solver_settings": s.Plan.Inputs["settings"],
+					"scenario_hash":   sceneHash,
+				}
 			}
 		}
 	}
@@ -220,9 +230,13 @@ func (s *Session) RunExam(ctx context.Context, common Object, closeOnly bool) (O
 		if err != nil {
 			return nil, err
 		}
+		planPayload := Object{"plan_id": s.Plan.ID, "purpose": purpose, "binding": binding["digest"], "pack": eb["pack"]}
+		if s.Plan.IsBenchmark() {
+			planPayload["exam_protocol"] = examproto.ExamProtocolBenchmarkV1
+		}
 		if err := cli.conn.Call(ctx, examproto.TypeStart, examproto.StartRequest{
 			Request: "req-" + reqDigest[:24],
-			Plan:    Object{"plan_id": s.Plan.ID, "purpose": purpose, "binding": binding["digest"], "pack": eb["pack"]},
+			Plan:    planPayload,
 			Start:   start,
 		}, &started); err != nil {
 			return nil, err
@@ -235,13 +249,17 @@ func (s *Session) RunExam(ctx context.Context, common Object, closeOnly bool) (O
 		for k, v := range start {
 			recorded[k] = v
 		}
-		recorded["backend"] = Object{
+		beObj := Object{
 			"fingerprint": cli.fp,
 			"exam_ref":    examRef,
 			"isolation":   cli.domain,
 			"server_seq":  started.Record["server_seq"],
 			"sig":         started.Sig,
 		}
+		if cli.sharedDocker {
+			beObj["shared_docker"] = true
+		}
+		recorded["backend"] = beObj
 		if err := s.append(event{"exam_started", recorded}); err != nil {
 			return nil, err
 		}
@@ -300,6 +318,28 @@ func (s *Session) RunExam(ctx context.Context, common Object, closeOnly bool) (O
 		final, _ := finSR.Record["final"].(Object)
 		if finSR.Record["kind"] != kind || final == nil {
 			return nil, fmt.Errorf("exam server returned malformed %s", kind)
+		}
+		if isBenchmarkExamStart(start) {
+			protoFailed, _ := final["protocol_failed"].(bool)
+			var protoReasons []string
+			if rawReasons, ok := final["protocol_reasons"].([]any); ok {
+				for _, item := range rawReasons {
+					if str, ok := item.(string); ok {
+						protoReasons = append(protoReasons, str)
+					}
+				}
+			}
+			legacyRes, pairedRep, settled, planned, vErr := VerifyAndSummarizeBenchmarkExam(start, mirrored, protoFailed, protoReasons)
+			if vErr != nil {
+				return nil, fmt.Errorf("benchmark exam verification failed: %w", vErr)
+			}
+			if kind == "exam_finished" && settled != planned {
+				return nil, errors.New("exam server finished with unsettled benchmark slots")
+			}
+			if !sameStudy(legacyRes, final["results"]) || !sameStudy(pairedRep, final["paired_report"]) {
+				return nil, errors.New("exam results mismatch server signed benchmark summary")
+			}
+			return final, nil
 		}
 		recomputed, err := exam.Results(start, mirrored)
 		if err != nil || !sameStudy(recomputed, final["results"]) {
@@ -407,4 +447,113 @@ func stripExamEnv(env []string) []string {
 		out = append(out, e)
 	}
 	return out
+}
+
+// BuildBenchmarkExamStart constructs the deterministic paired exam start
+// payload for a delivered single benchmark experiment.
+func BuildBenchmarkExamStart(p *plan.Plan, examID, deliveredVer, deliveredHash string) (Object, error) {
+	if p == nil || !p.IsBenchmark() {
+		return nil, errors.New("BENCHMARK_CONFIG: BuildBenchmarkExamStart requires a benchmark plan")
+	}
+	if p.Project.Protocol == nil {
+		return nil, errors.New("PROTOCOL_INVALID: configure [benchmark] protocol in project.toml before running a benchmark exam")
+	}
+	eb, ok := p.Inputs["exam_backend"].(Object)
+	if !ok {
+		return nil, errors.New("PLAN_CHANGED: missing exam_backend in approved benchmark plan")
+	}
+	sceneHash, _ := eb["scenario_hash"].(string)
+	v0Hash, _ := p.Inputs["harness"].(string)
+
+	objects := []any{
+		Object{"name": "delivered", "version": deliveredVer, "hash": deliveredHash},
+		Object{"name": "baseline", "version": "v0", "hash": v0Hash},
+	}
+	arms := []string{"baseline", "delivered"}
+	armsAny := []any{"baseline", "delivered"}
+	if p.Project.Exam.WithoutModel {
+		objects = append(objects, Object{"name": "delivered-without-model", "version": deliveredVer, "hash": deliveredHash, "model": false})
+		arms = append(arms, "delivered-without-model")
+		armsAny = append(armsAny, "delivered-without-model")
+	}
+	examComps := []exam.ComparisonSpec{{ID: "exam", Pool: "exam", Arms: arms}}
+	compsCanon := []any{Object{"id": "exam", "pool": "exam", "arms": armsAny}}
+
+	examTasks := p.Project.ExamTasks()
+	examTasksAny := make([]any, len(examTasks))
+	for i, t := range examTasks {
+		examTasksAny[i] = t
+	}
+	bindingObj, err := p.ExamBinding()
+	if err != nil {
+		return nil, err
+	}
+	evalID, err := ComputeBenchmarkExamEvalID("exam", examTasks, objects, compsCanon, p.Inputs["protocol"], true, practiceText(bindingObj, "digest"))
+	if err != nil {
+		return nil, err
+	}
+	examProto := benchmarkExamProtocolFromPlan(p)
+	spec := exam.Spec{
+		EvaluationID: evalID,
+		Protocol:     examProto,
+		Comparisons:  examComps,
+		Tasks:        examTasks,
+	}
+	blocks, err := exam.BuildSchedule(spec)
+	if err != nil {
+		return nil, wrapScheduleError(err)
+	}
+	schedDigest, err := exam.ScheduleDigest(blocks)
+	if err != nil {
+		return nil, err
+	}
+	schedRaw, err := exam.CanonicalSchedule(blocks)
+	if err != nil {
+		return nil, err
+	}
+	schedVal, err := identity.Decode(schedRaw)
+	if err != nil {
+		return nil, err
+	}
+	start := Object{
+		"mode":             benchmark.ProjectMode,
+		"exam_protocol":    examproto.ExamProtocolBenchmarkV1,
+		"exam":             examID,
+		"evaluation_id":    evalID,
+		"include_baseline": true,
+		"score_direction":  p.Project.Pack.Manifest.Score.Direction,
+		"objects":          objects,
+		"comparisons":      compsCanon,
+		"protocol":         p.Inputs["protocol"],
+		"schedule":         schedVal,
+		"schedule_digest":  schedDigest,
+		"tasks":            examTasksAny,
+		"settings":         p.Inputs["exam"],
+		"limits":           p.Inputs["limits"],
+		"solver_model":     p.Project.Agent.Model,
+		"solver_settings":  p.Inputs["settings"],
+		"scenario_hash":    sceneHash,
+	}
+	return wire(start)
+}
+
+// ExamBlind reports whether the latest exam sitting ran in a verified isolated
+// blind domain (separate-uid without shared rootful Docker, or remote host).
+func (s *Session) ExamBlind() bool {
+	st, err := readLocalExamState(s.Log)
+	if err != nil || len(st.sittings) == 0 {
+		return false
+	}
+	be := st.sittings[len(st.sittings)-1].backend
+	iso, _ := be["isolation"].(string)
+	return isVerifiedBlindIsolation(iso) && be["shared_docker"] != true
+}
+
+// ExamNonBlindNotice returns the accurate non-blind warning string for the latest sitting.
+func (s *Session) ExamNonBlindNotice() string {
+	st, err := readLocalExamState(s.Log)
+	if err == nil && len(st.sittings) > 0 && st.sittings[len(st.sittings)-1].backend["shared_docker"] == true {
+		return "未隔离（共享高权限 Docker daemon，非盲考） / Not isolated (shared privileged Docker daemon, not a blind exam)"
+	}
+	return "未隔离（同用户测试，非盲考） / Not isolated (same-user test, not a blind exam)"
 }

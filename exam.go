@@ -126,10 +126,14 @@ func examCLI(args []string, given string, jsonMode bool) (int, bool) {
 		return fail("PUBLISH_FAILED", perr.Error(), 1)
 	}
 	out := plan.Object{"schema_version": 1, "stage": "exam", "ready": true, "experiment": expID, "exam": final["exam"], "results": final["results"], "changed_since_start": final["changed_since_start"], "report": reportPaths}
+	if final["paired_report"] != nil {
+		out["paired_report"] = final["paired_report"]
+	}
 	isolation := s.ExamIsolation()
-	out["isolation"], out["blind"] = isolation, isolation != "" && isolation != "same-user-test"
-	if isolation == "same-user-test" {
-		out["notice"] = "未隔离（同用户测试，非盲考） / Not isolated (same-user test, not a blind exam)"
+	blind := s.ExamBlind()
+	out["isolation"], out["blind"] = isolation, blind
+	if !blind {
+		out["notice"] = s.ExamNonBlindNotice()
 	}
 	if jsonMode {
 		_ = json.NewEncoder(os.Stdout).Encode(out)

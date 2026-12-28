@@ -20,11 +20,12 @@ import (
 )
 
 type examClient struct {
-	conn   *examproto.Conn
-	pub    ed25519.PublicKey
-	fp     string
-	domain string
-	auth   examproto.AuthOK
+	conn         *examproto.Conn
+	pub          ed25519.PublicKey
+	fp           string
+	domain       string
+	sharedDocker bool
+	auth         examproto.AuthOK
 }
 
 // readExamToken reads the grant token strictly for the exam host client.
@@ -89,13 +90,23 @@ func dialExamClient(ctx context.Context, cfg *project.Project) (*examClient, err
 	if err != nil {
 		return nil, err
 	}
+	reqProto := ""
+	if cfg.IsBenchmark() {
+		reqProto = examproto.ExamProtocolBenchmarkV1
+	}
 	var hello examproto.HelloOK
-	if err := conn.Call(ctx, examproto.TypeHello, examproto.HelloRequest{ClientNonce: cn}, &hello); err != nil {
+	if err := conn.Call(ctx, examproto.TypeHello, examproto.HelloRequest{
+		ClientNonce:  cn,
+		ExamProtocol: reqProto,
+	}, &hello); err != nil {
 		return nil, err
 	}
 	pub, err := examproto.VerifyHello(hello, cn, cfg.Exam.ServerKey)
 	if err != nil {
 		return nil, err
+	}
+	if hello.ExamProtocol != reqProto {
+		return nil, fmt.Errorf("EXAM_PROTOCOL_MISMATCH: client requires exam_protocol %q, server negotiated %q", reqProto, hello.ExamProtocol)
 	}
 	// Classify remoteness on the client as well (essential for ssh stdio).
 	domain := hello.Domain.Kind
@@ -110,6 +121,10 @@ func dialExamClient(ctx context.Context, cfg *project.Project) (*examClient, err
 	if domain == examproto.DomainSameUserTest && os.Getenv("HB_EXAM_SAME_USER_TEST") != "1" {
 		return nil, errors.New("EXAM_NOT_ISOLATED: exam server runs under the same user; use a separate account or remote host (tests may set HB_EXAM_SAME_USER_TEST=1)")
 	}
+	sharedDocker, dockerDetail := DetectSharedPrivilegedDocker(domain, hello.Domain.UID)
+	if sharedDocker && os.Getenv("HB_EXAM_SAME_USER_TEST") != "1" {
+		return nil, fmt.Errorf("EXAM_NOT_ISOLATED: developer account shares a high-privilege Docker daemon (%s) able to read grading-side private files; blind = true is refused", dockerDetail)
+	}
 	mac, err := examproto.ClientMAC(token, cn, hello.ServerNonce)
 	if err != nil {
 		return nil, err
@@ -119,7 +134,7 @@ func dialExamClient(ctx context.Context, cfg *project.Project) (*examClient, err
 		return nil, err
 	}
 	ok = true
-	return &examClient{conn: conn, pub: pub, fp: cfg.Exam.ServerKey, domain: domain, auth: auth}, nil
+	return &examClient{conn: conn, pub: pub, fp: cfg.Exam.ServerKey, domain: domain, sharedDocker: sharedDocker, auth: auth}, nil
 }
 
 func (c *examClient) close() { _ = c.conn.Close() }
@@ -228,4 +243,58 @@ func packObjectTar(dir string) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+func evaluateSharedPrivilegedDockerSocket(domain string, devUID, graderUID int, sockPath string, sockOwnerUID int, writable bool) (bool, string) {
+	if domain != examproto.DomainSeparateUID || !writable {
+		return false, ""
+	}
+	// A rootless Docker daemon owned strictly by the developer's own non-root UID
+	// (distinct from root and distinct from the grader UID) cannot read 0700 grader files.
+	if devUID != 0 && sockOwnerUID == devUID && sockOwnerUID != graderUID {
+		return false, ""
+	}
+	return true, fmt.Sprintf("%s (owner uid %d writable by developer uid %d)", sockPath, sockOwnerUID, devUID)
+}
+
+// CheckSharedPrivilegedDockerForTest evaluates shared-Docker blind-isolation policy
+// deterministically against an explicit developer/socket/grader UID configuration.
+func CheckSharedPrivilegedDockerForTest(domain string, graderUID int, sockPath string, sockOwnerUID int, writable bool) (bool, string) {
+	devUID := os.Geteuid()
+	if sockOwnerUID != 0 && devUID == 0 {
+		devUID = sockOwnerUID
+	}
+	return evaluateSharedPrivilegedDockerSocket(domain, devUID, graderUID, sockPath, sockOwnerUID, writable)
+}
+
+// DetectSharedPrivilegedDocker reports whether the developer process on a
+// separate-uid local machine has write access to a rootful or grader-owned
+// Docker daemon socket capable of reading grading-side private files.
+func DetectSharedPrivilegedDocker(domain string, graderUID int) (bool, string) {
+	if domain != examproto.DomainSeparateUID {
+		return false, ""
+	}
+	candidates := []string{"/var/run/docker.sock", "/run/docker.sock"}
+	if dh := strings.TrimSpace(os.Getenv("DOCKER_HOST")); strings.HasPrefix(dh, "unix://") {
+		p := strings.TrimPrefix(dh, "unix://")
+		if p != "" && !slices.Contains(candidates, p) {
+			candidates = append([]string{p}, candidates...)
+		}
+	}
+	devUID := os.Geteuid()
+	for _, path := range candidates {
+		info, err := os.Stat(path)
+		if err != nil || info.Mode()&os.ModeSocket == 0 {
+			continue
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			continue
+		}
+		writable := syscall.Access(path, 2) == nil // W_OK
+		if shared, detail := evaluateSharedPrivilegedDockerSocket(domain, devUID, graderUID, path, int(st.Uid), writable); shared {
+			return true, detail
+		}
+	}
+	return false, ""
 }

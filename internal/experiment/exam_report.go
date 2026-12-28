@@ -86,6 +86,12 @@ func (h *examHistory) verified() ([]any, error) {
 			seen[key] = true
 			runs = append(runs, r.data)
 		}
+		if isBenchmarkExamStart(s.start) {
+			if err := verifyBenchmarkSittingEnd(id, s, runs); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		pending, err := exam.Pending(s.start, runs)
 		if err != nil {
 			return nil, err
@@ -124,7 +130,12 @@ func (h *examHistory) build() (out []any, err error) {
 }
 func (h *examHistory) exam(s *examSitting) Object {
 	start := s.start
-	names, byName, tasks := examObjects(start)
+	projStart := start
+	projRecords := s.runs
+	if isBenchmarkExamStart(start) {
+		projStart, projRecords = benchmarkProjectedSittingRecords(start, s.runs)
+	}
+	names, byName, tasks := examObjects(projStart)
 	settings := start["settings"].(Object)
 	failureScore := examReq(settings, "failure_score")
 	repeats := examInt(settings["repeats"])
@@ -138,7 +149,7 @@ func (h *examHistory) exam(s *examSitting) Object {
 			scores[name] = Object{}
 		}
 	}
-	attempts := examGroupRuns(s.runs)
+	attempts := examGroupRuns(projRecords)
 	completed, slotTotal := 0, 0
 	for repeat := 1; repeat <= repeats; repeat++ {
 		for _, task := range tasks {
@@ -234,11 +245,24 @@ func (h *examHistory) exam(s *examSitting) Object {
 	row := Object{"exam": examReq(start, "exam"), "record": s.seq, "progress": Object{"finished": completed, "total": slotTotal, "attempts": len(s.runs)}, "time": s.time, "status": status, "objects": examReq(start, "objects"), "tasks": examReq(start, "tasks"), "settings": examReq(start, "settings"), "limits": examReq(start, "limits"), "solver_model": examReq(start, "solver_model"), "solver_settings": examReq(start, "solver_settings"), "scores": scores, "results": results, "results_record": resultsRecord, "changed_since_start": changed, "costs": costs, "upstream_errors": upstream, "request_params": requestParams}
 	if be, ok := start["backend"].(Object); ok {
 		row["backend"] = be
-		// A same-user test sitting is never a blind exam; say so wherever the
-		// exam row is shown, exported or published.
-		row["blind"] = be["isolation"] != examproto.DomainSameUserTest
-		if be["isolation"] == examproto.DomainSameUserTest {
-			row["notice"] = "未隔离（同用户测试，非盲考） / Not isolated (same-user test, not a blind exam)"
+		iso, _ := be["isolation"].(string)
+		blind := isVerifiedBlindIsolation(iso) && be["shared_docker"] != true
+		row["blind"] = blind
+		if !blind {
+			if be["shared_docker"] == true {
+				row["notice"] = "未隔离（共享高权限 Docker daemon，非盲考） / Not isolated (shared privileged Docker daemon, not a blind exam)"
+			} else {
+				row["notice"] = "未隔离（同用户测试，非盲考） / Not isolated (same-user test, not a blind exam)"
+			}
+		}
+	}
+	if isBenchmarkExamStart(start) {
+		row["mode"] = "benchmark"
+		row["exam_protocol"] = start["exam_protocol"]
+		row["comparisons"] = start["comparisons"]
+		row["schedule_digest"] = start["schedule_digest"]
+		if s.end != nil && s.end["paired_report"] != nil {
+			row["paired_report"] = s.end["paired_report"]
 		}
 	}
 	row["comparison"] = h.comparison(names, byName, tasks, resultsObj, stats, taskVals, aggKind, knownAgg)
@@ -398,4 +422,298 @@ func examAggregate(kind string, vals []float64) float64 {
 		return (vals[mid-1] + vals[mid]) / 2
 	}
 	return 0
+}
+
+func isVerifiedBlindIsolation(isolation string) bool {
+	return isolation == examproto.DomainSeparateUID || isolation == examproto.DomainRemote
+}
+
+func isBenchmarkExamStart(start Object) bool {
+	return start != nil && (start["mode"] == "benchmark" || start["exam_protocol"] == examproto.ExamProtocolBenchmarkV1)
+}
+
+func benchmarkScheduledArmFilter(start Object) (map[string]int, map[string]string) {
+	counts := map[string]int{}
+	firstComp := map[string]string{}
+	rawComps, _ := start["comparisons"].([]any)
+	for _, rc := range rawComps {
+		co, _ := rc.(Object)
+		cid, _ := co["id"].(string)
+		rawArms, _ := co["arms"].([]any)
+		for _, ra := range rawArms {
+			arm, _ := ra.(string)
+			if arm == "" {
+				continue
+			}
+			counts[arm]++
+			if firstComp[arm] == "" {
+				firstComp[arm] = cid
+			}
+		}
+	}
+	return counts, firstComp
+}
+
+// benchmarkProjectedStart builds a duplicate-free legacy projection of start
+// and runs for exam.Results (omitting unscheduled anchor baseline and limiting
+// shared cross-pair baseline to its primary comparison group).
+func benchmarkProjectedStart(start Object, runs []Object) (Object, []Object) {
+	counts, firstComp := benchmarkScheduledArmFilter(start)
+	rawObjs, _ := start["objects"].([]any)
+	projObjs := make([]any, 0, len(rawObjs))
+	for _, item := range rawObjs {
+		obj, _ := item.(Object)
+		name, _ := obj["name"].(string)
+		if counts[name] > 0 {
+			projObjs = append(projObjs, obj)
+		}
+	}
+	projStart := maps.Clone(start)
+	projStart["objects"] = projObjs
+
+	projRuns := make([]Object, 0, len(runs))
+	for _, r := range runs {
+		obj := practiceText(r, "object")
+		if counts[obj] == 0 {
+			continue
+		}
+		if counts[obj] > 1 && r["comparison"] != nil && practiceText(r, "comparison") != firstComp[obj] {
+			continue
+		}
+		projRuns = append(projRuns, r)
+	}
+	return projStart, projRuns
+}
+
+func benchmarkProjectedSittingRecords(start Object, records []examRunRecord) (Object, []examRunRecord) {
+	counts, firstComp := benchmarkScheduledArmFilter(start)
+	rawObjs, _ := start["objects"].([]any)
+	projObjs := make([]any, 0, len(rawObjs))
+	for _, item := range rawObjs {
+		obj, _ := item.(Object)
+		name, _ := obj["name"].(string)
+		if counts[name] > 0 {
+			projObjs = append(projObjs, obj)
+		}
+	}
+	projStart := maps.Clone(start)
+	projStart["objects"] = projObjs
+
+	projRecs := make([]examRunRecord, 0, len(records))
+	for _, rec := range records {
+		obj := practiceText(rec.data, "object")
+		if counts[obj] == 0 {
+			continue
+		}
+		if counts[obj] > 1 && rec.data["comparison"] != nil && practiceText(rec.data, "comparison") != firstComp[obj] {
+			continue
+		}
+		projRecs = append(projRecs, rec)
+	}
+	return projStart, projRecs
+}
+
+// ReconstructBenchmarkExamSpec rebuilds the exam.Spec and validated schedule
+// blocks strictly from a benchmark start payload.
+func ReconstructBenchmarkExamSpec(start Object) (exam.Spec, []exam.Block, error) {
+	evalID, _ := start["evaluation_id"].(string)
+	protoObj, _ := start["protocol"].(Object)
+	settingsObj, _ := start["settings"].(Object)
+	if protoObj == nil || settingsObj == nil {
+		return exam.Spec{}, nil, fmt.Errorf("missing benchmark exam protocol or settings")
+	}
+	seed, _ := int64Of(protoObj["seed"])
+	maxSkew, _ := int64Of(protoObj["max_start_skew_ms"])
+	stopSkew, _ := int64Of(protoObj["stop_skew_ms"])
+	dir, _ := start["score_direction"].(string)
+	if dir == "" {
+		dir = "higher"
+	}
+	var passAtPtr *float64
+	if settingsObj["pass_at"] != nil {
+		if pv, err := studyResultNumber(settingsObj["pass_at"]); err == nil {
+			passAtPtr = &pv
+		}
+	}
+	failScore, _ := studyResultNumber(settingsObj["failure_score"])
+	rb, _ := protoObj["round_barrier"].(bool)
+	ep := exam.Protocol{
+		Schedule:               practiceText(protoObj, "schedule"),
+		Seed:                   seed,
+		Repeats:                intOf(protoObj["repeats"]),
+		ParallelRuns:           intOf(protoObj["parallel_runs"]),
+		MaxStartSkewMS:         maxSkew,
+		StopSkewMS:             stopSkew,
+		MaxSkewBreachesPerPool: intOf(protoObj["max_skew_breaches_per_pool"]),
+		RoundBarrier:           rb,
+		InvalidReruns:          intOf(protoObj["invalid_reruns"]),
+		Metric:                 practiceText(protoObj, "metric"),
+		Direction:              dir,
+		PassAt:                 passAtPtr,
+		Failure:                failScore,
+	}
+
+	rawTasks, _ := start["tasks"].([]any)
+	tasks := make([]string, 0, len(rawTasks))
+	for _, item := range rawTasks {
+		s, ok := item.(string)
+		if !ok || s == "" {
+			return exam.Spec{}, nil, fmt.Errorf("invalid benchmark exam task")
+		}
+		tasks = append(tasks, s)
+	}
+	rawComps, _ := start["comparisons"].([]any)
+	comps := make([]exam.ComparisonSpec, 0, len(rawComps))
+	for _, rc := range rawComps {
+		co, _ := rc.(Object)
+		rawArms, _ := co["arms"].([]any)
+		arms := make([]string, 0, len(rawArms))
+		for _, ra := range rawArms {
+			s, _ := ra.(string)
+			arms = append(arms, s)
+		}
+		comps = append(comps, exam.ComparisonSpec{
+			ID:   practiceText(co, "id"),
+			Pool: practiceText(co, "pool"),
+			Arms: arms,
+		})
+	}
+	spec := exam.Spec{
+		EvaluationID: evalID,
+		Protocol:     ep,
+		Comparisons:  comps,
+		Tasks:        tasks,
+	}
+	if len(comps) == 0 {
+		return spec, nil, nil
+	}
+	schedRaw, err := json.Marshal(start["schedule"])
+	if err != nil {
+		return exam.Spec{}, nil, err
+	}
+	blocks, err := exam.ImportSchedule(spec, schedRaw, "json")
+	if err != nil {
+		return exam.Spec{}, nil, err
+	}
+	gotDigest, err := exam.ScheduleDigest(blocks)
+	if err != nil || gotDigest != practiceText(start, "schedule_digest") {
+		return exam.Spec{}, nil, fmt.Errorf("benchmark exam schedule digest mismatch")
+	}
+	return spec, blocks, nil
+}
+
+// VerifyAndSummarizeBenchmarkExam independently recomputes both the duplicate-free
+// legacy exam.Results projection and the Section E3 paired exam.Report strictly
+// from verified exam_run rows.
+func VerifyAndSummarizeBenchmarkExam(start Object, runs []Object, protocolFailed bool, failReasons []string) (Object, Object, int, int, error) {
+	spec, blocks, err := ReconstructBenchmarkExamSpec(start)
+	if err != nil {
+		return nil, nil, 0, 0, err
+	}
+	if len(spec.Comparisons) == 0 {
+		return Object{}, Object{}, 0, 0, nil
+	}
+	seenSlot := map[string]bool{}
+	obs := make([]exam.Observation, 0, len(runs))
+	settled := 0
+	for _, r := range runs {
+		o := rowToObservation(r, 0)
+		if o.Arm == "" {
+			o.Arm = practiceText(r, "object")
+		}
+		if o.Attempt == 1 {
+			seenSlot[o.BlockID+"\x00"+o.Arm] = true
+			if o.ExecutionStatus != "not_started" {
+				settled++
+			}
+		}
+		obs = append(obs, o)
+	}
+	for _, b := range blocks {
+		for _, arm := range b.OrderedArms {
+			if seenSlot[b.ID+"\x00"+arm] {
+				continue
+			}
+			obs = append(obs, exam.Observation{
+				BlockID:         b.ID,
+				Comparison:      b.Comparison,
+				Task:            b.Task,
+				Repeat:          b.Repeat,
+				Arm:             arm,
+				Attempt:         1,
+				ExecutionStatus: "not_started",
+				InfraOK:         true,
+			})
+		}
+	}
+	rep, err := exam.SummarizeRun(spec, blocks, obs, exam.RunStatus{
+		ProtocolFailed: protocolFailed,
+		Reasons:        failReasons,
+	})
+	if err != nil {
+		return nil, nil, 0, 0, err
+	}
+	repJSON, err := json.Marshal(rep)
+	if err != nil {
+		return nil, nil, 0, 0, err
+	}
+	repDecoded, err := identity.Decode(repJSON)
+	if err != nil {
+		return nil, nil, 0, 0, err
+	}
+	repCanon, err := identity.Canonical(repDecoded)
+	if err != nil {
+		return nil, nil, 0, 0, err
+	}
+	repNorm, err := identity.Decode(repCanon)
+	if err != nil {
+		return nil, nil, 0, 0, err
+	}
+	pairedReport, _ := repNorm.(Object)
+
+	projStart, projRuns := benchmarkProjectedStart(start, runs)
+	rawLegacy, err := exam.Results(projStart, projRuns)
+	if err != nil {
+		return nil, nil, 0, 0, err
+	}
+	legCanon, err := identity.Canonical(rawLegacy)
+	if err != nil {
+		return nil, nil, 0, 0, err
+	}
+	legNorm, err := identity.Decode(legCanon)
+	if err != nil {
+		return nil, nil, 0, 0, err
+	}
+	legacyResults, _ := legNorm.(Object)
+	return legacyResults, pairedReport, settled, exam.PlannedSlots(spec), nil
+}
+
+func verifyBenchmarkSittingEnd(id string, s *examSitting, runs []Object) error {
+	spec, _, err := ReconstructBenchmarkExamSpec(s.start)
+	if err != nil {
+		return err
+	}
+	if s.end == nil || len(spec.Comparisons) == 0 {
+		return nil
+	}
+	protoFailed, _ := s.end["protocol_failed"].(bool)
+	var failReasons []string
+	if rawReasons, ok := s.end["protocol_reasons"].([]any); ok {
+		for _, item := range rawReasons {
+			if str, ok := item.(string); ok {
+				failReasons = append(failReasons, str)
+			}
+		}
+	}
+	legacyResults, pairedReport, settled, planned, err := VerifyAndSummarizeBenchmarkExam(s.start, runs, protoFailed, failReasons)
+	if err != nil {
+		return err
+	}
+	if s.endKind == "exam_finished" && settled != planned {
+		return fmt.Errorf("inconsistent exam results for %s: settled %d of %d slots", id, settled, planned)
+	}
+	if !sameStudy(legacyResults, s.end["results"]) || !sameStudy(pairedReport, s.end["paired_report"]) {
+		return fmt.Errorf("inconsistent exam results for %s", id)
+	}
+	return nil
 }

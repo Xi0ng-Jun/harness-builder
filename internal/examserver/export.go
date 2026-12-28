@@ -11,6 +11,7 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 
+	"harness-builder/internal/benchmark"
 	"harness-builder/internal/project"
 )
 
@@ -46,9 +47,17 @@ func (s *Store) ExportPublic(p *project.Project, opts ExportOptions) error {
 	ok := false
 	defer func() {
 		if !ok {
+			makeWritable(outAbs)
 			os.RemoveAll(outAbs)
 		}
 	}()
+	if p.IsBenchmark() {
+		if err := s.exportPublicBenchmark(p, meta, outAbs, opts); err != nil {
+			return err
+		}
+		ok = true
+		return nil
+	}
 
 	src := p.Root
 	copyRel := func(rel string) error {
@@ -243,4 +252,122 @@ func copyOneFile(src, dst string, perm os.FileMode) error {
 	}
 	_, werr := io.Copy(out, in)
 	return errors.Join(werr, out.Close())
+}
+
+func (s *Store) exportPublicBenchmark(p *project.Project, meta PackMeta, outAbs string, opts ExportOptions) error {
+	if p.Pack == nil || p.Benchmark == nil {
+		return errors.New("benchmark project pack not loaded")
+	}
+	src := p.Root
+	copyRel := func(rel string) error {
+		clean := filepath.Clean(strings.TrimSuffix(rel, "/"))
+		return copyPath(filepath.Join(src, clean), filepath.Join(outAbs, clean))
+	}
+
+	packRel := filepath.Clean(p.Benchmark.Pack)
+	if filepath.Base(packRel) == benchmark.LockFile {
+		packRel = filepath.Dir(packRel)
+	}
+	pubPackDest := filepath.Join(outAbs, packRel)
+	if err := os.MkdirAll(filepath.Dir(pubPackDest), 0o700); err != nil {
+		return err
+	}
+	pubPack, err := benchmark.ExportPublic(p.Pack, pubPackDest)
+	if err != nil {
+		return err
+	}
+	if pubPack.Lock.Scope != benchmark.ScopePublic || len(pubPack.Lock.Split[benchmark.SplitReserved]) != 0 {
+		return errors.New("public pack projection unexpectedly retained reserved tasks")
+	}
+
+	adapterRel := filepath.Clean(p.Benchmark.Adapter)
+	if filepath.Base(adapterRel) == benchmark.ManifestFile {
+		adapterRel = filepath.Dir(adapterRel)
+	}
+	if adapterRel != packRel && !strings.HasPrefix(adapterRel+"/", packRel+"/") {
+		if err := copyPath(pubPack.AdapterDir(), filepath.Join(outAbs, adapterRel)); err != nil {
+			return err
+		}
+	}
+	if p.Benchmark.Protocol != "" {
+		if err := copyRel(p.Benchmark.Protocol); err != nil {
+			return err
+		}
+	}
+	for _, bp := range p.Benchmark.Products {
+		if bp.Config != "" {
+			if err := copyRel(bp.Config); err != nil {
+				return err
+			}
+		}
+	}
+
+	baseProd := p.BenchmarkSolverBaseProduct()
+	for _, e := range p.Agent.Editable {
+		if e == "@task" {
+			continue
+		}
+		if baseProd != "" && baseProd != "portable" && len(p.Agent.Editable) == 1 && e == "start" {
+			if _, sErr := os.Lstat(filepath.Join(src, "start")); errors.Is(sErr, os.ErrNotExist) {
+				continue
+			}
+		}
+		if err := copyRel(e); err != nil {
+			return err
+		}
+	}
+	if p.Agent.Runtime != "" && !strings.HasPrefix(p.Agent.Runtime, "@") {
+		if err := copyRel(p.Agent.Runtime); err != nil {
+			return err
+		}
+		for _, f := range p.Agent.Files {
+			if err := copyRel(f); err != nil {
+				return err
+			}
+		}
+	}
+	seenMat := map[string]bool{}
+	for _, m := range p.Materials.Paths {
+		if filepath.IsLocal(m) && !seenMat[m] {
+			seenMat[m] = true
+			if err := copyRel(m); err != nil {
+				return err
+			}
+		}
+	}
+
+	if err := writeJSONAtomic(filepath.Join(outAbs, "exam-descriptor.json"), meta.Descriptor); err != nil {
+		return err
+	}
+	rawCfg, err := os.ReadFile(filepath.Join(src, "project.toml"))
+	if err != nil {
+		return err
+	}
+	var cfg map[string]any
+	if err := toml.Unmarshal(rawCfg, &cfg); err != nil {
+		return err
+	}
+	delete(cfg, "tasks")
+	delete(cfg, "evaluation")
+	cfg["exam"] = map[string]any{
+		"repeats":       p.Exam.Repeats,
+		"uses":          p.Exam.Uses,
+		"without_model": p.Exam.WithoutModel,
+		"backend":       opts.Backend,
+		"server_key":    s.Fingerprint,
+		"descriptor":    "exam-descriptor.json",
+		"grant":         opts.GrantID,
+		"token_file":    opts.TokenFile,
+	}
+	outCfg, err := toml.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(outAbs, "project.toml"), outCfg, 0o600); err != nil {
+		return err
+	}
+	if _, err := benchmark.LoadPack(pubPackDest); err != nil {
+		return err
+	}
+	return nil
 }

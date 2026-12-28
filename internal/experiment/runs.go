@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"harness-builder/internal/benchmark"
 	"harness-builder/internal/gateway"
 	"harness-builder/internal/identity"
 	"harness-builder/internal/products"
@@ -247,8 +248,10 @@ func (r *Runtime) run(ctx context.Context, a attempt) (Object, error) {
 		return nil, err
 	}
 	// Holdout tasks run only inside the independent exam domain, never in a
-	// development runtime, and only for exam attempts.
-	if side := r.Plan.Session.Sides[a.task]; side != "practice" && !(side == "exam" && r.examDomain && a.pool == "exam") {
+	// development runtime, and only for exam attempts. A derived replay pack
+	// (scope="replay", previously_used=true, blind=false, with provenance) has
+	// its own explicit compare-only scope check that never opens raw reserved tasks.
+	if side := r.Plan.Session.Sides[a.task]; side != "practice" && !(side == "exam" && r.examDomain && a.pool == "exam") && !r.allowDerivedReplayTask(a.task, a.pool) {
 		return nil, errors.New("expected a public practice task")
 	}
 	if r.examDomain && a.pool != "exam" {
@@ -370,4 +373,29 @@ func (r *Runtime) run(ctx context.Context, a attempt) (Object, error) {
 		batch = append(batch, a.completion(record))
 	}
 	return record, r.append(batch...)
+}
+
+func allowDerivedReplayPack(pk *benchmark.Pack, pool string) bool {
+	if pk == nil || pool != "compare" {
+		return false
+	}
+	return pk.Lock.Scope == benchmark.ScopeReplay &&
+		pk.Lock.PreviouslyUsed &&
+		!pk.Lock.Blind &&
+		len(pk.Lock.Provenance) > 0
+}
+
+func (r *Runtime) allowDerivedReplayTask(task, pool string) bool {
+	if r == nil || r.examDomain || pool != "compare" || r.Plan == nil || !r.Plan.IsBenchmark() || r.Plan.Project == nil {
+		return false
+	}
+	pk, err := r.benchmarkPack()
+	if err != nil || !allowDerivedReplayPack(pk, pool) {
+		return false
+	}
+	if !allowDerivedReplayPack(r.Plan.Project.Pack, pool) {
+		return false
+	}
+	_, ok := pk.Task(task)
+	return ok
 }

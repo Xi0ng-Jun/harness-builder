@@ -1,6 +1,7 @@
 package experiment
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -8,7 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
+	"harness-builder/internal/benchmark"
 	"harness-builder/internal/identity"
 	"harness-builder/internal/knowledge"
 	"harness-builder/internal/ledger"
@@ -171,6 +174,32 @@ func studyTransferKeepPaths(p *plan.Plan, root string) ([]studyTransferKeep, err
 			return nil, err
 		}
 	}
+	if p.IsBenchmark() {
+		if project.Pack != nil && project.Pack.Root != "" {
+			if err := add("benchmark pack", project.Pack.Root); err != nil {
+				return nil, err
+			}
+		}
+		if project.Benchmark != nil {
+			if project.Benchmark.Adapter != "" {
+				if err := add("benchmark adapter", relative(project.Benchmark.Adapter)); err != nil {
+					return nil, err
+				}
+			}
+			if project.Benchmark.Protocol != "" {
+				if err := add("benchmark protocol", relative(project.Benchmark.Protocol)); err != nil {
+					return nil, err
+				}
+			}
+			for id, bp := range project.Benchmark.Products {
+				if bp.Config != "" {
+					if err := add("benchmark product config "+id, relative(bp.Config)); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+	}
 	return rows, nil
 }
 
@@ -243,6 +272,11 @@ func studyTransfer(p *plan.Plan, root, experience, researcher string, prior Obje
 	}
 	if err := studyTransferUniqueDigest(p, info); err != nil {
 		return nil, err
+	}
+	if p != nil && p.IsBenchmark() && key == "experience" {
+		if err := enrichBenchmarkExperienceTransfer(p, source, info); err != nil {
+			return nil, err
+		}
 	}
 	return wire(Object{key: info})
 }
@@ -459,7 +493,7 @@ func studyTransferVerifySnapshot(folder, key string, expected Object) error {
 		}
 	}
 	if got != hash {
-		return fmt.Errorf("Frozen %s changed", key)
+		return fmt.Errorf("PLAN_CHANGED: Frozen %s changed", key)
 	}
 	return nil
 }
@@ -591,4 +625,322 @@ func verifyTransfer(root string, reg Object) error {
 	}
 	folder := filepath.Join(root, studyTransferSnapshotFolders[key])
 	return studyTransferVerifySnapshot(folder, key, info)
+}
+
+type benchExpFile struct {
+	rel    string
+	digest string
+	text   string
+	isText bool
+}
+
+func enrichBenchmarkExperienceTransfer(p *plan.Plan, source string, info Object) error {
+	resolved, err := studyTransferResolve(source)
+	if err != nil {
+		return err
+	}
+	var expFiles []benchExpFile
+	var hasOpaqueBinary bool
+	err = filepath.WalkDir(resolved, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
+			return walkErr
+		}
+		rel, rErr := filepath.Rel(resolved, path)
+		if rErr != nil {
+			return rErr
+		}
+		dig, fErr := identity.File(path)
+		if fErr != nil {
+			return fErr
+		}
+		raw, rErr := os.ReadFile(path)
+		if rErr != nil {
+			return rErr
+		}
+		isTxt := utf8.Valid(raw) && !strings.ContainsRune(string(raw), 0)
+		if !isTxt {
+			hasOpaqueBinary = true
+		}
+		expFiles = append(expFiles, benchExpFile{rel: filepath.ToSlash(rel), digest: dig, text: string(raw), isText: isTxt})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	var srcPack *benchmark.Pack
+	srcProject, srcDataset, srcRevision, srcPackID, srcPubPackID := "", "", "", "", ""
+	reviewStatus, reviewer := "", ""
+	sourcePackHint := ""
+
+	// 1. If experience comes from a recorded experiment snapshot (.../knowledge/versions/eN), inspect its frozen pack.
+	versions := filepath.Dir(resolved)
+	if filepath.Base(versions) == "versions" && filepath.Base(filepath.Dir(versions)) == "knowledge" {
+		srcState := filepath.Dir(filepath.Dir(versions))
+		frozenPackDir := filepath.Join(srcState, "frozen", "pack")
+		if pk, lErr := benchmark.LoadPack(frozenPackDir); lErr == nil {
+			srcPack = pk
+			srcDataset = pk.Lock.DatasetID
+			srcRevision = pk.Lock.Revision
+			srcPackID = pk.Lock.PackID
+			srcPubPackID = pk.Lock.PublicPackID
+		}
+		if rawEv, rErr := os.ReadFile(filepath.Join(srcState, "frozen", "scenario", "scenario.json")); rErr == nil {
+			var sc map[string]any
+			if json.Unmarshal(rawEv, &sc) == nil {
+				if pid, ok := sc["pack_id"].(string); ok && srcPackID == "" {
+					srcPackID = pid
+				}
+				if ppid, ok := sc["public_pack_id"].(string); ok && srcPubPackID == "" {
+					srcPubPackID = ppid
+				}
+			}
+		}
+	}
+
+	// 2. Check optional manifest.json (from ExportExperience) and review.json inside the snapshot.
+	if rawMan, rErr := os.ReadFile(filepath.Join(resolved, "manifest.json")); rErr == nil {
+		var man map[string]any
+		if json.Unmarshal(rawMan, &man) == nil {
+			if v, ok := man["project"].(string); ok && v != "" {
+				srcProject = v
+			}
+			if v, ok := man["review_status"].(string); ok && v != "" {
+				reviewStatus = v
+			}
+			if v, ok := man["source_pack_path"].(string); ok && v != "" {
+				sourcePackHint = v
+			}
+		}
+	}
+	if rawRecs, rErr := os.ReadFile(filepath.Join(resolved, "records.jsonl")); rErr == nil && srcProject == "" {
+		firstLine, _, _ := strings.Cut(strings.TrimSpace(string(rawRecs)), "\n")
+		var rec map[string]any
+		if firstLine != "" && json.Unmarshal([]byte(firstLine), &rec) == nil {
+			if v, ok := rec["project"].(string); ok && v != "" {
+				srcProject = v
+			}
+		}
+	}
+	if rawRev, rErr := os.ReadFile(filepath.Join(resolved, "review.json")); rErr == nil {
+		var rev map[string]any
+		if json.Unmarshal(rawRev, &rev) != nil {
+			return errors.New("TRANSFER_INVALID: malformed review.json in experience directory")
+		}
+		if v, ok := rev["review_status"].(string); ok && v != "" {
+			reviewStatus = v
+		} else if b, ok := rev["reviewed"].(bool); ok && b {
+			reviewStatus = "approved"
+		}
+		if v, ok := rev["reviewer"].(string); ok && v != "" {
+			reviewer = v
+		}
+		if v, ok := rev["source_project"].(string); ok && v != "" {
+			srcProject = v
+		}
+		if v, ok := rev["source_dataset_id"].(string); ok && v != "" && srcDataset == "" {
+			srcDataset = v
+		}
+		if v, ok := rev["source_pack_id"].(string); ok && v != "" {
+			if srcPackID != "" && srcPackID != v {
+				return errors.New("TRANSFER_INVALID: review.json source_pack_id disagrees with recorded source pack")
+			}
+			srcPackID = v
+		}
+		if v, ok := rev["source_public_pack_id"].(string); ok && v != "" && srcPubPackID == "" {
+			srcPubPackID = v
+		}
+		if v, ok := rev["source_pack_path"].(string); ok && v != "" {
+			sourcePackHint = v
+		}
+	}
+	if srcPack == nil && sourcePackHint != "" {
+		hintPath := sourcePackHint
+		if !filepath.IsAbs(hintPath) {
+			hintPath = filepath.Join(resolved, hintPath)
+		}
+		if pk, lErr := benchmark.LoadPack(hintPath); lErr == nil {
+			if srcPackID != "" && pk.Lock.PackID != srcPackID {
+				return errors.New("TRANSFER_INVALID: source_pack_path pack_id disagrees with declared source_pack_id")
+			}
+			srcPack = pk
+			if srcDataset == "" {
+				srcDataset = pk.Lock.DatasetID
+			}
+			if srcRevision == "" {
+				srcRevision = pk.Lock.Revision
+			}
+			srcPackID = pk.Lock.PackID
+			srcPubPackID = pk.Lock.PublicPackID
+		}
+	}
+	if reviewStatus == "" {
+		reviewStatus = "manual_review_required"
+	}
+
+	if err := checkBenchmarkTransferOverlap(expFiles, srcPack, p.Project.Pack); err != nil {
+		return err
+	}
+
+	var unverified []string
+	if srcPack == nil || (srcPack.Lock.Scope == benchmark.ScopePublic && srcPack.Lock.Reserved.Count > 0) {
+		unverified = append(unverified, "source_answers_unavailable")
+	}
+	tgtPack := p.Project.Pack
+	tgtPrivateChecked := true
+	if tgtPack.Lock.Scope == benchmark.ScopePublic && tgtPack.Lock.Reserved.Count > 0 {
+		tgtPrivateChecked = false
+		unverified = append(unverified, "target_reserved_tasks_remote")
+	}
+	if hasOpaqueBinary {
+		unverified = append(unverified, "opaque_binary_experience_file")
+	}
+	manualRequired := len(unverified) > 0 || (reviewStatus != "approved" && reviewStatus != "reviewed")
+	overlapStatus := "checked"
+	if manualRequired {
+		overlapStatus = "manual_review_required"
+	}
+	if unverified == nil {
+		unverified = []string{}
+	}
+
+	info["source"] = Object{
+		"project":        emptyToNilTransfer(srcProject),
+		"dataset_id":     emptyToNilTransfer(srcDataset),
+		"revision":       emptyToNilTransfer(srcRevision),
+		"pack_id":        emptyToNilTransfer(srcPackID),
+		"public_pack_id": emptyToNilTransfer(srcPubPackID),
+	}
+	info["review_status"] = reviewStatus
+	if reviewer != "" {
+		info["reviewer"] = reviewer
+	}
+	info["overlap_check"] = Object{
+		"status":                 overlapStatus,
+		"manual_review_required": manualRequired,
+		"zero_leak_proven":       false,
+		"source_checked":         srcPack != nil,
+		"target_private_checked": tgtPrivateChecked,
+		"unverified_reasons":     unverified,
+	}
+	return nil
+}
+
+func emptyToNilTransfer(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func collectPackPublicBaselineLines(pk *benchmark.Pack, onlyPractice bool) (map[string]bool, map[string]bool) {
+	digests := map[string]bool{}
+	lines := map[string]bool{}
+	if pk == nil {
+		return digests, lines
+	}
+	addTree := func(root string) {
+		if root == "" {
+			return
+		}
+		_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			if dig, fErr := identity.File(path); fErr == nil {
+				digests[dig] = true
+			}
+			if raw, rErr := os.ReadFile(path); rErr == nil && utf8.Valid(raw) {
+				for _, ln := range strings.Split(string(raw), "\n") {
+					trimmed := strings.TrimSpace(ln)
+					if len(trimmed) >= 6 {
+						lines[trimmed] = true
+					}
+				}
+			}
+			return nil
+		})
+	}
+	for _, t := range pk.Tasks() {
+		if onlyPractice && t.Split != benchmark.SplitPractice {
+			continue
+		}
+		if tp, err := pk.TaskPaths(t.ID); err == nil {
+			addTree(tp.Instruction)
+			addTree(tp.Workspace)
+		}
+	}
+	return digests, lines
+}
+
+func collectProtectedTransferArtifacts(pk *benchmark.Pack, role string, checkReservedPublic bool) (map[string]string, map[string]string) {
+	protectedDigests := map[string]string{}
+	protectedLines := map[string]string{}
+	if pk == nil {
+		return protectedDigests, protectedLines
+	}
+	pubDigests, pubLines := collectPackPublicBaselineLines(pk, checkReservedPublic)
+	scanPath := func(root, label string) {
+		if root == "" {
+			return
+		}
+		_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			if dig, fErr := identity.File(path); fErr == nil && !pubDigests[dig] {
+				protectedDigests[dig] = label
+			}
+			if raw, rErr := os.ReadFile(path); rErr == nil && utf8.Valid(raw) {
+				for _, ln := range strings.Split(string(raw), "\n") {
+					trimmed := strings.TrimSpace(ln)
+					if len(trimmed) >= 6 && !pubLines[trimmed] {
+						protectedLines[trimmed] = label
+					}
+				}
+			}
+			return nil
+		})
+	}
+	for _, t := range pk.Tasks() {
+		tp, err := pk.TaskPaths(t.ID)
+		if err != nil {
+			continue
+		}
+		scanPath(tp.Private, fmt.Sprintf("%s private grading/answers (%s)", role, t.ID))
+		scanPath(tp.Reference, fmt.Sprintf("%s reference answer (%s)", role, t.ID))
+		if checkReservedPublic && t.Split == benchmark.SplitReserved {
+			scanPath(tp.Instruction, fmt.Sprintf("%s reserved task prompt (%s)", role, t.ID))
+			scanPath(tp.Workspace, fmt.Sprintf("%s reserved task workspace (%s)", role, t.ID))
+		}
+	}
+	return protectedDigests, protectedLines
+}
+
+func checkBenchmarkTransferOverlap(expFiles []benchExpFile, srcPack, tgtPack *benchmark.Pack) error {
+	srcDigs, srcLines := collectProtectedTransferArtifacts(srcPack, "source pack", false)
+	tgtDigs, tgtLines := collectProtectedTransferArtifacts(tgtPack, "target pack", true)
+
+	for _, ef := range expFiles {
+		if lbl, ok := srcDigs[ef.digest]; ok {
+			return fmt.Errorf("TRANSFER_OVERLAP: experience file %s matches %s", ef.rel, lbl)
+		}
+		if lbl, ok := tgtDigs[ef.digest]; ok {
+			return fmt.Errorf("TRANSFER_OVERLAP: experience file %s matches %s", ef.rel, lbl)
+		}
+		if !ef.isText || ef.rel == "review.json" {
+			continue
+		}
+		for token, lbl := range srcLines {
+			if strings.Contains(ef.text, token) {
+				return fmt.Errorf("TRANSFER_OVERLAP: experience file %s overlaps %s", ef.rel, lbl)
+			}
+		}
+		for token, lbl := range tgtLines {
+			if strings.Contains(ef.text, token) {
+				return fmt.Errorf("TRANSFER_OVERLAP: experience file %s overlaps %s", ef.rel, lbl)
+			}
+		}
+	}
+	return nil
 }
