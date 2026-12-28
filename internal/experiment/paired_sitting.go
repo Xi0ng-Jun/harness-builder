@@ -126,8 +126,11 @@ type PairedSitting struct {
 	incompleteArms   map[string]incompleteArmInfo
 	emittedAlerts    int
 
-	waitMu sync.Mutex
-	waitCh chan struct{}
+	waitMu       sync.Mutex
+	waitCh       chan struct{}
+	activePools  int
+	waitingPools int
+	poolAborted  bool
 }
 
 // NewPairedSitting validates the schedule and arm specifications and builds a
@@ -377,6 +380,12 @@ func (ps *PairedSitting) Run(ctx context.Context) (*PairedRunOutcome, error) {
 		}
 	}()
 
+	ps.waitMu.Lock()
+	ps.activePools = len(pools)
+	ps.waitingPools = 0
+	ps.poolAborted = false
+	ps.waitMu.Unlock()
+
 	var poolWG sync.WaitGroup
 	var errMu sync.Mutex
 	var firstErr error
@@ -389,12 +398,23 @@ func (ps *PairedSitting) Run(ctx context.Context) (*PairedRunOutcome, error) {
 			firstErr = err
 		}
 		errMu.Unlock()
+		ps.waitMu.Lock()
+		ps.poolAborted = true
+		ps.waitMu.Unlock()
+		ps.notifyChanged()
 	}
 
 	for _, pool := range pools {
 		poolWG.Add(1)
 		go func(poolName string) {
-			defer poolWG.Done()
+			defer func() {
+				ps.waitMu.Lock()
+				ps.activePools--
+				close(ps.waitCh)
+				ps.waitCh = make(chan struct{})
+				ps.waitMu.Unlock()
+				poolWG.Done()
+			}()
 			if err := ps.runPool(ctx, poolName); err != nil {
 				recordErr(err)
 			}
@@ -439,12 +459,53 @@ func (ps *PairedSitting) recordIncompleteArm(blockID, armID string, info incompl
 	ps.ledgerMu.Unlock()
 }
 
+func (ps *PairedSitting) isPoolAborted() bool {
+	ps.waitMu.Lock()
+	aborted := ps.poolAborted
+	ps.waitMu.Unlock()
+	return aborted
+}
+
+func (ps *PairedSitting) endBusyWait() {
+	ps.waitMu.Lock()
+	ps.waitingPools--
+	ps.waitMu.Unlock()
+}
+
+func (ps *PairedSitting) tryAcquireAndReserve(blockID string) (exam.Lease, error, error) {
+	ps.ledgerMu.Lock()
+	lease, acqErr := ps.dispatcher.TryAcquire(blockID)
+	var reserveErr error
+	if acqErr == nil {
+		b := lease.Block
+		reserveErr = ps.cfg.Runtime.append(event{"block_reserved", Object{
+			"evaluation_id": ps.cfg.Spec.EvaluationID,
+			"block_id":      b.ID,
+			"pool":          b.Pool,
+			"comparison":    b.Comparison,
+			"task":          b.Task,
+			"repeat":        b.Repeat,
+			"position":      b.Position,
+			"ordered_arms":  b.OrderedArms,
+			"acquired_at":   lease.AcquiredAt.UTC().Format(time.RFC3339Nano),
+		}})
+		if reserveErr != nil {
+			_ = ps.dispatcher.CompleteBlock(b.ID)
+		}
+	}
+	ps.ledgerMu.Unlock()
+	if reserveErr != nil {
+		ps.notifyChanged()
+	}
+	return lease, acqErr, reserveErr
+}
+
 func (ps *PairedSitting) runPool(ctx context.Context, poolName string) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if ps.hasIncompleteBlocks() {
+		if ps.isPoolAborted() || ps.hasIncompleteBlocks() {
 			return nil
 		}
 		next, ok := ps.dispatcher.NextBlock(poolName)
@@ -454,30 +515,8 @@ func (ps *PairedSitting) runPool(ctx context.Context, poolName string) error {
 		if over := ps.cfg.Runtime.proxy.Exceeded(ps.cfg.Pool); len(over) > 0 {
 			return fmt.Errorf("BUDGET_EXHAUSTED: budget of pool %q reached: %s", ps.cfg.Pool, strings.Join(over, "; "))
 		}
-		waitCh := ps.changedChan()
-		ps.ledgerMu.Lock()
-		lease, err := ps.dispatcher.TryAcquire(next.ID)
-		var reserveErr error
-		if err == nil {
-			b := lease.Block
-			reserveErr = ps.cfg.Runtime.append(event{"block_reserved", Object{
-				"evaluation_id": ps.cfg.Spec.EvaluationID,
-				"block_id":      b.ID,
-				"pool":          b.Pool,
-				"comparison":    b.Comparison,
-				"task":          b.Task,
-				"repeat":        b.Repeat,
-				"position":      b.Position,
-				"ordered_arms":  b.OrderedArms,
-				"acquired_at":   lease.AcquiredAt.UTC().Format(time.RFC3339Nano),
-			}})
-			if reserveErr != nil {
-				_ = ps.dispatcher.CompleteBlock(b.ID)
-			}
-		}
-		ps.ledgerMu.Unlock()
+		lease, err, reserveErr := ps.tryAcquireAndReserve(next.ID)
 		if reserveErr != nil {
-			ps.notifyChanged()
 			return reserveErr
 		}
 		if err == nil {
@@ -490,16 +529,39 @@ func (ps *PairedSitting) runPool(ctx context.Context, poolName string) error {
 			return nil
 		}
 		if errors.Is(err, exam.ErrDispatchBusy) {
-			st := ps.dispatcher.Status()
-			if st.InFlight == 0 {
+			ps.waitMu.Lock()
+			aborted := ps.poolAborted
+			ps.waitingPools++
+			allWaiting := ps.waitingPools >= ps.activePools
+			waitCh := ps.waitCh
+			ps.waitMu.Unlock()
+
+			if aborted || ps.hasIncompleteBlocks() {
+				ps.endBusyWait()
+				return nil
+			}
+			if allWaiting && ps.dispatcher.Status().InFlight == 0 {
+				ps.endBusyWait()
+				retryLease, retryErr, retryResErr := ps.tryAcquireAndReserve(next.ID)
+				if retryResErr != nil {
+					return retryResErr
+				}
+				if retryErr == nil {
+					if bErr := ps.executeBlock(ctx, retryLease); bErr != nil {
+						return bErr
+					}
+					continue
+				}
 				return nil
 			}
 			select {
 			case <-ctx.Done():
+				ps.endBusyWait()
 				return ctx.Err()
 			case <-waitCh:
 			case <-time.After(15 * time.Millisecond):
 			}
+			ps.endBusyWait()
 			continue
 		}
 		return wrapScheduleError(err)

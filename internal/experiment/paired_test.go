@@ -308,10 +308,11 @@ func TestPairedSkewThresholdsWatchdogAndAck(t *testing.T) {
 	var mu sync.Mutex
 	cfg.BeforeAgentStart = func(blockID, arm string) {
 		mu.Lock()
-		defer mu.Unlock()
 		idx := blockStarts[blockID]
 		blockStarts[blockID] = idx + 1
+		mu.Unlock()
 		if idx == 1 {
+			time.Sleep(25 * time.Millisecond)
 			switch blockID {
 			case blocks[0].ID:
 				clk.Advance(5000 * time.Millisecond) // exact threshold: allowed
@@ -608,11 +609,15 @@ metric = "first_attempt_score"
 			}
 			mu.Lock()
 			poolASeen++
-			if poolASeen == 2 {
+			n := poolASeen
+			mu.Unlock()
+			if n == 2 {
+				time.Sleep(25 * time.Millisecond)
+				mu.Lock()
 				breachedBlock = blockID
+				mu.Unlock()
 				clk.Advance(6500 * time.Millisecond) // soft breach in pool-a while pool-b settles concurrently!
 			}
-			mu.Unlock()
 		},
 	})
 	if err == nil || !strings.Contains(err.Error(), "INFRA_PAUSED") {
