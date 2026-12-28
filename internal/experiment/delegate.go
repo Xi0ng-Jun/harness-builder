@@ -21,6 +21,14 @@ type researchJob struct {
 }
 
 func (d *developer) delegate(args Object) (Object, error) {
+	if d.Plan != nil && d.Plan.IsBenchmark() {
+		if d.Plan.Project.RoleBackend("developer") == "docker" {
+			return nil, errors.New("TRUSTED_NATIVE_REQUIRED: delegated host worker is unavailable when developer backend is docker")
+		}
+		if os.Getenv("HB_TRUSTED_NATIVE") != "1" {
+			return nil, errors.New("TRUSTED_NATIVE_REQUIRED: Set HB_TRUSTED_NATIVE=1 explicitly to allow host worker delegation.")
+		}
+	}
 	if d.workerKey == "" || d.slots == nil {
 		return nil, errors.New("no active research session")
 	}

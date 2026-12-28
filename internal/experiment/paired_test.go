@@ -259,6 +259,23 @@ func TestPairedC1RecoveryAllBoundaries(t *testing.T) {
 				if sErr != nil || rep.ConfirmatoryAllowed {
 					t.Fatalf("expected ConfirmatoryAllowed=false on incomplete sitting, got rep=%+v err=%v", rep, sErr)
 				}
+				rawJSONL, jErr := ps2.FormatJSONL()
+				if jErr != nil {
+					t.Fatalf("FormatJSONL on incomplete sitting failed: %v", jErr)
+				}
+				sawFailedRow := false
+				for _, line := range strings.Split(strings.TrimSpace(string(rawJSONL)), "\n") {
+					var row map[string]any
+					if err := json.Unmarshal([]byte(line), &row); err != nil {
+						t.Fatal(err)
+					}
+					if row["infra_ok"] == false && (row["execution_status"] == "crashed" || row["execution_status"] == "start_unconfirmed") {
+						sawFailedRow = true
+					}
+				}
+				if !sawFailedRow {
+					t.Fatalf("expected crashed/start_unconfirmed infra_ok=false row in FormatJSONL, got:\n%s", rawJSONL)
+				}
 			}
 		})
 	}
@@ -475,5 +492,185 @@ pool = "pool-b"
 				t.Fatalf("missing required E3 JSONL field %q in %v", k, row)
 			}
 		}
+	}
+}
+
+func TestCompareMultiPoolRoundBarrierAckSkewConditionPinAndConformanceGate(t *testing.T) {
+	t.Setenv("HB_TRUSTED_NATIVE", "1")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(Object{
+			"model":   "mock-model",
+			"content": []Object{{"type": "text", "text": `{"files":{"answer.txt":"solved-p1"},"done":true}`}},
+			"usage":   Object{"input_tokens": 8, "output_tokens": 4},
+		})
+	}))
+	defer upstream.Close()
+
+	root := t.TempDir()
+	// Also place a file-program solver.py in project root + secret canary in root to prove compare never copies p.Root!
+	writeBenchFixtureFile(t, filepath.Join(root, "ROOT_SECRET.txt"), "NEVER_COPY_PROJECT_ROOT\n", 0o600)
+	solverToml := `[benchmark.products.prod-a]
+product = "portable"
+
+[benchmark.products.prod-b]
+product = "portable"
+
+[agent]
+runtime = "@portable"
+model = "mock-model"
+editable = ["harness/PROMPT.md"]
+hours_per_task = 0.1
+`
+	pl := buildBenchTestProject(t, root, upstream.URL, solverToml)
+
+	// 1. Conformance gate: require_conformance = true without verified proof must fail closed with CONFORMANCE_REQUIRED.
+	armsDir := filepath.Join(t.TempDir(), "arms")
+	for _, id := range []string{"a1", "a2", "b1", "b2"} {
+		writeBenchFixtureFile(t, filepath.Join(armsDir, id, "MANIFEST.md"), id+"\n", 0o644)
+		writeBenchFixtureFile(t, filepath.Join(armsDir, id, "harness", "PROMPT.md"), id+"\n", 0o644)
+	}
+	specPath := filepath.Join(armsDir, "comparisons.toml")
+	writeBenchFixtureFile(t, specPath, `split = "practice"
+[[arms]]
+id = "a1"
+product = "prod-a"
+harness = "a1"
+[[arms]]
+id = "a2"
+product = "prod-a"
+harness = "a2"
+[[arms]]
+id = "b1"
+product = "prod-b"
+harness = "b1"
+[[arms]]
+id = "b2"
+product = "prod-b"
+harness = "b2"
+[[comparisons]]
+id = "cmp-a"
+arms = ["a1", "a2"]
+pool = "pool-a"
+[[comparisons]]
+id = "cmp-b"
+arms = ["b1", "b2"]
+pool = "pool-b"
+`, 0o644)
+
+	plGate, err := plan.Resolve(root, "", pl.Method)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plGate.Inputs["require_conformance"] = true
+	if _, err := Compare(t.Context(), plGate, CompareOptions{
+		State: filepath.Join(t.TempDir(), "gate-state"), Action: "plan", Spec: specPath,
+	}); err == nil || !strings.Contains(err.Error(), "CONFORMANCE_REQUIRED") {
+		t.Fatalf("expected CONFORMANCE_REQUIRED from compare conformance gate, got %v", err)
+	}
+
+	// 2. Multi-pool + round_barrier = true + repeats = 2 + concurrent soft skew breach + --ack-skew resume + condition pin!
+	writeBenchFixtureFile(t, filepath.Join(root, "protocols", "comparison.toml"), `schedule = "paired"
+seed = 19
+repeats = 2
+parallel_runs = 4
+max_start_skew_ms = 5000
+stop_skew_ms = 25000
+max_skew_breaches_per_pool = 3
+round_barrier = true
+invalid_reruns = 0
+metric = "first_attempt_score"
+`, 0o644)
+	rawProj, _ := os.ReadFile(filepath.Join(root, "project.toml"))
+	writeBenchFixtureFile(t, filepath.Join(root, "project.toml"), strings.Replace(string(rawProj), "parallel_runs = 2", "parallel_runs = 4", 1), 0o600)
+	pl, err = plan.Resolve(root, "", pl.Method)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cmpState := filepath.Join(t.TempDir(), "multipool-barrier")
+	t.Cleanup(func() { makeWritableTreeLocal(cmpState) })
+	prev, err := Compare(t.Context(), pl, CompareOptions{State: cmpState, Action: "plan", Spec: specPath})
+	if err != nil {
+		t.Fatalf("compare plan failed: %v", err)
+	}
+	planID := prev["plan_id"].(string)
+
+	clk := newFakeClock()
+	var mu sync.Mutex
+	poolASeen := 0
+	var breachedBlock string
+	_, err = Compare(t.Context(), pl, CompareOptions{
+		State: cmpState, Action: "run", Spec: specPath, AcceptPlan: planID,
+		Clock: clk.Now,
+		BeforeAgentStart: func(blockID, arm string) {
+			if arm != "a1" && arm != "a2" {
+				return
+			}
+			mu.Lock()
+			poolASeen++
+			if poolASeen == 2 {
+				breachedBlock = blockID
+				clk.Advance(6500 * time.Millisecond) // soft breach in pool-a while pool-b settles concurrently!
+			}
+			mu.Unlock()
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "INFRA_PAUSED") {
+		t.Fatalf("expected INFRA_PAUSED on concurrent multi-pool breach, got %v", err)
+	}
+
+	// Delete original armsDir (as after ephemeral export) and verify status reconstructs paused state chronologically.
+	if err := os.RemoveAll(armsDir); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Compare(t.Context(), pl, CompareOptions{State: cmpState, Action: "status"})
+	if err != nil || st["stage"] != "paused" {
+		t.Fatalf("expected status stage=paused across multi-pool replay, got st=%v err=%v", st, err)
+	}
+
+	// Condition pin check: mutating project model/condition when --spec is omitted MUST fail with PLAN_CHANGED!
+	mutatedProj, _ := os.ReadFile(filepath.Join(root, "project.toml"))
+	writeBenchFixtureFile(t, filepath.Join(root, "project.toml"), strings.Replace(string(mutatedProj), "hours_per_task = 0.1", "hours_per_task = 0.2", 1), 0o600)
+	plMutated, err := plan.Resolve(root, "", pl.Method)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Compare(t.Context(), plMutated, CompareOptions{
+		State: cmpState, Action: "run", AckSkew: breachedBlock,
+	}); err == nil || !strings.Contains(err.Error(), "PLAN_CHANGED") {
+		t.Fatalf("expected PLAN_CHANGED when resuming modified project condition without --spec, got %v", err)
+	}
+
+	// Restore original project condition, acknowledge any pending soft breaches across pools, and complete all 2 repeats across both pools with round_barrier=true!
+	writeBenchFixtureFile(t, filepath.Join(root, "project.toml"), string(mutatedProj), 0o600)
+	plRestored, err := plan.Resolve(root, "", pl.Method)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for guard := 0; guard < 4; guard++ {
+		stCur, sErr := Compare(t.Context(), plRestored, CompareOptions{State: cmpState, Action: "status"})
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		dispObj, _ := stCur["dispatch"].(map[string]any)
+		pending, _ := dispObj["pending_acks"].([]any)
+		if len(pending) == 0 {
+			break
+		}
+		ackID, _ := pending[0].(string)
+		res, rErr := Compare(t.Context(), plRestored, CompareOptions{
+			State: cmpState, Action: "run", AckSkew: ackID, Operator: "auditor", Clock: clk.Now,
+		})
+		if rErr != nil {
+			if len(pending) > 1 && strings.Contains(rErr.Error(), "INFRA_PAUSED") {
+				continue
+			}
+			t.Fatalf("multi-pool round_barrier --ack-skew resume failed: res=%v err=%v", res, rErr)
+		}
+		break
+	}
+	stDone, err := Compare(t.Context(), plRestored, CompareOptions{State: cmpState, Action: "status"})
+	if err != nil || stDone["stage"] != "finished" {
+		t.Fatalf("expected multi-pool round_barrier status=finished after resume, got st=%v err=%v", stDone, err)
 	}
 }

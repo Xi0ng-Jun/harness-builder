@@ -1,14 +1,12 @@
 package experiment
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"harness-builder/internal/benchmark"
@@ -38,6 +36,8 @@ type c1ArmTrace struct {
 	abortedState   string
 	agentStarted   bool
 	startedAt      time.Time
+	monoOffsetNS   int64
+	hasMonoOffset  bool
 	startOrder     int
 	subSaved       bool
 	subHash        string
@@ -60,11 +60,24 @@ type c1BlockTrace struct {
 	incompleteReason string
 }
 
-type c1AckTrace struct {
-	seq      int
-	blockID  string
-	operator string
-	at       time.Time
+type c1TimelineEvent struct {
+	seq           int
+	reserveSeq    int
+	kind          string
+	blockID       string
+	arm           string
+	operator      string
+	at            time.Time
+	monoOffsetNS  int64
+	hasMonoOffset bool
+}
+
+// ReplayReadOnly reconstructs observations, incomplete arm states, and
+// dispatcher status chronologically from the ledger without mutating disk or
+// appending recovery records (used by `compare status` and `compare results`).
+func (ps *PairedSitting) ReplayReadOnly() (Object, error) {
+	_, usageTotals, err := ps.parseAndApplyC1Ledger(context.Background(), nil, false)
+	return usageTotals, err
 }
 
 // Recover inspects the single-writer ledger and run directories and executes
@@ -73,19 +86,24 @@ func (ps *PairedSitting) Recover(ctx context.Context) (*PairedRecoveryReport, er
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	rt := ps.cfg.Runtime
-	pack, err := rt.benchmarkPack()
+	pack, err := ps.cfg.Runtime.benchmarkPack()
 	if err != nil {
 		return nil, err
 	}
+	rep, _, err := ps.parseAndApplyC1Ledger(ctx, pack, true)
+	return rep, err
+}
 
+func (ps *PairedSitting) parseAndApplyC1Ledger(ctx context.Context, pack *benchmark.Pack, writeRecovery bool) (*PairedRecoveryReport, Object, error) {
+	rt := ps.cfg.Runtime
 	traces := map[string]*c1BlockTrace{}
 	byRunUID := map[string]*c1ArmTrace{}
-	var acks []c1AckTrace
+	var timeline []c1TimelineEvent
 	var committed []SlotResult
 	var pendingRun Object
+	usageTotals := Object{"requests": int64(0), "input_tokens": int64(0), "output_tokens": int64(0), "seconds": 0.0}
 
-	_, err = ledger.Read(rt.Log, func(rec ledger.Record) error {
+	_, err := ledger.Read(rt.Log, func(rec ledger.Record) error {
 		val, dErr := identity.Decode(rec.Data)
 		if dErr != nil {
 			return dErr
@@ -111,6 +129,7 @@ func (ps *PairedSitting) Recover(ctx context.Context) (*PairedRecoveryReport, er
 				acq, _ = time.Parse(time.RFC3339Nano, s)
 			}
 			traces[bid] = &c1BlockTrace{blockID: bid, reserveSeq: rec.Seq, acquiredAt: acq, arms: map[string]*c1ArmTrace{}}
+			timeline = append(timeline, c1TimelineEvent{seq: rec.Seq, reserveSeq: rec.Seq, kind: "block_reserved", blockID: bid, at: acq})
 		case "block_requeued":
 			delete(traces, bid)
 		case "block_incomplete":
@@ -151,8 +170,29 @@ func (ps *PairedSitting) Recover(ctx context.Context) (*PairedRecoveryReport, er
 				if s, ok := data["started_at"].(string); ok {
 					at.startedAt, _ = time.Parse(time.RFC3339Nano, s)
 				}
+				if off, hasOff := int64Of(data["mono_offset_ns"]); hasOff {
+					at.monoOffsetNS = off
+					at.hasMonoOffset = true
+				}
 				at.startOrder = intOf(data["start_order"])
+				timeline = append(timeline, c1TimelineEvent{
+					seq: rec.Seq, reserveSeq: bt.reserveSeq, kind: "agent_started",
+					blockID: bid, arm: armID, at: at.startedAt,
+					monoOffsetNS: at.monoOffsetNS, hasMonoOffset: at.hasMonoOffset,
+				})
 			}
+		case "skew_breach":
+			var breachAt time.Time
+			if s, ok := data["at"].(string); ok {
+				breachAt, _ = time.Parse(time.RFC3339Nano, s)
+			}
+			rSeq := 0
+			if bt := traces[bid]; bt != nil {
+				rSeq = bt.reserveSeq
+			}
+			timeline = append(timeline, c1TimelineEvent{
+				seq: rec.Seq, reserveSeq: rSeq, kind: "skew_breach", blockID: bid, at: breachAt,
+			})
 		case "submission_saved":
 			if bt := traces[bid]; bt != nil && bt.arms[armID] != nil {
 				at := bt.arms[armID]
@@ -171,6 +211,19 @@ func (ps *PairedSitting) Recover(ctx context.Context) (*PairedRecoveryReport, er
 			}
 		case "run_finished":
 			pendingRun = data
+			if u, ok := data["usage"].(Object); ok {
+				r, _ := int64Of(u["requests"])
+				in, _ := int64Of(u["input_tokens"])
+				out, _ := int64Of(u["output_tokens"])
+				usageTotals["requests"] = usageTotals["requests"].(int64) + r
+				usageTotals["input_tokens"] = usageTotals["input_tokens"].(int64) + in
+				usageTotals["output_tokens"] = usageTotals["output_tokens"].(int64) + out
+			}
+			if rr, ok := data["run_result"].(Object); ok {
+				if sec, ok := practiceNumber(rr["seconds"]); ok {
+					usageTotals["seconds"] = usageTotals["seconds"].(float64) + sec
+				}
+			}
 		case ps.cfg.RowKind:
 			if pendingRun != nil && pendingRun["run"] == data["run"] {
 				sr := SlotResult{Index: len(committed), Run: pendingRun, Exam: data}
@@ -188,6 +241,9 @@ func (ps *PairedSitting) Recover(ctx context.Context) (*PairedRecoveryReport, er
 			if bt := traces[bid]; bt != nil {
 				bt.settled = true
 				bt.settledSeq = rec.Seq
+				timeline = append(timeline, c1TimelineEvent{
+					seq: rec.Seq, reserveSeq: bt.reserveSeq, kind: "block_settled", blockID: bid,
+				})
 			}
 		case "skew_acknowledged":
 			var ackAt time.Time
@@ -198,22 +254,62 @@ func (ps *PairedSitting) Recover(ctx context.Context) (*PairedRecoveryReport, er
 			if op == "" {
 				op = "operator"
 			}
-			acks = append(acks, c1AckTrace{seq: rec.Seq, blockID: bid, operator: op, at: ackAt})
+			timeline = append(timeline, c1TimelineEvent{
+				seq: rec.Seq, kind: "skew_acknowledged", blockID: bid, operator: op, at: ackAt,
+			})
 		}
 		return nil
 	})
 	if err != nil && !errors.Is(err, ledger.ErrMissing) {
-		return nil, err
+		return nil, nil, err
 	}
 
 	ps.ledgerMu.Lock()
 	ps.results = committed
 	ps.ledgerMu.Unlock()
 
-	return ps.applyC1RecoveryTable(ctx, pack, traces, acks)
+	rep, err := ps.applyC1ChronologicalRecovery(ctx, pack, traces, timeline, writeRecovery)
+	return rep, usageTotals, err
 }
 
-func (ps *PairedSitting) applyC1RecoveryTable(ctx context.Context, pack *benchmark.Pack, traces map[string]*c1BlockTrace, acks []c1AckTrace) (*PairedRecoveryReport, error) {
+func classifyC1Block(b exam.Block, bt *c1BlockTrace) (rowKind string, anyIntent, anyStarted bool) {
+	if bt.settled {
+		return "settled", true, true
+	}
+	allProvenNotStarted := true
+	allHaveSubmission := true
+	for _, armID := range b.OrderedArms {
+		at := bt.arms[armID]
+		if at == nil {
+			allHaveSubmission = false
+			continue
+		}
+		if at.hasIntent {
+			anyIntent = true
+			if at.agentStarted || at.abortedState != "not_started" {
+				allProvenNotStarted = false
+			}
+		}
+		if at.agentStarted {
+			anyStarted = true
+			allProvenNotStarted = false
+		}
+		if !at.subSaved && !at.scoreSaved && !at.batchCommitted && !hasSavedRecordOrSubmission(at.runDir) {
+			allHaveSubmission = false
+		}
+	}
+	if !anyIntent || (!anyStarted && allProvenNotStarted) {
+		return "requeue", anyIntent, anyStarted
+	}
+	if allHaveSubmission {
+		return "recover_submissions", anyIntent, anyStarted
+	}
+	return "incomplete", anyIntent, anyStarted
+}
+
+func (ps *PairedSitting) applyC1ChronologicalRecovery(
+	ctx context.Context, pack *benchmark.Pack, traces map[string]*c1BlockTrace, timeline []c1TimelineEvent, writeRecovery bool,
+) (*PairedRecoveryReport, error) {
 	defer ps.clock.ClearOverride()
 
 	rep := &PairedRecoveryReport{
@@ -221,81 +317,100 @@ func (ps *PairedSitting) applyC1RecoveryTable(ctx context.Context, pack *benchma
 		IncompleteBlocks: map[string]string{},
 	}
 
-	ackIdx := 0
-	replayAcksBefore := func(maxSeq int) {
-		for ackIdx < len(acks) && (maxSeq < 0 || acks[ackIdx].seq < maxSeq) {
-			a := acks[ackIdx]
-			ackIdx++
-			if !a.at.IsZero() {
-				ps.clock.SetOverride(a.at)
+	blockClass := map[string]string{}
+	blockIntent := map[string]bool{}
+	blockStarted := map[string]bool{}
+	for bid, bt := range traces {
+		b, ok := ps.blocksByID[bid]
+		if !ok {
+			continue
+		}
+		cls, anyIntent, anyStarted := classifyC1Block(b, bt)
+		blockClass[bid] = cls
+		blockIntent[bid] = anyIntent
+		blockStarted[bid] = anyStarted
+	}
+
+	// 1. Chronological replay of active (non-requeued) blocks, starts, watchdog breaches,
+	// settlements, and skew acknowledgments in exact ledger sequence order.
+	for _, ev := range timeline {
+		if ev.kind == "skew_acknowledged" {
+			if !ev.at.IsZero() {
+				ps.clock.SetOverride(ev.at)
 			}
-			_ = ps.dispatcher.AckSkew(a.blockID, a.operator)
+			_ = ps.dispatcher.AckSkew(ev.blockID, ev.operator)
+			continue
+		}
+		bt := traces[ev.blockID]
+		if bt == nil || (ev.reserveSeq != 0 && bt.reserveSeq != ev.reserveSeq) {
+			continue
+		}
+		if blockClass[ev.blockID] == "requeue" {
+			continue
+		}
+		switch ev.kind {
+		case "block_reserved":
+			if !ev.at.IsZero() {
+				ps.clock.SetOverride(ev.at)
+			}
+			if _, err := ps.dispatcher.TryAcquire(ev.blockID); err != nil {
+				return nil, wrapScheduleError(err)
+			}
+		case "agent_started":
+			startAt := ev.at
+			if ev.hasMonoOffset && !bt.acquiredAt.IsZero() {
+				startAt = bt.acquiredAt.Add(time.Duration(ev.monoOffsetNS))
+			}
+			if !startAt.IsZero() {
+				ps.clock.SetOverride(startAt)
+			}
+			if err := ps.dispatcher.MarkStarted(ev.blockID, ev.arm); err != nil {
+				return nil, err
+			}
+		case "skew_breach":
+			if !ev.at.IsZero() {
+				ps.clock.SetOverride(ev.at)
+			}
+			ps.dispatcher.CheckWatchdog()
+		case "block_settled":
+			if err := ps.dispatcher.CompleteBlock(ev.blockID); err != nil {
+				return nil, err
+			}
 		}
 	}
 
+	// 2. Apply C1 recovery actions for every touched block.
 	for _, b := range ps.cfg.Blocks {
 		bt := traces[b.ID]
 		if bt == nil {
 			continue
 		}
-		replayAcksBefore(bt.reserveSeq)
-
-		// Row 5: Already settled -> read-only replay.
-		if bt.settled {
-			if err := ps.replayBlockStarts(b, bt); err != nil {
-				return nil, err
-			}
+		switch blockClass[b.ID] {
+		case "settled":
 			rep.BlockActions[b.ID] = "settled"
 			rep.SettledBlocks = append(rep.SettledBlocks, b.ID)
-			continue
-		}
 
-		// Inspect arm states for Rows 1-4.
-		anyIntent := false
-		anyStarted := false
-		allProvenNotStarted := true
-		allHaveSubmission := true
-		for _, armID := range b.OrderedArms {
-			at := bt.arms[armID]
-			if at == nil {
-				allHaveSubmission = false
-				continue
-			}
-			if at.hasIntent {
-				anyIntent = true
-				if at.agentStarted || at.abortedState != "not_started" {
-					allProvenNotStarted = false
+		case "requeue":
+			if writeRecovery {
+				reason := "no_launch_intent"
+				if blockIntent[b.ID] {
+					reason = "proven_not_started"
 				}
-			}
-			if at.agentStarted {
-				anyStarted = true
-				allProvenNotStarted = false
-			}
-			if !at.subSaved && !at.scoreSaved && !at.batchCommitted && !hasSavedRecordOrSubmission(at.runDir) {
-				allHaveSubmission = false
-			}
-		}
-
-		// Row 1: No launch_intent, or all arms proven ErrNotStarted -> requeue in original slot & budget.
-		if !anyIntent || (!anyStarted && allProvenNotStarted) {
-			reason := "no_launch_intent"
-			if anyIntent {
-				reason = "proven_not_started"
-			}
-			if err := ps.appendEvents(event{"block_requeued", Object{
-				"evaluation_id": ps.cfg.Spec.EvaluationID,
-				"block_id":      b.ID,
-				"reason":        reason,
-			}}); err != nil {
-				return nil, err
+				if err := ps.appendEvents(event{"block_requeued", Object{
+					"evaluation_id": ps.cfg.Spec.EvaluationID,
+					"block_id":      b.ID,
+					"reason":        reason,
+				}}); err != nil {
+					return nil, err
+				}
 			}
 			rep.BlockActions[b.ID] = "requeued"
 			rep.RequeuedBlocks = append(rep.RequeuedBlocks, b.ID)
-			continue
-		}
 
-		// Rows 3 & 4: All arms have intact saved submission/receipt (or score/record on disk).
-		if allHaveSubmission {
+		case "recover_submissions":
+			if !writeRecovery {
+				continue
+			}
 			action, err := ps.recoverCompletedSubmissionsBlock(ctx, pack, b, bt)
 			if err != nil {
 				return nil, err
@@ -306,44 +421,63 @@ func (ps *PairedSitting) applyC1RecoveryTable(ctx context.Context, pack *benchma
 			} else {
 				rep.BackfilledBlocks = append(rep.BackfilledBlocks, b.ID)
 			}
-			continue
-		}
 
-		// Row 2: launch_intent with unconfirmed start, or single side started / interrupted mid-run.
-		// First settle any sibling arm whose submission WAS already saved (without launching models!),
-		// then mark the block incomplete & paused (NEVER auto-rerun or replace!).
-		for _, armID := range b.OrderedArms {
-			at := bt.arms[armID]
-			if at != nil && !at.batchCommitted && (at.subSaved || at.scoreSaved || hasSavedRecordOrSubmission(at.runDir)) {
-				_, _ = ps.recoverSingleArm(ctx, pack, b, at, 0)
+		case "incomplete":
+			reason := bt.incompleteReason
+			if reason == "" {
+				if blockStarted[b.ID] {
+					reason = "interrupted_after_agent_started"
+				} else {
+					reason = "start_unconfirmed"
+				}
 			}
-		}
-		reason := bt.incompleteReason
-		if reason == "" {
-			if anyStarted {
-				reason = "interrupted_after_agent_started"
-			} else {
-				reason = "start_unconfirmed"
+			for _, armID := range b.OrderedArms {
+				at := bt.arms[armID]
+				if at == nil {
+					continue
+				}
+				hasSub := at.subSaved || at.scoreSaved || hasSavedRecordOrSubmission(at.runDir)
+				if writeRecovery && !at.batchCommitted && hasSub {
+					if _, err := ps.recoverSingleArm(ctx, pack, b, at, 0); err != nil {
+						return nil, err
+					}
+					at.batchCommitted = true
+				}
+				if !at.batchCommitted && !hasSub && (at.hasIntent || at.agentStarted) {
+					execStatus := "start_unconfirmed"
+					if at.agentStarted {
+						execStatus = "crashed"
+					}
+					ps.recordIncompleteArm(b.ID, armID, incompleteArmInfo{
+						execStatus: execStatus,
+						reason:     reason,
+						runUID:     at.runUID,
+						startedAt:  at.startedAt,
+						startOrder: at.startOrder,
+					})
+				}
 			}
-		}
-		if !bt.markedIncomplete {
-			if err := ps.appendEvents(event{"block_incomplete", Object{
-				"evaluation_id": ps.cfg.Spec.EvaluationID,
-				"block_id":      b.ID,
-				"reason":        reason,
-			}}); err != nil {
-				return nil, err
+			if writeRecovery && !bt.markedIncomplete {
+				if err := ps.appendEvents(event{"block_incomplete", Object{
+					"evaluation_id": ps.cfg.Spec.EvaluationID,
+					"block_id":      b.ID,
+					"reason":        reason,
+				}}); err != nil {
+					return nil, err
+				}
 			}
+			// Do NOT CompleteBlock on an incomplete block: hold RoundBarrier & pause globally.
+			ps.markBlockIncomplete(b.ID, reason)
+			rep.BlockActions[b.ID] = "incomplete"
+			rep.IncompleteBlocks[b.ID] = reason
 		}
-		ps.markBlockIncomplete(b.ID, reason)
-		rep.BlockActions[b.ID] = "incomplete"
-		rep.IncompleteBlocks[b.ID] = reason
 	}
 
-	replayAcksBefore(-1)
 	ps.ledgerMu.Lock()
 	ps.emittedAlerts = len(ps.dispatcher.Status().Alerts)
-	ps.recovered = true
+	if writeRecovery {
+		ps.recovered = true
+	}
 	ps.ledgerMu.Unlock()
 	return rep, nil
 }
@@ -360,42 +494,17 @@ func hasSavedRecordOrSubmission(runDir string) bool {
 			return true
 		}
 	}
+	if _, err := os.Stat(filepath.Join(runDir, "submission_error.json")); err == nil {
+		if _, uErr := os.Stat(filepath.Join(runDir, "usage.json")); uErr == nil {
+			return true
+		}
+	}
 	return false
 }
 
-func (ps *PairedSitting) replayBlockStarts(b exam.Block, bt *c1BlockTrace) error {
-	if !bt.acquiredAt.IsZero() {
-		ps.clock.SetOverride(bt.acquiredAt)
-	}
-	if _, err := ps.dispatcher.TryAcquire(b.ID); err != nil {
-		return wrapScheduleError(err)
-	}
-	var startedArms []*c1ArmTrace
-	for _, armID := range b.OrderedArms {
-		if at := bt.arms[armID]; at != nil && at.agentStarted {
-			startedArms = append(startedArms, at)
-		}
-	}
-	slices.SortFunc(startedArms, func(x, y *c1ArmTrace) int {
-		return cmp.Or(cmp.Compare(x.startOrder, y.startOrder), x.startedAt.Compare(y.startedAt))
-	})
-	for _, at := range startedArms {
-		if !at.startedAt.IsZero() {
-			ps.clock.SetOverride(at.startedAt)
-		}
-		if err := ps.dispatcher.MarkStarted(b.ID, at.arm); err != nil {
-			return err
-		}
-	}
-	return ps.dispatcher.CompleteBlock(b.ID)
-}
-
 func (ps *PairedSitting) recoverCompletedSubmissionsBlock(ctx context.Context, pack *benchmark.Pack, b exam.Block, bt *c1BlockTrace) (string, error) {
-	if err := ps.replayBlockStarts(b, bt); err != nil {
-		return "", err
-	}
-	st := ps.dispatcher.Status()
-	sr := st.Starts[b.ID]
+	stBefore := ps.dispatcher.Status()
+	sr := stBefore.Starts[b.ID]
 
 	action := "backfilled"
 	for _, armID := range b.OrderedArms {
@@ -411,6 +520,11 @@ func (ps *PairedSitting) recoverCompletedSubmissionsBlock(ctx context.Context, p
 			action = "rescored"
 		}
 	}
+	if err := ps.dispatcher.CompleteBlock(b.ID); err != nil {
+		return "", err
+	}
+	st := ps.dispatcher.Status()
+	sr = st.Starts[b.ID]
 	if err := ps.appendEvents(event{"block_settled", Object{
 		"evaluation_id": ps.cfg.Spec.EvaluationID,
 		"block_id":      b.ID,
@@ -522,29 +636,62 @@ func (ps *PairedSitting) recoverSingleArm(ctx context.Context, pack *benchmark.P
 }
 
 func (ps *PairedSitting) buildOrVerifyDiskRecord(at *c1ArmTrace, armSpec PairedArmSpec, b exam.Block, g *benchmark.Grade, gradeDigest string, scoreRes, invalidRes Object) (Object, error) {
+	usageRaw, err := os.ReadFile(filepath.Join(at.runDir, "usage.json"))
+	if err != nil {
+		return nil, fmt.Errorf("INCOMPLETE: missing settled gateway receipt usage.json for %s: %w", at.runUID, err)
+	}
+	usageVal, err := identity.Decode(usageRaw)
+	usageObj, okUsage := usageVal.(Object)
+	if err != nil || !okUsage {
+		return nil, errors.New("HISTORY_INVALID: corrupt usage.json during recovery")
+	}
+
+	// Verify on-disk submission snapshot integrity and digest link before trusting Row 4 backfill.
+	if _, err := os.Stat(filepath.Join(at.runDir, "submission", benchmark.SubmissionManifestFile)); err == nil {
+		sub, rErr := benchmark.ReadSubmission(filepath.Join(at.runDir, "submission"))
+		if rErr != nil {
+			return nil, rErr
+		}
+		if (at.subHash != "" && sub.Digest != at.subHash) || (g.SubmissionHash != "" && sub.Digest != g.SubmissionHash) {
+			return nil, errors.New("SUBMISSION_INVALID: on-disk submission digest disagrees with grade or ledger during recovery")
+		}
+	} else if _, err := os.Stat(filepath.Join(at.runDir, "submission_error.json")); err != nil {
+		return nil, fmt.Errorf("INCOMPLETE: missing submission snapshot for %s during recovery", at.runUID)
+	}
+
 	recPath := filepath.Join(at.runDir, "record.json")
 	if raw, err := os.ReadFile(recPath); err == nil {
 		val, dErr := identity.Decode(raw)
 		rec, ok := val.(Object)
 		if dErr != nil || !ok {
-			return nil, errors.New("corrupt record.json during recovery")
+			return nil, errors.New("HISTORY_INVALID: corrupt record.json during recovery")
 		}
-		if rec["run"] != at.runID || (at.runUID != "" && rec["run_uid"] != at.runUID) || rec["harness_hash"] != armSpec.HarnessHash {
-			return nil, errors.New("record.json identity mismatch during recovery")
+		if rec["run"] != at.runID ||
+			(at.runUID != "" && rec["run_uid"] != at.runUID) ||
+			rec["task"] != b.Task ||
+			rec["block_id"] != b.ID ||
+			rec["arm"] != armSpec.ID ||
+			rec["harness_hash"] != armSpec.HarnessHash ||
+			rec["judge_hash"] != g.JudgeHash ||
+			rec["grade_digest"] != gradeDigest ||
+			rec["submission_hash"] != emptyToNil(g.SubmissionHash) {
+			return nil, errors.New("HISTORY_INVALID: record.json link or hash mismatch during Row 4 recovery")
+		}
+		recUsage, _ := rec["usage"].(Object)
+		r1, ok1 := int64Of(recUsage["requests"])
+		r2, ok2 := int64Of(usageObj["requests"])
+		in1, _ := int64Of(recUsage["input_tokens"])
+		in2, _ := int64Of(usageObj["input_tokens"])
+		out1, _ := int64Of(recUsage["output_tokens"])
+		out2, _ := int64Of(usageObj["output_tokens"])
+		if !ok1 || !ok2 || r1 != r2 || in1 != in2 || out1 != out2 {
+			return nil, errors.New("HISTORY_INVALID: record.json usage disagrees with settled usage.json receipt")
 		}
 		_ = seal(at.runDir)
 		return rec, nil
 	}
 
 	makeWritableTreeLocal(at.runDir)
-	usageRaw, err := os.ReadFile(filepath.Join(at.runDir, "usage.json"))
-	if err != nil {
-		return nil, err
-	}
-	usageVal, err := identity.Decode(usageRaw)
-	if err != nil {
-		return nil, err
-	}
 	runRes := Object{"timed_out": false, "exit_code": 0, "seconds": 0.0}
 	if rrRaw, rErr := os.ReadFile(filepath.Join(at.runDir, "run_result.json")); rErr == nil {
 		if rrVal, dErr := identity.Decode(rrRaw); dErr == nil {

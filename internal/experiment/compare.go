@@ -44,11 +44,13 @@ type resolvedComparePlan struct {
 	PlanID         string
 	EvaluationID   string
 	ScheduleDigest string
+	SpecFileDigest string
 	Split          string
 	Spec           exam.Spec
 	Blocks         []exam.Block
 	Arms           map[string]PairedArmSpec
 	ArmOrder       []string
+	SolverSpecs    map[string]*benchmarkSolverSpec
 	Preview        Object
 }
 
@@ -131,9 +133,8 @@ func resolveComparePreview(p *plan.Plan, opts CompareOptions) (*resolvedCompareP
 	if p.Project.Protocol == nil {
 		return nil, errors.New("PROTOCOL_INVALID: configure [benchmark] protocol in project.toml before running compare")
 	}
-	if code, msg, _, _, blocked := p.Summary["conformance"], "", "", []string(nil), false; code != nil {
-		_ = msg
-		_ = blocked
+	if err := p.CheckBenchmarkConformance(); err != nil {
+		return nil, err
 	}
 	pack := p.Project.Pack
 	cmpSpec, err := benchmark.LoadComparisonSpec(opts.Spec)
@@ -141,6 +142,10 @@ func resolveComparePreview(p *plan.Plan, opts CompareOptions) (*resolvedCompareP
 		return nil, err
 	}
 	specReal, err := resolveRealAllowMissing(opts.Spec)
+	if err != nil {
+		return nil, err
+	}
+	specFileDigest, err := identity.File(specReal)
 	if err != nil {
 		return nil, err
 	}
@@ -153,8 +158,8 @@ func resolveComparePreview(p *plan.Plan, opts CompareOptions) (*resolvedCompareP
 	case benchmark.SplitPractice:
 		tasks = slices.Clone(pack.Lock.Split[benchmark.SplitPractice])
 	case benchmark.SplitReplay:
-		if pack.Lock.Scope != benchmark.ScopeReplay {
-			return nil, errors.New("REPLAY_UNAUTHORIZED: split = \"replay\" requires a derived replay pack (scope = \"replay\")")
+		if pack.Lock.Scope != benchmark.ScopeReplay || pack.Lock.Blind {
+			return nil, errors.New("REPLAY_UNAUTHORIZED: split = \"replay\" requires an unblinded derived replay pack (scope = \"replay\", blind = false)")
 		}
 		for _, t := range pack.Lock.Tasks {
 			tasks = append(tasks, t.ID)
@@ -168,12 +173,15 @@ func resolveComparePreview(p *plan.Plan, opts CompareOptions) (*resolvedCompareP
 
 	probeRt := &Runtime{Session: &Session{Plan: p}}
 	arms := make(map[string]PairedArmSpec, len(cmpSpec.Arms))
+	solverSpecs := make(map[string]*benchmarkSolverSpec, len(cmpSpec.Arms))
 	armOrder := make([]string, 0, len(cmpSpec.Arms))
 	armsCanon := make([]any, 0, len(cmpSpec.Arms))
 	for _, a := range cmpSpec.Arms {
-		if _, err := probeRt.resolveBenchmarkSolverSpec(a.Product, ""); err != nil {
+		sSpec, err := probeRt.resolveBenchmarkSolverSpec(a.Product, "")
+		if err != nil {
 			return nil, err
 		}
+		solverSpecs[a.ID] = sSpec
 		srcDir, err := resolveArmSourceDir(a.HarnessPath)
 		if err != nil {
 			return nil, err
@@ -283,12 +291,12 @@ func resolveComparePreview(p *plan.Plan, opts CompareOptions) (*resolvedCompareP
 	if err != nil {
 		return nil, err
 	}
-	return finalizeComparePreview(p, opts, cmpSpec.Split, evalID, schedDigest, examSpec, blocks, arms, armOrder, armsCanon, compsCanon)
+	return finalizeComparePreview(p, opts, cmpSpec.Split, evalID, schedDigest, specFileDigest, examSpec, blocks, arms, solverSpecs, armOrder, armsCanon, compsCanon)
 }
 
 func finalizeComparePreview(
-	p *plan.Plan, opts CompareOptions, split, evalID, schedDigest string,
-	examSpec exam.Spec, blocks []exam.Block, arms map[string]PairedArmSpec, armOrder []string,
+	p *plan.Plan, opts CompareOptions, split, evalID, schedDigest, specFileDigest string,
+	examSpec exam.Spec, blocks []exam.Block, arms map[string]PairedArmSpec, solverSpecs map[string]*benchmarkSolverSpec, armOrder []string,
 	armsCanon, compsCanon []any,
 ) (*resolvedComparePlan, error) {
 	planInput := Object{
@@ -356,6 +364,10 @@ func finalizeComparePreview(
 		"next_action":  "confirm_compare",
 		"next_command": nextCmd,
 	}
+	if split == benchmark.SplitReplay {
+		preview["blind"] = false
+		preview["previously_used"] = true
+	}
 	wPreview, err := wire(preview)
 	if err != nil {
 		return nil, err
@@ -364,11 +376,13 @@ func finalizeComparePreview(
 		PlanID:         planID,
 		EvaluationID:   evalID,
 		ScheduleDigest: schedDigest,
+		SpecFileDigest: specFileDigest,
 		Split:          split,
 		Spec:           examSpec,
 		Blocks:         blocks,
 		Arms:           arms,
 		ArmOrder:       armOrder,
+		SolverSpecs:    solverSpecs,
 		Preview:        wPreview,
 	}, nil
 }
@@ -420,15 +434,22 @@ func sealReadOnlyTree(root string) error {
 }
 
 type frozenCompareMeta struct {
-	Schema         int                `json:"schema"`
-	PlanID         string             `json:"plan_id"`
-	EvaluationID   string             `json:"evaluation_id"`
-	ScheduleDigest string             `json:"schedule_digest"`
-	PackID         string             `json:"pack_id"`
-	Split          string             `json:"split"`
-	Spec           exam.Spec          `json:"spec"`
-	Arms           []PairedArmSpec    `json:"arms"`
-	Budget         map[string]any     `json:"budget"`
+	Schema         int                             `json:"schema"`
+	PlanID         string                          `json:"plan_id"`
+	ConditionID    string                          `json:"condition_id,omitempty"`
+	SpecFileDigest string                          `json:"spec_file_digest,omitempty"`
+	EvaluationID   string                          `json:"evaluation_id"`
+	ScheduleDigest string                          `json:"schedule_digest"`
+	PackID         string                          `json:"pack_id"`
+	Split          string                          `json:"split"`
+	Spec           exam.Spec                       `json:"spec"`
+	Arms           []PairedArmSpec                 `json:"arms"`
+	Budget         map[string]any                  `json:"budget"`
+	RunSeconds     float64                         `json:"run_seconds,omitempty"`
+	ScoreSeconds   float64                         `json:"score_seconds,omitempty"`
+	RunBudget      map[string]int64                `json:"run_budget,omitempty"`
+	Roles          map[string]any                  `json:"roles,omitempty"`
+	SolverSpecs    map[string]*benchmarkSolverSpec `json:"solver_specs,omitempty"`
 }
 
 func freezeCompareState(ctx context.Context, p *plan.Plan, stateDir string, rc *resolvedComparePlan) error {
@@ -477,9 +498,10 @@ func freezeCompareState(ctx context.Context, p *plan.Plan, stateDir string, rc *
 			if sErr != nil {
 				return sErr
 			}
-			if (sSpec.BaseProduct == "hb-file-program" || sSpec.BaseProduct == "") && sSpec.RuntimeDir != "" {
-				if err := replicateWritableTree(sSpec.RuntimeDir, filepath.Join(stage, "products", arm.Product, "runtime")); err != nil {
-					return err
+			if sSpec.BaseProduct == "hb-file-program" || sSpec.BaseProduct == "" {
+				// Stage ONLY declared Agent.Runtime + Agent.Files (never copy project root or packs!).
+				if _, stErr := p.StageAgentRuntime(filepath.Join(stage, "products", arm.Product, "runtime")); stErr != nil {
+					return stErr
 				}
 			}
 			if sSpec.ConfigPath != "" {
@@ -508,10 +530,19 @@ func freezeCompareState(ctx context.Context, p *plan.Plan, stateDir string, rc *
 		return err
 	}
 	budgetMap, _ := rc.Preview["budget"].(Object)
+	condID, _ := p.Inputs["condition_id"].(string)
+	runSecs, _ := p.Inputs["limits"].(Object)["run_seconds"].(float64)
+	rolesMap, _ := p.Inputs["runtime"].(Object)
+	runBudgetCopy := map[string]int64{}
+	for k, v := range p.Project.Limits.RunBudget {
+		runBudgetCopy[k] = v
+	}
 	meta := frozenCompareMeta{
-		Schema: 1, PlanID: rc.PlanID, EvaluationID: rc.EvaluationID,
-		ScheduleDigest: rc.ScheduleDigest, PackID: verifiedPack.Lock.PackID,
+		Schema: 1, PlanID: rc.PlanID, ConditionID: condID, SpecFileDigest: rc.SpecFileDigest,
+		EvaluationID: rc.EvaluationID, ScheduleDigest: rc.ScheduleDigest, PackID: verifiedPack.Lock.PackID,
 		Split: rc.Split, Spec: rc.Spec, Arms: armList, Budget: budgetMap,
+		RunSeconds: runSecs, ScoreSeconds: p.Project.Limits.ScoreSeconds,
+		RunBudget: runBudgetCopy, Roles: rolesMap, SolverSpecs: rc.SolverSpecs,
 	}
 	metaRaw, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
@@ -583,7 +614,7 @@ func loadFrozenCompareState(stateDir string) (*frozenCompareMeta, []exam.Block, 
 	return &meta, blocks, arms, nil
 }
 
-func startCompareRuntime(ctx context.Context, p *plan.Plan, stateDir string) (*Runtime, error) {
+func startCompareRuntime(ctx context.Context, p *plan.Plan, stateDir string, meta *frozenCompareMeta) (*Runtime, error) {
 	if p == nil || !p.IsBenchmark() {
 		return nil, errors.New("BENCHMARK_CONFIG: compare requires a mode = \"benchmark\" project")
 	}
@@ -609,7 +640,20 @@ func startCompareRuntime(ctx context.Context, p *plan.Plan, stateDir string) (*R
 		cancel()
 		return nil, err
 	}
-	var settledReqs int64
+	if meta != nil {
+		if maxTot, ok := meta.Budget["max_total"].(map[string]any); ok && len(maxTot) > 0 {
+			caps := gateway.Caps{}
+			for k, v := range maxTot {
+				if capVal, okC := int64Of(v); okC && capVal > 0 {
+					caps[k] = capVal
+				}
+			}
+			if len(caps) > 0 {
+				g.SetCaps("compare", caps)
+			}
+		}
+	}
+	var settledReqs, settledIn, settledOut int64
 	ledgerDir := filepath.Join(stateDir, "ledger")
 	_, err = ledger.Read(ledgerDir, func(rec ledger.Record) error {
 		if rec.Kind != "run_finished" {
@@ -617,10 +661,16 @@ func startCompareRuntime(ctx context.Context, p *plan.Plan, stateDir string) (*R
 		}
 		var row struct {
 			Pool  string
-			Usage struct{ Requests int64 }
+			Usage struct {
+				Requests     int64 `json:"requests"`
+				InputTokens  int64 `json:"input_tokens"`
+				OutputTokens int64 `json:"output_tokens"`
+			} `json:"usage"`
 		}
 		if json.Unmarshal(rec.Data, &row) == nil && row.Pool == "compare" {
 			settledReqs += row.Usage.Requests
+			settledIn += row.Usage.InputTokens
+			settledOut += row.Usage.OutputTokens
 		}
 		return nil
 	})
@@ -628,7 +678,11 @@ func startCompareRuntime(ctx context.Context, p *plan.Plan, stateDir string) (*R
 		cancel()
 		return nil, err
 	}
-	if got, _ := g.PoolUsage("compare")["requests"].(int64); got < settledReqs {
+	poolUsage := g.PoolUsage("compare")
+	gotReqs, _ := poolUsage["requests"].(int64)
+	gotIn, _ := poolUsage["input_tokens"].(int64)
+	gotOut, _ := poolUsage["output_tokens"].(int64)
+	if gotReqs < settledReqs || gotIn < settledIn || gotOut < settledOut {
 		cancel()
 		return nil, errors.New("HISTORY_INVALID: model request log is missing settled compare usage")
 	}
@@ -688,34 +742,47 @@ func runCompare(ctx context.Context, p *plan.Plan, opts CompareOptions) (Object,
 	if opts.AcceptPlan != "" && opts.AcceptPlan != meta.PlanID {
 		return nil, fmt.Errorf("PLAN_CHANGED: --accept-plan %q differs from frozen compare plan %s", opts.AcceptPlan, meta.PlanID)
 	}
-	if opts.Spec != "" {
-		if _, sErr := os.Stat(opts.Spec); sErr == nil {
-			if rc, pErr := resolveComparePreview(p, opts); pErr == nil && rc.PlanID != meta.PlanID {
-				return nil, fmt.Errorf("PLAN_CHANGED: %s changed since compare plan %s was frozen", opts.Spec, meta.PlanID)
-			}
+	if meta.ConditionID != "" && fmt.Sprint(p.Inputs["condition_id"]) != meta.ConditionID {
+		return nil, fmt.Errorf("PLAN_CHANGED: project configuration changed since compare plan %s was frozen", meta.PlanID)
+	}
+	if strings.TrimSpace(opts.Spec) != "" {
+		specReal, rErr := resolveRealAllowMissing(opts.Spec)
+		if rErr != nil {
+			return nil, fmt.Errorf("COMPARISON_INVALID: %w", rErr)
+		}
+		specDigest, fErr := identity.File(specReal)
+		if fErr != nil {
+			return nil, fmt.Errorf("PLAN_CHANGED: %s is unreadable or missing: %w", opts.Spec, fErr)
+		}
+		if meta.SpecFileDigest != "" && specDigest != meta.SpecFileDigest {
+			return nil, fmt.Errorf("PLAN_CHANGED: %s changed since compare plan %s was frozen", opts.Spec, meta.PlanID)
 		}
 	}
 
-	rt, err := startCompareRuntime(ctx, p, opts.State)
+	rt, err := startCompareRuntime(ctx, p, opts.State, meta)
 	if err != nil {
 		return nil, err
 	}
 	defer rt.Stop()
 
 	ps, err := NewPairedSitting(PairedSittingConfig{
-		Runtime:          rt,
-		Area:             "compare",
-		Pool:             "compare",
-		RowKind:          "compare_run",
-		Spec:             meta.Spec,
-		Blocks:           blocks,
-		Arms:             arms,
-		Clock:            opts.Clock,
-		WatchdogInterval: opts.WatchdogInterval,
-		WatchdogTicks:    opts.WatchdogTicks,
-		BoundaryHook:     opts.BoundaryHook,
-		InjectStartError: opts.InjectStartError,
-		BeforeAgentStart: opts.BeforeAgentStart,
+		Runtime:            rt,
+		Area:               "compare",
+		Pool:               "compare",
+		RowKind:            "compare_run",
+		Spec:               meta.Spec,
+		Blocks:             blocks,
+		Arms:               arms,
+		PinnedRunSeconds:   meta.RunSeconds,
+		PinnedScoreSeconds: meta.ScoreSeconds,
+		PinnedRunBudget:    meta.RunBudget,
+		PinnedSolverSpecs:  meta.SolverSpecs,
+		Clock:              opts.Clock,
+		WatchdogInterval:   opts.WatchdogInterval,
+		WatchdogTicks:      opts.WatchdogTicks,
+		BoundaryHook:       opts.BoundaryHook,
+		InjectStartError:   opts.InjectStartError,
+		BeforeAgentStart:   opts.BeforeAgentStart,
 	})
 	if err != nil {
 		return nil, err
@@ -806,123 +873,18 @@ func inspectReadOnlyCompare(p *plan.Plan, stateDir string) (*frozenCompareMeta, 
 	ps, err := NewPairedSitting(PairedSittingConfig{
 		Runtime: rt, Area: "compare", Pool: "compare", RowKind: "compare_run",
 		Spec: meta.Spec, Blocks: blocks, Arms: arms,
+		PinnedRunSeconds:   meta.RunSeconds,
+		PinnedScoreSeconds: meta.ScoreSeconds,
+		PinnedRunBudget:    meta.RunBudget,
+		PinnedSolverSpecs:  meta.SolverSpecs,
 	})
 	if err != nil {
 		return nil, nil, busyRun, nil, err
 	}
-
-	// Read-only replay of ledger events into ps without writing recovery records.
-	traces := map[string]*c1BlockTrace{}
-	var acks []c1AckTrace
-	var committed []SlotResult
-	var pendingRun Object
-	usageTotals := Object{"requests": int64(0), "input_tokens": int64(0), "output_tokens": int64(0), "seconds": 0.0}
-
-	_, err = ledger.Read(ledgerDir, func(rec ledger.Record) error {
-		val, dErr := identity.Decode(rec.Data)
-		if dErr != nil {
-			return dErr
-		}
-		data, ok := val.(Object)
-		if !ok {
-			return nil
-		}
-		bid, _ := data["block_id"].(string)
-		armID, _ := data["arm"].(string)
-		switch rec.Kind {
-		case "block_reserved":
-			var acq time.Time
-			if s, ok := data["acquired_at"].(string); ok {
-				acq, _ = time.Parse(time.RFC3339Nano, s)
-			}
-			traces[bid] = &c1BlockTrace{blockID: bid, reserveSeq: rec.Seq, acquiredAt: acq, arms: map[string]*c1ArmTrace{}}
-		case "block_requeued":
-			delete(traces, bid)
-		case "block_incomplete":
-			reason, _ := data["reason"].(string)
-			ps.markBlockIncomplete(bid, reason)
-		case "run_started":
-			if bt := traces[bid]; bt != nil {
-				bt.arms[armID] = &c1ArmTrace{arm: armID}
-			}
-		case "agent_started":
-			if bt := traces[bid]; bt != nil && bt.arms[armID] != nil {
-				at := bt.arms[armID]
-				at.agentStarted = true
-				if s, ok := data["started_at"].(string); ok {
-					at.startedAt, _ = time.Parse(time.RFC3339Nano, s)
-				}
-				at.startOrder = intOf(data["start_order"])
-			}
-		case "run_finished":
-			pendingRun = data
-			if u, ok := data["usage"].(Object); ok {
-				r, _ := int64Of(u["requests"])
-				in, _ := int64Of(u["input_tokens"])
-				out, _ := int64Of(u["output_tokens"])
-				usageTotals["requests"] = usageTotals["requests"].(int64) + r
-				usageTotals["input_tokens"] = usageTotals["input_tokens"].(int64) + in
-				usageTotals["output_tokens"] = usageTotals["output_tokens"].(int64) + out
-			}
-			if rr, ok := data["run_result"].(Object); ok {
-				if sec, ok := practiceNumber(rr["seconds"]); ok {
-					usageTotals["seconds"] = usageTotals["seconds"].(float64) + sec
-				}
-			}
-		case "compare_run":
-			if pendingRun != nil && pendingRun["run"] == data["run"] {
-				committed = append(committed, SlotResult{Index: len(committed), Run: pendingRun, Exam: data})
-				pendingRun = nil
-			}
-		case "block_settled":
-			if bt := traces[bid]; bt != nil {
-				bt.settled = true
-			}
-		case "skew_acknowledged":
-			var ackAt time.Time
-			if s, ok := data["at"].(string); ok {
-				ackAt, _ = time.Parse(time.RFC3339Nano, s)
-			}
-			op, _ := data["operator"].(string)
-			if op == "" {
-				op = "operator"
-			}
-			acks = append(acks, c1AckTrace{seq: rec.Seq, blockID: bid, operator: op, at: ackAt})
-		}
-		return nil
-	})
-	if err != nil && !errors.Is(err, ledger.ErrMissing) {
+	usageTotals, err := ps.ReplayReadOnly()
+	if err != nil {
 		return nil, nil, busyRun, nil, err
 	}
-
-	ps.results = committed
-	ackIdx := 0
-	for _, b := range blocks {
-		bt := traces[b.ID]
-		if bt == nil {
-			continue
-		}
-		for ackIdx < len(acks) && acks[ackIdx].seq < bt.reserveSeq {
-			a := acks[ackIdx]
-			ackIdx++
-			if !a.at.IsZero() {
-				ps.clock.SetOverride(a.at)
-			}
-			_ = ps.dispatcher.AckSkew(a.blockID, a.operator)
-		}
-		if bt.settled {
-			_ = ps.replayBlockStarts(b, bt)
-		}
-	}
-	for ackIdx < len(acks) {
-		a := acks[ackIdx]
-		ackIdx++
-		if !a.at.IsZero() {
-			ps.clock.SetOverride(a.at)
-		}
-		_ = ps.dispatcher.AckSkew(a.blockID, a.operator)
-	}
-	ps.clock.ClearOverride()
 	return meta, ps, busyRun, usageTotals, nil
 }
 
@@ -938,7 +900,7 @@ func statusCompare(p *plan.Plan, opts CompareOptions) (Object, error) {
 	plannedSlots := exam.PlannedSlots(meta.Spec)
 	settledSlots := 0
 	for _, o := range obs {
-		if o.Attempt == 1 && o.ExecutionStatus != "not_started" {
+		if o.Attempt == 1 && o.ExecutionStatus == "completed" {
 			settledSlots++
 		}
 	}
@@ -1040,6 +1002,10 @@ func resultsCompare(p *plan.Plan, opts CompareOptions) (Object, error) {
 		"report":            rep,
 		"dispatch":          disp,
 		"next_action":       "done",
+	}
+	if meta.Split == benchmark.SplitReplay {
+		res["blind"] = false
+		res["previously_used"] = true
 	}
 	return wire(res)
 }

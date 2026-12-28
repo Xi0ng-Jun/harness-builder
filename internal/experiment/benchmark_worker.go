@@ -55,19 +55,19 @@ type benchAttemptCtx struct {
 // Concurrent arms in a multi-product comparison each hold their own spec so
 // Plan.Project.Agent is never mutated.
 type benchmarkSolverSpec struct {
-	ProductID      string
-	BaseProduct    string
-	Model          string
-	Settings       Object
-	Entrypoint     []string
-	FileCommand    []string
-	RuntimeDir     string
-	ConfigPath     string
-	Image          string
-	ProgramArgs    []string
-	ProgramEnv     Object
-	PythonPath     string
-	EditablePrompt string
+	ProductID      string   `json:"product_id"`
+	BaseProduct    string   `json:"base_product"`
+	Model          string   `json:"model"`
+	Settings       Object   `json:"settings"`
+	Entrypoint     []string `json:"entrypoint,omitempty"`
+	FileCommand    []string `json:"file_command,omitempty"`
+	RuntimeDir     string   `json:"-"`
+	ConfigPath     string   `json:"-"`
+	Image          string   `json:"image,omitempty"`
+	ProgramArgs    []string `json:"program_args,omitempty"`
+	ProgramEnv     Object   `json:"program_env,omitempty"`
+	PythonPath     string   `json:"python_path,omitempty"`
+	EditablePrompt string   `json:"editable_prompt,omitempty"`
 }
 
 var benchPackCache sync.Map // clean pack dir -> *benchmark.Pack
@@ -156,9 +156,6 @@ func (r *Runtime) resolveBenchmarkSolverSpec(productID, frozenRoot string) (*ben
 		Model:     p.Agent.Model,
 		Settings:  Object{},
 	}
-	if len(p.Agent.Settings) > 0 {
-		spec.Settings = maps.Clone(p.Agent.Settings)
-	}
 	if cfg := p.RoleConfig("solver"); cfg != nil {
 		spec.Image = cfg.Image
 	}
@@ -170,13 +167,11 @@ func (r *Runtime) resolveBenchmarkSolverSpec(productID, frozenRoot string) (*ben
 			if bp.Image != "" {
 				spec.Image = bp.Image
 			}
-			if len(bp.Settings) > 0 {
-				coerced, err := coerceBenchSettings(bp.Product, bp.Settings)
-				if err != nil {
-					return nil, err
-				}
-				spec.Settings = coerced
+			coerced, err := coerceBenchSettings(bp.Product, bp.Settings)
+			if err != nil {
+				return nil, err
 			}
+			spec.Settings = coerced
 			if bp.Config != "" {
 				if frozenRoot != "" {
 					cand := filepath.Join(frozenRoot, "products", productID, "config")
@@ -199,6 +194,9 @@ func (r *Runtime) resolveBenchmarkSolverSpec(productID, frozenRoot string) (*ben
 		(p.FileProgram() && productID == "hb-file-program")
 	if !matchesDefault {
 		return nil, fmt.Errorf("COMPARISON_INVALID: unapproved solver product %q", productID)
+	}
+	if len(p.Agent.Settings) > 0 {
+		spec.Settings = maps.Clone(p.Agent.Settings)
 	}
 	spec.BaseProduct = defaultBase
 	if p.FileProgram() {
@@ -237,14 +235,23 @@ func (r *Runtime) populateSolverRuntime(spec *benchmarkSolverSpec, frozenRoot st
 				return spec, nil
 			}
 		}
-		if p.Agent.Runtime != "" && p.Agent.Runtime != "@portable" {
-			rtPath := filepath.Join(p.Root, filepath.Clean(p.Agent.Runtime))
-			if info, err := os.Stat(rtPath); err == nil {
-				if info.IsDir() {
-					spec.RuntimeDir = rtPath
-				} else {
-					spec.RuntimeDir = filepath.Dir(rtPath)
-				}
+		// Stage ONLY declared Agent.Runtime + Agent.Files (never expose project root or packs!).
+		if r.State != "" && r.Plan != nil && p.Agent.Runtime != "" && p.Agent.Runtime != "@portable" {
+			cleanID := spec.ProductID
+			if cleanID == "" {
+				cleanID = "default"
+			}
+			stageDir := filepath.Join(r.State, "staged-runtime", cleanID)
+			if info, err := os.Stat(stageDir); err == nil && info.IsDir() {
+				spec.RuntimeDir = stageDir
+				return spec, nil
+			}
+			ok, err := r.Plan.StageAgentRuntime(stageDir)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				spec.RuntimeDir = stageDir
 			}
 		}
 	}
@@ -511,12 +518,15 @@ func (r *Runtime) benchmarkRunSolver(ctx context.Context, pack *benchmark.Pack, 
 	logsDir := filepath.Join(dir, "out", "logs")
 	publicDir := filepath.Join(dir, "public")
 	scratchDir := filepath.Join(dir, "scratch")
-	workDir := filepath.Join(scratchDir, "workdir")
+	workDir := filepath.Join(dir, ".workdir")
+	binDir := filepath.Join(dir, ".bin-ro")
 	homeDir := filepath.Join(scratchDir, "home")
 	tmpDir := filepath.Join(scratchDir, "tmp")
 	defer func() {
-		makeWritableTreeLocal(scratchDir)
-		_ = os.RemoveAll(scratchDir)
+		for _, p := range []string{scratchDir, workDir, binDir} {
+			makeWritableTreeLocal(p)
+			_ = os.RemoveAll(p)
+		}
 	}()
 	for _, d := range []string{logsDir, publicDir, homeDir, tmpDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -556,7 +566,6 @@ func (r *Runtime) benchmarkRunSolver(ctx context.Context, pack *benchmark.Pack, 
 	defer func() { finishWindow(startWindow, time.Now()) }()
 
 	isDocker := backendName == benchmark.BackendDocker
-	binDir := filepath.Join(scratchDir, "bin")
 	if _, err := stageHostBin(r.Plan.Executable, binDir, isDocker, false); err != nil {
 		return nil, err
 	}
@@ -851,18 +860,21 @@ func (r *Runtime) executePreparedSolver(
 	closeLease func(), finishWindow func(time.Time, time.Time),
 ) (Object, error) {
 	nowFn := time.Now
-	clockSource := "host_monotonic+bridge_marker"
+	baseClockSource := "host_monotonic"
 	if actx.hooks != nil && actx.hooks.clock != nil {
 		nowFn = actx.hooks.clock
-		clockSource = "injected_clock"
+		baseClockSource = "injected_clock"
 	}
 
 	var agentStarted bool
 	var agentStartedAt time.Time
 	var bridgeUTC string
+	clockSource := "unconfirmed"
 
-	execRes, runErr := prep.Run(ctx, func(started time.Time) error {
-		deadline := time.Now().Add(min(2*time.Second, max(50*time.Millisecond, spec.Timeout)))
+	execRes, runErr := prep.Run(ctx, func(_ time.Time) error {
+		waitLimit := min(10*time.Second, max(100*time.Millisecond, spec.Timeout))
+		deadline := time.Now().Add(waitLimit)
+		markerFound := false
 		for time.Now().Before(deadline) {
 			if raw, err := os.ReadFile(markerHost); err == nil {
 				var m struct {
@@ -870,6 +882,7 @@ func (r *Runtime) executePreparedSolver(
 				}
 				if json.Unmarshal(raw, &m) == nil && m.UTC != "" {
 					bridgeUTC = m.UTC
+					markerFound = true
 					break
 				}
 			}
@@ -878,11 +891,13 @@ func (r *Runtime) executePreparedSolver(
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
+		if !markerFound {
+			clockSource = "unconfirmed_no_bridge_marker"
+			return executor.ErrStartUnconfirmed
+		}
 		agentStarted = true
 		agentStartedAt = nowFn()
-		if bridgeUTC == "" {
-			bridgeUTC = started.UTC().Format(time.RFC3339Nano)
-		}
+		clockSource = baseClockSource + "+bridge_marker"
 		if actx.hooks != nil && actx.hooks.onAgentStart != nil {
 			return actx.hooks.onAgentStart(agentStartedAt, bridgeUTC, clockSource)
 		}
@@ -931,7 +946,7 @@ func (r *Runtime) executePreparedSolver(
 		"backend":            backendName,
 		"isolation_passed":   isDocker,
 		"agent_started":      agentStarted,
-		"agent_started_at":    formatTimeOrNil(agentStartedAt),
+		"agent_started_at":   formatTimeOrNil(agentStartedAt),
 		"agent_started_utc":  emptyToNil(bridgeUTC),
 		"clock_source":       clockSource,
 		"process_started_at": startWin.UTC().Format(time.RFC3339Nano),
@@ -1121,7 +1136,8 @@ func (d *dockerBenchVerifierRunner) Call(ctx context.Context, m *benchmark.Manif
 	if timeout <= 0 {
 		timeout = benchmark.DefaultCallTimeout
 	}
-	var stdoutBuf, stderrBuf bytes.Buffer
+	stdoutBuf := &boundedVerifierBuffer{max: 1 << 20}
+	stderrBuf := &tailVerifierBuffer{max: 64 << 10}
 	spec := executor.Spec{
 		ID: runID, Role: "verifier", Backend: benchmark.BackendDocker, ImageID: d.imageID, WorkDir: "/hb/adapter",
 		Argv: append([]string{"/hb/adapter/" + filepath.Clean(argv[0])}, argv[1:]...),
@@ -1133,7 +1149,7 @@ func (d *dockerBenchVerifierRunner) Call(ctx context.Context, m *benchmark.Manif
 			{Source: outHost, Target: "/hb/output", ReadOnly: false},
 		},
 		CPUs: cpus, MemoryMiB: mem, PIDs: pids, Timeout: timeout,
-		Stdin: bytes.NewReader(reqBytes), Stdout: &stdoutBuf, Stderr: &stderrBuf,
+		Stdin: bytes.NewReader(reqBytes), Stdout: stdoutBuf, Stderr: stderrBuf,
 		StateDir: d.stateDir, Owner: "hb-verifier", DockerBin: d.dockerBin,
 		Policy: executor.MountPolicy{WritableRoots: []string{filepath.Dir(outHost)}},
 	}
@@ -1149,15 +1165,182 @@ func (d *dockerBenchVerifierRunner) Call(ctx context.Context, m *benchmark.Manif
 	if res.TimedOut {
 		return nil, &benchmark.InfraError{Op: op, Code: "TIMEOUT", Detail: "docker verifier timed out", ExitCode: res.ExitCode, TimedOut: true, Stderr: stderrBuf.String()}
 	}
+	if stdoutBuf.overflow {
+		return nil, &benchmark.InfraError{Op: op, Code: "OUTPUT_LIMIT", Detail: "verifier response exceeded 1048576 bytes", ExitCode: res.ExitCode, Stderr: stderrBuf.String()}
+	}
 	if res.ExitCode != 0 {
 		return nil, &benchmark.InfraError{Op: op, Code: "EXIT", Detail: fmt.Sprintf("exited with %d", res.ExitCode), ExitCode: res.ExitCode, Stderr: stderrBuf.String()}
 	}
-	v, err := identity.Decode(stdoutBuf.Bytes())
-	obj, ok := v.(map[string]any)
-	if err != nil || !ok {
-		return nil, &benchmark.InfraError{Op: op, Code: "PROTOCOL", Detail: "invalid response", ExitCode: res.ExitCode, Stderr: stderrBuf.String(), Err: err}
+	obj, vErr := decodeAndValidateVerifierResponse(m, op, stdoutBuf.buf.Bytes())
+	if vErr != nil {
+		return nil, &benchmark.InfraError{Op: op, Code: "PROTOCOL", Detail: "invalid response", ExitCode: res.ExitCode, Stderr: stderrBuf.String(), Err: vErr}
 	}
-	return &benchmark.CallResult{Op: op, Output: obj, Stdout: stdoutBuf.Bytes(), Stderr: stderrBuf.String(), ExitCode: res.ExitCode, Started: res.Started, Ended: res.Ended}, nil
+	return &benchmark.CallResult{Op: op, Output: obj, Stdout: stdoutBuf.buf.Bytes(), Stderr: stderrBuf.String(), ExitCode: res.ExitCode, Started: res.Started, Ended: res.Ended}, nil
+}
+
+type boundedVerifierBuffer struct {
+	buf      bytes.Buffer
+	max      int
+	overflow bool
+}
+
+func (b *boundedVerifierBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	if b.overflow {
+		return origLen, nil
+	}
+	rem := b.max - b.buf.Len()
+	if len(p) > rem {
+		if rem > 0 {
+			_, _ = b.buf.Write(p[:rem])
+		}
+		b.overflow = true
+		return origLen, nil
+	}
+	_, _ = b.buf.Write(p)
+	return origLen, nil
+}
+
+type tailVerifierBuffer struct {
+	keep []byte
+	max  int
+}
+
+func (t *tailVerifierBuffer) Write(p []byte) (int, error) {
+	t.keep = append(t.keep, p...)
+	if over := len(t.keep) - t.max; over > 0 {
+		t.keep = append(t.keep[:0], t.keep[over:]...)
+	}
+	return len(p), nil
+}
+
+func (t *tailVerifierBuffer) String() string {
+	return strings.ToValidUTF8(string(t.keep), "\uFFFD")
+}
+
+func decodeAndValidateVerifierResponse(m *benchmark.Manifest, op string, raw []byte) (map[string]any, error) {
+	v, err := identity.Decode(raw)
+	if err != nil {
+		return nil, err
+	}
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return nil, errors.New("response must be a JSON object")
+	}
+	if err := checkFiniteJSONNumbers(obj); err != nil {
+		return nil, err
+	}
+	allowed := map[string]bool{
+		"schema": true, "status": true, "score": true, "reason": true,
+		"failure_class": true, "metrics": true, "evidence": true, "execution": true,
+	}
+	for k := range obj {
+		if !allowed[k] {
+			return nil, fmt.Errorf("unexpected response key %q", k)
+		}
+	}
+	if s, ok := obj["schema"].(json.Number); !ok || s.String() != "1" {
+		return nil, errors.New("response schema must be 1")
+	}
+	for _, key := range []string{"reason", "failure_class"} {
+		if val, exists := obj[key]; exists {
+			if _, isStr := val.(string); !isStr {
+				return nil, fmt.Errorf("%s must be a string", key)
+			}
+		}
+	}
+	switch obj["status"] {
+	case "scored":
+		score, ok := practiceNumber(obj["score"])
+		if !ok {
+			return nil, errors.New("scored response needs a numeric score")
+		}
+		if score < m.Score.Min || score > m.Score.Max {
+			return nil, fmt.Errorf("score %v outside [%v, %v]", score, m.Score.Min, m.Score.Max)
+		}
+	case "invalid":
+		if _, exists := obj["score"]; exists {
+			return nil, errors.New("invalid response must not carry a score")
+		}
+	default:
+		return nil, errors.New("status must be scored or invalid")
+	}
+	if mv, exists := obj["metrics"]; exists {
+		metrics, isObj := mv.(map[string]any)
+		if !isObj {
+			return nil, errors.New("metrics must be an object")
+		}
+		for k, item := range metrics {
+			switch item.(type) {
+			case json.Number, string, bool:
+			default:
+				return nil, fmt.Errorf("metric %q must be a number, string, or boolean", k)
+			}
+		}
+	}
+	if ev, exists := obj["evidence"]; exists {
+		items, isArr := ev.([]any)
+		if !isArr {
+			return nil, errors.New("evidence must be an array of relative paths")
+		}
+		for _, item := range items {
+			s, isStr := item.(string)
+			if !isStr || s == "" || !filepath.IsLocal(s) {
+				return nil, fmt.Errorf("invalid evidence path %v", item)
+			}
+		}
+	}
+	if ex, exists := obj["execution"]; exists {
+		exMap, isObj := ex.(map[string]any)
+		if !isObj {
+			return nil, errors.New("execution must be an object")
+		}
+		for k := range exMap {
+			if k != "cwd" && k != "services" {
+				return nil, fmt.Errorf("unexpected execution key %q", k)
+			}
+		}
+		if cwd, hasCwd := exMap["cwd"]; hasCwd {
+			if _, isStr := cwd.(string); !isStr {
+				return nil, errors.New("execution.cwd must be a string")
+			}
+		}
+		if svcs, hasSvcs := exMap["services"]; hasSvcs {
+			arr, isArr := svcs.([]any)
+			if !isArr {
+				return nil, errors.New("execution.services must be an array")
+			}
+			for _, item := range arr {
+				if _, isMap := item.(map[string]any); !isMap {
+					return nil, errors.New("execution service entry must be an object")
+				}
+			}
+		}
+	}
+	return obj, nil
+}
+
+func checkFiniteJSONNumbers(v any) error {
+	switch x := v.(type) {
+	case json.Number:
+		f, err := x.Float64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return errors.New("non-finite JSON number")
+		}
+	case []any:
+		for _, item := range x {
+			if err := checkFiniteJSONNumbers(item); err != nil {
+				return err
+			}
+		}
+	case map[string]any:
+		for _, item := range x {
+			if err := checkFiniteJSONNumbers(item); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (r *Runtime) benchmarkScore(ctx context.Context, pack *benchmark.Pack, dir, task string, timeout time.Duration, vars map[string]string) (Object, error) {
@@ -1479,11 +1662,12 @@ func (r *Runtime) benchmarkEnter(ctx context.Context, pack *benchmark.Pack, dir,
 	practiceCopy := filepath.Join(dir, "practice-copy")
 	publicDir := filepath.Join(dir, "public")
 	scratchDir := filepath.Join(dir, "scratch")
+	binDir := filepath.Join(dir, ".bin-ro")
 	defer func() {
-		makeWritableTreeLocal(scratchDir)
-		_ = os.RemoveAll(scratchDir)
-		makeWritableTreeLocal(practiceCopy)
-		_ = os.RemoveAll(practiceCopy)
+		for _, p := range []string{scratchDir, practiceCopy, binDir} {
+			makeWritableTreeLocal(p)
+			_ = os.RemoveAll(p)
+		}
 	}()
 	for _, d := range []string{publicDir, filepath.Join(scratchDir, "home"), filepath.Join(scratchDir, "tmp")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -1498,7 +1682,6 @@ func (r *Runtime) benchmarkEnter(ctx context.Context, pack *benchmark.Pack, dir,
 	}
 
 	isDocker := backendName == benchmark.BackendDocker
-	binDir := filepath.Join(scratchDir, "bin")
 	if _, err := stageHostBin(r.Plan.Executable, binDir, isDocker, false); err != nil {
 		return nil, err
 	}
