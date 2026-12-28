@@ -30,7 +30,9 @@ start)
   if [ -f "$D/after-$last.json" ]; then cp "$D/after-$last.json" "$D/tmp.json"; mv "$D/tmp.json" "$D/inspect-$last.json"; fi
   if [ -f "$D/start.sh" ]; then . "$D/start.sh"; fi
   exit 0 ;;
-kill) exit 0 ;;
+kill)
+  if [ -f "$D/late-$last.json" ]; then cp "$D/late-$last.json" "$D/tmp.json"; mv "$D/tmp.json" "$D/inspect-$last.json"; fi
+  exit 0 ;;
 rm)
   if [ -f "$D/rm.fail" ]; then echo "rm failed" >&2; exit 1; fi
   rm -f "$D/inspect-$last.json"; exit 0 ;;

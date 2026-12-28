@@ -39,6 +39,9 @@ func (Native) Prepare(ctx context.Context, s Spec) (Prepared, error) {
 	case s.Timeout < 0:
 		return nil, errors.New("executor: negative timeout")
 	}
+	if err := refuseRedacted(s.Env); err != nil {
+		return nil, err
+	}
 	path, err := exec.LookPath(s.Argv[0])
 	if err != nil {
 		return nil, fmt.Errorf("executor: %w", err)
@@ -226,6 +229,8 @@ func (p *nativePrepared) Close(ctx context.Context) error {
 			return
 		}
 		for groupAlive(pgid) {
+			// A live member still holds the group ID, so it cannot be reused.
+			signalGroup(pgid, syscall.SIGKILL)
 			select {
 			case <-cctx.Done():
 				err := fmt.Errorf("executor: process group %d still alive", pgid)

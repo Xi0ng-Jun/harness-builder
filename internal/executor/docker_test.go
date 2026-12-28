@@ -101,6 +101,7 @@ func TestDockerSpecRefusedBeforeDockerRuns(t *testing.T) {
 		"no owner":      func(s *Spec) { s.Owner = "" },
 		"bad env":       func(s *Spec) { s.Env = []string{"NOEQUALS"} },
 		"bad env key":   func(s *Spec) { s.Env = []string{"1BAD=x"} },
+		"redacted env":  func(s *Spec) { s.Env = []string{"HB_MODEL_KEY=" + RedactedValue} },
 		"env newline":   func(s *Spec) { s.Env = []string{"A=x\nDOCKER_HOST=tcp://evil"} },
 		"whole state dir": func(s *Spec) {
 			s.Policy.Protected = nil
@@ -222,6 +223,9 @@ func TestDockerTimeoutAndCancellation(t *testing.T) {
 			if mode == "timeout" && (err != nil || !res.TimedOut) {
 				t.Fatalf("res=%+v err=%v", res, err)
 			}
+			if f.onStartHit.Load() != 1 || res.Started.IsZero() {
+				t.Fatalf("observed start not reported: onStart=%d res=%+v", f.onStartHit.Load(), res)
+			}
 			if mode == "cancel" && !errors.Is(err, context.Canceled) {
 				t.Fatalf("err=%v", err)
 			}
@@ -238,7 +242,7 @@ func TestDockerRunFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.Run(context.Background(), f.onStart); err == nil || !strings.Contains(err.Error(), "start") || f.onStartHit.Load() != 0 {
+	if _, err := p.Run(context.Background(), f.onStart); !errors.Is(err, ErrNotStarted) || f.onStartHit.Load() != 0 {
 		t.Fatalf("unobservable start accepted or reported as started: %v (onStart=%d)", err, f.onStartHit.Load())
 	}
 	if err := p.Close(context.Background()); err != nil {

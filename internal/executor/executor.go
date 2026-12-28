@@ -107,9 +107,19 @@ func (s Spec) Redacted() Spec {
 		CPUs: s.CPUs, MemoryMiB: s.MemoryMiB, PIDs: s.PIDs, Timeout: s.Timeout}
 	for _, kv := range s.Env {
 		k, _, _ := strings.Cut(kv, "=")
-		out.Env = append(out.Env, k+"=<redacted>")
+		out.Env = append(out.Env, k+"="+RedactedValue)
 	}
 	return out
+}
+
+// refuseRedacted rejects a Spec reloaded from its persisted (redacted) form.
+func refuseRedacted(env []string) error {
+	for _, kv := range env {
+		if k, v, _ := strings.Cut(kv, "="); v == RedactedValue {
+			return fmt.Errorf("executor: env %s carries a redacted placeholder", k)
+		}
+	}
+	return nil
 }
 
 // MarshalJSON always encodes the redacted form, so persisting a Spec can
@@ -129,6 +139,14 @@ const (
 var (
 	ErrAlreadyRun = errors.New("executor: role already run")
 	ErrClosed     = errors.New("executor: prepared role closed")
+	// ErrNotStarted means the role is proven never to have started (safe to
+	// requeue). ErrStartUnconfirmed means its start could be neither seen
+	// nor ruled out; the host must treat the run as incomplete.
+	ErrNotStarted       = errors.New("executor: role proven not started")
+	ErrStartUnconfirmed = errors.New("executor: role start unconfirmed")
+	// RedactedValue replaces env values when a Spec is persisted; Prepare
+	// refuses specs that still carry it.
+	RedactedValue = "<redacted>"
 )
 
 // ForBackend returns the backend registered under name ("native" or "docker").
