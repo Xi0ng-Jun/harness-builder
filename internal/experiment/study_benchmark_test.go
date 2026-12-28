@@ -17,6 +17,7 @@ import (
 
 	"harness-builder/internal/benchmark"
 	"harness-builder/internal/identity"
+	"harness-builder/internal/ledger"
 	"harness-builder/internal/plan"
 	"harness-builder/internal/project"
 	"harness-builder/internal/site"
@@ -500,6 +501,26 @@ func TestBenchmarkTransfer(t *testing.T) {
 		t.Fatalf("expected TRANSFER_OVERLAP on target private task leak, got %v", err)
 	}
 
+	leakRevSrcExp := filepath.Join(t.TempDir(), "leak-rev-src-exp")
+	writeBenchStudyFile(t, filepath.Join(leakRevSrcExp, "GUIDE.md"), "Clean transfer guide without answers\n", 0o644)
+	writeBenchStudyFile(t, filepath.Join(leakRevSrcExp, "review.json"), fmt.Sprintf(
+		`{"source_pack_path":%q,"review_status":"approved","notes":"embedded \"SRC-r1-SECRET_ANS\" inside review.json"}`, srcPack.Root), 0o644)
+	if _, err := Study(t.Context(), pTgt, StudyOptions{
+		Root: filepath.Join(t.TempDir(), "study-leak-rev-src"), Action: "plan", Pairs: 1, Experience: leakRevSrcExp, Method: buildBenchStudyMethod,
+	}); err == nil || !strings.Contains(err.Error(), "TRANSFER_OVERLAP") {
+		t.Fatalf("expected TRANSFER_OVERLAP on source answer leaked inside review.json, got %v", err)
+	}
+
+	leakRevTgtExp := filepath.Join(t.TempDir(), "leak-rev-tgt-exp")
+	writeBenchStudyFile(t, filepath.Join(leakRevTgtExp, "GUIDE.md"), "Clean transfer guide without answers\n", 0o644)
+	writeBenchStudyFile(t, filepath.Join(leakRevTgtExp, "review.json"),
+		`{"review_status":"approved","reviewer_comment":"target reserved leak TGT-r2-SECRET_ANS"}`, 0o644)
+	if _, err := Study(t.Context(), pTgt, StudyOptions{
+		Root: filepath.Join(t.TempDir(), "study-leak-rev-tgt"), Action: "plan", Pairs: 1, Experience: leakRevTgtExp, Method: buildBenchStudyMethod,
+	}); err == nil || !strings.Contains(err.Error(), "TRANSFER_OVERLAP") {
+		t.Fatalf("expected TRANSFER_OVERLAP on target reserved content leaked inside review.json, got %v", err)
+	}
+
 	unverExp := filepath.Join(t.TempDir(), "unverifiable-exp")
 	writeBenchStudyFile(t, filepath.Join(unverExp, "GUIDE.md"), "Plain unlinked notes without source pack\n", 0o644)
 	unverProp, err := Study(t.Context(), pTgt, StudyOptions{
@@ -844,5 +865,200 @@ func TestBenchmarkStudyZeroCompletePairsAndIdenticalArmHashes(t *testing.T) {
 	}
 	if fmt.Sprint(sealedD["runs"]) != "4" {
 		t.Fatalf("identical arm hashes must NOT deduplicate execution slots: want 4 slots, got %v", sealedD["runs"])
+	}
+}
+
+func TestBenchmarkStudyStatusInvalidFirstAttemptWithReruns(t *testing.T) {
+	t.Setenv("HB_TRUSTED_NATIVE", "1")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "bench-reruns-status")
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			System string `json:"system"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		reply := `{"files":{"answer.txt":"RR-p1-SECRET_ANS\n"},"done":true}`
+		if body.System == "BENCH_STUDY_DEV" {
+			raw, _ := json.Marshal(map[string]any{"prompt": "SOLVE_RERUN_STATUS\n", "trial_task": "p1", "deliver": true})
+			reply = string(raw)
+		}
+		_ = json.NewEncoder(w).Encode(Object{
+			"model":   "mock-model",
+			"content": []Object{{"type": "text", "text": reply}},
+			"usage":   Object{"input_tokens": 6, "output_tokens": 3},
+		})
+	}))
+	defer upstream.Close()
+	t.Setenv("ANTHROPIC_BASE_URL", upstream.URL)
+
+	devRT := buildBenchStudyDevRuntime(t)
+	root := filepath.Join(t.TempDir(), "proj-reruns")
+	setupBenchStudyProject(t, root, "reruns-pack", "RR", upstream.URL, "claude-code", map[string]string{"claude-code": devRT}, nil)
+
+	// Update protocol to invalid_reruns = 2 (permitted by ComparisonProtocol, while PairedSitting runs strictly 1 attempt per slot).
+	protoPath := filepath.Join(root, "protocols", "comparison.toml")
+	rawProto, err := os.ReadFile(protoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeBenchStudyFile(t, protoPath, strings.Replace(string(rawProto), "invalid_reruns = 0", "invalid_reruns = 2", 1), 0o644)
+	method, err := buildBenchStudyMethod("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj, err := project.Load(root, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := plan.ResolveDraft(proj, method)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Qualify(t.Context(), "", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	expDir := filepath.Join(t.TempDir(), "exp-reruns")
+	writeBenchStudyFile(t, filepath.Join(expDir, "GUIDE.md"), "reviewed tip\n", 0o644)
+	studyRoot := filepath.Join(t.TempDir(), "study-reruns")
+	t.Cleanup(func() { makeWritableBenchStudyTree(studyRoot) })
+
+	prop, err := Study(t.Context(), p, StudyOptions{Root: studyRoot, Action: "plan", Pairs: 1, Experience: expDir, Method: buildBenchStudyMethod})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Study(t.Context(), p, StudyOptions{
+		Root: studyRoot, Action: "run", Pairs: 1, Experience: expDir, Accept: prop["plan_id"].(string), Method: buildBenchStudyMethod,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := Study(t.Context(), p, StudyOptions{Root: studyRoot, Action: "seal", Method: buildBenchStudyMethod})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(sealed["runs"]) != "4" || fmt.Sprint(sealed["max_runs"]) != "4" {
+		t.Fatalf("expected benchmark study seal max_runs == runs == 4 even when invalid_reruns=2, got runs=%v max_runs=%v", sealed["runs"], sealed["max_runs"])
+	}
+
+	// Simulate a completed 4-slot benchmark paired exam where 1 slot settled as first-attempt "invalid" without retry.
+	sess := studySession(p, studyRoot)
+	h, err := sess.studyLog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealedRec := h.last["study_sealed"]
+	start := sealedRec["start"].(Object)
+	planID := sealedRec["plan_id"].(string)
+	_, blocks, err := ReconstructBenchmarkExamSpec(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.append(
+		event{"study_exam_approved", Object{"plan_id": planID, "start": start}},
+		event{"exam_started", start},
+	); err != nil {
+		t.Fatal(err)
+	}
+	var examRuns []Object
+	slotIdx := 0
+	for _, b := range blocks {
+		for _, arm := range b.OrderedArms {
+			slotIdx++
+			runID := fmt.Sprintf("r%04d", slotIdx)
+			outcome := "scored"
+			var scoreVal any = float64(1)
+			validity := "valid"
+			gradeStatus := "scored"
+			if slotIdx == 1 {
+				outcome = "invalid"
+				scoreVal = nil
+				validity = "invalid"
+				gradeStatus = "no_score"
+			}
+			runRec := Object{
+				"area":             "exam/x0001",
+				"pool":             "exam",
+				"run":              runID,
+				"task":             b.Task,
+				"version":          "v1",
+				"arm":              arm,
+				"block_id":         b.ID,
+				"comparison":       b.Comparison,
+				"repeat":           b.Repeat,
+				"attempt":          1,
+				"execution_status": "completed",
+				"infra_ok":         true,
+				"validity":         validity,
+				"grade_status":     gradeStatus,
+				"run_result":       Object{"exit_code": 0, "timed_out": false, "seconds": 0.1},
+				"score_result":     Object{"exit_code": 0, "timed_out": false, "seconds": 0.05},
+				"usage":            Object{"requests": 1, "input_tokens": 5, "output_tokens": 5, "total_tokens": 10},
+			}
+			examRow := Object{
+				"exam":             "x0001",
+				"area":             "exam/x0001",
+				"run":              runID,
+				"repeat":           b.Repeat,
+				"task":             b.Task,
+				"object":           arm,
+				"arm":              arm,
+				"version":          "v1",
+				"block_id":         b.ID,
+				"comparison":       b.Comparison,
+				"attempt":          1,
+				"outcome":          outcome,
+				"score":            scoreVal,
+				"raw_score":        scoreVal,
+				"execution_status": "completed",
+				"validity":         validity,
+				"grade_status":     gradeStatus,
+				"infra_ok":         true,
+			}
+			if err := sess.append(event{"run_finished", runRec}, event{"exam_run", examRow}); err != nil {
+				t.Fatal(err)
+			}
+			examRuns = append(examRuns, examRow)
+		}
+	}
+	legRes, pairedRep, settled, planned, err := VerifyAndSummarizeBenchmarkExam(start, examRuns, false, nil)
+	if err != nil || settled != 4 || planned != 4 {
+		t.Fatalf("VerifyAndSummarizeBenchmarkExam failed: settled=%d planned=%d err=%v", settled, planned, err)
+	}
+	if err := sess.append(event{"exam_finished", Object{
+		"exam":                "x0001",
+		"results":             legRes,
+		"paired_report":       pairedRep,
+		"protocol_failed":     false,
+		"changed_since_start": []any{},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	stOut, err := StudyStatus(studyRoot)
+	if err != nil {
+		t.Fatalf("StudyStatus failed: %v", err)
+	}
+	examStat, _ := stOut["exam"].(Object)
+	if fmt.Sprint(examStat["finished"]) != "4" || fmt.Sprint(examStat["total"]) != "4" {
+		t.Fatalf("StudyStatus undercounted settled invalid slot under invalid_reruns=2: got exam=%v", examStat)
+	}
+
+	eh := &examHistory{}
+	if _, err := ledger.Read(sess.Log, func(r ledger.Record) error {
+		val, dErr := identity.Decode(r.Data)
+		if dErr != nil {
+			return dErr
+		}
+		return eh.observe(r, val.(Object))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	verifiedExams, err := eh.verified()
+	if err != nil || len(verifiedExams) != 1 {
+		t.Fatalf("examHistory.verified failed: len=%d err=%v", len(verifiedExams), err)
+	}
+	prog, _ := verifiedExams[0].(Object)["progress"].(Object)
+	if fmt.Sprint(prog["finished"]) != "4" || fmt.Sprint(prog["total"]) != "4" {
+		t.Fatalf("examHistory.exam undercounted settled invalid slot under invalid_reruns=2: got progress=%v", prog)
 	}
 }

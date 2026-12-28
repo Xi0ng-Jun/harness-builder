@@ -881,13 +881,10 @@ func StudyStatus(root string) (Object, error) {
 			}
 			for _, group := range blockGroups {
 				last := group[len(group)-1]
-				outcome, err := studyStatusRequire(last, "outcome")
-				if err != nil {
+				if _, err := studyStatusRequire(last, "outcome"); err != nil {
 					return nil, errors.New("Invalid exam run")
 				}
-				if !studyStatusEqual(outcome, "invalid") || float64(len(group)) > limit {
-					finishedSlots++
-				}
+				finishedSlots++
 			}
 		} else {
 			groups := map[studyStatusExamSlot][]Object{}

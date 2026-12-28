@@ -683,7 +683,7 @@ func (s *Session) finalizeBenchmarkStudySeal(
 			return nil, err
 		}
 		runs = exam.PlannedSlots(spec)
-		maxRuns = runs * (1 + examProto.InvalidReruns)
+		maxRuns = runs
 	}
 
 	examTasksAny := make([]any, len(examTasks))

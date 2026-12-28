@@ -325,7 +325,11 @@ func finalizeComparePreview(
 		perRunBudget[k] = v
 		maxTotalBudget[k] = v * int64(plannedSlots)
 	}
-	nextCmd := []string{"hb-host", "--state", opts.State, "compare", "run", "--spec", opts.Spec, "--accept-plan", planID}
+	nextCmd := []string{"hb-host", "--state", opts.State, "compare", "run", "--spec", opts.Spec}
+	if splitFlag := strings.TrimSpace(opts.Split); splitFlag != "" {
+		nextCmd = append(nextCmd, "--split", splitFlag)
+	}
+	nextCmd = append(nextCmd, "--accept-plan", planID)
 
 	schedRaw, err := exam.CanonicalSchedule(blocks)
 	if err != nil {
@@ -1099,7 +1103,11 @@ func loadCompareSpecOrSealedStudy(p *plan.Plan, opts CompareOptions) (*benchmark
 			}
 			split := strings.TrimSpace(opts.Split)
 			if split == "" {
-				split = benchmark.SplitPractice
+				if p != nil && p.Project != nil && allowDerivedReplayPack(p.Project.Pack, "compare") {
+					split = benchmark.SplitReplay
+				} else {
+					split = benchmark.SplitPractice
+				}
 			}
 			if split == benchmark.SplitReserved {
 				return nil, "", errors.New("RESERVED_FORBIDDEN: compare cannot access reserved tasks from a sealed study; only practice or authorized replay packs are permitted")

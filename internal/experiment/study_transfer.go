@@ -917,6 +917,49 @@ func collectProtectedTransferArtifacts(pk *benchmark.Pack, role string, checkRes
 	return protectedDigests, protectedLines
 }
 
+func collectJSONStrings(v any, out *strings.Builder) {
+	switch x := v.(type) {
+	case string:
+		out.WriteString(x)
+		out.WriteByte('\n')
+	case []any:
+		for _, item := range x {
+			collectJSONStrings(item, out)
+		}
+	case map[string]any:
+		for k, val := range x {
+			out.WriteString(k)
+			out.WriteByte('\n')
+			collectJSONStrings(val, out)
+		}
+	}
+}
+
+func expandedTransferScanText(rel, text string) string {
+	lower := strings.ToLower(rel)
+	if !strings.HasSuffix(lower, ".json") && !strings.HasSuffix(lower, ".jsonl") {
+		return text
+	}
+	var extra strings.Builder
+	extra.WriteString(text)
+	extra.WriteByte('\n')
+	for _, line := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		var v any
+		if json.Unmarshal([]byte(trimmed), &v) == nil {
+			collectJSONStrings(v, &extra)
+		}
+	}
+	var whole any
+	if json.Unmarshal([]byte(text), &whole) == nil {
+		collectJSONStrings(whole, &extra)
+	}
+	return extra.String()
+}
+
 func checkBenchmarkTransferOverlap(expFiles []benchExpFile, srcPack, tgtPack *benchmark.Pack) error {
 	srcDigs, srcLines := collectProtectedTransferArtifacts(srcPack, "source pack", false)
 	tgtDigs, tgtLines := collectProtectedTransferArtifacts(tgtPack, "target pack", true)
@@ -928,16 +971,17 @@ func checkBenchmarkTransferOverlap(expFiles []benchExpFile, srcPack, tgtPack *be
 		if lbl, ok := tgtDigs[ef.digest]; ok {
 			return fmt.Errorf("TRANSFER_OVERLAP: experience file %s matches %s", ef.rel, lbl)
 		}
-		if !ef.isText || ef.rel == "review.json" {
+		if !ef.isText {
 			continue
 		}
+		scanText := expandedTransferScanText(ef.rel, ef.text)
 		for token, lbl := range srcLines {
-			if strings.Contains(ef.text, token) {
+			if strings.Contains(scanText, token) {
 				return fmt.Errorf("TRANSFER_OVERLAP: experience file %s overlaps %s", ef.rel, lbl)
 			}
 		}
 		for token, lbl := range tgtLines {
-			if strings.Contains(ef.text, token) {
+			if strings.Contains(scanText, token) {
 				return fmt.Errorf("TRANSFER_OVERLAP: experience file %s overlaps %s", ef.rel, lbl)
 			}
 		}
