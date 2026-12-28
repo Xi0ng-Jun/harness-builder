@@ -1,0 +1,44 @@
+{
+  "task_id": "reserved-sla-01",
+  "items": [
+    {
+      "id": "q1",
+      "operation": "downtime_minutes",
+      "params": {
+        "window_minutes": 43200,
+        "availability": 0.999
+      },
+      "prompt": "Downtime minutes in 43200m at 99.9% availability."
+    },
+    {
+      "id": "q2",
+      "operation": "mean",
+      "params": {
+        "values": [
+          250,
+          275,
+          300,
+          275
+        ]
+      },
+      "prompt": "Mean of [250, 275, 300, 275]."
+    },
+    {
+      "id": "q3",
+      "operation": "hours_to_minutes",
+      "params": {
+        "hours": 0.75
+      },
+      "prompt": "Convert 0.75 hours to minutes."
+    },
+    {
+      "id": "q4",
+      "operation": "format_shard",
+      "params": {
+        "tier": "sla",
+        "shard": 4
+      },
+      "prompt": "Canonical shard tag for tier=sla, shard=4."
+    }
+  ]
+}

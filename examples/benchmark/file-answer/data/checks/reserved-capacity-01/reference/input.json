@@ -1,0 +1,45 @@
+{
+  "task_id": "reserved-capacity-01",
+  "items": [
+    {
+      "id": "q1",
+      "operation": "hours_to_minutes",
+      "params": {
+        "hours": 6.0
+      },
+      "prompt": "Convert 6.0 hours to minutes."
+    },
+    {
+      "id": "q2",
+      "operation": "p95_headroom",
+      "params": {
+        "capacity": 1000,
+        "peak": 800
+      },
+      "prompt": "Capacity 1000 minus 1.05 * peak 800."
+    },
+    {
+      "id": "q3",
+      "operation": "median",
+      "params": {
+        "values": [
+          5,
+          15,
+          25,
+          35,
+          100
+        ]
+      },
+      "prompt": "Median of [5, 15, 25, 35, 100]."
+    },
+    {
+      "id": "q4",
+      "operation": "format_shard",
+      "params": {
+        "tier": "edge",
+        "shard": 9
+      },
+      "prompt": "Canonical shard tag for tier=edge, shard=9."
+    }
+  ]
+}

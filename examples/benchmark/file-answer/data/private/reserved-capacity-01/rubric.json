@@ -1,0 +1,24 @@
+{
+  "task_id": "reserved-capacity-01",
+  "expected": {
+    "q1": {
+      "type": "number",
+      "value": 360.0,
+      "abs_tol": 1e-06
+    },
+    "q2": {
+      "type": "number",
+      "value": 160.0,
+      "abs_tol": 1e-06
+    },
+    "q3": {
+      "type": "number",
+      "value": 25.0,
+      "abs_tol": 1e-06
+    },
+    "q4": {
+      "type": "string",
+      "value": "edge-s9"
+    }
+  }
+}

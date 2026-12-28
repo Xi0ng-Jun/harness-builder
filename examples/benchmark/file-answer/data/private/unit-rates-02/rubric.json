@@ -1,0 +1,24 @@
+{
+  "task_id": "unit-rates-02",
+  "expected": {
+    "q1": {
+      "type": "number",
+      "value": 75.0,
+      "abs_tol": 1e-06
+    },
+    "q2": {
+      "type": "number",
+      "value": 70.0,
+      "abs_tol": 1e-06
+    },
+    "q3": {
+      "type": "number",
+      "value": 14.4,
+      "abs_tol": 1e-06
+    },
+    "q4": {
+      "type": "string",
+      "value": "silver-s7"
+    }
+  }
+}

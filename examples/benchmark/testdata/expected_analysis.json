@@ -1,0 +1,165 @@
+{
+  "schema": 1,
+  "analyzer_sha256": "2452a03aaf42a26cc629c2681e80bf910f39aeba2cf25f466dc36d424b122724",
+  "input_sha256": "6a710390316d842abb60b401d2f4c8ed6e318f70a799c52e238dcc87fbe20e41",
+  "algorithm": "hb-task-group-cluster-bootstrap-v1",
+  "seed": 20261228,
+  "resamples": 10000,
+  "alpha": 0.05,
+  "multiple_comparison": "bonferroni",
+  "total_contrasts": 2,
+  "effective_alpha": 0.025,
+  "confidence_level": 0.975,
+  "metric": "first_attempt_score",
+  "direction": "higher",
+  "pass_at": null,
+  "failure": 0.0,
+  "confirmatory_allowed": true,
+  "confirmatory_blocked_reasons": [],
+  "comparisons": [
+    {
+      "id": "effect-solver-a",
+      "arms": [
+        {
+          "arm": "baseline",
+          "planned": 24,
+          "started": 24,
+          "scorable": 24,
+          "missing": 0,
+          "invalid": 1,
+          "infra_errors": 0,
+          "grade_unavailable": 0,
+          "passes": 0,
+          "mean_primary": 0.333333,
+          "requests": 100,
+          "tokens_in": 25000,
+          "tokens_out": 8750,
+          "seconds": 250.0
+        },
+        {
+          "arm": "candidate",
+          "planned": 24,
+          "started": 24,
+          "scorable": 24,
+          "missing": 0,
+          "invalid": 0,
+          "infra_errors": 0,
+          "grade_unavailable": 0,
+          "passes": 0,
+          "mean_primary": 0.895833,
+          "requests": 120,
+          "tokens_in": 26400,
+          "tokens_out": 9600,
+          "seconds": 252.0
+        }
+      ],
+      "contrasts": [
+        {
+          "baseline": "baseline",
+          "arm": "candidate",
+          "cluster_count": 8,
+          "clusters": [
+            "cache-family",
+            "kv-family",
+            "ledger-family",
+            "parser-family",
+            "rates-family",
+            "rollup-family",
+            "sched-family",
+            "stats-family"
+          ],
+          "planned_pairs": 24,
+          "scorable_pairs": 24,
+          "wins": 24,
+          "losses": 0,
+          "ties": 0,
+          "net_improvement": 1.0,
+          "mean_delta": 0.5625,
+          "mean_delta_original": 0.5625,
+          "bootstrap_interval": {
+            "low": 0.466667,
+            "high": 0.675,
+            "confidence_level": 0.975
+          },
+          "confirmatory_allowed": true,
+          "confirmatory_blocked_reasons": [],
+          "claim": "improved"
+        }
+      ],
+      "confirmatory_allowed": true,
+      "confirmatory_blocked_reasons": []
+    },
+    {
+      "id": "effect-solver-b",
+      "arms": [
+        {
+          "arm": "baseline",
+          "planned": 24,
+          "started": 24,
+          "scorable": 24,
+          "missing": 0,
+          "invalid": 0,
+          "infra_errors": 0,
+          "grade_unavailable": 0,
+          "passes": 0,
+          "mean_primary": 0.333333,
+          "requests": 96,
+          "tokens_in": 24000,
+          "tokens_out": 8400,
+          "seconds": 240.0
+        },
+        {
+          "arm": "candidate",
+          "planned": 24,
+          "started": 24,
+          "scorable": 24,
+          "missing": 0,
+          "invalid": 0,
+          "infra_errors": 0,
+          "grade_unavailable": 0,
+          "passes": 0,
+          "mean_primary": 0.645833,
+          "requests": 120,
+          "tokens_in": 26400,
+          "tokens_out": 9600,
+          "seconds": 252.0
+        }
+      ],
+      "contrasts": [
+        {
+          "baseline": "baseline",
+          "arm": "candidate",
+          "cluster_count": 8,
+          "clusters": [
+            "cache-family",
+            "kv-family",
+            "ledger-family",
+            "parser-family",
+            "rates-family",
+            "rollup-family",
+            "sched-family",
+            "stats-family"
+          ],
+          "planned_pairs": 24,
+          "scorable_pairs": 24,
+          "wins": 20,
+          "losses": 0,
+          "ties": 4,
+          "net_improvement": 0.833333,
+          "mean_delta": 0.3125,
+          "mean_delta_original": 0.3125,
+          "bootstrap_interval": {
+            "low": 0.216667,
+            "high": 0.425,
+            "confidence_level": 0.975
+          },
+          "confirmatory_allowed": true,
+          "confirmatory_blocked_reasons": [],
+          "claim": "improved"
+        }
+      ],
+      "confirmatory_allowed": true,
+      "confirmatory_blocked_reasons": []
+    }
+  ]
+}

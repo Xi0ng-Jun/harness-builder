@@ -1,0 +1,24 @@
+{
+  "task_id": "reserved-sla-01",
+  "expected": {
+    "q1": {
+      "type": "number",
+      "value": 43.2,
+      "abs_tol": 1e-06
+    },
+    "q2": {
+      "type": "number",
+      "value": 275.0,
+      "abs_tol": 1e-06
+    },
+    "q3": {
+      "type": "number",
+      "value": 45.0,
+      "abs_tol": 1e-06
+    },
+    "q4": {
+      "type": "string",
+      "value": "sla-s4"
+    }
+  }
+}

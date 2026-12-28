@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "dataset_id": "cvdp-order-regression",
+  "revision": "v1",
+  "environments": {
+    "sim-env": {
+      "kind": "local",
+      "network": "none"
+    }
+  },
+  "tasks": [
+    {
+      "id": "multiservice-01",
+      "split": "practice",
+      "group": "multiservice-01-group",
+      "public": {
+        "instruction": "tasks/multiservice-01/instruction.md",
+        "workspace": "tasks/multiservice-01/workspace"
+      },
+      "private": "private/multiservice-01",
+      "environment": "sim-env",
+      "checks": {
+        "reference": "checks/multiservice-01/reference",
+        "wrong": "checks/multiservice-01/wrong"
+      }
+    }
+  ]
+}

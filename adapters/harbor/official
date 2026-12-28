@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Independent official verifier runner (oracle) for Harbor tasks.
+
+Directly parses private/task.toml + resolved_task.json, enforces offline Docker
+isolation in a fresh /tmp/hbharbor_<hex> workspace, and independently reads
+/logs/verifier/reward.{txt,json} using exact Decimal checks without calling ./score.
+"""
+from __future__ import annotations
+
+from decimal import Decimal, InvalidOperation
+import hashlib
+import json
+import math
+import os
+from pathlib import Path, PurePosixPath
+import secrets
+import shutil
+import subprocess
+import sys
+import tomllib
+
+
+def _strict_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key {k!r}")
+        out[k] = v
+    return out
+
+
+def _new_oracle_box() -> Path:
+    for _ in range(16):
+        box = Path(f"/tmp/hbharbor_{secrets.token_hex(6)}")
+        try:
+            box.mkdir(mode=0o700, parents=False, exist_ok=False)
+            return box
+        except FileExistsError:
+            continue
+    raise RuntimeError("could not allocate Harbor oracle directory")
+
+
+def _copy_tree_exact(src: Path, dst: Path) -> None:
+    for root, dirs, files in os.walk(src, followlinks=False):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        rel = Path(root).relative_to(src)
+        (dst / rel).mkdir(parents=True, exist_ok=True)
+        for fname in files:
+            sp = Path(root) / fname
+            dp = dst / rel / fname
+            dp.write_bytes(sp.read_bytes())
+            os.chmod(dp, 0o755 if (sp.stat().st_mode & 0o111) else 0o644)
+
+
+def _read_oracle_reward(logs_dir: Path) -> tuple[float, dict[str, object]]:
+    txt_file = logs_dir / "reward.txt"
+    json_file = logs_dir / "reward.json"
+    if not txt_file.is_file() and not json_file.is_file():
+        raise RuntimeError("HARBOR_REWARD_MISSING: official verifier produced neither reward.txt nor reward.json")
+
+    dec_txt: Decimal | None = None
+    dec_json: Decimal | None = None
+    scalars: dict[str, object] = {}
+
+    if txt_file.is_file():
+        raw_txt = txt_file.read_text(encoding="utf-8").strip()
+        try:
+            dec_txt = Decimal(raw_txt)
+        except InvalidOperation as exc:
+            raise RuntimeError(f"HARBOR_REWARD_INVALID: malformed reward.txt {raw_txt!r}") from exc
+        if not dec_txt.is_finite() or dec_txt < Decimal("0") or dec_txt > Decimal("1"):
+            raise RuntimeError(f"HARBOR_REWARD_INVALID: reward.txt {raw_txt!r} outside [0, 1]")
+
+    if json_file.is_file():
+        doc = json.loads(json_file.read_text(encoding="utf-8"), object_pairs_hook=_strict_pairs)
+        if not isinstance(doc, dict) or "reward" not in doc or isinstance(doc["reward"], bool):
+            raise RuntimeError("HARBOR_REWARD_INVALID: reward.json must contain numeric 'reward'")
+        try:
+            dec_json = Decimal(str(doc["reward"]))
+        except InvalidOperation as exc:
+            raise RuntimeError("HARBOR_REWARD_INVALID: non-numeric reward in reward.json") from exc
+        if not dec_json.is_finite() or dec_json < Decimal("0") or dec_json > Decimal("1"):
+            raise RuntimeError("HARBOR_REWARD_INVALID: reward.json reward outside [0, 1]")
+        for k, v in doc.items():
+            if k != "reward" and isinstance(v, (str, bool, int)) or (isinstance(v, float) and math.isfinite(v)):
+                if k != "reward":
+                    scalars[k] = v
+
+    if dec_txt is not None and dec_json is not None and abs(dec_txt - dec_json) > Decimal("0.000001"):
+        raise RuntimeError(f"HARBOR_REWARD_CONFLICT: reward.txt={dec_txt} != reward.json={dec_json}")
+
+    chosen = dec_json if dec_json is not None else dec_txt
+    assert chosen is not None
+    return float(round(chosen, 6)), scalars
+
+
+def main() -> int:
+    req = json.loads(sys.stdin.read(), object_pairs_hook=_strict_pairs)
+    if req.get("schema") != 1 or req.get("op") != "oracle":
+        raise RuntimeError("expected schema=1 and op=oracle")
+
+    task_id = str(req["task_id"])
+    sub_dir = Path(str(req["submission"]))
+    priv_dir = Path(str(req["private"]))
+    out_dir = Path(str(req["output"]))
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    task_toml = tomllib.loads((priv_dir / "task.toml").read_text(encoding="utf-8"))
+    resolved = json.loads((priv_dir / "resolved_task.json").read_text(encoding="utf-8"), object_pairs_hook=_strict_pairs)
+
+    env_sec = task_toml.get("environment") if isinstance(task_toml.get("environment"), dict) else {}
+    ver_sec = task_toml.get("verifier") if isinstance(task_toml.get("verifier"), dict) else {}
+    ver_env = ver_sec.get("environment") if isinstance(ver_sec.get("environment"), dict) else {}
+
+    workdir = str(PurePosixPath(str(env_sec.get("workdir", "/workspace"))))
+    user = str(ver_env.get("user") or env_sec.get("user") or "1000:1000").strip() or "1000:1000"
+    image_id = str(resolved["image_id"])
+    tests_dir = (priv_dir / "tests").resolve(strict=True)
+
+    ver_cmd = ver_sec.get("command")
+    if isinstance(ver_cmd, list) and ver_cmd:
+        verifier_argv = [str(x) for x in ver_cmd]
+    elif (tests_dir / "test.sh").is_file():
+        verifier_argv = ["/bin/sh", "/tests/test.sh"]
+    else:
+        verifier_argv = ["pytest", "-q", "/tests/test_outputs.py"]
+
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        raise RuntimeError("docker CLI not found on PATH for official Harbor oracle")
+
+    box = _new_oracle_box()
+    try:
+        ws_copy = box / "workspace"
+        _copy_tree_exact(sub_dir, ws_copy)
+        logs_dir = box / "logs_verifier"
+        logs_dir.mkdir(mode=0o755)
+        container_name = f"hb-harbor-{secrets.token_hex(6)}"
+
+        cmd = [
+            docker_bin, "run", "--rm", "--pull=never", "--network", "none",
+            "--name", container_name, "--workdir", workdir, "--user", user,
+            "--cpus", str(float(env_sec.get("cpus", 2.0))),
+            "--memory", f"{int(env_sec.get('memory_mb', 2048))}m",
+            "--pids-limit", "256", "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
+            "--mount", f"type=bind,src={ws_copy},dst={workdir}",
+            "--mount", f"type=bind,src={tests_dir},dst=/tests,readonly",
+            "--mount", f"type=bind,src={logs_dir},dst=/logs/verifier",
+        ]
+        merged_env: dict[str, str] = {}
+        for raw_e in (env_sec.get("env"), ver_env.get("env")):
+            if isinstance(raw_e, dict):
+                for k, v in raw_e.items():
+                    merged_env[str(k)] = str(v)
+        for k, v in sorted(merged_env.items()):
+            cmd.extend(["-e", f"{k}={v}"])
+        cmd.append(image_id)
+        cmd.extend(verifier_argv)
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=int(ver_sec.get("timeout_sec", 120)), check=False)
+        (out_dir / "oracle_verifier.log").write_text(f"=== stdout ===\n{proc.stdout}\n=== stderr ===\n{proc.stderr}\n", encoding="utf-8")
+
+        reward, extra = _read_oracle_reward(logs_dir)
+        art_list = [str(x) for x in resolved.get("artifacts", [])]
+        art_hashes: dict[str, str | None] = {}
+        for rel in art_list:
+            ap = ws_copy / rel
+            art_hashes[rel] = hashlib.sha256(ap.read_bytes()).hexdigest() if ap.is_file() else None
+
+        metrics: dict[str, object] = {
+            "verifier_exit_code": proc.returncode,
+            "artifacts_present": sum(1 for v in art_hashes.values() if v is not None),
+            "artifacts_declared": len(art_list),
+        }
+        metrics.update(extra)
+        (out_dir / "oracle_verifier_result.json").write_text(
+            json.dumps({"task_id": task_id, "reward": reward, "artifacts": art_hashes, "metrics": metrics}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        mounts = [
+            {"source": str(ws_copy), "target": workdir, "read_only": False},
+            {"source": str(tests_dir), "target": "/tests", "read_only": True},
+            {"source": str(logs_dir), "target": "/logs/verifier", "read_only": False},
+        ]
+        resp: dict[str, object] = {
+            "schema": 1,
+            "status": "scored",
+            "score": reward,
+            "metrics": metrics,
+            "evidence": ["oracle_verifier_result.json", "oracle_verifier.log"],
+            "execution": {
+                "cwd": workdir,
+                "image_id": image_id,
+                "mounts": mounts,
+                "services": [
+                    {
+                        "name": "harbor-verifier",
+                        "container": container_name,
+                        "argv": verifier_argv,
+                        "cwd": workdir,
+                        "image_id": image_id,
+                        "mounts": mounts,
+                        "exit_code": proc.returncode,
+                    }
+                ],
+            },
+        }
+        if reward < 1.0:
+            resp["failure_class"] = "verifier_below_pass"
+        sys.stdout.write(json.dumps(resp, separators=(",", ":")))
+        return 0
+    finally:
+        shutil.rmtree(box, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(json.dumps({"error": {"code": "HARBOR_ORACLE_ERROR", "reason": str(exc)}}, separators=(",", ":")) + "\n")
+        raise SystemExit(2)

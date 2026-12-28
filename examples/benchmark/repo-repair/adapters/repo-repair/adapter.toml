@@ -1,0 +1,27 @@
+schema = 1
+id = "repo-repair"
+revision = "1.0.0"
+source = "custom"
+capabilities = ["workspace", "offline", "replayable"]
+
+[submission]
+kind = "patch"
+max_bytes = 1048576
+max_files = 128
+symlink_policy = "refuse"
+
+[score]
+direction = "higher"
+min = 0.0
+max = 1.0
+failure = 0.0
+pass_at = 1.0
+tolerance = 0.000001
+
+[conformance]
+temp_prefixes = ["/tmp/hbreporepair_"]
+
+[commands]
+prepare = ["./prepare"]
+score = ["./score"]
+oracle = ["./official"]

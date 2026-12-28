@@ -1,0 +1,39 @@
+format = 2
+name = "file-answer-benchmark"
+mode = "benchmark"
+
+[benchmark]
+adapter = "adapters/file-answer"
+pack = "packs/file-answer"
+protocol = "protocols/comparison.toml"
+
+[runtime.solver]
+backend = "trusted-native"
+
+[runtime.developer]
+backend = "trusted-native"
+
+[runtime.verifier]
+backend = "trusted-native"
+
+[agent]
+runtime = "@portable"
+model = "offline-mock"
+editable = ["harness/PROMPT.md", "harness/solve.py"]
+hours_per_task = 0.25
+
+[agent.env]
+
+[developer]
+product = "portable"
+model = "offline-mock"
+hours = 1.0
+requests = 100
+
+[limits]
+score_seconds = 60
+enter_seconds = 60
+parallel_runs = 2
+
+[limits.run_budget]
+requests = 40

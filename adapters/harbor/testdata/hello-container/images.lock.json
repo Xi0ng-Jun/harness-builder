@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "images": {
+    "hello-container": {
+      "docker_image": "local/harbor-hello-container:1.0",
+      "image_id": "sha256:9f8e7d6c5b4a392817161514131211100f0e0d0c0b0a09080706050403020100",
+      "platform": "linux/amd64",
+      "workdir": "/app",
+      "user": "1000:1000",
+      "dockerfile_sha256": "97daa6e7c53f2aa97ff15e3d5657e7528de31e614a7641a7a9884a41f172d15b"
+    }
+  }
+}

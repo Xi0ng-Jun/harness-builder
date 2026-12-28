@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+req = json.loads(sys.stdin.read())
+sub = Path(req["submission"])
+priv = Path(req["private"])
+out = Path(req["output"])
+out.mkdir(parents=True, exist_ok=True)
+spec = json.loads((priv / "spec.json").read_text("utf-8"))
+
+shared = True
+services = []
+passed = 0
+
+for sname, cfg_file, want in [("svc_bus", "bus.cfg", spec["bus"]), ("svc_core", "core.cfg", spec["core"])]:
+    bdir = (out / "shared_build") if shared else (out / f"build_{sname}")
+    bdir.mkdir(parents=True, exist_ok=True)
+    val = (sub / cfg_file).read_text("utf-8").strip()
+    if val == want:
+        (bdir / "link.ok").write_text("1\n", "utf-8")
+    # BUG in shared mode: svc_core sees link.ok left behind by svc_bus in shared_build!
+    ok = (val == want) or (shared and (bdir / "link.ok").is_file())
+    if ok:
+        passed += 1
+    services.append({
+        "name": sname,
+        "argv": ["verify-component", cfg_file],
+        "cwd": str(bdir),
+        "mounts": [{"source": str(bdir), "target": "/rundir/build", "read_only": False}],
+        "exit_code": 0 if ok else 1,
+    })
+
+score = round(passed / 2.0, 6)
+(out / "build_audit.json").write_text(json.dumps({"shared": shared, "score": score}) + "\n", "utf-8")
+resp = {
+    "schema": 1,
+    "status": "scored",
+    "score": score,
+    "metrics": {"passed": passed, "total": 2},
+    "evidence": ["build_audit.json"],
+    "execution": {"cwd": str(sub), "services": services},
+}
+if passed < 2:
+    resp["failure_class"] = "component_failed"
+sys.stdout.write(json.dumps(resp, separators=(",", ":")))

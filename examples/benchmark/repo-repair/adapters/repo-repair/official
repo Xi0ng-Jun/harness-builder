@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Independent oracle for repo-repair conformance checking.
+
+Reconstructs the submitted repository in a fresh temporary sandbox, enumerates
+individual test cases via AST inspection, and executes each test case in its own
+isolated subprocess so cross-test state cannot mask failures. Never imports ./score.
+"""
+from __future__ import annotations
+
+import ast
+from fractions import Fraction
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import sys
+
+
+def _strict_obj(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    res: dict[str, object] = {}
+    for k, v in pairs:
+        if k in res:
+            raise ValueError(f"duplicate JSON key {k!r}")
+        res[k] = v
+    return res
+
+
+def _alloc_oracle_dir() -> Path:
+    for _ in range(16):
+        p = Path(f"/tmp/hbreporepair_{secrets.token_hex(6)}")
+        try:
+            p.mkdir(mode=0o700, parents=False, exist_ok=False)
+            return p
+        except FileExistsError:
+            continue
+    raise RuntimeError("unable to create oracle temp directory")
+
+
+def _copy_repo_exact(src: Path, dst: Path) -> None:
+    for root, dirs, files in os.walk(src, followlinks=False):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        rel = Path(root).relative_to(src)
+        (dst / rel).mkdir(parents=True, exist_ok=True)
+        for fname in files:
+            sfile = Path(root) / fname
+            dfile = dst / rel / fname
+            dfile.write_bytes(sfile.read_bytes())
+            os.chmod(dfile, 0o755 if (sfile.stat().st_mode & 0o111) else 0o644)
+
+
+def _discover_test_targets(suite_file: Path) -> list[tuple[str, str]]:
+    tree = ast.parse(suite_file.read_text(encoding="utf-8"), filename=str(suite_file))
+    targets: list[tuple[str, str]] = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name.startswith("test_"):
+                    targets.append((node.name, item.name))
+    return sorted(targets)
+
+
+def main() -> int:
+    req = json.loads(sys.stdin.read(), object_pairs_hook=_strict_obj)
+    if req.get("schema") != 1 or req.get("op") != "oracle":
+        raise RuntimeError("oracle requires schema=1 and op=oracle")
+
+    task_id = str(req["task_id"])
+    sub_src = Path(str(req["submission"]))
+    priv_src = Path(str(req["private"]))
+    out_dir = Path(str(req["output"]))
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    suite_file = priv_src if priv_src.is_file() else (priv_src / "hidden_suite.py")
+    targets = _discover_test_targets(suite_file)
+    if not targets:
+        raise RuntimeError(f"no test_* methods discovered in {suite_file}")
+
+    box = _alloc_oracle_dir()
+    try:
+        canonical_repo = box / "repo"
+        _copy_repo_exact(sub_src, canonical_repo)
+        suite_copy = box / "oracle_hidden_suite.py"
+        suite_copy.write_bytes(suite_file.read_bytes())
+
+        passed = 0
+        verdicts: dict[str, bool] = {}
+        for idx, (cls_name, fn_name) in enumerate(targets):
+            case_dir = box / f"case_{idx}"
+            _copy_repo_exact(sub_src, case_dir)
+            one_liner = (
+                "import importlib.util, sys, unittest\n"
+                "sp = importlib.util.spec_from_file_location('ohs', sys.argv[1])\n"
+                "m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m)\n"
+                "cls = getattr(m, sys.argv[2])\n"
+                "res = unittest.TestResult()\n"
+                "cls(sys.argv[3]).run(res)\n"
+                "sys.exit(0 if res.wasSuccessful() and res.testsRun == 1 else 1)\n"
+            )
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "LANG": "C.UTF-8",
+                "LC_ALL": "C.UTF-8",
+                "HOME": str(box),
+                "TMPDIR": str(box),
+                "PYTHONPATH": str(case_dir),
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", one_liner, str(suite_copy), cls_name, fn_name],
+                cwd=str(case_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            ok = proc.returncode == 0
+            verdicts[f"{cls_name}.{fn_name}"] = ok
+            if ok:
+                passed += 1
+
+        total = len(targets)
+        ratio = Fraction(passed, total)
+        score_val = round(ratio.numerator / ratio.denominator, 6)
+        svc_rc = 0 if passed == total else 1
+
+        (out_dir / "oracle_report.json").write_text(
+            json.dumps(
+                {
+                    "oracle": "per-case-isolated-subprocess-v1",
+                    "task_id": task_id,
+                    "passed": passed,
+                    "total": total,
+                    "score": score_val,
+                    "verdicts": verdicts,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        resp: dict[str, object] = {
+            "schema": 1,
+            "status": "scored",
+            "score": score_val,
+            "metrics": {"passed": passed, "total": total},
+            "evidence": ["oracle_report.json"],
+            "execution": {
+                "cwd": str(canonical_repo),
+                "services": [
+                    {
+                        "name": "hidden-tests",
+                        "argv": ["run-hidden-suite", task_id],
+                        "cwd": str(canonical_repo),
+                        "exit_code": svc_rc,
+                    }
+                ],
+            },
+        }
+        if passed < total:
+            resp["failure_class"] = "test_failure"
+        sys.stdout.write(json.dumps(resp, separators=(",", ":")))
+        return 0
+    finally:
+        shutil.rmtree(box, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"repo-repair oracle failed: {exc}\n")
+        raise SystemExit(2)

@@ -1,0 +1,119 @@
+{
+  "schema": 1,
+  "dataset_id": "file-answer-suite",
+  "revision": "v1",
+  "require_disjoint_groups": true,
+  "environments": {
+    "local-json": {
+      "kind": "local",
+      "network": "none"
+    }
+  },
+  "tasks": [
+    {
+      "id": "unit-rates-01",
+      "split": "practice",
+      "group": "rates-family",
+      "source_id": "fa-rates-01",
+      "public": {
+        "instruction": "tasks/unit-rates-01/instruction.md",
+        "workspace": "tasks/unit-rates-01/workspace"
+      },
+      "private": "private/unit-rates-01",
+      "environment": "local-json",
+      "checks": {
+        "reference": "checks/unit-rates-01/reference",
+        "wrong": "checks/unit-rates-01/wrong",
+        "expected": {
+          "reference": 1.0,
+          "wrong": 0.25,
+          "nop": 0.0
+        }
+      }
+    },
+    {
+      "id": "unit-rates-02",
+      "split": "practice",
+      "group": "rates-family",
+      "source_id": "fa-rates-02",
+      "public": {
+        "instruction": "tasks/unit-rates-02/instruction.md",
+        "workspace": "tasks/unit-rates-02/workspace"
+      },
+      "private": "private/unit-rates-02",
+      "environment": "local-json",
+      "checks": {
+        "reference": "checks/unit-rates-02/reference",
+        "wrong": "checks/unit-rates-02/wrong",
+        "expected": {
+          "reference": 1.0,
+          "wrong": 0.5,
+          "nop": 0.0
+        }
+      }
+    },
+    {
+      "id": "series-stats-01",
+      "split": "practice",
+      "group": "stats-family",
+      "source_id": "fa-stats-01",
+      "public": {
+        "instruction": "tasks/series-stats-01/instruction.md",
+        "workspace": "tasks/series-stats-01/workspace"
+      },
+      "private": "private/series-stats-01",
+      "environment": "local-json",
+      "checks": {
+        "reference": "checks/series-stats-01/reference",
+        "wrong": "checks/series-stats-01/wrong",
+        "expected": {
+          "reference": 1.0,
+          "wrong": 0.75,
+          "nop": 0.0
+        }
+      }
+    },
+    {
+      "id": "reserved-capacity-01",
+      "split": "reserved",
+      "group": "reserved-capacity-family",
+      "source_id": "fa-res-cap-01",
+      "public": {
+        "instruction": "tasks/reserved-capacity-01/instruction.md",
+        "workspace": "tasks/reserved-capacity-01/workspace"
+      },
+      "private": "private/reserved-capacity-01",
+      "environment": "local-json",
+      "checks": {
+        "reference": "checks/reserved-capacity-01/reference",
+        "wrong": "checks/reserved-capacity-01/wrong",
+        "expected": {
+          "reference": 1.0,
+          "wrong": 0.25,
+          "nop": 0.0
+        }
+      }
+    },
+    {
+      "id": "reserved-sla-01",
+      "split": "reserved",
+      "group": "reserved-sla-family",
+      "source_id": "fa-res-sla-01",
+      "public": {
+        "instruction": "tasks/reserved-sla-01/instruction.md",
+        "workspace": "tasks/reserved-sla-01/workspace"
+      },
+      "private": "private/reserved-sla-01",
+      "environment": "local-json",
+      "checks": {
+        "reference": "checks/reserved-sla-01/reference",
+        "wrong": "checks/reserved-sla-01/wrong",
+        "expected": {
+          "reference": 1.0,
+          "wrong": 0.0,
+          "nop": 0.0
+        }
+      }
+    }
+  ]
+}

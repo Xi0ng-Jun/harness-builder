@@ -1,0 +1,23 @@
+schema = 1
+id = "cvdp-cwd-mismatch"
+revision = "1.0.0"
+source = "adapted"
+capabilities = ["workspace", "offline", "replayable"]
+
+[submission]
+kind = "patch"
+max_bytes = 65536
+max_files = 32
+symlink_policy = "refuse"
+
+[score]
+direction = "higher"
+min = 0.0
+max = 1.0
+failure = 0.0
+pass_at = 1.0
+tolerance = 0.000001
+
+[commands]
+score = ["./score"]
+oracle = ["./official"]

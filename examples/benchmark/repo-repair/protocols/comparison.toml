@@ -1,0 +1,10 @@
+schedule = "paired"
+seed = 2026
+repeats = 2
+parallel_runs = 2
+max_start_skew_ms = 5000
+stop_skew_ms = 30000
+max_skew_breaches_per_pool = 3
+round_barrier = true
+invalid_reruns = 0
+metric = "first_attempt_success"

@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "dataset_id": "cvdp-shared-build-regression",
+  "revision": "v1",
+  "environments": {
+    "sim-env": {
+      "kind": "local",
+      "network": "none"
+    }
+  },
+  "tasks": [
+    {
+      "id": "isolated-build-01",
+      "split": "practice",
+      "group": "isolated-build-01-group",
+      "public": {
+        "instruction": "tasks/isolated-build-01/instruction.md",
+        "workspace": "tasks/isolated-build-01/workspace"
+      },
+      "private": "private/isolated-build-01",
+      "environment": "sim-env",
+      "checks": {
+        "reference": "checks/isolated-build-01/reference",
+        "wrong": "checks/isolated-build-01/wrong"
+      }
+    }
+  ]
+}

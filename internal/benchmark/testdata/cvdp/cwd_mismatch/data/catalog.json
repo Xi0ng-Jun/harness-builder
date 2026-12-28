@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "dataset_id": "cvdp-cwd-regression",
+  "revision": "v1",
+  "environments": {
+    "sim-env": {
+      "kind": "local",
+      "network": "none"
+    }
+  },
+  "tasks": [
+    {
+      "id": "rundir-task-01",
+      "split": "practice",
+      "group": "rundir-task-01-group",
+      "public": {
+        "instruction": "tasks/rundir-task-01/instruction.md",
+        "workspace": "tasks/rundir-task-01/workspace"
+      },
+      "private": "private/rundir-task-01",
+      "environment": "sim-env",
+      "checks": {
+        "reference": "checks/rundir-task-01/reference",
+        "wrong": "checks/rundir-task-01/wrong"
+      }
+    }
+  ]
+}

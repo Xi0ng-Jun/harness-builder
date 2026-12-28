@@ -1,0 +1,51 @@
+{
+  "task_id": "series-stats-01",
+  "items": [
+    {
+      "id": "q1",
+      "operation": "mean",
+      "params": {
+        "values": [
+          10,
+          20,
+          30,
+          40,
+          50
+        ]
+      },
+      "prompt": "Mean of [10, 20, 30, 40, 50]."
+    },
+    {
+      "id": "q2",
+      "operation": "median",
+      "params": {
+        "values": [
+          12,
+          99,
+          18,
+          24,
+          30
+        ]
+      },
+      "prompt": "Median of [12, 99, 18, 24, 30]."
+    },
+    {
+      "id": "q3",
+      "operation": "p95_headroom",
+      "params": {
+        "capacity": 500,
+        "peak": 400
+      },
+      "prompt": "Capacity 500 minus 1.05 * peak 400."
+    },
+    {
+      "id": "q4",
+      "operation": "format_shard",
+      "params": {
+        "tier": "core",
+        "shard": 1
+      },
+      "prompt": "Canonical shard tag for tier=core, shard=1."
+    }
+  ]
+}

@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Prepare command for the repo-repair benchmark adapter."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+
+
+def _no_dups(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k}")
+        out[k] = v
+    return out
+
+
+def _copy_tree_preserving_exec(src: Path, dst: Path) -> None:
+    for root, dirs, files in os.walk(src, followlinks=False):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        rel = Path(root).relative_to(src)
+        target_dir = dst / rel
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for d in dirs:
+            if (Path(root) / d).is_symlink():
+                raise RuntimeError(f"refusing symlink directory: {Path(root) / d}")
+        for fname in files:
+            sp = Path(root) / fname
+            if sp.is_symlink() or not sp.is_file():
+                raise RuntimeError(f"refusing non-regular file: {sp}")
+            if sp.stat().st_nlink != 1:
+                raise RuntimeError(f"refusing hardlink: {sp}")
+            dp = target_dir / fname
+            shutil.copyfile(sp, dp)
+            os.chmod(dp, 0o755 if (sp.stat().st_mode & 0o111) else 0o644)
+
+
+def main() -> int:
+    req = json.loads(sys.stdin.read(), object_pairs_hook=_no_dups)
+    if req.get("schema") != 1 or req.get("op") != "prepare":
+        raise RuntimeError("expected schema=1 and op=prepare")
+    src = Path(str(req["source"])).resolve(strict=True)
+    dst = Path(str(req["dest"])).resolve(strict=True)
+    cat = json.loads((src / "catalog.json").read_text(encoding="utf-8"), object_pairs_hook=_no_dups)
+    if cat.get("schema") != 1 or not cat.get("tasks"):
+        raise RuntimeError("invalid catalog.json in source")
+    _copy_tree_preserving_exec(src, dst)
+    sys.stdout.write(json.dumps({"schema": 1, "catalog": "catalog.json"}, separators=(",", ":")))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"repo-repair prepare failed: {exc}\n")
+        raise SystemExit(2)

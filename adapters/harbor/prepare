@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Prepare command for the standalone Harbor external process adapter."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from harbor_spec import (  # noqa: E402
+    HarborRefusalError,
+    IDENT_RE,
+    discover_harbor_tasks,
+    load_image_locks,
+    parse_and_validate_task,
+    strict_json_loads,
+)
+
+WORKSPACE_SKIP_NAMES = {
+    "Dockerfile",
+    ".dockerignore",
+    "docker-compose.yaml",
+    "docker-compose.yml",
+    "compose.yaml",
+    "compose.yml",
+    "__pycache__",
+}
+
+
+def _copy_regular(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dst)
+    os.chmod(dst, 0o755 if (src.stat().st_mode & 0o111) else 0o644)
+
+
+def _copy_tree(src: Path, dst: Path, *, skip_root_names: set[str] | None = None) -> None:
+    dst.mkdir(parents=True, exist_ok=True)
+    for root, dirs, files in os.walk(src, followlinks=False):
+        rel = Path(root).relative_to(src)
+        dirs[:] = [
+            d for d in dirs
+            if d != "__pycache__" and not (rel == Path(".") and skip_root_names and d in skip_root_names)
+        ]
+        (dst / rel).mkdir(parents=True, exist_ok=True)
+        for fname in files:
+            if rel == Path(".") and skip_root_names and fname in skip_root_names:
+                continue
+            sp = Path(root) / fname
+            if sp.is_symlink() or not sp.is_file() or sp.stat().st_nlink != 1:
+                raise HarborRefusalError(
+                    "HARBOR_REFUSED_NON_REPLAYABLE",
+                    f"non-regular or hard-linked entry {sp}",
+                )
+            _copy_regular(sp, dst / rel / fname)
+
+
+def main() -> int:
+    req = strict_json_loads(sys.stdin.read())
+    if req.get("schema") != 1 or req.get("op") != "prepare":
+        raise RuntimeError("expected schema=1 and op=prepare")
+
+    source = Path(str(req["source"])).resolve(strict=True)
+    dest = Path(str(req["dest"])).resolve(strict=True)
+
+    locks = load_image_locks(source)
+    task_dirs = discover_harbor_tasks(source)
+
+    environments: dict[str, dict[str, object]] = {}
+    catalog_tasks: list[dict[str, object]] = []
+
+    for tdir in task_dirs:
+        resolved = parse_and_validate_task(tdir, locks)
+        tid = resolved.task_id
+        env_key = f"img-{resolved.image_id.split(':', 1)[1][:16]}"
+        environments[env_key] = {
+            "backend": "docker",
+            "docker_image": resolved.docker_image,
+            "image_id": resolved.image_id,
+            "platform": resolved.platform,
+            "workdir": resolved.workdir,
+            "user": resolved.user,
+            "network": "none",
+        }
+
+        pub_dir = dest / "tasks" / tid
+        ws_dir = pub_dir / "workspace"
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        _copy_regular(tdir / "instruction.md", pub_dir / "instruction.md")
+
+        env_src = tdir / "environment"
+        if env_src.is_dir():
+            _copy_tree(env_src, ws_dir, skip_root_names=WORKSPACE_SKIP_NAMES)
+
+        priv_dir = dest / "private" / tid
+        priv_dir.mkdir(parents=True, exist_ok=True)
+        _copy_regular(tdir / "task.toml", priv_dir / "task.toml")
+        _copy_tree(tdir / "tests", priv_dir / "tests")
+        if (tdir / "solution").is_dir():
+            _copy_tree(tdir / "solution", priv_dir / "solution")
+        if (env_src / "Dockerfile").is_file():
+            _copy_regular(env_src / "Dockerfile", priv_dir / "Dockerfile")
+
+        (priv_dir / "resolved_task.json").write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "task_id": resolved.task_id,
+                    "docker_image": resolved.docker_image,
+                    "image_id": resolved.image_id,
+                    "platform": resolved.platform,
+                    "workdir": resolved.workdir,
+                    "user": resolved.user,
+                    "cpus": resolved.cpus,
+                    "memory_mb": resolved.memory_mb,
+                    "timeout_sec": resolved.timeout_sec,
+                    "env": resolved.env,
+                    "verifier_argv": resolved.verifier_argv,
+                    "artifacts": resolved.artifacts,
+                    "dockerfile_sha256": resolved.dockerfile_sha256,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        entry: dict[str, object] = {
+            "id": tid,
+            "split": resolved.split,
+            "group": resolved.group,
+            "source_id": f"harbor-{tid}",
+            "public": {
+                "instruction": f"tasks/{tid}/instruction.md",
+                "workspace": f"tasks/{tid}/workspace",
+            },
+            "private": f"private/{tid}",
+            "environment": env_key,
+        }
+        checks_src = tdir / "checks"
+        if (checks_src / "reference").is_dir() and (checks_src / "wrong").is_dir():
+            _copy_tree(checks_src / "reference", dest / "checks" / tid / "reference")
+            _copy_tree(checks_src / "wrong", dest / "checks" / tid / "wrong")
+            entry["checks"] = {
+                "reference": f"checks/{tid}/reference",
+                "wrong": f"checks/{tid}/wrong",
+            }
+        catalog_tasks.append(entry)
+
+    raw_ds_name = re.sub(r"[^A-Za-z0-9._-]+", "-", source.name).strip("-") or "harbor-pack"
+    if not IDENT_RE.match(raw_ds_name):
+        raw_ds_name = "harbor-pack"
+    catalog = {
+        "schema": 1,
+        "dataset_id": raw_ds_name,
+        "revision": "v1",
+        "environments": environments,
+        "tasks": catalog_tasks,
+    }
+    (dest / "catalog.json").write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
+    sys.stdout.write(json.dumps({"schema": 1, "catalog": "catalog.json"}, separators=(",", ":")))
+    return 0
+
+
+if __name__ == "__main__":
+    import re
+    try:
+        raise SystemExit(main())
+    except HarborRefusalError as exc:
+        sys.stderr.write(json.dumps({"error": exc.to_dict()}, separators=(",", ":")) + "\n")
+        raise SystemExit(3)
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(
+            json.dumps({"error": {"code": "HARBOR_PREPARE_ERROR", "reason": str(exc)}}, separators=(",", ":")) + "\n"
+        )
+        raise SystemExit(2)

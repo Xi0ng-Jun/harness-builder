@@ -1,0 +1,78 @@
+{
+  "schema": 1,
+  "dataset_id": "repo-repair-suite",
+  "revision": "v1",
+  "require_disjoint_groups": true,
+  "environments": {
+    "local-python-cli": {
+      "kind": "local",
+      "runtime": "python3",
+      "network": "none"
+    }
+  },
+  "tasks": [
+    {
+      "id": "csv-ledger-cli",
+      "split": "practice",
+      "group": "ledger-cli-family",
+      "source_id": "rr-ledger-01",
+      "public": {
+        "instruction": "tasks/csv-ledger-cli/instruction.md",
+        "workspace": "tasks/csv-ledger-cli/workspace"
+      },
+      "private": "private/csv-ledger-cli",
+      "environment": "local-python-cli",
+      "checks": {
+        "reference": "checks/csv-ledger-cli/reference",
+        "wrong": "checks/csv-ledger-cli/wrong",
+        "expected": {
+          "reference": 1.0,
+          "wrong": 0.5,
+          "nop": 0.25
+        }
+      }
+    },
+    {
+      "id": "kv-store-cli",
+      "split": "practice",
+      "group": "kv-cli-family",
+      "source_id": "rr-kv-01",
+      "public": {
+        "instruction": "tasks/kv-store-cli/instruction.md",
+        "workspace": "tasks/kv-store-cli/workspace"
+      },
+      "private": "private/kv-store-cli",
+      "environment": "local-python-cli",
+      "checks": {
+        "reference": "checks/kv-store-cli/reference",
+        "wrong": "checks/kv-store-cli/wrong",
+        "expected": {
+          "reference": 1.0,
+          "wrong": 0.5,
+          "nop": 0.25
+        }
+      }
+    },
+    {
+      "id": "reserved-log-rollup",
+      "split": "reserved",
+      "group": "reserved-rollup-family",
+      "source_id": "rr-rollup-01",
+      "public": {
+        "instruction": "tasks/reserved-log-rollup/instruction.md",
+        "workspace": "tasks/reserved-log-rollup/workspace"
+      },
+      "private": "private/reserved-log-rollup",
+      "environment": "local-python-cli",
+      "checks": {
+        "reference": "checks/reserved-log-rollup/reference",
+        "wrong": "checks/reserved-log-rollup/wrong",
+        "expected": {
+          "reference": 1.0,
+          "wrong": 0.5,
+          "nop": 0.25
+        }
+      }
+    }
+  ]
+}
