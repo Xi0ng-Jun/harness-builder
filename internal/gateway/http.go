@@ -156,6 +156,16 @@ func (g *Gateway) Ask(p Probe) (object, error) {
 	return object{"status": resp.StatusCode, "body": body}, nil
 }
 
+// requestKey returns the credential a caller presents: x-api-key first,
+// otherwise an Authorization Bearer token. Leases use the same extraction.
+func requestKey(r *http.Request) string {
+	key := strings.TrimSpace(r.Header.Get("x-api-key"))
+	if scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " "); key == "" && ok && strings.EqualFold(scheme, "bearer") {
+		key = strings.TrimSpace(token)
+	}
+	return key
+}
+
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := g.now()
 	if r.Method != "GET" && r.Method != "POST" {
@@ -167,10 +177,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reply(w, 400, "invalid_request_error", "incomplete request")
 		return
 	}
-	key := strings.TrimSpace(r.Header.Get("x-api-key"))
-	if scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " "); key == "" && ok && strings.EqualFold(scheme, "bearer") {
-		key = strings.TrimSpace(token)
-	}
+	key := requestKey(r)
 	var req object
 	if r.Method != "GET" {
 		req = parse(body)
