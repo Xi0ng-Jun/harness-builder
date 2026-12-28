@@ -923,13 +923,16 @@ pool = "pool-a"
 		var blockOrder []string
 		hook := func(blockID, arm string) {
 			mu.Lock()
-			defer mu.Unlock()
 			if startsByBlock[blockID] == 0 {
 				blockOrder = append(blockOrder, blockID)
 			}
 			startsByBlock[blockID]++
-			if startsByBlock[blockID] == 2 {
-				switch len(blockOrder) {
+			isSecond := startsByBlock[blockID] == 2
+			orderLen := len(blockOrder)
+			mu.Unlock()
+			if isSecond {
+				time.Sleep(25 * time.Millisecond)
+				switch orderLen {
 				case 1:
 					clk.Advance(5000 * time.Millisecond) // exact threshold -> OK!
 				case 2:
@@ -938,6 +941,7 @@ pool = "pool-a"
 					clk.Advance(6500 * time.Millisecond) // soft breach #2 (> max_skew_breaches_per_pool=1) -> PROTOCOL_FAILED!
 				}
 			}
+			return
 		}
 
 		_, err = experiment.Compare(t.Context(), p, experiment.CompareOptions{
@@ -982,10 +986,12 @@ pool = "pool-a"
 				mu.Lock()
 				hardBlock = blockID
 				hardSeen++
-				if hardSeen == 2 {
+				isSecond := hardSeen == 2
+				mu.Unlock()
+				if isSecond {
+					time.Sleep(25 * time.Millisecond)
 					clkH.Advance(25000 * time.Millisecond)
 				}
-				mu.Unlock()
 			},
 		})
 		if err == nil || !strings.Contains(err.Error(), "PROTOCOL_FAILED") {
