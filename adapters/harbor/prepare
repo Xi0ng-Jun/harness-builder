@@ -112,8 +112,10 @@ def _materialize_solution_checks(
     try:
         ref_stage = run_dir / "reference_in"
         ws_execs = stage_tree_0700(ws_dir, ref_stage)
-        sol_stage = run_dir / "solution_in"
+        sol_stage = run_dir / "solution"
         stage_tree_0700(sol_dir, sol_stage)
+        logs_seed = run_dir / "logs"
+        (logs_seed / "agent").mkdir(mode=0o700, parents=True)
         out_stage = run_dir / "reference_out"
         out_stage.mkdir(mode=0o700)
         logs_stage = run_dir / "agent_logs"
@@ -150,8 +152,8 @@ def _materialize_solution_checks(
         for rel_e in ws_execs:
             chmod_parts.append(shlex.quote(f"{awd.rstrip('/')}/{rel_e}"))
         shell_script = (
-            f"mkdir -p /logs/agent {shlex.quote(awd)} && "
-            f"(chmod +x {' '.join(chmod_parts)} 2>/dev/null || true) && "
+            f"mkdir -p {shlex.quote(awd)} && "
+            f"chmod u+x {' '.join(chmod_parts)} && "
             "/solution/solve.sh && "
             f"(cd {shlex.quote(awd)} && find . -maxdepth 4 -type f -perm /111 > /logs/agent/.hb_exec_list 2>/dev/null || true)"
         )
@@ -180,9 +182,18 @@ def _materialize_solution_checks(
             raise RuntimeError(f"docker create failed for {tid} solution: {cproc.stderr.strip()}")
         cid = cproc.stdout.strip()
         try:
+            # Copy the directory itself: an unprivileged solver cannot create
+            # /logs. Docker's archive copy resolves the configured container user.
+            def upload(src: str, dst: str) -> None:
+                result = subprocess.run([docker_bin, "cp", "-a", src, f"{cid}:{dst}"],
+                                        capture_output=True, text=True, check=False)
+                if result.returncode:
+                    raise RuntimeError(f"docker cp to {dst} failed for {tid}: {result.stderr.strip()}")
+
+            upload(str(logs_seed), "/")
+            upload(str(sol_stage), "/")
             if any(ref_stage.iterdir()):
-                subprocess.run([docker_bin, "cp", f"{ref_stage}/.", f"{cid}:{awd}"], capture_output=True, text=True, check=True)
-            subprocess.run([docker_bin, "cp", f"{sol_stage}/.", f"{cid}:/solution"], capture_output=True, text=True, check=True)
+                upload(f"{ref_stage}/.", awd)
             proc = subprocess.run([docker_bin, "start", "-a", cid], capture_output=True, text=True, timeout=resolved.timeout_sec, check=False)
             if proc.returncode != 0:
                 raise RuntimeError(f"solution/solve.sh failed for {tid} (rc={proc.returncode}): {proc.stderr.strip()}")

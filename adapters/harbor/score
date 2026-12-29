@@ -164,8 +164,8 @@ def main() -> int:
         tests_stage = run_dir / "tests_in"
         tests_rel_execs = stage_tree_0700(tests_src, tests_stage, skip_root_names={"Dockerfile"})
 
-        logs_in = run_dir / "logs_in"
-        logs_in.mkdir(mode=0o700)
+        logs_in = run_dir / "logs"
+        (logs_in / "verifier").mkdir(mode=0o700, parents=True)
         logs_out = run_dir / "logs_out"
         logs_out.mkdir(mode=0o700)
 
@@ -234,15 +234,16 @@ def main() -> int:
             raise RuntimeError(f"docker create failed (rc={cproc.returncode}): {cproc.stderr.strip()}")
         cid = cproc.stdout.strip()
         try:
-            subprocess.run([docker_bin, "cp", f"{logs_in}/.", f"{cid}:/logs/verifier"], capture_output=True, text=True, check=True)
+            # Docker cp does not create missing parents of the destination.
+            subprocess.run([docker_bin, "cp", "-a", str(logs_in), f"{cid}:/"], capture_output=True, text=True, check=True)
             if environment_mode == "separate":
                 for host_art, c_dst in art_uploads:
                     cp_src = f"{host_art}/." if host_art.is_dir() else str(host_art)
-                    subprocess.run([docker_bin, "cp", cp_src, f"{cid}:{c_dst}"], capture_output=True, text=True, check=True)
+                    subprocess.run([docker_bin, "cp", "-a", cp_src, f"{cid}:{c_dst}"], capture_output=True, text=True, check=True)
             else:
                 if any(ws_stage.iterdir()):
-                    subprocess.run([docker_bin, "cp", f"{ws_stage}/.", f"{cid}:{agent_workdir}"], capture_output=True, text=True, check=True)
-            subprocess.run([docker_bin, "cp", f"{tests_stage}/.", f"{cid}:/tests"], capture_output=True, text=True, check=True)
+                    subprocess.run([docker_bin, "cp", "-a", f"{ws_stage}/.", f"{cid}:{agent_workdir}"], capture_output=True, text=True, check=True)
+            subprocess.run([docker_bin, "cp", "-a", f"{tests_stage}/.", f"{cid}:/tests"], capture_output=True, text=True, check=True)
 
             proc = subprocess.run([docker_bin, "start", "-a", cid], capture_output=True, text=True, timeout=timeout_sec, check=False)
             cp_logs = subprocess.run([docker_bin, "cp", f"{cid}:/logs/verifier/.", str(logs_out)], capture_output=True, text=True, check=False)

@@ -519,7 +519,7 @@ def _cmd_create(args: list[str]) -> int:
     ubin = cdir / "usr_local_bin"
     rootfs.mkdir(mode=0o700, parents=True, exist_ok=False)
     ubin.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for base_d in ("proc", "tmp", "logs/agent", "logs/verifier", "logs/artifacts"):
+    for base_d in ("proc", "tmp"):
         (rootfs / base_d).mkdir(mode=0o700, parents=True, exist_ok=True)
     if eff_workdir.startswith("/") and eff_workdir != "/":
         (rootfs / eff_workdir.lstrip("/")).mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -577,6 +577,15 @@ def _cmd_cp(args: list[str]) -> int:
         _audit_scratch_permissions("cp_in", extra_host_path=host_src)
         cref, cpath = dst_raw.split(":", 1)
         cdir = _resolve_container_dir(cref)
+        rootfs = cdir / "rootfs"
+        target = rootfs / cpath.lstrip("/")
+        if target != rootfs and not target.parent.is_dir():
+            sys.stderr.write(f"docker cp: missing destination parent for {cpath}\n")
+            return 1
+        # The fake chroot maps the test user to root. Track private uploads
+        # that would be root-owned and inaccessible to the configured user.
+        if "-a" not in args and "--archive" not in args:
+            (cdir / "root_owned_upload").write_text(cpath, encoding="utf-8")
         if cpath.startswith("/usr/local/bin"):
             sub = cpath[len("/usr/local/bin"):] or "/"
             _copy_into_container_tree(host_src, cdir / "usr_local_bin", sub, copy_contents)
@@ -657,6 +666,14 @@ def _cmd_start(args: list[str]) -> int:
         argv = ["/bin/true"]
     workdir = str(cfg.get("WorkingDir") or "/")
     uname = _effective_username(str(cfg.get("User") or ""))
+    if uname != "root":
+        if "/logs/agent" in shlex.join(argv) and not (rootfs / "logs/agent").is_dir():
+            sys.stderr.write("mkdir: cannot create directory '/logs': Permission denied\n")
+            return 1
+        if (cdir / "root_owned_upload").exists():
+            path = (cdir / "root_owned_upload").read_text(encoding="utf-8")
+            sys.stderr.write(f"private upload to {path} is not owned by {uname}\n")
+            return 1
 
     whoami_p = ubin / "whoami"
     whoami_p.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(uname)}\n", encoding="utf-8")

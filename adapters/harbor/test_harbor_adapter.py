@@ -264,6 +264,22 @@ class TestOfficialHarborOracleFailClosed(unittest.TestCase):
 
 
 class TestUpstreamTasksConformanceAnd0700Isolation(unittest.TestCase):
+    def test_prepare_nonroot_creates_private_logs_and_runs_as_agent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _install_fake_docker_bin(root / "bin")
+            dest = root / "data"
+            dest.mkdir(mode=0o700)
+            env = dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}",
+                       FAKE_DOCKER_STATE_DIR=str(root / "docker"), HB_GRADER_SCRATCH=str(root / "scratch"))
+            self._run_adapter_op("prepare", {"schema": 1, "op": "prepare",
+                "source": str(UPSTREAM_DIR / "hello-user"), "dest": str(dest)}, env)
+            ref = dest / "checks/hello-user/reference"
+            self.assertEqual((ref / "whoami.txt").read_text().strip(), "agent")
+            self.assertEqual((ref / "hello.txt").read_text().strip(), "Hello, world!")
+            self.assertFalse((ref / "oracle-other-logs.log").exists())
+            self.assertFalse(any((root / "docker/containers").iterdir()))
+
     def _run_adapter_op(
         self,
         prog: str,

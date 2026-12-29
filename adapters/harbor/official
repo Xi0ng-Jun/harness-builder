@@ -354,15 +354,15 @@ class OfflinePrebuiltDockerEnvironment(BaseEnvironment):
             raise RuntimeError(f"oracle docker create failed: {cproc.stderr.strip()}")
         self._cid = cproc.stdout.strip()
 
-        logs_seed = self._run_dir / "logs_seed"
-        logs_seed.mkdir(mode=0o700, exist_ok=True)
-        subprocess.run([self._docker_bin, "cp", f"{logs_seed}/.", f"{self._cid}:/logs/verifier"], capture_output=True, text=True, check=True)
+        logs_seed = self._run_dir / "logs_seed" / "logs"
+        (logs_seed / "verifier").mkdir(mode=0o700, parents=True, exist_ok=True)
+        subprocess.run([self._docker_bin, "cp", "-a", str(logs_seed), f"{self._cid}:/"], capture_output=True, text=True, check=True)
         for host_src, c_dst, is_dir in self._staged_uploads:
             if is_dir:
                 if any(host_src.iterdir()):
-                    subprocess.run([self._docker_bin, "cp", f"{host_src}/.", f"{self._cid}:{c_dst}"], capture_output=True, text=True, check=True)
+                    subprocess.run([self._docker_bin, "cp", "-a", f"{host_src}/.", f"{self._cid}:{c_dst}"], capture_output=True, text=True, check=True)
             else:
-                subprocess.run([self._docker_bin, "cp", str(host_src), f"{self._cid}:{c_dst}"], capture_output=True, text=True, check=True)
+                subprocess.run([self._docker_bin, "cp", "-a", str(host_src), f"{self._cid}:{c_dst}"], capture_output=True, text=True, check=True)
 
         run_to = int(timeout_sec or self._timeout_sec)
         sproc = subprocess.run([self._docker_bin, "start", "-a", self._cid], capture_output=True, text=True, timeout=run_to, check=False)
