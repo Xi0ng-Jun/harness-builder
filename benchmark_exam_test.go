@@ -60,11 +60,16 @@ oracle = ["./score"]
 `, 0o644)
 
 	scoreScript := `#!/usr/bin/env python3
-import json, os, sys
+import json, os, stat, sys
 req = json.load(sys.stdin)
 sub = req["submission"]
 priv = req["private"]
 out = req["output"]
+for label, p in [("scratch", os.path.dirname(req["base"])), ("base", req["base"]), ("submission", sub), ("output", out)]:
+    mode = stat.S_IMODE(os.lstat(p).st_mode)
+    if (mode & 0o077) != 0:
+        sys.stderr.write(f"PERM_VIOLATION:{label}:{oct(mode)}\n")
+        sys.exit(97)
 stderr_note = os.path.join(priv, "stderr_note.txt")
 if os.path.isfile(stderr_note):
     sys.stderr.write(open(stderr_note, encoding="utf-8").read() + "\n")
@@ -834,6 +839,20 @@ func runBenchmarkLeakDevAndExamFlow(
 	if !foundExit2Stderr || !foundErrTextInRecord {
 		t.Fatalf("positive control failed: expected live non-zero scorer stderr (%v) and score_result.error canary in record.json (%v)",
 			foundExit2Stderr, foundErrTextInRecord)
+	}
+
+	// Verify 0700/0600 isolation (zero group/other bits) across the entire grader store (packs, sittings, runs) and experiment runs!
+	for _, isolatedRoot := range []string{storeDir, filepath.Join(expStateDir, "dev", "runs")} {
+		_ = filepath.WalkDir(isolatedRoot, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.Type()&fs.ModeSymlink != 0 {
+				return nil
+			}
+			info, iErr := d.Info()
+			if iErr == nil && info.Mode().Perm()&0o077 != 0 {
+				t.Errorf("PERM_VIOLATION: grader/run path %s has group/other bits %04o (want 0700/0600)", path, info.Mode().Perm())
+			}
+			return nil
+		})
 	}
 
 	// Negative controls: ZERO canary or raw reserved ID anywhere in public project/pack, developer traces/states, study state, archive, CLI JSON, or signed wire bytes!

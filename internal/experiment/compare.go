@@ -127,6 +127,79 @@ func resolveArmSourceDir(rawPath string) (string, error) {
 	return real, nil
 }
 
+func verifyConformanceProofDirs(pack *benchmark.Pack, confOpts benchmark.ConformanceOptions, requireConformance bool, packDisplay string, candidateDirs ...string) error {
+	if pack == nil {
+		return errors.New("PACK_INVALID: benchmark pack is not loaded")
+	}
+	seen := map[string]bool{}
+	for _, dir := range candidateDirs {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		clean := filepath.Clean(dir)
+		if seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		rep, err := benchmark.VerifyProof(clean, pack, confOpts)
+		if err != nil && errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if rep == nil && err != nil {
+			return err
+		}
+		if rep != nil {
+			if !rep.InfraOK {
+				return errors.New("CONFORMANCE_INFRA_ERROR: stored conformance proof recorded an adapter or oracle infrastructure failure; fix the adapter and re-run hb-host bench check --conformance all.")
+			}
+			if rep.Status == benchmark.ConformanceMismatch {
+				return errors.New("CONFORMANCE_MISMATCH: stored conformance proof shows scorer and independent oracle diverged; resolve the mismatch and re-run hb-host bench check --conformance all.")
+			}
+			if rep.Status == benchmark.ConformanceVerified && err == nil {
+				return nil
+			}
+		}
+	}
+	if requireConformance {
+		if packDisplay == "" {
+			packDisplay = pack.Root
+		}
+		return fmt.Errorf("CONFORMANCE_REQUIRED: verified conformance proof matching current verifier environment is required; run hb-host bench check --pack %s --conformance all.", packDisplay)
+	}
+	return nil
+}
+
+func verifyLiveBenchmarkConformance(p *plan.Plan) error {
+	if p == nil || !p.IsBenchmark() {
+		return nil
+	}
+	if err := p.CheckBenchmarkConformance(); err != nil {
+		return err
+	}
+	pack := p.Project.Pack
+	if pack == nil {
+		return errors.New("PACK_INVALID: benchmark pack is not loaded")
+	}
+	confOpts := p.VerifierConformanceOptions()
+	req, _ := p.Inputs["require_conformance"].(bool)
+	if !req && p.Project.Benchmark != nil && pack.Manifest != nil {
+		req = p.Project.Benchmark.RequireConformance || pack.Manifest.Source == "adapted"
+	}
+	packRel := ""
+	if p.Project.Benchmark != nil {
+		packRel = filepath.Clean(p.Project.Benchmark.Pack)
+		if filepath.Base(packRel) == benchmark.LockFile {
+			packRel = filepath.Dir(packRel)
+		}
+	}
+	return verifyConformanceProofDirs(pack, confOpts, req, packRel,
+		filepath.Join(p.Project.Root, "proofs"),
+		filepath.Join(p.Project.Root, ".hb", "proofs"),
+		filepath.Join(filepath.Dir(pack.Root), "proofs"),
+		confOpts.ProofDir,
+	)
+}
+
 func resolveComparePreview(p *plan.Plan, opts CompareOptions) (*resolvedComparePlan, error) {
 	if p == nil || !p.IsBenchmark() {
 		return nil, errors.New("BENCHMARK_CONFIG: compare requires a mode = \"benchmark\" project")
@@ -137,7 +210,7 @@ func resolveComparePreview(p *plan.Plan, opts CompareOptions) (*resolvedCompareP
 	if p.Project.Protocol == nil {
 		return nil, errors.New("PROTOCOL_INVALID: configure [benchmark] protocol in project.toml before running compare")
 	}
-	if err := p.CheckBenchmarkConformance(); err != nil {
+	if err := verifyLiveBenchmarkConformance(p); err != nil {
 		return nil, err
 	}
 	pack := p.Project.Pack
@@ -530,7 +603,7 @@ func freezeCompareState(ctx context.Context, p *plan.Plan, stateDir string, rc *
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(stage, "schedule.json"), append(schedBytes, '\n'), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(stage, "schedule.json"), append(schedBytes, '\n'), 0o600); err != nil {
 		return err
 	}
 	budgetMap, _ := rc.Preview["budget"].(Object)
@@ -552,7 +625,7 @@ func freezeCompareState(ctx context.Context, p *plan.Plan, stateDir string, rc *
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(stage, "spec.json"), append(metaRaw, '\n'), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(stage, "spec.json"), append(metaRaw, '\n'), 0o600); err != nil {
 		return err
 	}
 	if err := sealReadOnlyTree(stage); err != nil {
@@ -706,6 +779,9 @@ func startCompareRuntime(ctx context.Context, p *plan.Plan, stateDir string, met
 func runCompare(ctx context.Context, p *plan.Plan, opts CompareOptions) (Object, error) {
 	if p == nil || !p.IsBenchmark() {
 		return nil, errors.New("BENCHMARK_CONFIG: compare requires a mode = \"benchmark\" project")
+	}
+	if err := verifyLiveBenchmarkConformance(p); err != nil {
+		return nil, err
 	}
 	if p.Project.RequiresTrustedNative("solver", "verifier") && os.Getenv("HB_TRUSTED_NATIVE") != "1" {
 		return nil, errors.New("TRUSTED_NATIVE_REQUIRED: Set HB_TRUSTED_NATIVE=1 explicitly to allow host execution.")

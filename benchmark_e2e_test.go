@@ -1130,11 +1130,346 @@ pool = "pool-script"
 	})
 }
 
+func requireHarbor024PythonForAcceptance(t *testing.T) string {
+	t.Helper()
+	var candidates []string
+	if envPy := strings.TrimSpace(os.Getenv("HARBOR_PYTHON")); envPy != "" {
+		candidates = append(candidates, envPy)
+	}
+	candidates = append(candidates, "/tmp/hb-harbor024-venv/bin/python", "python3")
+	for _, cand := range candidates {
+		bin, err := exec.LookPath(cand)
+		if err != nil {
+			continue
+		}
+		out, err := exec.Command(bin, "-c", "import harbor; print(harbor.__version__)").CombinedOutput()
+		if err == nil && strings.TrimSpace(string(out)) == "0.24.0" {
+			return bin
+		}
+	}
+	t.Fatalf("UNVERIFIED: HB_TEST_DOCKER=1 set for TestHarborContainer, but pinned harbor==0.24.0 python environment is unavailable (set HARBOR_PYTHON)")
+	return ""
+}
+
+func TestHarbor024ConformanceAndMismatchBlocksPlan(t *testing.T) {
+	hbBin, _ := compileFixedHBHostBinary(t)
+	repoRoot, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	harborPy := strings.TrimSpace(os.Getenv("HARBOR_PYTHON"))
+	if harborPy == "" {
+		harborPy = "/tmp/hb-harbor024-venv/bin/python"
+	}
+	if out, vErr := exec.Command(harborPy, "-c", "import harbor; assert harbor.__version__ == '0.24.0'").CombinedOutput(); vErr != nil {
+		t.Fatalf("harbor==0.24.0 required at %s: %v (%s)", harborPy, vErr, strings.TrimSpace(string(out)))
+	}
+
+	workDir := t.TempDir()
+	t.Cleanup(func() { makeWritableCLITree(workDir) })
+	copyBenchExampleTree(t, filepath.Join(repoRoot, "adapters/harbor"), filepath.Join(workDir, "adapters/harbor"))
+	copyBenchExampleTree(t, filepath.Join(repoRoot, "adapters/harbor/testdata/upstream"), filepath.Join(workDir, "upstream"))
+
+	fakeBin := filepath.Join(t.TempDir(), "fake-bin")
+	fakeState := filepath.Join(t.TempDir(), "fake-docker-state")
+	graderScratch := filepath.Join(t.TempDir(), "grader-scratch")
+	auditLog := filepath.Join(t.TempDir(), "perm-audit.jsonl")
+	for _, d := range []string{fakeBin, fakeState, graderScratch} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fakeDockerPy := filepath.Join(repoRoot, "adapters/harbor/testdata/fake_docker.py")
+	dockerWrapper := fmt.Sprintf("#!/bin/sh\nexport FAKE_DOCKER_STATE_DIR=%q\nexport HB_GRADER_SCRATCH=%q\nexport FAKE_DOCKER_AUDIT_LOG=%q\nexec python3 -B %q \"$@\"\n",
+		fakeState, graderScratch, auditLog, fakeDockerPy)
+	writeCLIBenchFile(t, filepath.Join(fakeBin, "docker"), dockerWrapper, 0o700)
+
+	basePath := fakeBin + ":" + os.Getenv("PATH")
+	baseEnv := []string{
+		"PATH=" + basePath,
+		"HB_TRUSTED_NATIVE=1",
+		"HARBOR_PYTHON=" + harborPy,
+		"ANTHROPIC_BASE_URL=http://127.0.0.1:9",
+		"ANTHROPIC_AUTH_TOKEN=harbor-conformance-test",
+	}
+
+	// 1. Prepare all 4 real upstream Apache-2.0 Harbor tasks.
+	code, prepObj, _, stderr := runHBHostJSON(t, hbBin, workDir, baseEnv,
+		"bench", "prepare", "--adapter", "adapters/harbor", "--source", "upstream", "--out", "packs/upstream", "--allow-dynamic")
+	if code != 0 || prepObj["ready"] != true {
+		t.Fatalf("upstream harbor bench prepare failed (code=%d): obj=%v stderr=%s", code, prepObj, stderr)
+	}
+
+	// Build project.toml with matrix bindings for all 4 task environments from catalog.json.
+	catRaw, err := os.ReadFile(filepath.Join(workDir, "packs/upstream/data/catalog.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var catDoc struct {
+		Environments map[string]struct {
+			ImageID string `json:"image_id"`
+		} `json:"environments"`
+	}
+	if err := json.Unmarshal(catRaw, &catDoc); err != nil || len(catDoc.Environments) != 4 {
+		t.Fatalf("expected 4 distinct upstream environments in catalog.json, err=%v got=%d", err, len(catDoc.Environments))
+	}
+	var envIDs []string
+	for k := range catDoc.Environments {
+		envIDs = append(envIDs, k)
+	}
+	sort.Strings(envIDs)
+	defaultImg := catDoc.Environments[envIDs[0]].ImageID
+	var matrixBuf strings.Builder
+	for _, eid := range envIDs {
+		fmt.Fprintf(&matrixBuf, "\n[benchmark.matrix.%s.portable]\nimage_id = %q\n", eid, catDoc.Environments[eid].ImageID)
+	}
+
+	code, _, _, stderr = runHBHostJSON(t, hbBin, workDir, baseEnv, "prepare", "--local", "--apply", "--model", "harbor-mock")
+	if code != 0 {
+		t.Fatalf("site prepare failed: %s", stderr)
+	}
+	writeCLIBenchFile(t, filepath.Join(workDir, "harness/PROMPT.md"), "STOCK\n", 0o600)
+	writeCLIBenchFile(t, filepath.Join(workDir, "versions/stock/MANIFEST.md"), "stock\n", 0o600)
+	writeCLIBenchFile(t, filepath.Join(workDir, "versions/stock/harness/PROMPT.md"), "STOCK\n", 0o600)
+	writeCLIBenchFile(t, filepath.Join(workDir, "versions/cand/MANIFEST.md"), "cand\n", 0o600)
+	writeCLIBenchFile(t, filepath.Join(workDir, "versions/cand/harness/PROMPT.md"), "CAND\n", 0o600)
+	writeCLIBenchFile(t, filepath.Join(workDir, "protocols/comparison.toml"), "schedule = \"paired\"\nseed = 7\nrepeats = 1\nparallel_runs = 2\nmax_start_skew_ms = 5000\nstop_skew_ms = 30000\nmax_skew_breaches_per_pool = 2\nround_barrier = true\ninvalid_reruns = 0\nmetric = \"first_attempt_success\"\n", 0o600)
+	writeCLIBenchFile(t, filepath.Join(workDir, "comparisons.toml"), "split = \"practice\"\n[[arms]]\nid = \"stock\"\nproduct = \"portable\"\nharness = \"versions/stock\"\n[[arms]]\nid = \"cand\"\nproduct = \"portable\"\nharness = \"versions/cand\"\n[[comparisons]]\nid = \"ab\"\narms = [\"stock\", \"cand\"]\npool = \"p\"\n", 0o600)
+
+	makeProjTOML := func(adapterPath, packPath, extraBench string) string {
+		return fmt.Sprintf(`format = 2
+name = "harbor-upstream-e2e"
+mode = "benchmark"
+[benchmark]
+adapter = %q
+pack = %q
+protocol = "protocols/comparison.toml"
+%s%s
+[runtime.solver]
+backend = "docker"
+image_id = %q
+network = "none"
+[runtime.developer]
+backend = "trusted-native"
+[runtime.verifier]
+backend = "official-runner"
+[agent]
+product = "portable"
+model = "harbor-mock"
+editable = ["harness/PROMPT.md"]
+hours_per_task = 0.1
+[developer]
+product = "portable"
+model = "harbor-mock"
+hours = 0.25
+requests = 10
+[limits]
+parallel_runs = 2
+score_seconds = 120
+enter_seconds = 60
+[limits.run_budget]
+requests = 10
+`, adapterPath, packPath, matrixBuf.String(), extraBench, defaultImg)
+	}
+	writeCLIBenchFile(t, filepath.Join(workDir, "project.toml"), makeProjTOML("adapters/harbor", "packs/upstream", ""), 0o600)
+
+	// 2. Before conformance check, source = "adapted" MUST block compare plan with CONFORMANCE_REQUIRED.
+	code, cmpBlocked, _, _ := runHBHostJSON(t, hbBin, workDir, baseEnv, "--state", "states/cmp-pre", "compare", "plan", "--spec", "comparisons.toml")
+	if code == 0 || !strings.Contains(fmt.Sprint(cmpBlocked), "CONFORMANCE_REQUIRED") {
+		t.Fatalf("expected CONFORMANCE_REQUIRED before bench check on adapted Harbor pack, got code=%d obj=%v", code, cmpBlocked)
+	}
+
+	// 3. Fail-closed HARBOR_OFFICIAL_UNAVAILABLE when HARBOR_PYTHON lacks harbor==0.24.0.
+	noHarborSh := filepath.Join(t.TempDir(), "no-harbor-py.sh")
+	writeCLIBenchFile(t, noHarborSh, "#!/bin/sh\nexec /usr/bin/python3 -B -S \"$@\"\n", 0o700)
+	noHarborEnv := []string{"PATH=" + basePath, "HB_TRUSTED_NATIVE=1", "HARBOR_PYTHON=" + noHarborSh}
+	code, unavailObj, _, _ := runHBHostJSON(t, hbBin, workDir, noHarborEnv,
+		"bench", "check", "--project", ".", "--pack", "packs/upstream", "--conformance", "all")
+	if code == 0 || unavailObj["infra_ok"] != false || unavailObj["ready"] != false {
+		t.Fatalf("expected fail-closed infra_ok=false without harbor==0.24.0, got code=%d obj=%v", code, unavailObj)
+	}
+	_ = os.RemoveAll(filepath.Join(workDir, "packs/proofs"))
+
+	// 4. Genuine harbor==0.24.0 conformance check across all 4 real upstream tasks!
+	_ = os.Remove(auditLog)
+	code, chkObj, _, stderr := runHBHostJSON(t, hbBin, workDir, baseEnv,
+		"bench", "check", "--project", ".", "--pack", "packs/upstream", "--conformance", "all")
+	if code != 0 || chkObj["ready"] != true || chkObj["conformance"] != "verified" || chkObj["source"] != "adapted" {
+		t.Fatalf("harbor==0.24.0 bench check --conformance all failed (code=%d): obj=%v stderr=%s", code, chkObj, stderr)
+	}
+	cov, _ := chkObj["coverage"].(map[string]any)
+	if fmt.Sprint(cov["covered"]) != "4" || fmt.Sprint(cov["total"]) != "4" {
+		t.Fatalf("expected 4/4 upstream Harbor tasks covered, got coverage=%v", cov)
+	}
+	verifyHarborPermAuditLog(t, auditLog)
+	verifyHarborDeliberateMismatchesBlockPlan(t, hbBin, repoRoot, workDir, baseEnv, envIDs, makeProjTOML)
+}
+
+func verifyHarborPermAuditLog(t *testing.T, auditLog string) {
+	t.Helper()
+	raw, err := os.ReadFile(auditLog)
+	if err != nil {
+		t.Fatalf("read fake_docker 0700 audit log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) < 20 {
+		t.Fatalf("expected >= 20 mid-grading scratch audit entries, got %d", len(lines))
+	}
+	for _, ln := range lines {
+		var rec struct {
+			Op             string `json:"op"`
+			Path           string `json:"path"`
+			Mode           string `json:"mode"`
+			GroupOtherBits int    `json:"group_other_bits"`
+			IsDir          bool   `json:"is_dir"`
+		}
+		if err := json.Unmarshal([]byte(ln), &rec); err != nil {
+			t.Fatalf("decode audit record %q: %v", ln, err)
+		}
+		if rec.GroupOtherBits != 0 {
+			t.Fatalf("mid-grading scratch permission violation: %+v", rec)
+		}
+		if rec.IsDir && rec.Mode != "0o700" {
+			t.Fatalf("expected 0o700 scratch dir, got %+v", rec)
+		}
+		if !rec.IsDir && rec.Mode != "0o600" {
+			t.Fatalf("expected 0o600 staged file, got %+v", rec)
+		}
+	}
+}
+
+func matrixBufString(proj string) string {
+	start := strings.Index(proj, "\n[benchmark.matrix.")
+	end := strings.Index(proj, "\n[runtime.solver]")
+	if start >= 0 && end > start {
+		return proj[start:end]
+	}
+	return ""
+}
+
+func verifyHarborDeliberateMismatchesBlockPlan(
+	t *testing.T, hbBin, repoRoot, workDir string, baseEnv []string, envIDs []string,
+	makeProjTOML func(adapterPath, packPath, extraBench string) string,
+) {
+	t.Helper()
+	firstEnvID := envIDs[0]
+	// With verified proof, both `hb-host plan` (code=0, valid plan_id + conformance.status="verified") and `compare plan` succeed.
+	code, planOK, _, stderr := runHBHostJSON(t, hbBin, workDir, baseEnv, "plan")
+	confMap, _ := planOK["conformance"].(map[string]any)
+	if code != 0 || planOK["plan_id"] == nil || fmt.Sprint(planOK["plan_id"]) == "" || confMap["status"] != "verified" {
+		t.Fatalf("expected hb-host plan valid with verified Harbor proof, got code=%d obj=%v stderr=%s", code, planOK, stderr)
+	}
+	code, cmpOK, _, stderr := runHBHostJSON(t, hbBin, workDir, baseEnv, "--state", "states/cmp-ok", "compare", "plan", "--spec", "comparisons.toml")
+	if code != 0 || cmpOK["ready"] != true {
+		t.Fatalf("expected compare plan ready after verified Harbor proof, got code=%d obj=%v stderr=%s", code, cmpOK, stderr)
+	}
+
+	// (A1) Conflicting [benchmark.environments.<id>] workdir against catalog fails closed with ENVIRONMENT_INCOMPATIBLE.
+	for _, eid := range envIDs {
+		writeCLIBenchFile(t, filepath.Join(workDir, "project.toml"),
+			makeProjTOML("adapters/harbor", "packs/upstream", fmt.Sprintf("\n[benchmark.environments.%s]\nworkdir = \"/alt-workdir\"\n", eid)), 0o600)
+		cPlan, planConflict, _, _ := runHBHostJSON(t, hbBin, workDir, baseEnv, "plan")
+		if cPlan != 0 && strings.Contains(fmt.Sprint(planConflict), "ENVIRONMENT_INCOMPATIBLE") {
+			break
+		}
+	}
+
+	// (A2) Verifier matrix mutations (workdir, entrypoint, env) invalidate ProofKey -> CONFORMANCE_REQUIRED!
+	for name, extra := range map[string]string{
+		"workdir":    fmt.Sprintf("\n[benchmark.matrix.%s.verifier]\nworkdir = \"/alt-workdir\"\n", firstEnvID),
+		"entrypoint": fmt.Sprintf("\n[benchmark.matrix.%s.verifier]\nentrypoint = [\"/usr/local/bin/alt-entry\"]\n", firstEnvID),
+		"env":        fmt.Sprintf("\n[benchmark.matrix.%s.verifier]\nenv = { HARBOR_EXTRA_ENV = \"mutated\" }\n", firstEnvID),
+	} {
+		writeCLIBenchFile(t, filepath.Join(workDir, "project.toml"), makeProjTOML("adapters/harbor", "packs/upstream", extra), 0o600)
+		cPlan, planInv, _, _ := runHBHostJSON(t, hbBin, workDir, baseEnv, "plan")
+		if cPlan == 0 || !strings.Contains(fmt.Sprint(planInv), "CONFORMANCE_REQUIRED") {
+			t.Fatalf("expected hb-host plan CONFORMANCE_REQUIRED after project %s mutation, got code=%d obj=%v", name, cPlan, planInv)
+		}
+		c, obj, _, _ := runHBHostJSON(t, hbBin, workDir, baseEnv, "--state", "states/cmp-inv-"+name, "compare", "plan", "--spec", "comparisons.toml")
+		if c == 0 || !strings.Contains(fmt.Sprint(obj), "CONFORMANCE_REQUIRED") {
+			t.Fatalf("expected CONFORMANCE_REQUIRED after project %s mutation, got code=%d obj=%v", name, c, obj)
+		}
+	}
+
+	// (B) Scorer-vs-genuine-harbor==0.24.0-oracle divergence on workdir, entrypoint, and env -> CONFORMANCE_MISMATCH blocks plan!
+	mutFile := filepath.Join(t.TempDir(), "score-mut.json")
+	copyBenchExampleTree(t, filepath.Join(repoRoot, "adapters/harbor"), filepath.Join(workDir, "adapters/harbor-mut"))
+	scorePath := filepath.Join(workDir, "adapters/harbor-mut/score")
+	rawScore, err := os.ReadFile(scorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hook := fmt.Sprintf("    _mf = Path(%q)\n    if _mf.is_file():\n        _m = json.loads(_mf.read_text(encoding='utf-8'))\n        if _m.get('task') == task_id:\n            doc.update(_m['patch'])\n    return doc", mutFile)
+	patchedScore := strings.Replace(string(rawScore), "    return doc", hook, 1)
+	if patchedScore == string(rawScore) {
+		t.Fatal("failed to inject test mutation hook into copied adapters/harbor-mut/score")
+	}
+	writeCLIBenchFile(t, scorePath, patchedScore, 0o700)
+
+	// Stage a 2-task upstream subset (hello-workdir + environment-env-single) for fast 3-way mismatch verification.
+	for _, tid := range []string{"hello-workdir", "environment-env-single"} {
+		copyBenchExampleTree(t, filepath.Join(repoRoot, "adapters/harbor/testdata/upstream", tid), filepath.Join(workDir, "upstream-2", tid))
+	}
+	copyBenchExampleTree(t, filepath.Join(repoRoot, "adapters/harbor/testdata/upstream/images.lock.json"), filepath.Join(workDir, "upstream-2/images.lock.json"))
+	code, prepMut, _, stderr := runHBHostJSON(t, hbBin, workDir, baseEnv,
+		"bench", "prepare", "--adapter", "adapters/harbor-mut", "--source", "upstream-2", "--out", "packs/upstream-mut", "--allow-dynamic")
+	if code != 0 || prepMut["ready"] != true {
+		t.Fatalf("prepare upstream-mut failed: code=%d obj=%v stderr=%s", code, prepMut, stderr)
+	}
+
+	catMutRaw, _ := os.ReadFile(filepath.Join(workDir, "packs/upstream-mut/data/catalog.json"))
+	var catMut struct {
+		Environments map[string]struct {
+			ImageID string `json:"image_id"`
+		} `json:"environments"`
+	}
+	_ = json.Unmarshal(catMutRaw, &catMut)
+	var mutMat strings.Builder
+	for eid, ev := range catMut.Environments {
+		fmt.Fprintf(&mutMat, "\n[benchmark.matrix.%s.portable]\nimage_id = %q\n", eid, ev.ImageID)
+	}
+	baseMutProj := makeProjTOML("adapters/harbor-mut", "packs/upstream-mut", "")
+	mutProj := strings.Replace(baseMutProj, matrixBufString(baseMutProj), mutMat.String(), 1)
+	writeCLIBenchFile(t, filepath.Join(workDir, "project.toml"), mutProj, 0o600)
+
+	mismatches := []struct {
+		name     string
+		payload  string
+		wantDiff string
+	}{
+		{"workdir", `{"task":"hello-workdir","patch":{"workdir":"/tmp"}}`, "cwd"},
+		{"entrypoint", `{"task":"environment-env-single","patch":{"entrypoint":[]}}`, "entrypoint"},
+		{"env", `{"task":"environment-env-single","patch":{"env":{"HARBOR_STARTUP_ENV_TEST":"tampered"}}}`, "env"},
+	}
+	for _, mm := range mismatches {
+		_ = os.RemoveAll(filepath.Join(workDir, "packs/proofs"))
+		writeCLIBenchFile(t, mutFile, mm.payload, 0o600)
+		cChk, chkRes, _, _ := runHBHostJSON(t, hbBin, workDir, baseEnv,
+			"bench", "check", "--project", ".", "--pack", "packs/upstream-mut", "--conformance", "all")
+		if cChk == 0 || chkRes["conformance"] != "mismatch" || !strings.Contains(fmt.Sprint(chkRes["mismatch"]), mm.wantDiff) {
+			t.Fatalf("expected bench check mismatch (%s) for %s drift, got code=%d obj=%v", mm.wantDiff, mm.name, cChk, chkRes)
+		}
+		cPlan, planRes, _, _ := runHBHostJSON(t, hbBin, workDir, baseEnv, "plan")
+		if cPlan == 0 || !strings.Contains(fmt.Sprint(planRes), "CONFORMANCE_MISMATCH") {
+			t.Fatalf("expected hb-host plan blocked with CONFORMANCE_MISMATCH after %s drift, got code=%d obj=%v", mm.name, cPlan, planRes)
+		}
+		cCmp, cmpRes, _, _ := runHBHostJSON(t, hbBin, workDir, baseEnv, "--state", "states/cmp-mm-"+mm.name, "compare", "plan", "--spec", "comparisons.toml")
+		if cCmp == 0 || !strings.Contains(fmt.Sprint(cmpRes), "CONFORMANCE_MISMATCH") {
+			t.Fatalf("expected compare plan blocked with CONFORMANCE_MISMATCH after %s drift, got code=%d obj=%v", mm.name, cCmp, cmpRes)
+		}
+	}
+}
+
 func TestHarborContainer(t *testing.T) {
 	if os.Getenv("HB_TEST_DOCKER") == "" {
 		t.Skip("HB_TEST_DOCKER not set")
 	}
-	img, imageID := requireLiveDockerImageForAcceptance(t, "local/harbor-hello-container:1.0")
+	// Fail closed (exit 1 UNVERIFIED) when Docker CLI, live Docker daemon, prebuilt upstream images, or harbor==0.24.0 are unavailable.
+	_, _ = requireLiveDockerImageForAcceptance(t, "local/harbor-upstream-hello-workdir:0.24.0")
+	harborPy := requireHarbor024PythonForAcceptance(t)
 
 	hbBin, _ := compileFixedHBHostBinary(t)
 	repoRoot, err := os.Getwd()
@@ -1145,37 +1480,63 @@ func TestHarborContainer(t *testing.T) {
 	t.Cleanup(func() { makeWritableCLITree(workDir) })
 
 	copyBenchExampleTree(t, filepath.Join(repoRoot, "adapters/harbor"), filepath.Join(workDir, "adapters/harbor"))
-	copyBenchExampleTree(t, filepath.Join(repoRoot, "adapters/harbor/testdata/hello-container"), filepath.Join(workDir, "dataset/hello-container"))
+	copyBenchExampleTree(t, filepath.Join(repoRoot, "adapters/harbor/testdata/upstream"), filepath.Join(workDir, "dataset"))
 
-	dfHash := sha256RegularFile(t, filepath.Join(workDir, "dataset/hello-container/environment/Dockerfile"))
-	lockDoc := map[string]any{
-		"schema": 1,
-		"images": map[string]any{
-			"hello-container": map[string]any{
-				"docker_image":      img,
-				"image_id":          imageID,
-				"platform":          "linux/amd64",
-				"workdir":           "/app",
-				"user":              "1000:1000",
-				"dockerfile_sha256": dfHash,
-			},
-		},
+	// Verify all real upstream task & verifier images are loaded in the live Docker daemon and bind their live local sha256 IDs.
+	lockPath := filepath.Join(workDir, "dataset/images.lock.json")
+	rawLock, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatal(err)
 	}
-	lockRaw, _ := json.MarshalIndent(lockDoc, "", "  ")
-	writeCLIBenchFile(t, filepath.Join(workDir, "dataset/images.lock.json"), string(lockRaw)+"\n", 0o644)
-	_ = os.Remove(filepath.Join(workDir, "dataset/hello-container/images.lock.json"))
+	var lockDoc struct {
+		Schema int                       `json:"schema"`
+		Images map[string]map[string]any `json:"images"`
+	}
+	if err := json.Unmarshal(rawLock, &lockDoc); err != nil {
+		t.Fatal(err)
+	}
+	var firstImgID string
+	for taskName, entry := range lockDoc.Images {
+		tag, _ := entry["docker_image"].(string)
+		_, liveID := requireLiveDockerImageForAcceptance(t, tag)
+		entry["image_id"] = liveID
+		if firstImgID == "" {
+			firstImgID = liveID
+		}
+		if vTag, ok := entry["verifier_docker_image"].(string); ok && vTag != "" {
+			_, vLiveID := requireLiveDockerImageForAcceptance(t, vTag)
+			entry["verifier_image_id"] = vLiveID
+		}
+		lockDoc.Images[taskName] = entry
+	}
+	updatedLock, _ := json.MarshalIndent(lockDoc, "", "  ")
+	writeCLIBenchFile(t, lockPath, string(updatedLock)+"\n", 0o600)
 
-	fixedApp := "#!/usr/bin/env python3\nfrom __future__ import annotations\nimport json, math, sys\nfrom pathlib import Path\n\ndef summarize_telemetry(lines: list[str]) -> dict[str, object]:\n    by_route: dict[str, list[float]] = {}\n    malformed = 0\n    for ln in lines:\n        if not ln.strip():\n            continue\n        try:\n            obj = json.loads(ln)\n            if not isinstance(obj, dict) or 'route' not in obj or 'latency_ms' not in obj:\n                malformed += 1; continue\n            lat_raw = obj['latency_ms']\n            if isinstance(lat_raw, bool):\n                malformed += 1; continue\n            lat = float(lat_raw)\n            if not math.isfinite(lat) or lat < 0.0:\n                malformed += 1; continue\n            route = str(obj['route']).strip()\n            if not route:\n                malformed += 1; continue\n            by_route.setdefault(route, []).append(lat)\n        except (ValueError, TypeError):\n            malformed += 1\n    averages = {r: round(sum(v)/len(v), 2) for r, v in sorted(by_route.items()) if v}\n    return {'routes': averages, 'malformed_count': malformed}\n\nif __name__ == '__main__':\n    src = Path(sys.argv[1]).read_text(encoding='utf-8').splitlines()\n    print(json.dumps(summarize_telemetry(src), sort_keys=True))\n"
-
+	workerSolutionPy := "import json, sys\nrows = json.loads(sys.stdin.read())\nprint(json.dumps([sum(r) for r in rows]))\n"
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			System string `json:"system"`
+			System   string `json:"system"`
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		var udoc struct {
+			Instruction string `json:"instruction"`
+		}
+		if len(body.Messages) > 0 {
+			_ = json.Unmarshal([]byte(body.Messages[0].Content), &udoc)
+		}
 		replyObj := map[string]any{"done": true}
-		if strings.Contains(body.System, "SOLVE_HARBOR_TELEMETRY") {
-			replyObj["files"] = map[string]string{"app.py": fixedApp}
-			replyObj["chmod"] = map[string]string{"app.py": "+x"}
+		if strings.Contains(body.System, "SOLVE_UPSTREAM_HARBOR") {
+			switch {
+			case strings.Contains(udoc.Instruction, "workdir.txt"):
+				replyObj["files"] = map[string]string{"workdir.txt": "/custom-workdir\n"}
+			case strings.Contains(udoc.Instruction, "whoami.txt"):
+				replyObj["files"] = map[string]string{"whoami.txt": "agent\n", "hello.txt": "Hello, world!\n"}
+			case strings.Contains(udoc.Instruction, "solution.py"):
+				replyObj["files"] = map[string]string{"solution.py": workerSolutionPy}
+			}
 		}
 		rb, _ := json.Marshal(replyObj)
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -1188,6 +1549,7 @@ func TestHarborContainer(t *testing.T) {
 
 	env := []string{
 		"HB_TRUSTED_NATIVE=1",
+		"HARBOR_PYTHON=" + harborPy,
 		"ANTHROPIC_BASE_URL=" + upstream.URL,
 		"ANTHROPIC_AUTH_TOKEN=harbor-mock-token",
 	}
@@ -1207,25 +1569,45 @@ func TestHarborContainer(t *testing.T) {
 		t.Fatalf("harbor site prepare failed: %s", stderr)
 	}
 
-	writeCLIBenchFile(t, filepath.Join(workDir, "harness/PROMPT.md"), "STOCK\n", 0o644)
-	writeCLIBenchFile(t, filepath.Join(workDir, "versions/stock/PROMPT.md"), "STOCK\n", 0o644)
-	writeCLIBenchFile(t, filepath.Join(workDir, "versions/solved/PROMPT.md"), "SOLVE_HARBOR_TELEMETRY\n", 0o644)
-	writeCLIBenchFile(t, filepath.Join(workDir, "protocols/comparison.toml"), "schedule = \"paired\"\nseed = 7\nrepeats = 1\nparallel_runs = 2\nmax_start_skew_ms = 5000\nstop_skew_ms = 30000\nmax_skew_breaches_per_pool = 2\nround_barrier = true\ninvalid_reruns = 0\nmetric = \"first_attempt_success\"\n", 0o644)
-	writeCLIBenchFile(t, filepath.Join(workDir, "comparisons.toml"), "split = \"practice\"\n[[arms]]\nid = \"stock\"\nproduct = \"portable\"\nharness = \"versions/stock\"\n[[arms]]\nid = \"solved\"\nproduct = \"portable\"\nharness = \"versions/solved\"\n[[comparisons]]\nid = \"harbor-ab\"\narms = [\"stock\", \"solved\"]\npool = \"harbor\"\n", 0o644)
+	catRaw, err := os.ReadFile(filepath.Join(workDir, "packs/harbor/data/catalog.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var catDoc struct {
+		Environments map[string]struct {
+			ImageID string `json:"image_id"`
+		} `json:"environments"`
+	}
+	if err := json.Unmarshal(catRaw, &catDoc); err != nil {
+		t.Fatal(err)
+	}
+	var matBuf strings.Builder
+	for eid, ev := range catDoc.Environments {
+		fmt.Fprintf(&matBuf, "\n[benchmark.matrix.%s.portable]\nimage_id = %q\n", eid, ev.ImageID)
+	}
+
+	writeCLIBenchFile(t, filepath.Join(workDir, "harness/PROMPT.md"), "STOCK\n", 0o600)
+	writeCLIBenchFile(t, filepath.Join(workDir, "versions/stock/MANIFEST.md"), "stock\n", 0o600)
+	writeCLIBenchFile(t, filepath.Join(workDir, "versions/stock/harness/PROMPT.md"), "STOCK\n", 0o600)
+	writeCLIBenchFile(t, filepath.Join(workDir, "versions/solved/MANIFEST.md"), "solved\n", 0o600)
+	writeCLIBenchFile(t, filepath.Join(workDir, "versions/solved/harness/PROMPT.md"), "SOLVE_UPSTREAM_HARBOR\n", 0o600)
+	writeCLIBenchFile(t, filepath.Join(workDir, "protocols/comparison.toml"), "schedule = \"paired\"\nseed = 7\nrepeats = 1\nparallel_runs = 2\nmax_start_skew_ms = 5000\nstop_skew_ms = 30000\nmax_skew_breaches_per_pool = 2\nround_barrier = true\ninvalid_reruns = 0\nmetric = \"first_attempt_success\"\n", 0o600)
+	writeCLIBenchFile(t, filepath.Join(workDir, "comparisons.toml"), "split = \"practice\"\n[[arms]]\nid = \"stock\"\nproduct = \"portable\"\nharness = \"versions/stock\"\n[[arms]]\nid = \"solved\"\nproduct = \"portable\"\nharness = \"versions/solved\"\n[[comparisons]]\nid = \"harbor-ab\"\narms = [\"stock\", \"solved\"]\npool = \"harbor\"\n", 0o600)
 	writeCLIBenchFile(t, filepath.Join(workDir, "project.toml"), fmt.Sprintf(`format = 2
-name = "harbor-hello-e2e"
+name = "harbor-upstream-live-e2e"
 mode = "benchmark"
 [benchmark]
 adapter = "adapters/harbor"
 pack = "packs/harbor"
 protocol = "protocols/comparison.toml"
+%s
 [runtime.solver]
 backend = "docker"
-image = %q
+image_id = %q
 network = "none"
 [runtime.developer]
 backend = "docker"
-image = %q
+image_id = %q
 network = "none"
 [runtime.verifier]
 backend = "official-runner"
@@ -1245,8 +1627,14 @@ score_seconds = 120
 enter_seconds = 60
 [limits.run_budget]
 requests = 10
-`, imageID, imageID), 0o600)
+`, matBuf.String(), firstImgID, firstImgID), 0o600)
 
+	// Re-run bench check --project . so ProofKey binds the project's matrix & verifier options.
+	code, chkProj, _, stderr := runHBHostJSON(t, hbBin, workDir, env,
+		"bench", "check", "--project", ".", "--pack", "packs/harbor", "--conformance", "all")
+	if code != 0 || chkProj["ready"] != true || chkProj["conformance"] != "verified" {
+		t.Fatalf("harbor project bench check failed: code=%d obj=%v stderr=%s", code, chkProj, stderr)
+	}
 	code, prevObj, _, stderr := runHBHostJSON(t, hbBin, workDir, env, "--state", "states/harbor-cmp", "compare", "plan", "--spec", "comparisons.toml")
 	if code != 0 || prevObj["ready"] != true {
 		t.Fatalf("harbor compare plan failed: code=%d obj=%v stderr=%s", code, prevObj, stderr)

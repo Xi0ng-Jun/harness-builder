@@ -161,7 +161,8 @@ metric = "first_attempt_success"
 			b = v
 		}
 		if b == "docker" {
-			return fmt.Sprintf("[runtime.%s]\nbackend = %q\nimage = \"local/mock-%s:locked\"\nnetwork = \"none\"\n", role, b, role)
+			return fmt.Sprintf("[runtime.%s]\nbackend = %q\nimage_ref = \"local/mock-%s:locked\"\nimage_id = %q\nnetwork = \"none\"\n",
+				role, b, role, "sha256:"+strings.Repeat("a", 64))
 		}
 		return fmt.Sprintf("[runtime.%s]\nbackend = %q\n", role, b)
 	}

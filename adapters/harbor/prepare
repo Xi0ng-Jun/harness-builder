@@ -25,6 +25,7 @@ from harbor_spec import (  # noqa: E402
     ResolvedHarborTask,
     alloc_grader_run_dir,
     discover_harbor_tasks,
+    inspect_dockerfile,
     load_image_locks,
     parse_and_validate_task,
     stage_tree_0700,
@@ -241,19 +242,46 @@ def _materialize_solution_checks(
         shutil.rmtree(run_dir, ignore_errors=True)
 
 
-def _env_profile_key(resolved: ResolvedHarborTask) -> str:
-    payload = json.dumps(
-        {
-            "image_id": resolved.image_id,
-            "platform": resolved.platform,
-            "workdir": resolved.workdir,
-            "user": resolved.user,
-            "entrypoint": resolved.entrypoint,
-            "env": resolved.env,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+def _is_non_root_user(u: str) -> bool:
+    s = u.strip()
+    if not s:
+        return False
+    user_part, _, group_part = s.partition(":")
+    for part in (user_part, group_part) if group_part else (user_part,):
+        low = part.lower()
+        if low == "root" or (part.isdigit() and part.lstrip("0") == ""):
+            return False
+    return True
+
+
+def _build_solver_env_decl(tdir: Path, resolved: ResolvedHarborTask) -> dict[str, object]:
+    env_decl: dict[str, object] = {
+        "backend": "docker",
+        "docker_image": resolved.agent_docker_image,
+        "image_id": resolved.agent_image_id,
+        "platform": resolved.agent_platform,
+        "environment_mode": resolved.environment_mode,
+        "network": "none",
+    }
+    if resolved.agent_workdir and resolved.agent_workdir != "/":
+        env_decl["workdir"] = resolved.agent_workdir
+    if _is_non_root_user(resolved.agent_user):
+        env_decl["user"] = resolved.agent_user
+    if resolved.environment_mode == "separate":
+        env_df = tdir / "environment" / "Dockerfile"
+        agent_ep = inspect_dockerfile(env_df if env_df.is_file() else None).entrypoint
+        env_decl["verifier_image_id"] = resolved.image_id
+    else:
+        agent_ep = resolved.entrypoint
+    if agent_ep:
+        env_decl["entrypoint"] = agent_ep
+    if resolved.agent_env:
+        env_decl["env"] = resolved.agent_env
+    return env_decl
+
+
+def _env_profile_key(env_decl: dict[str, object]) -> str:
+    payload = json.dumps(env_decl, sort_keys=True, separators=(",", ":"))
     return "env-" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -274,21 +302,8 @@ def main() -> int:
     for tdir in task_dirs:
         resolved = parse_and_validate_task(tdir, locks)
         tid = resolved.task_id
-        env_key = _env_profile_key(resolved)
-        env_decl: dict[str, object] = {
-            "backend": "docker",
-            "docker_image": resolved.docker_image,
-            "image_id": resolved.image_id,
-            "platform": resolved.platform,
-            "workdir": resolved.workdir,
-            "user": resolved.user,
-            "environment_mode": resolved.environment_mode,
-            "network": "none",
-        }
-        if resolved.entrypoint:
-            env_decl["entrypoint"] = resolved.entrypoint
-        if resolved.env:
-            env_decl["env"] = resolved.env
+        env_decl = _build_solver_env_decl(tdir, resolved)
+        env_key = _env_profile_key(env_decl)
         environments[env_key] = env_decl
 
         pub_dir = dest / "tasks" / tid

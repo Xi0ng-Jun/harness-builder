@@ -635,7 +635,11 @@ func (ps *PairedSitting) prepareOneArm(ctx context.Context, pack *benchmark.Pack
 		return nil, fmt.Errorf("PLAN_CHANGED: harness snapshot for arm %q changed", arm.ID)
 	}
 	solver := ps.solverMap[arm.ID]
-	backendName := rt.Plan.Project.RoleBackend("solver")
+	profile, err := rt.Plan.ResolveTaskExecution(b.Task, solver.ProductID, "solver")
+	if err != nil {
+		return nil, err
+	}
+	backendName := profile.Backend
 	if backendName != benchmark.BackendDocker && os.Getenv("HB_TRUSTED_NATIVE") != "1" {
 		return nil, errors.New("TRUSTED_NATIVE_REQUIRED: Set HB_TRUSTED_NATIVE=1 explicitly to allow host execution.")
 	}
@@ -730,7 +734,7 @@ func (ps *PairedSitting) prepareOneArm(ctx context.Context, pack *benchmark.Pack
 	pa.workDir = filepath.Join(runDir, ".workdir")
 	pa.binDir = filepath.Join(runDir, ".bin-ro")
 	for _, d := range []string{logsDir, publicDir, filepath.Join(pa.scratchDir, "home"), filepath.Join(pa.scratchDir, "tmp")} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(d, 0o700); err != nil {
 			return nil, err
 		}
 	}
@@ -758,7 +762,7 @@ func (ps *PairedSitting) prepareOneArm(ctx context.Context, pack *benchmark.Pack
 		vars["HB_NO_MODEL"] = "1"
 	}
 	timeout := time.Duration(runSeconds * float64(time.Second))
-	pa.spec, pa.markerHost, err = rt.buildSolverExecSpec(ctx, pack, solver, backendName, runDir, runUID, vars, pa.lease, leaseDir, pa.workDir, logsDir, publicDir, pa.scratchDir, pa.binDir, pa.instrFile, pa.outFile, pa.errFile, timeout)
+	pa.spec, pa.markerHost, err = rt.buildSolverExecSpec(ctx, pack, profile, solver, runDir, runUID, vars, pa.lease, leaseDir, pa.workDir, logsDir, publicDir, pa.scratchDir, pa.binDir, pa.instrFile, pa.outFile, pa.errFile, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -1141,12 +1145,14 @@ func (ps *PairedSitting) scoreSavedSubmissionOnly(ctx context.Context, pack *ben
 	_ = os.RemoveAll(filepath.Join(runDir, "score"))
 
 	runner := ps.cfg.VerifierRunner
+	var cleanup func()
 	var err error
 	if runner == nil {
-		runner, err = rt.benchmarkVerifierRunner(ctx)
+		runner, cleanup, err = rt.benchmarkVerifierRunner()
 		if err != nil {
 			return nil, nil, nil, "", err
 		}
+		defer cleanup()
 	}
 	scoreSecs := ps.cfg.PinnedScoreSeconds
 	if scoreSecs <= 0 {
@@ -1190,7 +1196,7 @@ func (ps *PairedSitting) scoreSavedSubmissionOnly(ctx context.Context, pack *ben
 			Reason: se.Error, Metrics: map[string]any{}, Evidence: []string{}, JudgeHash: jh, Started: started, Ended: time.Now(),
 		}
 		raw, _ := json.MarshalIndent(g, "", "  ")
-		if err := os.WriteFile(filepath.Join(runDir, benchmark.GradeFile), append(raw, '\n'), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(runDir, benchmark.GradeFile), append(raw, '\n'), 0o600); err != nil {
 			return nil, nil, nil, "", err
 		}
 	} else {

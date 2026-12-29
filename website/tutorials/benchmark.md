@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | `examples/benchmark/file-answer/` | 无 Docker 本地运行，`submission.kind = "file"` (`answer.json`) | `[0.0, 1.0]` 连续分（`pass_at = 1.0`），3 道练习题 + 2 道预留题，含精确 `Decimal`/`Fraction` 独立 `official` oracle，适合零容器环境快速走通全链路。 |
 | `examples/benchmark/repo-repair/` | 多轮仓库修复，`submission.kind = "patch"` | Python + Shell 小型代码仓，覆盖多文件补丁采集与干净基线回放、`bin/*` 可执行位（`0755`）保留、隐藏测试集按通过比例连续计分，以及带 `temp_prefixes` 窄归一化的独立进程 `official` oracle。 |
-| `adapters/harbor/` | 独立外部进程 Harbor 容器适配包（`source = "official"`） | 通过 `images.lock.json` 锁定预构建本地 Docker 镜像 `sha256:<64hex>` 与 `dockerfile_sha256`，支持标准 Harbor 任务目录（`task.toml`、`instruction.md`、`environment/`、`tests/`、`solution/`，含 `testdata/hello-container`）与 `/logs/verifier/reward.{txt,json}` 映射；明确拒绝联网、Compose 多服务、特权容器与不可重放任务，同时保留 `internal/harborimport` 对原生文件题转换的拒绝保护。 |
+| `adapters/harbor/` | 独立外部进程 Harbor 容器适配包（`source = "adapted"`） | 通过 `images.lock.json` 与 `hb-host bench lock-images` 锁定预构建本地 Docker 镜像 `sha256:<64hex>`、`platform` 与 `dockerfile_sha256`；`./official` 通过 `HARBOR_PYTHON` 调用锁定的真实 `harbor==0.24.0` 对原始 `raw_task/` 做双路对拍（缺失或版本不符时返回 `HARBOR_OFFICIAL_UNAVAILABLE`），全程在 `0700` 判卷专属暂存目录（`HB_GRADER_SCRATCH`）内通过 `docker create`/`cp`/`start -a`/`inspect` 隔离运行；随附真实上游 Apache-2.0 任务集 `adapters/harbor/testdata/upstream/`（`testdata/hello-container` 仅作合成单测夹具）。 |
 
 ---
 
@@ -58,9 +58,14 @@ score = ["./score"]
 oracle = ["./official"]
 ```
 
-### 1.3 封存不可变 Pack 并运行双路等价性校验
+### 1.3 锁定不可变镜像、封存任务包并运行项目级双路等价性校验
+
+容器角色与任务环境严禁在运行期解析可变镜像标签（未锁定 `image_id = "sha256:<64hex>"` 会直接报 `IMAGE_UNLOCKED`）。若数据集或 `project.toml` 带有镜像引用，先用 `bench lock-images` 固化本机镜像摘要与 `platform`：
 
 ```sh
+# 0. （容器题集可选）锁定源数据集与 project.toml 中的不可变 image_id / platform
+hb-host bench lock-images --pack raw-data --apply
+
 # 1. 准备并原子封存只读任务包（零模型调用）
 HB_TRUSTED_NATIVE=1 hb-host bench prepare \
   --adapter adapters/my-task \
@@ -69,14 +74,15 @@ HB_TRUSTED_NATIVE=1 hb-host bench prepare \
   --allow-dynamic \
   --require-disjoint-groups
 
-# 2. 运行 score 与独立 oracle 双路对拍，生成 proofs/<proof_key>.json 与 conformance.json
+# 2. 结合项目 Verifier 环境运行 score + oracle 双路对拍（Harbor 适配包需指定装有 harbor==0.24.0 的 HARBOR_PYTHON）
 HB_TRUSTED_NATIVE=1 hb-host bench check \
+  --project . \
   --pack packs/v1 \
   --conformance all \
   --out proofs/conformance.json
 ```
 
-检查输出中 `conformance` 为 `verified` 且 `infra_ok` 为 `true`。若你的项目已有静态 `catalog.json` 而无需 `commands.prepare`，可省略 `--allow-dynamic` 与 `HB_TRUSTED_NATIVE=1` 直接封存。
+检查输出中 `conformance` 为 `verified` 且 `infra_ok` 为 `true`。传入 `--project .` 会将项目的 `[runtime.verifier]` 与 `[benchmark.environments.*]` 一并纳入 `proof_key`（与 `plan`、`optimize`、`compare`、`bench rescore` 共享同一校验键；后续若修改 Verifier 镜像、工作目录、入口或环境变量，旧证明自动失效并阻断启动 `CONFORMANCE_REQUIRED`）。若项目已有静态 `catalog.json` 而无需 `commands.prepare`，可省略 `--allow-dynamic` 与 `HB_TRUSTED_NATIVE=1` 直接封存。
 
 ---
 
@@ -116,9 +122,23 @@ product = "portable"
 [benchmark.products.solver-claude]
 product = "claude-code"
 
+# 可选：按任务环境与产品声明不可变执行画像及兼容性矩阵（工作区自动挂载至解析后的 workdir，支持具名非 root user 如 "agent"）
+[benchmark.environments.py312-repo]
+image_ref = "local/bench-py312:1.0"
+image_id = "sha256:9f8e7d6c5b4a392817161514131211100f0e0d0c0b0a09080706050403020100"
+platform = "linux/amd64"
+workdir = "/workspace/repo"
+user = "agent"
+
+[benchmark.matrix.py312-repo.solver-claude]
+env = { PYTHONUTF8 = "1" }
+
 [runtime.solver]
 backend = "docker"
-image = "sha256:9f8e7d6c5b4a392817161514131211100f0e0d0c0b0a09080706050403020100"
+image_ref = "local/bench-py312:1.0"
+image_id = "sha256:9f8e7d6c5b4a392817161514131211100f0e0d0c0b0a09080706050403020100"
+platform = "linux/amd64"
+user = "agent"
 cpus = 2
 memory_mib = 2048
 pids = 256
@@ -129,7 +149,9 @@ backend = "trusted-native"
 
 [runtime.verifier]
 backend = "docker"
-image = "sha256:9f8e7d6c5b4a392817161514131211100f0e0d0c0b0a09080706050403020100"
+image_id = "sha256:9f8e7d6c5b4a392817161514131211100f0e0d0c0b0a09080706050403020100"
+platform = "linux/amd64"
+user = "agent"
 network = "none"
 
 [agent]
@@ -219,7 +241,7 @@ cd /srv/shared/public-project
 
 # 0. 初始化本机 site.toml，为导出的公开包生成等价性证明（当 require_conformance = true 时必做），并完成零模型离线验题
 hb-host prepare --local --apply --model YOUR_MODEL
-HB_TRUSTED_NATIVE=1 hb-host bench check --pack packs/v1 --conformance all
+HB_TRUSTED_NATIVE=1 hb-host bench check --project . --pack packs/v1 --conformance all
 HB_TRUSTED_NATIVE=1 hb-host plan --test
 
 # 1. 预览并执行 3 对独立开发轮次（可选加 --include-baseline 同时纳管 stock 基线臂）
@@ -309,7 +331,7 @@ hb-host --state comparisons/ab compare results --format jsonl > observations.jso
 | `INSUFFICIENT_CAPACITY` | `parallel_runs` 小于任一比较块的臂数宽度（例如 3 臂配对块但 `parallel_runs = 2`）；系统拒绝静默退化为串行。 | 调大 `project.toml` 与 `protocols/comparison.toml` 的 `parallel_runs`（或改用显式 `schedule = "independent"`）后重做 `plan`。 |
 | `INFRA_PAUSED` (`stage = "paused"`) | 块内最晚与最早真实启动时间差超过软阈值 `max_start_skew_ms`；全局立即暂停派发新块，保留在途任务与原始配对。 | 检查宿主负载与模型网关延迟后，执行 `compare run --accept-plan "$COMPARE_ID" --ack-skew BLOCK_ID` 记录操作者确认并恢复。 |
 | `PROTOCOL_FAILED` (`stage = "protocol_failed"`) | 单块启动差超过硬阈值 `stop_skew_ms`（含实时看门狗检测到单侧迟迟未启动），或单池累计违例超过 `max_skew_breaches_per_pool`。 | **不可通过 `--ack-skew` 解除**。只能运行 `compare results` 导出有分母的诊断数据；报告自动禁止给出确认性结论（`confirmatory_allowed = false`）。 |
-| `INCOMPLETE` (`stage = "incomplete"`) | 崩溃发生在 `launch_intent` 之后且无法证明两侧均未启动，或单侧崩溃无法保留同期时差（C1 规则禁止自动补跑顶替）；而已落盘提交仅缺评分的位置会在重跑 `compare run` 时零模型自动补判。 | 先重跑原 `compare run --accept-plan "$COMPARE_ID"` 让可恢复块自动补记/补判；对确属单侧失步的块运行 `compare results` 作非确认性诊断。 |
+| `INCOMPLETE` (`stage = "incomplete"`) | `_bridge` 四态启动确认（`launch_intent` → `agent_started` / `agent_start_failed` / `start_unconfirmed`）中，崩溃发生在 `launch_intent` 之后且处于 `start_unconfirmed`，或单侧已 `agent_started` 另一侧未启动/崩溃（C1 规则严禁自动补跑顶替；仅当整块均在 `launch_intent` 前或确证 `agent_start_failed` 时才安全回队）；已落盘提交仅缺评分的位置会在重跑 `compare run` 时零模型自动补判。 | 先重跑原 `compare run --accept-plan "$COMPARE_ID"` 让可恢复块自动补记/补判；对确属 `start_unconfirmed` 或单侧失步的块运行 `compare results` 作非确认性诊断。 |
 
 ---
 
@@ -359,10 +381,10 @@ python3 -B examples/benchmark/offline_analyze.py observations.jsonl \
    - 需要实时公共互联网访问、在线 MCP 或外部 API 的任务（容器强制 `--network none`）。
    - 跨题共享外部可变状态、不可快照的在线裁判或非重放多阶段外部环境。
    - `docker-compose.yml` 多容器编排（HB 不内置 Compose 解释器；复合判卷须由判卷侧批准的 `official-runner` 独立承载）。
-   - `--privileged`、宿主 Docker Socket 挂载、`cap_add`、`pid=host` 等特权容器拓扑。
-2. **信任与证据等级**：
-   - 纯 `docker` 角色运行无需 `HB_TRUSTED_NATIVE=1`；任何角色使用 `trusted-native` / `official-runner` 或在宿主运行动态 `prepare` / `oracle` 脚本时，必须审阅代码后显式设置 `HB_TRUSTED_NATIVE=1`。
-   - `source = "official" | "adapted" | "custom"` 与 `conformance = "verified" | "mismatch" | "unverified" | "not_applicable"` 分开记录；`adapted` 或 `require_conformance = true` 必须取得 `verified` 证明方可启动。
+   - `--privileged`、宿主 Docker Socket 挂载、`cap_add`、`pid=host`、`root`/`0` 容器用户或未锁定 `sha256:<64hex>` 的可变镜像标签（`IMAGE_UNLOCKED`，需先运行 `hb-host bench lock-images --apply`）。
+2. **信任、隔离与证据等级**：
+   - 纯 `docker` 角色运行无需 `HB_TRUSTED_NATIVE=1`，所有判卷暂存（`HB_GRADER_SCRATCH`、`hb-grade-*`）与运行暂存强制 `0700` 目录 / `0600` 文件权限，零组/全局可读位；任何角色使用 `trusted-native` / `official-runner` 或在宿主运行动态 `prepare` / `oracle` 脚本时，必须审阅代码后显式设置 `HB_TRUSTED_NATIVE=1`。
+   - `source = "official" | "adapted" | "custom"` 与 `conformance = "verified" | "mismatch" | "unverified" | "not_applicable"` 分开记录；`adapted`（如 `adapters/harbor`，其 `./official` 强制校验锁定的 `harbor==0.24.0`，缺失时返回 `HARBOR_OFFICIAL_UNAVAILABLE`）或 `require_conformance = true` 必须通过 `bench check --project . --conformance all` 取得匹配的 `verified` 证明方可启动。
 3. **费用与公开归档边界**：
    - `plan`、`bench prepare`、`bench check`、`plan --test`、`compare plan`、`bench rescore` 全程 **0 模型调用**。
    - 所有会产生模型费用的命令（`optimize`、`go`、`try`、`study run`、`study exam`、`compare run`）均须先预览预算上限，再以精确匹配的 `--accept-plan ID` 显式授权。

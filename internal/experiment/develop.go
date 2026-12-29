@@ -485,6 +485,11 @@ func (r *Runtime) develop() (workflow.Response, error) {
 	if err := r.recheck(); err != nil {
 		return reply, err
 	}
+	if r.Plan != nil && r.Plan.IsBenchmark() {
+		if err := verifyLiveBenchmarkConformance(r.Plan); err != nil {
+			return reply, err
+		}
+	}
 	d := developer{Runtime: r}
 	if sr, ok := r.Plan.Inputs["study_round"].(Object); ok {
 		if tool, ok := sr["tool"].(string); ok && sr["arm"] == "without" {

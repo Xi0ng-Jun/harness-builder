@@ -19,6 +19,8 @@ import (
 	"harness-builder/internal/configfile"
 	"harness-builder/internal/identity"
 	"harness-builder/internal/ledger"
+	"harness-builder/internal/plan"
+	"harness-builder/internal/project"
 )
 
 // MandatoryRescoreDisclaimer states the causal boundary of rescoring (Plan D & G4).
@@ -33,6 +35,7 @@ type RescoreOptions struct {
 	AcceptPlan       string
 	Timeout          time.Duration
 	Runner           benchmark.Runner
+	Plan             *plan.Plan
 }
 
 type rescoreItem struct {
@@ -131,10 +134,10 @@ func Rescore(ctx context.Context, opts RescoreOptions) (Object, string, error) {
 		return nil, "", errors.New("RESCORE_OVERLAP: --out must not overlap --pack")
 	}
 
-	var sourceDigest string
+	var sourceDigest, srcReal string
 	var items []rescoreItem
 	if hasSource {
-		srcReal, err := resolveRealAllowMissing(opts.SourceState)
+		srcReal, err = resolveRealAllowMissing(opts.SourceState)
 		if err != nil {
 			return nil, "", fmt.Errorf("SOURCE_INVALID: %w", err)
 		}
@@ -159,7 +162,12 @@ func Rescore(ctx context.Context, opts RescoreOptions) (Object, string, error) {
 		}
 	}
 
-	auditID, previewDoc, nextCmd, err := buildRescorePlan(opts, pack, sourceDigest, items)
+	verifierProfile, roleCfg, err := verifyRescoreConformance(opts, pack, srcReal)
+	if err != nil {
+		return nil, "", err
+	}
+
+	auditID, previewDoc, nextCmd, err := buildRescorePlan(opts, pack, sourceDigest, verifierProfile, items)
 	if err != nil {
 		return nil, "", err
 	}
@@ -171,7 +179,80 @@ func Rescore(ctx context.Context, opts RescoreOptions) (Object, string, error) {
 	if opts.AcceptPlan != auditID {
 		return nil, "", fmt.Errorf("PLAN_CHANGED: rescore inputs changed or --accept-plan %q does not match preview %s", opts.AcceptPlan, auditID)
 	}
-	return executeApprovedRescore(ctx, opts, pack, outReal, auditID, sourceDigest, items)
+	return executeApprovedRescore(ctx, opts, pack, outReal, auditID, sourceDigest, verifierProfile, roleCfg, items)
+}
+
+func verifyRescoreConformance(opts RescoreOptions, pack *benchmark.Pack, srcReal string) (benchmark.ExecutionProfile, *benchmark.RuntimeRoleConfig, error) {
+	roleCfg := detectSourceVerifierRole(srcReal)
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = benchmark.DefaultCallTimeout
+	}
+	proofDirs := []string{filepath.Join(filepath.Dir(pack.Root), "proofs")}
+	requireConf := pack.Manifest != nil && pack.Manifest.Source == "adapted"
+
+	if p := opts.Plan; p != nil && p.IsBenchmark() && p.Project != nil && p.Project.Pack != nil && p.Project.Pack.Lock.PackID == pack.Lock.PackID {
+		confOpts := p.VerifierConformanceOptions()
+		vp, err := p.ResolveTaskExecution("", "verifier", "verifier")
+		if err != nil {
+			return benchmark.ExecutionProfile{}, nil, err
+		}
+		if rCfg := p.Project.RoleConfig("verifier"); rCfg != nil {
+			roleCfg = rCfg
+		}
+		req, _ := p.Inputs["require_conformance"].(bool)
+		if req || (p.Project.Benchmark != nil && p.Project.Benchmark.RequireConformance) {
+			requireConf = true
+		}
+		proofDirs = append([]string{
+			filepath.Join(p.Project.Root, "proofs"),
+			filepath.Join(p.Project.Root, ".hb", "proofs"),
+		}, append(proofDirs, confOpts.ProofDir)...)
+		if err := verifyConformanceProofDirs(pack, confOpts, requireConf, opts.Pack, proofDirs...); err != nil {
+			return benchmark.ExecutionProfile{}, nil, err
+		}
+		return vp, roleCfg, nil
+	}
+
+	var benchCfg *benchmark.ProjectBenchmarkConfig
+	var rtCfg *benchmark.RuntimeConfig
+	var samples []benchmark.Sample
+	if info, sErr := os.Lstat("project.toml"); sErr == nil && info.Mode().IsRegular() {
+		if projRoot, bCfg, rCfg, projSamples, projPackDir, lErr := project.LoadBenchmarkConfigOnly("."); lErr == nil {
+			if filepath.Clean(projPackDir) == filepath.Clean(pack.Root) {
+				benchCfg = bCfg
+				rtCfg = rCfg
+				samples = projSamples
+				if bCfg != nil && bCfg.RequireConformance {
+					requireConf = true
+				}
+				if rCfg != nil && rCfg.Verifier != nil {
+					roleCfg = rCfg.Verifier
+				}
+				proofDirs = append([]string{
+					filepath.Join(projRoot, "proofs"),
+					filepath.Join(projRoot, ".hb", "proofs"),
+				}, proofDirs...)
+			}
+		}
+	}
+	if rtCfg == nil && roleCfg != nil {
+		rtCfg = &benchmark.RuntimeConfig{Verifier: roleCfg}
+	}
+	confOpts, vp, err := benchmark.ResolveVerifierConformanceEnv(pack, benchmark.VerifierConformanceInput{
+		Benchmark: benchCfg,
+		Runtime:   rtCfg,
+		Samples:   samples,
+		ProofDir:  proofDirs[len(proofDirs)-1],
+		Timeout:   timeout,
+	})
+	if err != nil {
+		return benchmark.ExecutionProfile{}, nil, err
+	}
+	if err := verifyConformanceProofDirs(pack, confOpts, requireConf, opts.Pack, proofDirs...); err != nil {
+		return benchmark.ExecutionProfile{}, nil, err
+	}
+	return vp, roleCfg, nil
 }
 
 func checkCompatibleSubmissionSpec(label string, srcSpec, targetSpec benchmark.SubmissionSpec) error {
@@ -238,12 +319,36 @@ func detectSourceVerifierRole(srcReal string) *benchmark.RuntimeRoleConfig {
 			return nil
 		}
 		img, _ := m["image"].(string)
+		imgID, _ := m["image_id"].(string)
+		imgRef, _ := m["image_ref"].(string)
+		plat, _ := m["platform"].(string)
+		wd, _ := m["workdir"].(string)
+		usr, _ := m["user"].(string)
 		cpus, _ := practiceNumber(m["cpus"])
 		mem, _ := int64Of(m["memory_mib"])
 		pids, _ := int64Of(m["pids"])
 		netMode, _ := m["network"].(string)
+		var entry []string
+		if rawEntry, ok := m["entrypoint"].([]any); ok {
+			for _, item := range rawEntry {
+				if s, ok := item.(string); ok {
+					entry = append(entry, s)
+				}
+			}
+		}
+		var envMap map[string]string
+		if rawEnv, ok := m["env"].(map[string]any); ok && len(rawEnv) > 0 {
+			envMap = make(map[string]string, len(rawEnv))
+			for k, v := range rawEnv {
+				if s, ok := v.(string); ok {
+					envMap[k] = s
+				}
+			}
+		}
 		return &benchmark.RuntimeRoleConfig{
-			Backend: backend, Image: img, CPUs: cpus, MemoryMiB: mem, PIDs: pids, Network: netMode,
+			Backend: backend, Image: img, ImageID: imgID, ImageRef: imgRef,
+			Platform: plat, WorkDir: wd, User: usr, Entrypoint: entry, Env: envMap,
+			CPUs: cpus, MemoryMiB: mem, PIDs: pids, Network: netMode,
 		}
 	}
 	for _, p := range []struct {
@@ -589,7 +694,7 @@ func discoverExternalRescoreItems(extReal, outReal string, pack *benchmark.Pack)
 	return digest, items, err
 }
 
-func buildRescorePlan(opts RescoreOptions, pack *benchmark.Pack, sourceDigest string, items []rescoreItem) (string, Object, []string, error) {
+func buildRescorePlan(opts RescoreOptions, pack *benchmark.Pack, sourceDigest string, verifierProfile benchmark.ExecutionProfile, items []rescoreItem) (string, Object, []string, error) {
 	itemPlans := make([]any, len(items))
 	missing := []any{}
 	judgeDiffs := []any{}
@@ -628,13 +733,18 @@ func buildRescorePlan(opts RescoreOptions, pack *benchmark.Pack, sourceDigest st
 			})
 		}
 	}
+	vpDigest, err := verifierProfile.Digest()
+	if err != nil {
+		return "", nil, nil, err
+	}
 	planInput := Object{
-		"schema":         1,
-		"source_digest":  sourceDigest,
-		"pack_id":        pack.Lock.PackID,
-		"public_pack_id": pack.Lock.PublicPackID,
-		"adapter_digest": pack.Lock.AdapterDigest,
-		"items":          itemPlans,
+		"schema":           1,
+		"source_digest":    sourceDigest,
+		"pack_id":          pack.Lock.PackID,
+		"public_pack_id":   pack.Lock.PublicPackID,
+		"adapter_digest":   pack.Lock.AdapterDigest,
+		"verifier_profile": vpDigest,
+		"items":            itemPlans,
 	}
 	planVal, err := wire(planInput)
 	if err != nil {
@@ -684,25 +794,24 @@ func rescoreTripleDigest(uid, subHash, judgeHash string) string {
 	return d
 }
 
-func executeApprovedRescore(ctx context.Context, opts RescoreOptions, pack *benchmark.Pack, outReal, auditID, sourceDigest string, items []rescoreItem) (Object, string, error) {
+func executeApprovedRescore(
+	ctx context.Context, opts RescoreOptions, pack *benchmark.Pack, outReal, auditID, sourceDigest string,
+	verifierProfile benchmark.ExecutionProfile, roleCfg *benchmark.RuntimeRoleConfig, items []rescoreItem,
+) (Object, string, error) {
 	runner := opts.Runner
 	if runner == nil {
-		var srcReal string
-		if strings.TrimSpace(opts.SourceState) != "" {
-			srcReal, _ = resolveRealAllowMissing(opts.SourceState)
-		}
-		roleCfg := detectSourceVerifierRole(srcReal)
-		if roleCfg != nil && roleCfg.Backend == benchmark.BackendDocker {
-			dockerBin, imageID, dErr := resolveLocalImageID(ctx, "verifier", roleCfg.Image)
+		if verifierProfile.Backend == benchmark.BackendDocker {
+			dr, dErr := benchmark.NewDockerVerifierRunner(benchmark.DockerVerifierOptions{
+				Profile:  verifierProfile,
+				Role:     roleCfg,
+				StateDir: outReal,
+				Owner:    "hb-rescore",
+			})
 			if dErr != nil {
 				return nil, "", dErr
 			}
-			runner = &dockerBenchVerifierRunner{
-				dockerBin: dockerBin,
-				imageID:   imageID,
-				roleCfg:   roleCfg,
-				stateDir:  outReal,
-			}
+			defer dr.Close()
+			runner = dr
 		} else {
 			if os.Getenv("HB_TRUSTED_NATIVE") != "1" {
 				return nil, "", errors.New("TRUSTED_NATIVE_REQUIRED: Set HB_TRUSTED_NATIVE=1 explicitly to allow host scorer execution during bench rescore.")

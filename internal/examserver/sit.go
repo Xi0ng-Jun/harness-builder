@@ -96,6 +96,11 @@ func (h *session) sitExam(ctx context.Context, r examproto.SitRequest, emit func
 	}
 	ownerPlan, err := h.srv.Resolve(h.meta.ProjectRoot)
 	if err != nil {
+		if benchmark.IsEnvironmentError(err, benchmark.ErrCodeImageUnlocked) ||
+			benchmark.IsEnvironmentError(err, benchmark.ErrCodeEnvironmentIncompatible) ||
+			benchmark.IsEnvironmentError(err, benchmark.ErrCodeEnvironmentInvalid) {
+			return nil, examproto.Errorf(examproto.CodeExamChanged, "owner execution environment invalid")
+		}
 		return nil, examproto.Errorf(examproto.CodeInternal, "cannot resolve owner pack plan")
 	}
 	pk, err := h.srv.Store.openPackHandle(h.meta, ownerPlan)
@@ -180,6 +185,11 @@ func (h *session) closeExam(ctx context.Context, r examproto.CloseRequest, emit 
 	}
 	ownerPlan, err := h.srv.Resolve(h.meta.ProjectRoot)
 	if err != nil {
+		if benchmark.IsEnvironmentError(err, benchmark.ErrCodeImageUnlocked) ||
+			benchmark.IsEnvironmentError(err, benchmark.ErrCodeEnvironmentIncompatible) ||
+			benchmark.IsEnvironmentError(err, benchmark.ErrCodeEnvironmentInvalid) {
+			return nil, examproto.Errorf(examproto.CodeExamChanged, "owner execution environment invalid")
+		}
 		return nil, examproto.Errorf(examproto.CodeInternal, "cannot resolve owner pack plan")
 	}
 	pk, err := h.srv.Store.openPackHandle(h.meta, ownerPlan)
