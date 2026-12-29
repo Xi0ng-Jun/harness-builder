@@ -380,6 +380,9 @@ func cleanEnv(m *Manifest, op, home string, extra map[string]string) ([]string, 
 	}
 	env := map[string]string{"PATH": path, "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "HOME": home,
 		"TMPDIR": os.TempDir(), "HB_ADAPTER": m.Root, "HB_OP": op}
+	if hp := strings.TrimSpace(os.Getenv("HARBOR_PYTHON")); hp != "" {
+		env["HARBOR_PYTHON"] = hp
+	}
 	for k, v := range extra {
 		if credentialPattern.MatchString(k) || k == "" || strings.ContainsAny(k, "=\x00") {
 			return nil, fmt.Errorf("ADAPTER_ENV: refusing credential-like or malformed variable %q", k)

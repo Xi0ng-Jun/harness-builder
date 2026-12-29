@@ -153,9 +153,8 @@ func TestHarborAdapterAndExamplesConformance(t *testing.T) {
 			if err := os.MkdirAll(fakeState, 0o700); err != nil {
 				t.Fatal(err)
 			}
-			t.Setenv("FAKE_DOCKER_STATE_DIR", fakeState)
 			writeFile(t, filepath.Join(fakeBin, "docker"),
-				"#!/bin/sh\nexec python3 "+fakeDockerPy+" \"$@\"\n", 0o755)
+				"#!/bin/sh\nexport FAKE_DOCKER_STATE_DIR=\""+fakeState+"\"\nexec python3 \""+fakeDockerPy+"\" \"$@\"\n", 0o755)
 			if _, vErr := os.Stat("/tmp/hb-harbor024-venv/bin/python"); vErr == nil {
 				t.Setenv("HARBOR_PYTHON", "/tmp/hb-harbor024-venv/bin/python")
 				hasHarbor024 = true
