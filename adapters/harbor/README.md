@@ -35,7 +35,7 @@ with `{"error":{"code":"HARBOR_OFFICIAL_UNAVAILABLE","reason":"..."}}` on stderr
 never bind-mount world-writable host directories into containers:
 
 - Every grading run allocates a `0700` subdirectory under `HB_GRADER_SCRATCH` (defaulting to
-  `/tmp/hbharbor-uid<uid>/`, verified `0700` and owned by `os.getuid()`).
+  `${TMPDIR:-/tmp}/hbharbor-uid<uid>/`, verified `0700` and owned by `os.getuid()`).
 - All scratch subdirectories use `0700` and all staged files use `0600` (`mode & 0o077 == 0`
   throughout the entire grading window).
 - Container execution uses `docker create` -> `docker cp` (workspace/artifacts & `/tests` IN)

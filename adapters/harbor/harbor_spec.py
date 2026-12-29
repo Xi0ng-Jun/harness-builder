@@ -144,7 +144,7 @@ def ensure_grader_scratch_root() -> Path:
     os.umask(0o077)
     uid = os.getuid()
     raw = os.environ.get("HB_GRADER_SCRATCH", "").strip()
-    root = Path(raw) if raw else Path(f"/tmp/hbharbor-uid{uid}")
+    root = Path(raw) if raw else Path(os.environ.get("TMPDIR") or "/tmp") / f"hbharbor-uid{uid}"
     if root.is_symlink():
         raise RuntimeError(f"refusing symlink grader scratch root {root}")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)

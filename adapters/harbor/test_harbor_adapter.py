@@ -417,6 +417,7 @@ class TestUpstreamTasksConformanceAnd0700Isolation(unittest.TestCase):
                 HARBOR_PYTHON=HARBOR024_PYTHON,
             )
             env.pop("HB_GRADER_SCRATCH", None)
+            env["TMPDIR"] = str(td)
             env.pop("_HB_HARBOR_REEXEC", None)
 
             self._run_adapter_op(
@@ -455,7 +456,7 @@ class TestUpstreamTasksConformanceAnd0700Isolation(unittest.TestCase):
             self.assertEqual([s_r["score"], o_r["score"]], [1.0, 1.0])
             self.assertEqual(_compare_score_vs_oracle(s_r, o_r), [])
 
-            default_root = Path(f"/tmp/hbharbor-uid{os.getuid()}")
+            default_root = td / f"hbharbor-uid{os.getuid()}"
             self.assertTrue(default_root.is_dir())
             self.assertEqual(stat.S_IMODE(os.lstat(default_root).st_mode), 0o700)
             self.assertEqual(os.lstat(default_root).st_uid, os.getuid())
@@ -718,7 +719,8 @@ class TestRewardMappingAndJSONProtocol(unittest.TestCase):
                 failing_docker.write_text("#!/bin/sh\nif [ \"$1\" = \"image\" ] && [ \"$2\" = \"inspect\" ]; then echo 'No such image' >&2; exit 1; fi\necho unexpected-docker-call >&2; exit 97\n", encoding="utf-8")
                 failing_docker.chmod(0o700)
             path_parts.append(str(empty_bin))
-            env = dict(os.environ, PATH=":".join(path_parts))
+            env = dict(os.environ, PATH=":".join(path_parts), TMPDIR=str(td))
+            env.pop("HB_GRADER_SCRATCH", None)
             for key in ("HARBOR_PYTHON", "HB_HARBOR_PYTHON", "_HB_HARBOR_REEXEC"):
                 env.pop(key, None)
             proc = subprocess.run(
@@ -730,6 +732,9 @@ class TestRewardMappingAndJSONProtocol(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(proc.returncode, 0, f"prepare must fail closed without a usable container environment: stdout={proc.stdout}")
+            scratch = td / f"hbharbor-uid{os.getuid()}"
+            self.assertTrue(scratch.is_dir(), proc.stderr)
+            self.assertEqual(stat.S_IMODE(scratch.stat().st_mode), 0o700)
             self.assertFalse(marker.exists(), "host fallback executed solution/solve.sh outside Docker")
             self.assertFalse((dest / "checks" / "hello-container" / "reference").exists(), "reference checks materialized despite missing container environment")
             return proc, dest

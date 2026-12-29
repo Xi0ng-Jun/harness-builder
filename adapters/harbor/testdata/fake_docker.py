@@ -300,7 +300,7 @@ def _audit_scratch_permissions(op: str, extra_host_path: Path | None = None) -> 
     if env_scratch:
         roots.append(Path(env_scratch))
     else:
-        default_scratch = Path(f"/tmp/hbharbor-uid{uid}")
+        default_scratch = Path(os.environ.get("TMPDIR") or "/tmp") / f"hbharbor-uid{uid}"
         if default_scratch.exists():
             roots.append(default_scratch)
     if extra_host_path is not None:

@@ -130,7 +130,7 @@ def _alloc_oracle_run_dir() -> Path:
     os.umask(0o077)
     uid = os.getuid()
     raw = os.environ.get("HB_GRADER_SCRATCH", "").strip()
-    sroot = Path(raw) if raw else Path(f"/tmp/hbharbor-uid{uid}")
+    sroot = Path(raw) if raw else Path(os.environ.get("TMPDIR") or "/tmp") / f"hbharbor-uid{uid}"
     if sroot.is_symlink():
         raise RuntimeError(f"refusing symlink grader scratch root {sroot}")
     sroot.mkdir(mode=0o700, parents=True, exist_ok=True)
