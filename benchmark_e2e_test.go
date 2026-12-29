@@ -1078,7 +1078,8 @@ func TestBenchmarkProductMatrix(t *testing.T) {
 		if os.Getenv("HB_TEST_DOCKER") == "" {
 			t.Skip("HB_TEST_DOCKER not set")
 		}
-		img, imageID := requireLiveDockerImageForAcceptance(t, "python:3.12-slim")
+		_, imageID := requireLiveDockerImageForAcceptance(t, "python:3.12-slim")
+		containerUser := liveDockerBindUser(t)
 
 		var portableHits, claudeHits atomic.Int32
 		upstream := startExampleMatrixMockModel(t, &portableHits, &claudeHits)
@@ -1108,7 +1109,6 @@ func TestBenchmarkProductMatrix(t *testing.T) {
 			t.Fatalf("docker matrix site prepare failed: %s", stderr)
 		}
 
-		_ = img
 		dockerProj := fmt.Sprintf(`format = 2
 name = "file-answer-docker-matrix"
 mode = "benchmark"
@@ -1128,6 +1128,7 @@ entrypoint = ["python3", "-B", "{harness}/solve.py"]
 [runtime.solver]
 backend = "docker"
 image = %q
+user = %q
 cpus = 1
 memory_mib = 512
 pids = 128
@@ -1136,11 +1137,13 @@ network = "none"
 [runtime.developer]
 backend = "docker"
 image = %q
+user = %q
 network = "none"
 
 [runtime.verifier]
 backend = "docker"
 image = %q
+user = %q
 network = "none"
 
 [agent]
@@ -1162,7 +1165,7 @@ enter_seconds = 60
 
 [limits.run_budget]
 requests = 10
-`, imageID, imageID, imageID)
+`, imageID, containerUser, imageID, containerUser, imageID, containerUser)
 		writeCLIBenchFile(t, filepath.Join(workDir, "project.toml"), dockerProj, 0o600)
 		protoRaw, _ := os.ReadFile(filepath.Join(workDir, "protocols/comparison.toml"))
 		protoDocker := strings.Replace(string(protoRaw), "repeats = 2", "repeats = 1", 1)
@@ -1255,6 +1258,16 @@ pool = "pool-script"
 	})
 }
 
+// The bridge binary and bind directories are owner-only on the local daemon.
+func liveDockerBindUser(t *testing.T) string {
+	t.Helper()
+	uid, gid := os.Getuid(), os.Getgid()
+	if uid == 0 || gid == 0 {
+		t.Fatal("UNVERIFIED: local Docker bind mounts require a non-root host UID and GID")
+	}
+	return fmt.Sprintf("%d:%d", uid, gid)
+}
+
 // TestLiveDockerNonRootOwnershipWorkdirLogsExecScore exercises a real Docker
 // daemon end to end (solver and verifier both in containers) and asserts what
 // fake backends cannot prove: the solver runs as a non-root user, its cwd is
@@ -1267,10 +1280,7 @@ func TestLiveDockerNonRootOwnershipWorkdirLogsExecScore(t *testing.T) {
 		t.Skip("HB_TEST_DOCKER not set")
 	}
 	hostUID, hostGID := os.Getuid(), os.Getgid()
-	if hostUID == 0 {
-		t.Fatalf("UNVERIFIED: live non-root Docker acceptance requires a non-root host user; bind directories are prepared 0700 owned by the invoking user and the harness does not chown them")
-	}
-	containerUser := fmt.Sprintf("%d:%d", hostUID, hostGID)
+	containerUser := liveDockerBindUser(t)
 	_, imageID := requireLiveDockerImageForAcceptance(t, "python:3.12-slim")
 	hbBin, _ := compileFixedHBHostBinary(t)
 	repoRoot, err := os.Getwd()
@@ -1421,7 +1431,6 @@ requests = 10
 		t.Fatal(err)
 	}
 	protoLive := strings.Replace(string(protoRaw), "repeats = 2", "repeats = 1", 1)
-	protoLive = strings.Replace(protoLive, "parallel_runs = 2", "parallel_runs = 4", 1)
 	protoLive = strings.Replace(protoLive, "max_start_skew_ms = 5000", "max_start_skew_ms = 30000", 1)
 	protoLive = strings.Replace(protoLive, "stop_skew_ms = 30000", "stop_skew_ms = 60000", 1)
 	writeCLIBenchFile(t, filepath.Join(workDir, "protocols/comparison.toml"), protoLive, 0o644)
