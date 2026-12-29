@@ -100,7 +100,10 @@ func ScoreSubmission(ctx context.Context, p *Pack, taskID, submissionDir, outDir
 		return nil, fmt.Errorf("DEST_EXISTS: %s already exists", outDir)
 	}
 	output := filepath.Join(outDir, "score", "output")
-	if err := os.MkdirAll(output, 0o755); err != nil {
+	if err := os.MkdirAll(output, 0o700); err != nil {
+		return nil, err
+	}
+	if err := tightenPrivateTree(outDir); err != nil {
 		return nil, err
 	}
 	g := &Grade{Schema: 1, TaskID: taskID, PackID: p.Lock.PackID, ExecutionStatus: opts.ExecutionStatus,
@@ -135,7 +138,14 @@ func gradeFrom(ctx context.Context, p *Pack, op, taskID string, paths TaskPaths,
 		infra(&InfraError{Op: op, Code: "HOST", Detail: "scratch", ExitCode: -1, Err: err})
 		return
 	}
-	defer os.RemoveAll(scratch)
+	defer func() {
+		unsealPrivate(scratch)
+		os.RemoveAll(scratch)
+	}()
+	if err := os.Chmod(scratch, 0o700); err != nil {
+		infra(&InfraError{Op: op, Code: "HOST", Detail: "scratch chmod", ExitCode: -1, Err: err})
+		return
+	}
 	base, work := filepath.Join(scratch, "base"), filepath.Join(scratch, "submission")
 	if err := replicate(paths.Workspace, base); err != nil {
 		infra(&InfraError{Op: op, Code: "INPUT", Detail: "baseline copy", ExitCode: -1, Err: err})
@@ -143,6 +153,10 @@ func gradeFrom(ctx context.Context, p *Pack, op, taskID string, paths TaskPaths,
 	}
 	if _, err := Apply(paths.Workspace, submissionDir, work); err != nil {
 		infra(&InfraError{Op: op, Code: "INPUT", Detail: "submission replay", ExitCode: -1, Err: err})
+		return
+	}
+	if err := tightenPrivateTree(scratch); err != nil {
+		infra(&InfraError{Op: op, Code: "HOST", Detail: "scratch permissions", ExitCode: -1, Err: err})
 		return
 	}
 	runner := opts.Runner
@@ -227,15 +241,47 @@ func (g *Grade) EffectiveScore(s ScoreSpec) (float64, bool) {
 	return s.Failure, true
 }
 
+func tightenPrivateTree(root string) error {
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
+		if d.IsDir() {
+			return os.Chmod(path, 0o700)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		mode := os.FileMode(0o600)
+		if info.Mode().Perm()&0o111 != 0 {
+			mode = 0o700
+		}
+		return os.Chmod(path, mode)
+	})
+}
+
+func unsealPrivate(root string) {
+	filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			os.Chmod(path, 0o700)
+		}
+		return nil
+	})
+}
+
 func writeGrade(path string, g *Grade) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 	raw, err := json.MarshalIndent(g, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(raw, '\n'), 0o644)
+	return os.WriteFile(path, append(raw, '\n'), 0o600)
 }
 
 // ReadGrade loads a grade record and rejects escaping evidence paths.

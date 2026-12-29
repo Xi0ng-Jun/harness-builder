@@ -198,11 +198,35 @@ const ProjectMode = "benchmark"
 // Paths are relative to project.toml. Tasks and scoring come from the pack,
 // so [tasks] and [evaluation] must not be configured alongside it.
 type ProjectBenchmarkConfig struct {
-	Adapter            string                            `json:"adapter" toml:"adapter"`
-	Pack               string                            `json:"pack" toml:"pack"`
-	Protocol           string                            `json:"protocol,omitempty" toml:"protocol"`
-	RequireConformance bool                              `json:"require_conformance,omitempty" toml:"require_conformance"`
-	Products           map[string]BenchmarkProductConfig `json:"products,omitempty" toml:"products"`
+	Adapter            string                              `json:"adapter" toml:"adapter"`
+	Pack               string                              `json:"pack" toml:"pack"`
+	Protocol           string                              `json:"protocol,omitempty" toml:"protocol"`
+	RequireConformance bool                                `json:"require_conformance,omitempty" toml:"require_conformance"`
+	Samples            []string                            `json:"samples,omitempty" toml:"samples"`
+	ConformanceSamples []string                            `json:"conformance_samples,omitempty" toml:"conformance_samples"`
+	Products           map[string]BenchmarkProductConfig   `json:"products,omitempty" toml:"products"`
+	Environments       map[string]EnvironmentProfile       `json:"environments,omitempty" toml:"environments"`
+	Matrix             map[string]map[string]MatrixBinding `json:"matrix,omitempty" toml:"matrix"`
+}
+
+// AllSampleFiles returns deduplicated relative sample manifest paths declared
+// under benchmark.samples and benchmark.conformance_samples.
+func (c *ProjectBenchmarkConfig) AllSampleFiles() []string {
+	if c == nil {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, list := range [][]string{c.Samples, c.ConformanceSamples} {
+		for _, p := range list {
+			clean := filepath.Clean(p)
+			if !seen[clean] {
+				seen[clean] = true
+				out = append(out, clean)
+			}
+		}
+	}
+	return out
 }
 
 // BenchmarkProductConfig is [benchmark.products.<id>]: an approved mapping
@@ -213,6 +237,12 @@ type BenchmarkProductConfig struct {
 	Entrypoint []string          `json:"entrypoint,omitempty" toml:"entrypoint"`
 	Config     string            `json:"config,omitempty" toml:"config"`
 	Image      string            `json:"image,omitempty" toml:"image"`
+	ImageRef   string            `json:"image_ref,omitempty" toml:"image_ref"`
+	ImageID    string            `json:"image_id,omitempty" toml:"image_id"`
+	Platform   string            `json:"platform,omitempty" toml:"platform"`
+	WorkDir    string            `json:"workdir,omitempty" toml:"workdir"`
+	User       string            `json:"user,omitempty" toml:"user"`
+	Env        map[string]string `json:"env,omitempty" toml:"env"`
 	Settings   map[string]string `json:"settings,omitempty" toml:"settings"`
 }
 
@@ -224,14 +254,21 @@ type RuntimeConfig struct {
 }
 
 // RuntimeRoleConfig is [runtime.<role>]. Image tags are preparation inputs;
-// execution later pins the resolved immutable image ID.
+// plan approval and execution require a locked immutable image ID.
 type RuntimeRoleConfig struct {
-	Backend   string  `json:"backend" toml:"backend"`
-	Image     string  `json:"image,omitempty" toml:"image"`
-	CPUs      float64 `json:"cpus,omitempty" toml:"cpus"`
-	MemoryMiB int64   `json:"memory_mib,omitempty" toml:"memory_mib"`
-	PIDs      int64   `json:"pids,omitempty" toml:"pids"`
-	Network   string  `json:"network,omitempty" toml:"network"`
+	Backend    string            `json:"backend" toml:"backend"`
+	Image      string            `json:"image,omitempty" toml:"image"`
+	ImageRef   string            `json:"image_ref,omitempty" toml:"image_ref"`
+	ImageID    string            `json:"image_id,omitempty" toml:"image_id"`
+	Platform   string            `json:"platform,omitempty" toml:"platform"`
+	WorkDir    string            `json:"workdir,omitempty" toml:"workdir"`
+	User       string            `json:"user,omitempty" toml:"user"`
+	Entrypoint []string          `json:"entrypoint,omitempty" toml:"entrypoint"`
+	Env        map[string]string `json:"env,omitempty" toml:"env"`
+	CPUs       float64           `json:"cpus,omitempty" toml:"cpus"`
+	MemoryMiB  int64             `json:"memory_mib,omitempty" toml:"memory_mib"`
+	PIDs       int64             `json:"pids,omitempty" toml:"pids"`
+	Network    string            `json:"network,omitempty" toml:"network"`
 }
 
 // Runtime backends.
@@ -249,6 +286,11 @@ func (c *ProjectBenchmarkConfig) Validate() error {
 	if c.Protocol != "" && !localPath(filepath.Clean(c.Protocol)) {
 		return errors.New("BENCHMARK_CONFIG: benchmark.protocol must be a local relative path")
 	}
+	for _, s := range c.AllSampleFiles() {
+		if !localPath(s) {
+			return fmt.Errorf("BENCHMARK_CONFIG: benchmark sample path %q must be a local relative path", s)
+		}
+	}
 	for id, p := range c.Products {
 		if !identPattern.MatchString(id) || !identPattern.MatchString(p.Product) {
 			return fmt.Errorf("BENCHMARK_CONFIG: benchmark.products.%s needs a product identifier", id)
@@ -258,6 +300,65 @@ func (c *ProjectBenchmarkConfig) Validate() error {
 		}
 		if p.Config != "" && !localPath(filepath.Clean(p.Config)) {
 			return fmt.Errorf("BENCHMARK_CONFIG: benchmark.products.%s.config must be local", id)
+		}
+		if p.ImageID != "" && !IsLockedImageID(p.ImageID) {
+			return ValidateLockedImageID(p.ImageID, p.ImageRef, "benchmark.products."+id)
+		}
+		if err := ValidatePlatform(p.Platform); err != nil {
+			return err
+		}
+		if p.WorkDir != "" {
+			if err := ValidateContainerWorkDir(p.WorkDir); err != nil {
+				return err
+			}
+		}
+		if p.User != "" {
+			if err := ValidateContainerUser(p.User); err != nil {
+				return err
+			}
+		}
+		if err := ValidateEnvironmentVars(p.Env); err != nil {
+			return err
+		}
+	}
+	for id, ep := range c.Environments {
+		if !identPattern.MatchString(id) {
+			return fmt.Errorf("BENCHMARK_CONFIG: benchmark.environments.%s must be an identifier", id)
+		}
+		if ep.ID != "" && ep.ID != id {
+			return fmt.Errorf("BENCHMARK_CONFIG: benchmark.environments.%s.id %q does not match key", id, ep.ID)
+		}
+		norm, err := ep.Normalized("benchmark.environments." + id)
+		if err != nil {
+			return err
+		}
+		if norm.IsContainer() {
+			if err := ValidateContainerWorkDir(norm.WorkDir); err != nil {
+				return err
+			}
+			if err := ValidateContainerUser(norm.User); err != nil {
+				return err
+			}
+		}
+	}
+	for envID, prods := range c.Matrix {
+		if !identPattern.MatchString(envID) {
+			return fmt.Errorf("BENCHMARK_CONFIG: benchmark.matrix.%s must be an identifier", envID)
+		}
+		for prodID, mb := range prods {
+			if !identPattern.MatchString(prodID) {
+				return fmt.Errorf("BENCHMARK_CONFIG: benchmark.matrix.%s.%s must be an identifier", envID, prodID)
+			}
+			if _, err := mb.EnvironmentProfile.Normalized(fmt.Sprintf("benchmark.matrix.%s.%s", envID, prodID)); err != nil {
+				return err
+			}
+			for rName, sub := range map[string]*EnvironmentProfile{"solver": mb.Solver, "developer": mb.Developer, "verifier": mb.Verifier} {
+				if sub != nil {
+					if _, err := sub.Normalized(fmt.Sprintf("benchmark.matrix.%s.%s.%s", envID, prodID, rName)); err != nil {
+						return err
+					}
+				}
+			}
 		}
 	}
 	return nil
@@ -288,9 +389,31 @@ func (c *RuntimeRoleConfig) Validate(role string) error {
 	if c.CPUs < 0 || c.MemoryMiB < 0 || c.PIDs < 0 {
 		return fmt.Errorf("RUNTIME_CONFIG: runtime.%s limits must be non-negative", role)
 	}
+	if c.ImageID != "" && !IsLockedImageID(c.ImageID) {
+		return ValidateLockedImageID(c.ImageID, c.ImageRef, "runtime."+role)
+	}
+	if err := ValidatePlatform(c.Platform); err != nil {
+		return err
+	}
+	if c.WorkDir != "" {
+		if err := ValidateContainerWorkDir(c.WorkDir); err != nil {
+			return err
+		}
+	}
+	if c.User != "" {
+		if err := ValidateContainerUser(c.User); err != nil {
+			return err
+		}
+	}
+	if len(c.Entrypoint) > 0 && c.Entrypoint[0] == "" {
+		return fmt.Errorf("RUNTIME_CONFIG: runtime.%s.entrypoint is empty", role)
+	}
+	if err := ValidateEnvironmentVars(c.Env); err != nil {
+		return err
+	}
 	if c.Backend == BackendDocker {
-		if c.Image == "" {
-			return fmt.Errorf("RUNTIME_CONFIG: runtime.%s.image is required for docker", role)
+		if c.Image == "" && c.ImageRef == "" && c.ImageID == "" {
+			return fmt.Errorf("RUNTIME_CONFIG: runtime.%s.image (or image_id) is required for docker", role)
 		}
 		if c.Network != "" && c.Network != "none" {
 			return fmt.Errorf("RUNTIME_CONFIG: runtime.%s.network must be none", role)

@@ -1,10 +1,12 @@
 package benchmark
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -89,6 +91,7 @@ type ConformanceOptions struct {
 	Environment map[string]string // environment id -> resolved image/content identity
 	Tasks       []string          // defaults to practice tasks (all tasks of a replay pack)
 	Samples     []Sample          // additional historical or hand-made samples
+	Verifier    *ExecutionProfile // resolved verifier execution profile (native vs docker, image_id, platform, workdir, user, entrypoint, env)
 }
 
 // ConformanceReport is conformance.json.
@@ -102,6 +105,7 @@ type ConformanceReport struct {
 	Scope         string            `json:"scope"`
 	AdapterDigest string            `json:"adapter_digest"`
 	OracleDigest  string            `json:"oracle_digest"`
+	Verifier      *ExecutionProfile `json:"verifier,omitempty"`
 	Environment   map[string]string `json:"environment"`
 	Rules         ConformanceRules  `json:"rules"`
 	Tolerance     float64           `json:"tolerance"`
@@ -148,7 +152,8 @@ func (o *ConformanceOptions) tasks(p *Pack) []string {
 }
 
 // ProofKey content-addresses every conformance input: pack (adapter,
-// scorer, oracle, data), environment identities, sample set and rules.
+// scorer, oracle, data), verifier backend/image/platform/workdir/user/entrypoint/env,
+// task environment digests, required sample set digest, and conformance rules.
 func ProofKey(p *Pack, opts ConformanceOptions) (string, error) {
 	oracle := ""
 	if len(p.Manifest.Commands.Oracle) > 0 {
@@ -168,13 +173,77 @@ func ProofKey(p *Pack, opts ConformanceOptions) (string, error) {
 		}
 		samples = append(samples, map[string]string{"task": s.Task, "kind": s.Kind, "tree": tree})
 	}
-	env := opts.Environment
-	if env == nil {
-		env = map[string]string{}
+	slices.SortFunc(samples, func(a, b map[string]string) int {
+		if c := strings.Compare(a["task"], b["task"]); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a["kind"], b["kind"]); c != 0 {
+			return c
+		}
+		return strings.Compare(a["tree"], b["tree"])
+	})
+	samplesDigest, err := digestOf(samples)
+	if err != nil {
+		return "", err
 	}
-	return digestOf(map[string]any{"schema": 1, "kind": "hb-benchmark-conformance", "pack_id": p.Lock.PackID,
-		"adapter_digest": p.Lock.AdapterDigest, "oracle_digest": oracle, "environment": env, "tasks": opts.tasks(p),
-		"samples": samples, "conformance": p.Manifest.Conformance, "score": p.Manifest.Score})
+
+	backendKind := "native"
+	var imageID, platform, workdir, user string
+	entrypoint := slices.Clone(p.Manifest.Commands.Score)
+	verifierEnv := map[string]string{}
+	if opts.Verifier != nil {
+		if opts.Verifier.Backend == BackendDocker {
+			backendKind = "docker"
+		}
+		imageID = opts.Verifier.ImageID
+		platform = opts.Verifier.Platform
+		workdir = opts.Verifier.WorkDir
+		user = opts.Verifier.User
+		if len(opts.Verifier.Entrypoint) > 0 {
+			entrypoint = slices.Clone(opts.Verifier.Entrypoint)
+		}
+		for k, v := range opts.Verifier.Env {
+			verifierEnv[k] = v
+		}
+	}
+	verifierEnvHash, err := digestOf(verifierEnv)
+	if err != nil {
+		return "", err
+	}
+	verifierObj := map[string]any{
+		"backend_kind": backendKind,
+		"image_id":     imageID,
+		"platform":     platform,
+		"workdir":      workdir,
+		"user":         user,
+		"entrypoint":   entrypoint,
+		"score_argv":   p.Manifest.Commands.Score,
+		"oracle_argv":  p.Manifest.Commands.Oracle,
+		"env_hash":     verifierEnvHash,
+	}
+
+	taskEnvs := make(map[string]string, len(p.Lock.Environments))
+	for k, v := range p.Lock.Environments {
+		taskEnvs[k] = v
+	}
+	for k, v := range opts.Environment {
+		taskEnvs[k] = v
+	}
+
+	return digestOf(map[string]any{
+		"schema":         2,
+		"kind":           "hb-benchmark-conformance",
+		"pack_id":        p.Lock.PackID,
+		"adapter_digest": p.Lock.AdapterDigest,
+		"oracle_digest":  oracle,
+		"verifier":       verifierObj,
+		"environment":    taskEnvs,
+		"tasks":          opts.tasks(p),
+		"samples":        samples,
+		"samples_digest": samplesDigest,
+		"conformance":    p.Manifest.Conformance,
+		"score":          p.Manifest.Score,
+	})
 }
 
 // VerifyProof returns the stored verified report for the current inputs;
@@ -216,13 +285,26 @@ func CheckConformance(ctx context.Context, p *Pack, opts ConformanceOptions) (*C
 	if p.Manifest.Score.Tolerance != nil {
 		tol = *p.Manifest.Score.Tolerance
 	}
+	taskEnvs := maps.Clone(p.Lock.Environments)
+	if taskEnvs == nil {
+		taskEnvs = map[string]string{}
+	}
+	for k, v := range opts.Environment {
+		taskEnvs[k] = v
+	}
+	var vpCopy *ExecutionProfile
+	if opts.Verifier != nil {
+		cp := *opts.Verifier
+		cp.Entrypoint = slices.Clone(opts.Verifier.Entrypoint)
+		if len(opts.Verifier.Env) > 0 {
+			cp.Env = maps.Clone(opts.Verifier.Env)
+		}
+		vpCopy = &cp
+	}
 	r := &ConformanceReport{Schema: 1, InfraOK: true, Source: p.Manifest.Source, PackID: p.Lock.PackID,
 		PublicPackID: p.Lock.PublicPackID, Scope: p.Lock.Scope, AdapterDigest: p.Lock.AdapterDigest,
-		Environment: opts.Environment, Rules: p.Manifest.Conformance, Tolerance: tol,
+		Verifier: vpCopy, Environment: taskEnvs, Rules: p.Manifest.Conformance, Tolerance: tol,
 		ProofKey: key, Uncovered: []string{}, Samples: []SampleResult{}}
-	if r.Environment == nil {
-		r.Environment = map[string]string{}
-	}
 	if len(p.Manifest.Commands.Oracle) > 0 {
 		exe, _ := p.Manifest.program(p.Manifest.Commands.Oracle[0])
 		r.OracleDigest, _ = identity.File(exe)
@@ -239,7 +321,10 @@ func CheckConformance(ctx context.Context, p *Pack, opts ConformanceOptions) (*C
 	if c.scratch, err = os.MkdirTemp("", "hb-conformance-"); err != nil {
 		return nil, err
 	}
-	defer func() { unseal(c.scratch); os.RemoveAll(c.scratch) }()
+	defer func() { unsealPrivate(c.scratch); os.RemoveAll(c.scratch) }()
+	if err := os.Chmod(c.scratch, 0o700); err != nil {
+		return nil, err
+	}
 	coveredEnvs := map[string]bool{}
 	for _, id := range tasks {
 		t, ok := p.Task(id)
@@ -429,7 +514,7 @@ func storeProof(dir string, r *ConformanceReport) error {
 	if dir == "" {
 		return nil
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	raw, err := json.MarshalIndent(r, "", "  ")
@@ -441,8 +526,10 @@ func storeProof(dir string, r *ConformanceReport) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if _, err = tmp.Write(append(raw, '\n')); err == nil {
-		err = tmp.Sync()
+	if err = tmp.Chmod(0o600); err == nil {
+		if _, err = tmp.Write(append(raw, '\n')); err == nil {
+			err = tmp.Sync()
+		}
 	}
 	if err = errors.Join(err, tmp.Close()); err != nil {
 		return err
@@ -594,3 +681,76 @@ func mustJSON(v any) string {
 }
 
 func sameJSON(a, b any) bool { return mustJSON(a) == mustJSON(b) }
+
+type sampleFileEntry struct {
+	Task      string `json:"task"`
+	Kind      string `json:"kind"`
+	Workspace string `json:"workspace"`
+}
+
+// LoadSampleFiles decodes one or more JSON sample manifest files (single entry,
+// array, or {"samples": [...]}), resolving relative workspace paths against
+// each manifest file's directory.
+func LoadSampleFiles(files []string) ([]Sample, error) {
+	var out []Sample
+	for _, file := range files {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			return nil, fmt.Errorf("SAMPLE_INVALID: %w", err)
+		}
+		if _, err := identity.Decode(raw); err != nil {
+			return nil, fmt.Errorf("SAMPLE_INVALID: %s: %w", file, err)
+		}
+		baseDir := filepath.Dir(file)
+		entries, err := decodeSampleFileEntries(raw)
+		if err != nil {
+			return nil, fmt.Errorf("SAMPLE_INVALID: %s: %w", file, err)
+		}
+		for _, e := range entries {
+			if strings.TrimSpace(e.Task) == "" || strings.TrimSpace(e.Kind) == "" || strings.TrimSpace(e.Workspace) == "" {
+				return nil, fmt.Errorf("SAMPLE_INVALID: %s: sample requires task, kind, and workspace", file)
+			}
+			ws := e.Workspace
+			if !filepath.IsAbs(ws) {
+				ws = filepath.Join(baseDir, ws)
+			}
+			info, err := os.Stat(ws)
+			if err != nil || !info.IsDir() {
+				return nil, fmt.Errorf("SAMPLE_INVALID: %s: workspace %q is not a directory", file, e.Workspace)
+			}
+			out = append(out, Sample{Task: e.Task, Kind: e.Kind, Workspace: ws})
+		}
+	}
+	return out, nil
+}
+
+func decodeSampleFileEntries(raw []byte) ([]sampleFileEntry, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, errors.New("empty sample manifest")
+	}
+	if trimmed[0] == '[' {
+		var list []sampleFileEntry
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&list); err != nil {
+			return nil, err
+		}
+		return list, nil
+	}
+	var wrapper struct {
+		Samples []sampleFileEntry `json:"samples"`
+	}
+	decWrap := json.NewDecoder(bytes.NewReader(trimmed))
+	decWrap.DisallowUnknownFields()
+	if err := decWrap.Decode(&wrapper); err == nil && wrapper.Samples != nil {
+		return wrapper.Samples, nil
+	}
+	var single sampleFileEntry
+	decSingle := json.NewDecoder(bytes.NewReader(trimmed))
+	decSingle.DisallowUnknownFields()
+	if err := decSingle.Decode(&single); err != nil {
+		return nil, err
+	}
+	return []sampleFileEntry{single}, nil
+}

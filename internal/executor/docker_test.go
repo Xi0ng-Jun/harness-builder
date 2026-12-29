@@ -86,9 +86,15 @@ func TestDockerSpecRefusedBeforeDockerRuns(t *testing.T) {
 		"repo digest":      func(s *Spec) { s.ImageID = "registry.example/x@sha256:" + strings.Repeat("a", 64) },
 		"short id":         func(s *Spec) { s.ImageID = "sha256:abc" },
 		"root user":        func(s *Spec) { s.User = "0" },
+		"root uid gid":     func(s *Spec) { s.User = "0:1000" },
 		"root name":        func(s *Spec) { s.User = "root" },
+		"root name group":  func(s *Spec) { s.User = "root:1000" },
 		"root group":       func(s *Spec) { s.User = "1000:0" },
-		"named user":       func(s *Spec) { s.User = "agent" },
+		"agent root group": func(s *Spec) { s.User = "agent:root" },
+		"empty user":       func(s *Spec) { s.User = "" },
+		"root workdir":     func(s *Spec) { s.WorkDir = "/" },
+		"bad platform":     func(s *Spec) { s.Platform = "--privileged" },
+		"os only platform": func(s *Spec) { s.Platform = "linux" },
 		"no cpu limit":     func(s *Spec) { s.CPUs = 0 },
 		"no memory limit":  func(s *Spec) { s.MemoryMiB = 0 },
 		"no pids limit":    func(s *Spec) { s.PIDs = 0 },
@@ -262,4 +268,45 @@ func TestDockerRunFailures(t *testing.T) {
 		t.Fatalf("container not killed after onStart failure: %v", g.calls())
 	}
 	q.Close(context.Background())
+}
+
+func TestDockerPlatformAndNamedNonRootUser(t *testing.T) {
+	for _, u := range []string{"agent", "agent:agent", "1000"} {
+		t.Run("user_"+u, func(t *testing.T) {
+			f := newDockerFixture(t)
+			f.spec.User = u
+			f.spec.Platform = "linux/amd64"
+			d := f.goodInspect()
+			d.Platform = "linux/amd64"
+			f.setInspect(d)
+			p, err := f.prepare()
+			if err != nil {
+				t.Fatalf("expected named non-root user %q with platform accepted, got err=%v", u, err)
+			}
+			_ = p.Close(context.Background())
+			create := f.calls()[0]
+			if !strings.Contains(create+" ", "--user="+u+" ") || !strings.Contains(create+" ", "--platform=linux/amd64 ") {
+				t.Fatalf("create args missing --user=%s or --platform=linux/amd64:\n%s", u, create)
+			}
+		})
+	}
+
+	t.Run("platform_inspect_drift_refused", func(t *testing.T) {
+		for name, gotPlat := range map[string]string{"missing": "", "wrong_arch": "linux/arm64", "wrong_os": "windows"} {
+			t.Run(name, func(t *testing.T) {
+				f := newDockerFixture(t)
+				f.spec.User = "agent"
+				f.spec.Platform = "linux/amd64"
+				d := f.goodInspect()
+				d.Platform = gotPlat
+				f.setInspect(d)
+				if _, err := f.prepare(); err == nil || !strings.Contains(strings.ToLower(err.Error()), "platform") {
+					t.Fatalf("expected platform inspect refusal for %q, got %v", gotPlat, err)
+				}
+				if f.countCalls("rm -f "+f.id) != 1 {
+					t.Fatalf("refused container not removed: %v", f.calls())
+				}
+			})
+		}
+	})
 }

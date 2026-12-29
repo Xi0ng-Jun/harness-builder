@@ -255,3 +255,86 @@ paths = ["notes"]
 		}
 	})
 }
+
+func TestBenchmarkEnvironmentsAndMatrixSchema(t *testing.T) {
+	root := setupBenchProjectFixture(t, "")
+	t.Setenv("PATH", "/nonexistent-bin")
+
+	matrixTOML := `format = 2
+name = "repair-matrix"
+mode = "benchmark"
+
+[benchmark]
+adapter = "adapters/repo-repair/adapter.toml"
+pack = "packs/repair/pack.lock.json"
+protocol = "protocols/comparison.toml"
+require_conformance = true
+
+[benchmark.environments.env-a]
+backend = "docker"
+image_ref = "local/repair-env:1.0"
+image_id = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+platform = "linux/amd64"
+workdir = "/workspace"
+user = "agent"
+env = { REPAIR_MODE = "strict" }
+
+[benchmark.products.solver-a]
+product = "claude-code"
+entrypoint = ["/usr/local/bin/claude-entry"]
+config = "configs/solver-a.json"
+image_ref = "local/claude:1.0"
+image_id = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+settings = { reasoning_effort = "high", max_output_tokens = "4096" }
+
+[benchmark.matrix.env-a.solver-a]
+image_ref = "local/repair-claude:1.0"
+image_id = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+platform = "linux/amd64"
+workdir = "/workspace"
+user = "agent"
+
+[benchmark.matrix.env-a.solver-a.verifier]
+image_id = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+workdir = "/hb/adapter"
+user = "1000:1000"
+
+[runtime.solver]
+backend = "docker"
+image_id = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+network = "none"
+
+[runtime.developer]
+backend = "trusted-native"
+
+[runtime.verifier]
+backend = "docker"
+image_id = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+network = "none"
+
+[agent]
+product = "solver-a"
+model = "solver-m1"
+editable = ["harness"]
+hours_per_task = 0.5
+
+[developer]
+product = "portable"
+model = "dev-m1"
+hours = 1.0
+requests = 50
+`
+	writeBenchFile(t, filepath.Join(root, "project.toml"), matrixTOML, 0o600)
+
+	p, err := Load(root, "")
+	if err != nil {
+		t.Fatalf("Load matrix benchmark project failed: %v", err)
+	}
+	if p.Benchmark.Environments["env-a"].User != "agent" || p.Benchmark.Matrix["env-a"]["solver-a"].Verifier == nil {
+		t.Fatalf("parsed environments/matrix missing expected fields: %+v", p.Benchmark)
+	}
+	_, bCfg, rtCfg, _, packDir, err := LoadBenchmarkConfigOnly(root)
+	if err != nil || bCfg == nil || rtCfg == nil || packDir == "" {
+		t.Fatalf("LoadBenchmarkConfigOnly failed: err=%v bCfg=%v rtCfg=%v packDir=%q", err, bCfg, rtCfg, packDir)
+	}
+}

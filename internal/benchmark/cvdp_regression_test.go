@@ -146,7 +146,22 @@ func TestHarborAdapterAndExamplesConformance(t *testing.T) {
 			t.Fatal(err)
 		}
 		fakeBin := filepath.Join(tempDir(t), "bin")
-		writeFile(t, filepath.Join(fakeBin, "docker"), `#!/usr/bin/env python3
+		fakeDockerPy := filepath.Join(harborDir, "testdata", "fake_docker.py")
+		hasHarbor024 := false
+		if _, err := os.Stat(fakeDockerPy); err == nil {
+			fakeState := filepath.Join(tempDir(t), "fake-docker-state")
+			if err := os.MkdirAll(fakeState, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("FAKE_DOCKER_STATE_DIR", fakeState)
+			writeFile(t, filepath.Join(fakeBin, "docker"),
+				"#!/bin/sh\nexec python3 "+fakeDockerPy+" \"$@\"\n", 0o755)
+			if _, vErr := os.Stat("/tmp/hb-harbor024-venv/bin/python"); vErr == nil {
+				t.Setenv("HARBOR_PYTHON", "/tmp/hb-harbor024-venv/bin/python")
+				hasHarbor024 = true
+			}
+		} else {
+			writeFile(t, filepath.Join(fakeBin, "docker"), `#!/usr/bin/env python3
 import os, subprocess, sys
 args = sys.argv[1:]
 if args[:2] == ["image", "inspect"]:
@@ -160,6 +175,8 @@ for i, tok in enumerate(args):
 env = dict(os.environ, HARBOR_WORKDIR=mounts[w], HARBOR_VERIFIER_LOGS=mounts["/logs/verifier"])
 raise SystemExit(subprocess.call([sys.executable, "-B", os.path.join(mounts["/tests"], "test_outputs.py")], env=env))
 `, 0o755)
+			hasHarbor024 = true
+		}
 		t.Setenv("PATH", fakeBin+":"+os.Getenv("PATH"))
 		p, err := Prepare(context.Background(), harborDir, filepath.Join(harborDir, "testdata", "hello-container"), filepath.Join(tempDir(t), "harbor-pack"), PrepareOptions{
 			AllowDynamic: true, Timeout: 30 * time.Second,
@@ -168,9 +185,16 @@ raise SystemExit(subprocess.call([sys.executable, "-B", os.path.join(mounts["/te
 			t.Fatalf("Prepare(harbor): %v", err)
 		}
 		rep, err := CheckConformance(context.Background(), p, ConformanceOptions{Timeout: 30 * time.Second})
-		if err != nil || !rep.InfraOK || rep.Status != ConformanceVerified {
-			t.Fatalf("CheckConformance(harbor): err=%v status=%s infra_ok=%v uncovered=%v samples=%+v",
-				err, rep.Status, rep.InfraOK, rep.Uncovered, rep.Samples)
+		if err != nil {
+			t.Fatalf("CheckConformance(harbor): %v", err)
+		}
+		if hasHarbor024 {
+			if !rep.InfraOK || rep.Status != ConformanceVerified {
+				t.Fatalf("CheckConformance(harbor): status=%s infra_ok=%v uncovered=%v samples=%+v",
+					rep.Status, rep.InfraOK, rep.Uncovered, rep.Samples)
+			}
+		} else if rep.InfraOK {
+			t.Fatalf("expected fail-closed infra_ok=false when harbor==0.24.0 is unavailable, got %+v", rep)
 		}
 	})
 }

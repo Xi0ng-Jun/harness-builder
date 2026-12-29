@@ -149,7 +149,7 @@ func validateBenchmarkSchema(data Object) error {
 	if err := fields(data, "", "mode benchmark agent developer", "format name runtime materials limits exam"); err != nil {
 		return fmt.Errorf("BENCHMARK_CONFIG: %w", err)
 	}
-	if err := fields(data, "benchmark", "adapter pack", "protocol products require_conformance"); err != nil {
+	if err := fields(data, "benchmark", "adapter pack", "protocol products require_conformance samples conformance_samples environments matrix"); err != nil {
 		return fmt.Errorf("BENCHMARK_CONFIG: %w", err)
 	}
 	benchSec := data["benchmark"].(Object)
@@ -158,24 +158,61 @@ func validateBenchmarkSchema(data Object) error {
 			return errors.New("BENCHMARK_CONFIG: benchmark.require_conformance must be a boolean")
 		}
 	}
+	for _, sKey := range []string{"samples", "conformance_samples"} {
+		if rawList, ok := benchSec[sKey]; ok {
+			arr, isArr := rawList.([]any)
+			if !isArr {
+				return fmt.Errorf("BENCHMARK_CONFIG: benchmark.%s must be an array of paths", sKey)
+			}
+			for _, item := range arr {
+				if _, isStr := item.(string); !isStr {
+					return fmt.Errorf("BENCHMARK_CONFIG: benchmark.%s entries must be strings", sKey)
+				}
+			}
+		}
+	}
 	if prodsRaw, ok := benchSec["products"]; ok {
 		prods, isObj := prodsRaw.(Object)
 		if !isObj {
 			return errors.New("BENCHMARK_CONFIG: [benchmark.products] must be a table")
 		}
 		for id := range prods {
-			if err := fields(prods, id, "product", "entrypoint config image settings"); err != nil {
+			if err := fields(prods, id, "product", "entrypoint config image image_ref image_id platform workdir user env settings"); err != nil {
 				return fmt.Errorf("BENCHMARK_CONFIG: benchmark.products.%s: %w", id, err)
 			}
-			if settings, has := prods[id].(Object)["settings"]; has {
-				sMap, ok := settings.(Object)
-				if !ok {
-					return fmt.Errorf("BENCHMARK_CONFIG: benchmark.products.%s.settings must be a table", id)
-				}
-				for k, v := range sMap {
-					if _, isStr := v.(string); !isStr {
-						return fmt.Errorf("BENCHMARK_CONFIG: benchmark.products.%s.settings.%s must be a string", id, k)
-					}
+			prodObj := prods[id].(Object)
+			if err := validateStringMapField(prodObj, "settings", "benchmark.products."+id+".settings"); err != nil {
+				return err
+			}
+			if err := validateStringMapField(prodObj, "env", "benchmark.products."+id+".env"); err != nil {
+				return err
+			}
+		}
+	}
+	if envsRaw, ok := benchSec["environments"]; ok {
+		envs, isObj := envsRaw.(Object)
+		if !isObj {
+			return errors.New("BENCHMARK_CONFIG: [benchmark.environments] must be a table")
+		}
+		for id := range envs {
+			if err := validateEnvProfileObject(envs, id, "benchmark.environments."+id, false); err != nil {
+				return err
+			}
+		}
+	}
+	if matRaw, ok := benchSec["matrix"]; ok {
+		mat, isObj := matRaw.(Object)
+		if !isObj {
+			return errors.New("BENCHMARK_CONFIG: [benchmark.matrix] must be a table")
+		}
+		for envID, rawProds := range mat {
+			prods, ok := rawProds.(Object)
+			if !ok {
+				return fmt.Errorf("BENCHMARK_CONFIG: [benchmark.matrix.%s] must be a table", envID)
+			}
+			for prodID := range prods {
+				if err := validateEnvProfileObject(prods, prodID, fmt.Sprintf("benchmark.matrix.%s.%s", envID, prodID), true); err != nil {
+					return err
 				}
 			}
 		}
@@ -187,8 +224,11 @@ func validateBenchmarkSchema(data Object) error {
 		rtSec := data["runtime"].(Object)
 		for _, role := range []string{"solver", "developer", "verifier"} {
 			if _, has := rtSec[role]; has {
-				if err := fields(rtSec, role, "backend", "image cpus memory_mib pids network"); err != nil {
+				if err := fields(rtSec, role, "backend", "image image_ref image_id platform workdir user entrypoint env cpus memory_mib pids network"); err != nil {
 					return fmt.Errorf("RUNTIME_CONFIG: runtime.%s: %w", role, err)
+				}
+				if err := validateStringMapField(rtSec[role].(Object), "env", "runtime."+role+".env"); err != nil {
+					return err
 				}
 			}
 		}
@@ -418,6 +458,9 @@ func (p *Project) finishBenchmarkLoad(given, adapterDir, packDir, protoPath stri
 	if _, reserved := p.Station.Products["hb-file-program"]; reserved {
 		return errors.New("hb-file-program is reserved for generated adapters")
 	}
+	if _, err := p.BenchmarkSamples(); err != nil {
+		return err
+	}
 	if err := p.validateBenchmarkProducts(adapterDir, packDir, protoPath); err != nil {
 		return err
 	}
@@ -454,7 +497,7 @@ func (p *Project) validateBenchmarkProducts(adapterDir, packDir, protoPath strin
 		known := bp.Product == "portable" || bp.Product == "hb-file-program" || products.Builtin(bp.Product)
 		if prod, inSite := p.Station.Products[bp.Product]; inSite {
 			known = true
-			if p.RoleBackend("solver") != benchmark.BackendDocker && bp.Image == "" {
+			if p.RoleBackend("solver") != benchmark.BackendDocker && bp.Image == "" && bp.ImageRef == "" && bp.ImageID == "" {
 				if err := prod.Check(); err != nil {
 					return fmt.Errorf("BENCHMARK_CONFIG: benchmark.products.%s (%s): %w", id, bp.Product, err)
 				}
@@ -589,6 +632,11 @@ func (p *Project) validateBenchmarkFiles(adapterDir, packDir, protoPath string) 
 	if protoPath != "" {
 		fixed = append(fixed, protoPath)
 	}
+	for _, sRel := range p.Benchmark.AllSampleFiles() {
+		if sPath, _, sErr := resolveBenchEntry(p.Root, sRel); sErr == nil {
+			fixed = append(fixed, sPath)
+		}
+	}
 	for _, name := range []string{".hb", "private", "state", "scenario", "output", "project.toml", "task-check", "site.toml"} {
 		fixed = append(fixed, filepath.Join(realRoot, name))
 	}
@@ -682,4 +730,171 @@ func (p *Project) validateBenchmarkFiles(adapterDir, packDir, protoPath string) 
 		}
 	}
 	return nil
+}
+
+const envProfileFields = "id backend image docker_image image_ref image_id platform workdir user entrypoint env mounts read_only_rootfs network fixed_image"
+
+func validateStringMapField(parent Object, key, prefix string) error {
+	raw, has := parent[key]
+	if !has {
+		return nil
+	}
+	m, ok := raw.(Object)
+	if !ok {
+		return fmt.Errorf("BENCHMARK_CONFIG: %s must be a table", prefix)
+	}
+	for k, v := range m {
+		if _, isStr := v.(string); !isStr {
+			return fmt.Errorf("BENCHMARK_CONFIG: %s.%s must be a string", prefix, k)
+		}
+	}
+	return nil
+}
+
+func validateEnvProfileObject(parent Object, key, prefix string, allowRoles bool) error {
+	allowed := envProfileFields
+	if allowRoles {
+		allowed += " solver developer verifier"
+	}
+	if err := fields(parent, key, "", allowed); err != nil {
+		return fmt.Errorf("BENCHMARK_CONFIG: %s: %w", prefix, err)
+	}
+	obj := parent[key].(Object)
+	if err := validateStringMapField(obj, "env", prefix+".env"); err != nil {
+		return err
+	}
+	if mountsRaw, has := obj["mounts"]; has {
+		list, ok := mountsRaw.([]any)
+		if !ok {
+			return fmt.Errorf("BENCHMARK_CONFIG: %s.mounts must be an array of tables", prefix)
+		}
+		for i, item := range list {
+			mObj, ok := item.(Object)
+			if !ok {
+				return fmt.Errorf("BENCHMARK_CONFIG: %s.mounts[%d] must be a table", prefix, i)
+			}
+			wrapper := Object{"m": mObj}
+			if err := fields(wrapper, "m", "target", "source read_only"); err != nil {
+				return fmt.Errorf("BENCHMARK_CONFIG: %s.mounts[%d]: %w", prefix, i, err)
+			}
+		}
+	}
+	if allowRoles {
+		for _, role := range []string{"solver", "developer", "verifier"} {
+			if _, has := obj[role]; has {
+				if err := validateEnvProfileObject(obj, role, prefix+"."+role, false); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// BenchmarkSamples resolves and loads all extra conformance sample files
+// declared under [benchmark] samples / conformance_samples.
+func (p *Project) BenchmarkSamples() ([]benchmark.Sample, error) {
+	if p == nil || p.Benchmark == nil {
+		return nil, nil
+	}
+	return loadProjectBenchmarkSamples(p.Root, p.Benchmark)
+}
+
+func loadProjectBenchmarkSamples(root string, cfg *benchmark.ProjectBenchmarkConfig) ([]benchmark.Sample, error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	rels := cfg.AllSampleFiles()
+	if len(rels) == 0 {
+		return nil, nil
+	}
+	paths := make([]string, 0, len(rels))
+	for _, rel := range rels {
+		full, info, err := resolveBenchEntry(root, rel)
+		if err != nil || !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("SAMPLE_INVALID: %s must be a regular file inside project", rel)
+		}
+		paths = append(paths, full)
+	}
+	return benchmark.LoadSampleFiles(paths)
+}
+
+// LoadBenchmarkConfigOnly parses and validates the [benchmark] and [runtime]
+// sections of a benchmark project.toml without requiring site.toml to exist yet
+// (used by preparation-time `bench check` and `bench lock-images`).
+func LoadBenchmarkConfigOnly(rootOrFile string) (string, *benchmark.ProjectBenchmarkConfig, *benchmark.RuntimeConfig, []benchmark.Sample, string, error) {
+	projRoot := rootOrFile
+	tomlPath := filepath.Join(projRoot, "project.toml")
+	if info, err := os.Lstat(rootOrFile); err == nil && !info.IsDir() {
+		tomlPath = rootOrFile
+		projRoot = filepath.Dir(rootOrFile)
+	}
+	absRoot, err := filepath.Abs(projRoot)
+	if err != nil {
+		return "", nil, nil, nil, "", err
+	}
+	tomlPath = filepath.Join(absRoot, filepath.Base(tomlPath))
+	info, err := os.Lstat(tomlPath)
+	if err != nil {
+		return "", nil, nil, nil, "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", nil, nil, nil, "", errors.New("BENCHMARK_CONFIG: expected an unlinked project.toml")
+	}
+	raw, err := os.ReadFile(tomlPath)
+	if err != nil {
+		return "", nil, nil, nil, "", err
+	}
+	var data Object
+	if err := toml.Unmarshal(raw, &data); err != nil {
+		return "", nil, nil, nil, "", errors.New("BENCHMARK_CONFIG: invalid project.toml")
+	}
+	delete(data, "deadline")
+	encoded, err := identity.Canonical(data)
+	if err != nil {
+		return "", nil, nil, nil, "", err
+	}
+	val, err := identity.Decode(encoded)
+	if err != nil {
+		return "", nil, nil, nil, "", err
+	}
+	decodedData, _ := val.(Object)
+	if decodedData["mode"] != benchmark.ProjectMode && decodedData["benchmark"] == nil {
+		return "", nil, nil, nil, "", errors.New("BENCHMARK_CONFIG: project.toml is not a mode = \"benchmark\" project")
+	}
+	if err := validateBenchmarkSchema(decodedData); err != nil {
+		return "", nil, nil, nil, "", err
+	}
+	if _, err := tomlValue(decodedData); err != nil {
+		return "", nil, nil, nil, "", err
+	}
+	var holder struct {
+		Format    int                               `json:"format"`
+		Benchmark *benchmark.ProjectBenchmarkConfig `json:"benchmark"`
+		Runtime   *benchmark.RuntimeConfig          `json:"runtime"`
+	}
+	holder.Format = 2
+	if err := json.Unmarshal(encoded, &holder); err != nil {
+		return "", nil, nil, nil, "", fmt.Errorf("BENCHMARK_CONFIG: %w", err)
+	}
+	if holder.Format != 2 || holder.Benchmark == nil {
+		return "", nil, nil, nil, "", errors.New("BENCHMARK_CONFIG: format must be 2 with [benchmark]")
+	}
+	if err := holder.Benchmark.Validate(); err != nil {
+		return "", nil, nil, nil, "", err
+	}
+	if holder.Runtime != nil {
+		if err := holder.Runtime.Validate(); err != nil {
+			return "", nil, nil, nil, "", err
+		}
+	}
+	packDir, err := BenchmarkPackDir(absRoot, holder.Benchmark.Pack)
+	if err != nil {
+		return "", nil, nil, nil, "", err
+	}
+	samples, err := loadProjectBenchmarkSamples(absRoot, holder.Benchmark)
+	if err != nil {
+		return "", nil, nil, nil, "", err
+	}
+	return absRoot, holder.Benchmark, holder.Runtime, samples, packDir, nil
 }

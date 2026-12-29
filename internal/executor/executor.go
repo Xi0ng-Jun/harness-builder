@@ -26,12 +26,12 @@ type Mount struct {
 // contract-level shape; the second holds per-process plumbing that must not be
 // persisted (file descriptors, policy, ownership).
 type Spec struct {
-	ID, Role, Backend, ImageID, WorkDir string
-	Argv, Env                           []string
-	Mounts                              []Mount
-	CPUs                                float64
-	MemoryMiB, PIDs                     int64
-	Timeout                             time.Duration
+	ID, Role, Backend, ImageID, Platform, WorkDir string
+	Argv, Env                                     []string
+	Mounts                                        []Mount
+	CPUs                                          float64
+	MemoryMiB, PIDs                               int64
+	Timeout                                       time.Duration
 
 	// Stdin/Stdout/Stderr are host-provided controlled streams; nil means
 	// /dev/null.
@@ -40,8 +40,8 @@ type Spec struct {
 	// StateDir scopes container ownership records; Owner is the stable
 	// ownership label of the host state (both required by the docker backend).
 	StateDir, Owner string `json:"-"`
-	// User is the numeric uid:gid inside the container (docker). Empty uses
-	// the host uid:gid when that is not root.
+	// User is the explicit non-root container user (numeric uid[:gid] or named
+	// user[:group]) for the docker backend.
 	User string `json:"-"`
 	// DockerBin overrides the docker CLI path (tests use a fake CLI).
 	DockerBin string `json:"-"`
@@ -102,7 +102,7 @@ func (e *PrepareError) Unwrap() error { return e.Err }
 // Redacted returns a copy safe to persist: environment values are replaced
 // (keys are kept) and process plumbing is dropped.
 func (s Spec) Redacted() Spec {
-	out := Spec{ID: s.ID, Role: s.Role, Backend: s.Backend, ImageID: s.ImageID, WorkDir: s.WorkDir,
+	out := Spec{ID: s.ID, Role: s.Role, Backend: s.Backend, ImageID: s.ImageID, Platform: s.Platform, WorkDir: s.WorkDir,
 		Argv: append([]string(nil), s.Argv...), Mounts: append([]Mount(nil), s.Mounts...),
 		CPUs: s.CPUs, MemoryMiB: s.MemoryMiB, PIDs: s.PIDs, Timeout: s.Timeout}
 	for _, kv := range s.Env {

@@ -1,16 +1,13 @@
 package plan
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
-	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -19,7 +16,6 @@ import (
 
 	"harness-builder/internal/benchmark"
 	"harness-builder/internal/examproto"
-	"harness-builder/internal/executor"
 	"harness-builder/internal/identity"
 	"harness-builder/internal/products"
 	"harness-builder/internal/project"
@@ -58,24 +54,159 @@ func (p *Plan) StageAgentRuntime(dest string) (bool, error) {
 	return true, nil
 }
 
-func benchmarkRoleObject(p *project.Project, role string) Object {
+// VerifierConformanceOptions returns the canonical benchmark.ConformanceOptions
+// (including resolved verifier ExecutionProfile, task environment digests,
+// project-declared required samples, and score timeout) bound by this plan.
+func (p *Plan) VerifierConformanceOptions() benchmark.ConformanceOptions {
+	if p == nil || p.Project == nil || !p.Project.IsBenchmark() {
+		return benchmark.ConformanceOptions{}
+	}
+	opts, _, err := resolvePlanVerifierConformance(p.Project)
+	if err != nil {
+		return benchmark.ConformanceOptions{}
+	}
+	return opts
+}
+
+// ResolveTaskExecution resolves the immutable ExecutionProfile for
+// (taskID's task_environment, productID, role). When taskID is empty (e.g.
+// developer or base verifier), it resolves the project role profile.
+func (p *Plan) ResolveTaskExecution(taskID, productID, role string) (benchmark.ExecutionProfile, error) {
+	if p == nil || p.Project == nil || !p.Project.IsBenchmark() {
+		return benchmark.ExecutionProfile{}, errors.New("BENCHMARK_CONFIG: not a benchmark plan")
+	}
+	pack, err := ensureProjectPack(p.Project)
+	if err != nil {
+		return benchmark.ExecutionProfile{}, err
+	}
+	envID := ""
+	if taskID != "" {
+		t, ok := pack.Task(taskID)
+		if !ok {
+			if p.Layout != nil && p.Layout.Tasks != nil {
+				if row, has := p.Layout.Tasks[taskID].(Object); has {
+					envID, _ = row["environment"].(string)
+				}
+			}
+			if envID == "" {
+				return benchmark.ExecutionProfile{}, fmt.Errorf("TASK_UNKNOWN: %s", taskID)
+			}
+		} else {
+			envID = t.Environment
+		}
+	}
+	return resolveProjectExecutionProfile(p.Project, pack, envID, productID, role)
+}
+
+// NewVerifierRunner builds the canonical verifier benchmark.Runner (either
+// NativeRunner or DockerVerifierRunner) matching the approved plan.
+func (p *Plan) NewVerifierRunner(stateDir string) (benchmark.Runner, func(), error) {
+	if p == nil || p.Project == nil || !p.Project.IsBenchmark() {
+		return nil, nil, errors.New("BENCHMARK_CONFIG: not a benchmark plan")
+	}
+	_, vp, err := resolvePlanVerifierConformance(p.Project)
+	if err != nil {
+		return nil, nil, err
+	}
+	return benchmark.NewVerifierRunner(vp.Backend, benchmark.DockerVerifierOptions{
+		Profile:  vp,
+		Role:     p.Project.RoleConfig("verifier"),
+		StateDir: stateDir,
+		Owner:    "hb-verifier",
+	})
+}
+
+func ensureProjectPack(p *project.Project) (*benchmark.Pack, error) {
+	if p.Pack != nil {
+		return p.Pack, nil
+	}
+	packDir, err := project.BenchmarkPackDir(p.Root, p.Benchmark.Pack)
+	if err != nil {
+		return nil, err
+	}
+	pack, err := benchmark.LoadPack(packDir)
+	if err != nil {
+		return nil, err
+	}
+	p.Pack = pack
+	return pack, nil
+}
+
+func resolvePlanVerifierConformance(p *project.Project) (benchmark.ConformanceOptions, benchmark.ExecutionProfile, error) {
+	pack, err := ensureProjectPack(p)
+	if err != nil {
+		return benchmark.ConformanceOptions{}, benchmark.ExecutionProfile{}, err
+	}
+	samples, err := p.BenchmarkSamples()
+	if err != nil {
+		return benchmark.ConformanceOptions{}, benchmark.ExecutionProfile{}, err
+	}
+	timeout := time.Duration(p.Limits.ScoreSeconds * float64(time.Second))
+	if timeout <= 0 {
+		timeout = benchmark.DefaultCallTimeout
+	}
+	proofDir := filepath.Join(filepath.Dir(pack.Root), "proofs")
+	return benchmark.ResolveVerifierConformanceEnv(pack, benchmark.VerifierConformanceInput{
+		Benchmark: p.Benchmark,
+		Runtime:   p.Runtime,
+		Samples:   samples,
+		ProofDir:  proofDir,
+		Timeout:   timeout,
+	})
+}
+
+func benchmarkRoleObject(p *project.Project, role string) (Object, string, error) {
 	cfg := p.RoleConfig(role)
 	backend := p.RoleBackend(role)
 	if cfg == nil {
-		return Object{"backend": backend, "image": "", "cpus": float64(0), "memory_mib": int64(0), "pids": int64(0), "network": ""}
+		return Object{"backend": backend, "image": "", "cpus": float64(0), "memory_mib": int64(0), "pids": int64(0), "network": ""}, "", nil
+	}
+	defaultWD := "/work"
+	if role == "verifier" {
+		defaultWD = "/hb/adapter"
+	}
+	roleProf, err := benchmark.ResolveRoleBaseExecutionProfile(role, cfg, defaultWD)
+	if err != nil {
+		return nil, "", err
 	}
 	netMode := cfg.Network
-	if backend == benchmark.BackendDocker && netMode == "" {
-		netMode = "none"
+	img := cfg.Image
+	if backend == benchmark.BackendDocker {
+		if netMode == "" {
+			netMode = "none"
+		}
+		img = roleProf.ImageID
 	}
-	return Object{
+	obj := Object{
 		"backend":    backend,
-		"image":      cfg.Image,
+		"image":      img,
 		"cpus":       cfg.CPUs,
 		"memory_mib": cfg.MemoryMiB,
 		"pids":       cfg.PIDs,
 		"network":    netMode,
 	}
+	if roleProf.Platform != "" {
+		obj["platform"] = roleProf.Platform
+	}
+	if cfg.WorkDir != "" {
+		obj["workdir"] = cfg.WorkDir
+	}
+	if cfg.User != "" {
+		obj["user"] = cfg.User
+	}
+	if len(cfg.Entrypoint) > 0 {
+		entry := make([]string, len(cfg.Entrypoint))
+		copy(entry, cfg.Entrypoint)
+		obj["entrypoint"] = entry
+	}
+	if len(cfg.Env) > 0 {
+		envObj := Object{}
+		for k, v := range cfg.Env {
+			envObj[k] = v
+		}
+		obj["env"] = envObj
+	}
+	return obj, roleProf.ImageID, nil
 }
 
 func benchmarkProductsObject(p *project.Project) (Object, error) {
@@ -93,20 +224,59 @@ func benchmarkProductsObject(p *project.Project) (Object, error) {
 				return nil, err
 			}
 		}
+		imgVal := ""
+		if bp.Image != "" || bp.ImageRef != "" || bp.ImageID != "" {
+			ep := benchmark.EnvironmentProfile{
+				ID:         id,
+				Image:      bp.Image,
+				ImageRef:   bp.ImageRef,
+				ImageID:    bp.ImageID,
+				Platform:   bp.Platform,
+				WorkDir:    bp.WorkDir,
+				User:       bp.User,
+				Entrypoint: bp.Entrypoint,
+				Env:        bp.Env,
+			}
+			norm, err := ep.Normalized("benchmark.products." + id)
+			if err != nil {
+				return nil, err
+			}
+			if err := benchmark.ValidateLockedImageID(norm.ImageID, norm.ImageRef, "benchmark.products."+id); err != nil {
+				return nil, err
+			}
+			imgVal = norm.ImageID
+		}
 		settingsObj := Object{}
 		for k, v := range bp.Settings {
 			settingsObj[k] = v
 		}
 		entry := make([]string, len(bp.Entrypoint))
 		copy(entry, bp.Entrypoint)
-		out[id] = Object{
+		prodRow := Object{
 			"product":       bp.Product,
 			"entrypoint":    entry,
 			"config":        cfgClean,
 			"config_digest": cfgDigest,
-			"image":         bp.Image,
+			"image":         imgVal,
 			"settings":      settingsObj,
 		}
+		if bp.Platform != "" {
+			prodRow["platform"] = bp.Platform
+		}
+		if bp.WorkDir != "" {
+			prodRow["workdir"] = bp.WorkDir
+		}
+		if bp.User != "" {
+			prodRow["user"] = bp.User
+		}
+		if len(bp.Env) > 0 {
+			envObj := Object{}
+			for k, v := range bp.Env {
+				envObj[k] = v
+			}
+			prodRow["env"] = envObj
+		}
+		out[id] = prodRow
 	}
 	return out, nil
 }
@@ -231,8 +401,8 @@ func directionalScore(spec benchmark.ScoreSpec, raw float64) float64 {
 	return raw
 }
 
-func findConformanceProof(root string, pack *benchmark.Pack) (string, Object, error) {
-	key, err := benchmark.ProofKey(pack, benchmark.ConformanceOptions{})
+func findConformanceProof(root string, pack *benchmark.Pack, confOpts benchmark.ConformanceOptions) (string, Object, error) {
+	key, err := benchmark.ProofKey(pack, confOpts)
 	if err != nil {
 		return "", nil, err
 	}
@@ -316,13 +486,28 @@ func resolveBenchmark(p *project.Project, method Object) (*Plan, error) {
 			stationAdapter[key] = v
 		}
 	}
+	solverRoleObj, solverImageID, err := benchmarkRoleObject(p, "solver")
+	if err != nil {
+		return nil, err
+	}
+	devRoleObj, devImageID, err := benchmarkRoleObject(p, "developer")
+	if err != nil {
+		return nil, err
+	}
+	verifierRoleObj, _, err := benchmarkRoleObject(p, "verifier")
+	if err != nil {
+		return nil, err
+	}
 	runtimeObj := Object{
-		"solver":    benchmarkRoleObject(p, "solver"),
-		"developer": benchmarkRoleObject(p, "developer"),
-		"verifier":  benchmarkRoleObject(p, "verifier"),
+		"solver":    solverRoleObj,
+		"developer": devRoleObj,
+		"verifier":  verifierRoleObj,
 	}
 	benchProducts, err := benchmarkProductsObject(p)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateBenchmarkEnvironmentsAndMatrix(p, pack); err != nil {
 		return nil, err
 	}
 	adapterVal, err := jsonValue(pack.Manifest)
@@ -359,12 +544,12 @@ func resolveBenchmark(p *project.Project, method Object) (*Plan, error) {
 			if progHash, err := identity.File(progPath); err == nil {
 				solverBase["runtime"] = progHash
 			} else if p.RoleBackend("solver") == benchmark.BackendDocker {
-				solverBase["runtime"] = "docker:" + p.RoleConfig("solver").Image
+				solverBase["runtime"] = "docker:" + solverImageID
 			} else {
 				return nil, err
 			}
 		} else {
-			solverBase["runtime"] = "docker:" + p.RoleConfig("solver").Image
+			solverBase["runtime"] = "docker:" + solverImageID
 		}
 	} else if baseProd == "" {
 		runtimeProj, err = benchmarkProjectFiles(p, true)
@@ -394,12 +579,12 @@ func resolveBenchmark(p *project.Project, method Object) (*Plan, error) {
 			if dprogHash, err := identity.File(filepath.Join(dprod.Path, filepath.FromSlash(ddesc.Program))); err == nil {
 				developer["runtime"] = dprogHash
 			} else if p.RoleBackend("developer") == benchmark.BackendDocker {
-				developer["runtime"] = "docker:" + p.RoleConfig("developer").Image
+				developer["runtime"] = "docker:" + devImageID
 			} else {
 				return nil, err
 			}
 		} else {
-			developer["runtime"] = "docker:" + p.RoleConfig("developer").Image
+			developer["runtime"] = "docker:" + devImageID
 		}
 	}
 
@@ -461,6 +646,14 @@ func buildBenchmarkPlan(
 ) (*Plan, error) {
 	initial := editable.hash
 	requireConformance := p.Benchmark.RequireConformance || pack.Manifest.Source == "adapted"
+	execProfiles, verifierEnvDigests, err := resolveAllExecutionProfileDigests(p, pack)
+	if err != nil {
+		return nil, err
+	}
+	confOpts, _, err := resolvePlanVerifierConformance(p)
+	if err != nil {
+		return nil, err
+	}
 	envsObj := Object{}
 	for k, v := range pack.Lock.Environments {
 		envsObj[k] = v
@@ -489,6 +682,7 @@ func buildBenchmarkPlan(
 		},
 		"adapter":            adapterVal,
 		"runtime":            runtimeObj,
+		"execution_profiles": execProfiles,
 		"solver_base":        solverBase,
 		"benchmark_products": benchProducts,
 		"settings":           settings,
@@ -526,11 +720,12 @@ func buildBenchmarkPlan(
 			return nil, err
 		}
 		verifierKey, err := identity.Digest(Object{
-			"adapter":     pack.Lock.AdapterDigest,
-			"score":       adapterVal.(map[string]any)["score"],
-			"argv":        pack.Manifest.Commands.Score,
-			"environment": pack.Lock.Environments[lt.Environment],
-			"runtime":     runtimeObj["verifier"],
+			"adapter":           pack.Lock.AdapterDigest,
+			"score":             adapterVal.(map[string]any)["score"],
+			"argv":              pack.Manifest.Commands.Score,
+			"environment":       pack.Lock.Environments[lt.Environment],
+			"runtime":           runtimeObj["verifier"],
+			"execution_profile": verifierEnvDigests[lt.Environment],
 		})
 		if err != nil {
 			return nil, err
@@ -601,6 +796,7 @@ func buildBenchmarkPlan(
 		"groups":              groups,
 		"environments":        envsObj,
 		"runtime":             runtimeObj,
+		"execution_profiles":  execProfiles,
 		"protocol":            protocolVal,
 		"model":               p.Agent.Model,
 		"settings":            settings,
@@ -618,7 +814,7 @@ func buildBenchmarkPlan(
 	if err != nil {
 		return nil, err
 	}
-	proofKey, proofObj, err := findConformanceProof(p.Root, pack)
+	proofKey, proofObj, err := findConformanceProof(p.Root, pack, confOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -640,6 +836,7 @@ func buildBenchmarkPlan(
 		"require_conformance": requireConformance,
 		"products":            Object{"solver": solver, "developer": developer, "benchmark": benchProducts},
 		"runtime":             runtimeObj,
+		"execution_profiles":  execProfiles,
 		"protocol":            protocolVal,
 		"harness":             initial,
 		"method_id":           method["method_id"],
@@ -830,17 +1027,28 @@ func (p *Plan) benchmarkExamBinding() (Object, error) {
 	if limits == nil || exam == nil || rt == nil || prods == nil {
 		return nil, errors.New("unresolved benchmark plan inputs")
 	}
+	practiceExecProfiles := Object{}
+	if allExec, ok := ev["execution_profiles"].(Object); ok {
+		if byEnv, ok := allExec["environments"].(Object); ok {
+			for envName := range practiceEnvs {
+				if row, has := byEnv[envName]; has {
+					practiceExecProfiles[envName] = row
+				}
+			}
+		}
+	}
 	binding := Object{
-		"mode":                  benchmark.ProjectMode,
-		"public_pack_id":        pack.Lock.PublicPackID,
-		"require_conformance":   in["require_conformance"],
-		"adapter_digest":        ev["adapter_digest"],
-		"adapter":               ev["adapter"],
-		"direction":             ev["direction"],
-		"grading":               ev["grading"],
-		"score_seconds":         ev["score_seconds"],
-		"practice":              practice,
-		"practice_environments": practiceEnvs,
+		"mode":                        benchmark.ProjectMode,
+		"public_pack_id":              pack.Lock.PublicPackID,
+		"require_conformance":         in["require_conformance"],
+		"adapter_digest":              ev["adapter_digest"],
+		"adapter":                     ev["adapter"],
+		"direction":                   ev["direction"],
+		"grading":                     ev["grading"],
+		"score_seconds":               ev["score_seconds"],
+		"practice":                    practice,
+		"practice_environments":       practiceEnvs,
+		"practice_execution_profiles": practiceExecProfiles,
 		"runtime": Object{
 			"solver":   rt["solver"],
 			"verifier": rt["verifier"],
@@ -1099,20 +1307,21 @@ func (p *Plan) stageBenchmarkScenario(ctx context.Context, stage string) error {
 		commands[op] = []string{p.Executable, "_worker", op}
 	}
 	cfg := Object{
-		"mode":            benchmark.ProjectMode,
-		"pack":            "../pack",
-		"pack_id":         p.Project.Pack.Lock.PackID,
-		"public_pack_id":  p.Project.Pack.Lock.PublicPackID,
-		"tasks":           rows,
-		"split":           p.Evaluation["split"],
-		"commands":        commands,
-		"score":           Object{"file": benchmark.GradeFile, "key": "raw_score"},
-		"initial_harness": "harness",
-		"limits":          p.Inputs["limits"],
-		"models":          p.Summary["models"],
-		"exam":            p.Inputs["exam"],
-		"runtime":         p.Inputs["runtime"],
-		"protocol":        p.Inputs["protocol"],
+		"mode":               benchmark.ProjectMode,
+		"pack":               "../pack",
+		"pack_id":            p.Project.Pack.Lock.PackID,
+		"public_pack_id":     p.Project.Pack.Lock.PublicPackID,
+		"tasks":              rows,
+		"split":              p.Evaluation["split"],
+		"commands":           commands,
+		"score":              Object{"file": benchmark.GradeFile, "key": "raw_score"},
+		"initial_harness":    "harness",
+		"limits":             p.Inputs["limits"],
+		"models":             p.Summary["models"],
+		"exam":               p.Inputs["exam"],
+		"runtime":            p.Inputs["runtime"],
+		"execution_profiles": p.Inputs["execution_profiles"],
+		"protocol":           p.Inputs["protocol"],
 		"developer": Object{
 			"command":   []string{p.Executable, "_developer"},
 			"product":   p.Project.Developer.Product,
@@ -1132,7 +1341,7 @@ func (p *Plan) qualifyBenchmark(ctx context.Context, only string, notify func(in
 	if len(p.Session.Order) == 0 {
 		return nil, errors.New("SAMPLES_REQUIRED: declare task checks (reference and wrong samples) in catalog.json to run plan --test")
 	}
-	runner, cleanup, err := p.benchmarkVerifierRunner(ctx)
+	runner, cleanup, err := p.NewVerifierRunner("")
 	if err != nil {
 		return nil, err
 	}
@@ -1144,62 +1353,6 @@ func (p *Plan) qualifyBenchmark(ctx context.Context, only string, notify func(in
 	session := p.Session
 	session.Only = only
 	return session.Run(ctx, bv)
-}
-
-func (p *Plan) benchmarkVerifierRunner(ctx context.Context) (benchmark.Runner, func(), error) {
-	backend := p.Project.RoleBackend("verifier")
-	switch backend {
-	case benchmark.BackendTrustedNative, benchmark.BackendOfficialRunner:
-		return benchmark.NativeRunner{}, func() {}, nil
-	case benchmark.BackendDocker:
-		dockerBin, err := exec.LookPath("docker")
-		if err != nil {
-			return nil, nil, fmt.Errorf("DOCKER_UNAVAILABLE: verifier requires docker backend, but docker CLI was not found on PATH: %w", err)
-		}
-		roleCfg := p.Project.RoleConfig("verifier")
-		if roleCfg == nil || roleCfg.Image == "" {
-			return nil, nil, errors.New("RUNTIME_CONFIG: runtime.verifier.image is required for docker")
-		}
-		imageID, err := resolveLocalDockerImageID(ctx, dockerBin, roleCfg.Image)
-		if err != nil {
-			return nil, nil, err
-		}
-		stateDir, err := os.MkdirTemp("", "hb-qualify-docker-")
-		if err != nil {
-			return nil, nil, err
-		}
-		dr := &dockerVerifierRunner{
-			dockerBin: dockerBin,
-			imageID:   imageID,
-			roleCfg:   roleCfg,
-			stateDir:  stateDir,
-		}
-		return dr, func() { os.RemoveAll(stateDir) }, nil
-	default:
-		return nil, nil, fmt.Errorf("RUNTIME_CONFIG: unsupported verifier backend %q", backend)
-	}
-}
-
-func resolveLocalDockerImageID(ctx context.Context, dockerBin, image string) (string, error) {
-	if strings.HasPrefix(image, "sha256:") && len(image) == 71 {
-		// Still probe docker image inspect so missing daemon/image fails closed without fallback.
-		cmd := exec.CommandContext(ctx, dockerBin, "image", "inspect", "--format", "{{.Id}}", image)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			return "", fmt.Errorf("DOCKER_UNAVAILABLE: verifier docker image %s unavailable locally (%v): %s", image, err, strings.TrimSpace(string(out)))
-		}
-		return image, nil
-	}
-	cmd := exec.CommandContext(ctx, dockerBin, "image", "inspect", "--format", "{{.Id}}", image)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("DOCKER_UNAVAILABLE: verifier docker image %s unavailable locally (%v): %s", image, err, strings.TrimSpace(string(out)))
-	}
-	resolved := strings.TrimSpace(string(out))
-	if !strings.HasPrefix(resolved, "sha256:") || len(resolved) != 71 {
-		return "", fmt.Errorf("DOCKER_UNAVAILABLE: docker image %s resolved to invalid ID %q", image, resolved)
-	}
-	return resolved, nil
 }
 
 type benchmarkVerifier struct {
@@ -1222,7 +1375,10 @@ func (bv *benchmarkVerifier) Prepare(ctx context.Context, _ string) error {
 	}
 	var err error
 	bv.scratch, err = os.MkdirTemp("", "hb-bench-qualify-")
-	return err
+	if err != nil {
+		return err
+	}
+	return os.Chmod(bv.scratch, 0o700)
 }
 
 func (bv *benchmarkVerifier) Execute(ctx context.Context, dest string, index int, id string) error {
@@ -1331,188 +1487,6 @@ func (bv *benchmarkVerifier) Recheck(ctx context.Context) error {
 	return bv.Plan.Recheck(ctx)
 }
 
-type dockerVerifierRunner struct {
-	dockerBin string
-	imageID   string
-	roleCfg   *benchmark.RuntimeRoleConfig
-	stateDir  string
-	seq       int
-}
-
-func (d *dockerVerifierRunner) Call(ctx context.Context, m *benchmark.Manifest, op string, req map[string]any, opts benchmark.CallOptions) (*benchmark.CallResult, error) {
-	var argv []string
-	switch op {
-	case "score":
-		argv = m.Commands.Score
-	case "oracle":
-		argv = m.Commands.Oracle
-	default:
-		return nil, fmt.Errorf("docker verifier does not support op %q", op)
-	}
-	if len(argv) == 0 {
-		return nil, &benchmark.InfraError{Op: op, Code: "MISSING_COMMAND", Detail: "not declared", ExitCode: -1}
-	}
-	d.seq++
-	runID := fmt.Sprintf("qualify-%d", d.seq)
-
-	baseHost, _ := req["base"].(string)
-	subHost, _ := req["submission"].(string)
-	privHost, _ := req["private"].(string)
-	outHost, _ := req["output"].(string)
-
-	privInfo, err := os.Stat(privHost)
-	if err != nil {
-		return nil, &benchmark.InfraError{Op: op, Code: "INPUT", Detail: "private path missing", ExitCode: -1, Err: err}
-	}
-	privMountSrc := privHost
-	privContainerPath := "/hb/private"
-	if !privInfo.IsDir() {
-		stagePriv, err := os.MkdirTemp(d.stateDir, "priv-")
-		if err != nil {
-			return nil, err
-		}
-		defer os.RemoveAll(stagePriv)
-		baseName := filepath.Base(privHost)
-		if err := copyFile(privHost, filepath.Join(stagePriv, baseName)); err != nil {
-			return nil, err
-		}
-		privMountSrc = stagePriv
-		privContainerPath = "/hb/private/" + baseName
-	}
-
-	cReq := map[string]any{
-		"schema":     1,
-		"op":         op,
-		"task_id":    req["task_id"],
-		"base":       "/hb/base",
-		"submission": "/hb/submission",
-		"private":    privContainerPath,
-		"output":     "/hb/output",
-		"empty":      req["empty"],
-	}
-	reqBytes, err := json.Marshal(cReq)
-	if err != nil {
-		return nil, err
-	}
-
-	cpus := d.roleCfg.CPUs
-	if cpus <= 0 {
-		cpus = 1
-	}
-	mem := d.roleCfg.MemoryMiB
-	if mem <= 0 {
-		mem = 1024
-	}
-	pids := d.roleCfg.PIDs
-	if pids <= 0 {
-		pids = 128
-	}
-	timeout := opts.Timeout
-	if timeout <= 0 {
-		timeout = benchmark.DefaultCallTimeout
-	}
-
-	var stdoutBuf, stderrBuf bytes.Buffer
-	containerArgv := append([]string{"/hb/adapter/" + filepath.Clean(argv[0])}, argv[1:]...)
-	spec := executor.Spec{
-		ID:      runID,
-		Role:    "verifier",
-		Backend: benchmark.BackendDocker,
-		ImageID: d.imageID,
-		WorkDir: "/hb/adapter",
-		Argv:    containerArgv,
-		Mounts: []executor.Mount{
-			{Source: m.Root, Target: "/hb/adapter", ReadOnly: true},
-			{Source: baseHost, Target: "/hb/base", ReadOnly: true},
-			{Source: subHost, Target: "/hb/submission", ReadOnly: true},
-			{Source: privMountSrc, Target: "/hb/private", ReadOnly: true},
-			{Source: outHost, Target: "/hb/output", ReadOnly: false},
-		},
-		CPUs:      cpus,
-		MemoryMiB: mem,
-		PIDs:      pids,
-		Timeout:   timeout,
-		Stdin:     bytes.NewReader(reqBytes),
-		Stdout:    &stdoutBuf,
-		Stderr:    &stderrBuf,
-		StateDir:  d.stateDir,
-		Owner:     "hb-qualify",
-		DockerBin: d.dockerBin,
-		Policy: executor.MountPolicy{
-			WritableRoots: []string{filepath.Dir(outHost)},
-		},
-	}
-
-	backend := executor.Docker{Bin: d.dockerBin}
-	prep, err := backend.Prepare(ctx, spec)
-	if err != nil {
-		return nil, &benchmark.InfraError{Op: op, Code: "DOCKER_PREPARE", Detail: "docker prepare failed", ExitCode: -1, Stderr: stderrBuf.String(), Err: err}
-	}
-	defer prep.Close(ctx)
-
-	res, err := prep.Run(ctx, nil)
-	if err != nil {
-		return nil, &benchmark.InfraError{Op: op, Code: "DOCKER_RUN", Detail: "docker run failed", ExitCode: -1, Stderr: stderrBuf.String(), Err: err}
-	}
-	if res.TimedOut {
-		return nil, &benchmark.InfraError{Op: op, Code: "TIMEOUT", Detail: "docker verifier timed out", ExitCode: res.ExitCode, TimedOut: true, Stderr: stderrBuf.String()}
-	}
-	if res.ExitCode != 0 {
-		return nil, &benchmark.InfraError{Op: op, Code: "EXIT", Detail: fmt.Sprintf("exited with %d", res.ExitCode), ExitCode: res.ExitCode, Stderr: stderrBuf.String()}
-	}
-	outObj, err := decodeVerifierOutput(m, stdoutBuf.Bytes())
-	if err != nil {
-		return nil, &benchmark.InfraError{Op: op, Code: "PROTOCOL", Detail: "invalid response", ExitCode: res.ExitCode, Stderr: stderrBuf.String(), Err: err}
-	}
-	return &benchmark.CallResult{
-		Op:       op,
-		Output:   outObj,
-		Stdout:   stdoutBuf.Bytes(),
-		Stderr:   stderrBuf.String(),
-		ExitCode: res.ExitCode,
-		Started:  res.Started,
-		Ended:    res.Ended,
-	}, nil
-}
-
-func decodeVerifierOutput(m *benchmark.Manifest, raw []byte) (map[string]any, error) {
-	v, err := identity.Decode(raw)
-	if err != nil {
-		return nil, err
-	}
-	obj, ok := v.(map[string]any)
-	if !ok {
-		return nil, errors.New("response must be a JSON object")
-	}
-	allowed := []string{"schema", "status", "score", "metrics", "evidence", "execution", "reason", "failure_class"}
-	for k := range obj {
-		if !slices.Contains(allowed, k) {
-			return nil, fmt.Errorf("unexpected response key %q", k)
-		}
-	}
-	if s, ok := obj["schema"].(json.Number); !ok || s.String() != "1" {
-		return nil, errors.New("response schema must be 1")
-	}
-	switch obj["status"] {
-	case "scored":
-		n, ok := obj["score"].(json.Number)
-		if !ok {
-			return nil, errors.New("scored response needs a numeric score")
-		}
-		f, err := n.Float64()
-		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < m.Score.Min || f > m.Score.Max {
-			return nil, fmt.Errorf("score %v out of bounds [%v, %v]", n, m.Score.Min, m.Score.Max)
-		}
-	case "invalid":
-		if _, hasScore := obj["score"]; hasScore {
-			return nil, errors.New("invalid response must not carry a score")
-		}
-	default:
-		return nil, errors.New("status must be scored or invalid")
-	}
-	return obj, nil
-}
-
 func verifyBenchmarkRemoteDescriptor(p *project.Project, pack *benchmark.Pack) error {
 	raw, err := os.ReadFile(filepath.Join(p.Root, p.Exam.Descriptor))
 	if err != nil {
@@ -1529,4 +1503,382 @@ func verifyBenchmarkRemoteDescriptor(p *project.Project, pack *benchmark.Pack) e
 		return errors.New("PLAN_CHANGED: public pack identity differs from signed exam descriptor")
 	}
 	return nil
+}
+
+func defaultBenchmarkSolverProductID(p *project.Project) string {
+	if p.Agent.Product != "" {
+		return p.Agent.Product
+	}
+	if p.FileProgram() {
+		return "hb-file-program"
+	}
+	if base := p.BenchmarkSolverBaseProduct(); base != "" {
+		return base
+	}
+	return "hb-program"
+}
+
+func solverProductIDs(p *project.Project) []string {
+	seen := map[string]bool{}
+	var out []string
+	def := defaultBenchmarkSolverProductID(p)
+	if def != "" {
+		seen[def] = true
+		out = append(out, def)
+	}
+	if p.Benchmark != nil {
+		for _, id := range slices.Sorted(maps.Keys(p.Benchmark.Products)) {
+			if !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+			}
+		}
+	}
+	return out
+}
+
+func validateBenchmarkEnvironmentsAndMatrix(p *project.Project, pack *benchmark.Pack) error {
+	if p.Benchmark == nil {
+		return nil
+	}
+	for id, ep := range p.Benchmark.Environments {
+		norm, err := ep.Normalized("benchmark.environments." + id)
+		if err != nil {
+			return err
+		}
+		if norm.IsContainer() {
+			if err := benchmark.ValidateLockedImageID(norm.ImageID, norm.ImageRef, "benchmark.environments."+id); err != nil {
+				return err
+			}
+			if err := benchmark.ValidateContainerWorkDir(norm.WorkDir); err != nil {
+				return err
+			}
+			if err := benchmark.ValidateContainerUser(norm.User); err != nil {
+				return err
+			}
+		}
+	}
+	for envID, prods := range p.Benchmark.Matrix {
+		_, inPack := pack.Catalog.Environments[envID]
+		_, inProj := p.Benchmark.Environments[envID]
+		if !inPack && !inProj {
+			return fmt.Errorf("BENCHMARK_CONFIG: benchmark.matrix.%s references undeclared environment", envID)
+		}
+		for prodID, mb := range prods {
+			label := fmt.Sprintf("benchmark.matrix.%s.%s", envID, prodID)
+			norm, err := mb.EnvironmentProfile.Normalized(label)
+			if err != nil {
+				return err
+			}
+			if norm.IsContainer() {
+				if err := benchmark.ValidateLockedImageID(norm.ImageID, norm.ImageRef, label); err != nil {
+					return err
+				}
+			}
+			for rName, sub := range map[string]*benchmark.EnvironmentProfile{"solver": mb.Solver, "developer": mb.Developer, "verifier": mb.Verifier} {
+				if sub == nil {
+					continue
+				}
+				subLabel := label + "." + rName
+				sNorm, err := sub.Normalized(subLabel)
+				if err != nil {
+					return err
+				}
+				if sNorm.IsContainer() {
+					if err := benchmark.ValidateLockedImageID(sNorm.ImageID, sNorm.ImageRef, subLabel); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func resolveAllExecutionProfileDigests(p *project.Project, pack *benchmark.Pack) (Object, map[string]string, error) {
+	prods := solverProductIDs(p)
+	byEnv := Object{}
+	verifierByEnv := map[string]string{}
+
+	for _, envID := range slices.Sorted(maps.Keys(pack.Catalog.Environments)) {
+		solverObj := Object{}
+		for _, prodID := range prods {
+			ep, err := resolveProjectExecutionProfile(p, pack, envID, prodID, "solver")
+			if err != nil {
+				return nil, nil, err
+			}
+			d, err := ep.Digest()
+			if err != nil {
+				return nil, nil, err
+			}
+			solverObj[prodID] = d
+		}
+		vProf, err := resolveProjectExecutionProfile(p, pack, envID, "verifier", "verifier")
+		if err != nil {
+			return nil, nil, err
+		}
+		vd, err := vProf.Digest()
+		if err != nil {
+			return nil, nil, err
+		}
+		verifierByEnv[envID] = vd
+		byEnv[envID] = Object{
+			"solver":   solverObj,
+			"verifier": vd,
+		}
+	}
+
+	devProf, err := resolveProjectExecutionProfile(p, pack, "", p.Developer.Product, "developer")
+	if err != nil {
+		return nil, nil, err
+	}
+	devDigest, err := devProf.Digest()
+	if err != nil {
+		return nil, nil, err
+	}
+	return Object{
+		"environments": byEnv,
+		"developer":    devDigest,
+	}, verifierByEnv, nil
+}
+
+func execProfileToEnv(ep benchmark.ExecutionProfile) benchmark.EnvironmentProfile {
+	return benchmark.EnvironmentProfile{
+		ID:         ep.Role,
+		Backend:    ep.Backend,
+		ImageRef:   ep.ImageRef,
+		ImageID:    ep.ImageID,
+		Platform:   ep.Platform,
+		WorkDir:    ep.WorkDir,
+		User:       ep.User,
+		Entrypoint: slices.Clone(ep.Entrypoint),
+		Env:        maps.Clone(ep.Env),
+		Mounts:     slices.Clone(ep.Mounts),
+		Network:    ep.Network,
+	}
+}
+
+func resolveProjectExecutionProfile(p *project.Project, pack *benchmark.Pack, envID, productID, role string) (benchmark.ExecutionProfile, error) {
+	switch role {
+	case "developer":
+		devProf, err := benchmark.ResolveRoleBaseExecutionProfile("developer", p.RoleConfig("developer"), "/work")
+		if err != nil {
+			return benchmark.ExecutionProfile{}, err
+		}
+		if productID == "" {
+			productID = p.Developer.Product
+		}
+		devProf.Product = productID
+		devProf.TaskEnvironment = envID
+		if envID != "" && p.Benchmark != nil && p.Benchmark.Matrix != nil {
+			if byProd, ok := p.Benchmark.Matrix[envID]; ok {
+				var ovs []benchmark.EnvironmentProfile
+				if mb, has := byProd["developer"]; has {
+					if ov, ok, mErr := mb.ForRole("developer"); mErr != nil {
+						return benchmark.ExecutionProfile{}, mErr
+					} else if ok {
+						ovs = append(ovs, ov)
+					}
+				}
+				if productID != "" && productID != "developer" {
+					if mb, has := byProd[productID]; has && mb.Developer != nil && !mb.Developer.IsEmpty() {
+						ovs = append(ovs, *mb.Developer)
+					}
+				}
+				if len(ovs) > 0 {
+					merged, rErr := benchmark.ResolveExecutionProfile(execProfileToEnv(devProf), benchmark.EnvironmentProfile{ID: productID, Backend: devProf.Backend}, "developer", ovs...)
+					if rErr != nil {
+						return benchmark.ExecutionProfile{}, rErr
+					}
+					merged.CPUs, merged.MemoryMiB, merged.PIDs = devProf.CPUs, devProf.MemoryMiB, devProf.PIDs
+					merged.TaskEnvironment = envID
+					return merged, nil
+				}
+			}
+		}
+		return devProf, nil
+
+	case "verifier":
+		vProf, err := benchmark.ResolveRoleBaseExecutionProfile("verifier", p.RoleConfig("verifier"), "/hb/adapter")
+		if err != nil {
+			return benchmark.ExecutionProfile{}, err
+		}
+		vProf.Product = "verifier"
+		vProf.TaskEnvironment = envID
+		if envID != "" {
+			catEnv, err := benchmark.ParseCatalogEnvironment(envID, pack.Catalog.Environments[envID])
+			if err != nil {
+				return benchmark.ExecutionProfile{}, err
+			}
+			var projEnv benchmark.EnvironmentProfile
+			if p.Benchmark != nil {
+				projEnv = p.Benchmark.Environments[envID]
+			}
+			taskEnv, err := benchmark.MergeTaskEnvironment(catEnv, projEnv)
+			if err != nil {
+				return benchmark.ExecutionProfile{}, err
+			}
+			if vProf.Backend == benchmark.BackendDocker && taskEnv.Platform != "" && vProf.Platform != "" && taskEnv.Platform != vProf.Platform {
+				return benchmark.ExecutionProfile{}, &benchmark.EnvironmentError{
+					Code:   benchmark.ErrCodeEnvironmentIncompatible,
+					Detail: fmt.Sprintf("verifier platform %q conflicts with task environment %q platform %q", vProf.Platform, envID, taskEnv.Platform),
+				}
+			}
+			if p.Benchmark != nil && p.Benchmark.Matrix != nil {
+				if byProd, ok := p.Benchmark.Matrix[envID]; ok {
+					var ovs []benchmark.EnvironmentProfile
+					if mb, has := byProd["verifier"]; has {
+						if ov, ok, mErr := mb.ForRole("verifier"); mErr != nil {
+							return benchmark.ExecutionProfile{}, mErr
+						} else if ok {
+							ovs = append(ovs, ov)
+						}
+					}
+					if productID != "" && productID != "verifier" {
+						if mb, has := byProd[productID]; has && mb.Verifier != nil && !mb.Verifier.IsEmpty() {
+							ovs = append(ovs, *mb.Verifier)
+						}
+					}
+					if len(ovs) > 0 {
+						merged, rErr := benchmark.ResolveExecutionProfile(execProfileToEnv(vProf), benchmark.EnvironmentProfile{ID: "verifier", Backend: vProf.Backend}, "verifier", ovs...)
+						if rErr != nil {
+							return benchmark.ExecutionProfile{}, rErr
+						}
+						merged.CPUs, merged.MemoryMiB, merged.PIDs = vProf.CPUs, vProf.MemoryMiB, vProf.PIDs
+						merged.TaskEnvironment = envID
+						return merged, nil
+					}
+				}
+			}
+		}
+		return vProf, nil
+
+	case "solver":
+		defID := defaultBenchmarkSolverProductID(p)
+		if productID == "" {
+			productID = defID
+		}
+		_, inBenchProds := p.Benchmark.Products[productID]
+		approved := inBenchProds ||
+			productID == defID ||
+			productID == p.Agent.Product ||
+			productID == p.BenchmarkSolverBaseProduct() ||
+			(p.FileProgram() && productID == "hb-file-program")
+		if !approved {
+			return benchmark.ExecutionProfile{}, fmt.Errorf("COMPARISON_INVALID: unapproved solver product %q", productID)
+		}
+
+		var taskEnv benchmark.EnvironmentProfile
+		if envID != "" {
+			catEnv, err := benchmark.ParseCatalogEnvironment(envID, pack.Catalog.Environments[envID])
+			if err != nil {
+				return benchmark.ExecutionProfile{}, err
+			}
+			var projEnv benchmark.EnvironmentProfile
+			if p.Benchmark != nil {
+				projEnv = p.Benchmark.Environments[envID]
+			}
+			taskEnv, err = benchmark.MergeTaskEnvironment(catEnv, projEnv)
+			if err != nil {
+				return benchmark.ExecutionProfile{}, err
+			}
+		}
+
+		roleCfg := p.RoleConfig("solver")
+		roleBackend := p.RoleBackend("solver")
+		productEnv := benchmark.EnvironmentProfile{ID: productID, Backend: roleBackend}
+		if roleCfg != nil {
+			productEnv.Platform = roleCfg.Platform
+			productEnv.WorkDir = roleCfg.WorkDir
+			productEnv.User = roleCfg.User
+			productEnv.Entrypoint = slices.Clone(roleCfg.Entrypoint)
+			productEnv.Env = maps.Clone(roleCfg.Env)
+			productEnv.Network = roleCfg.Network
+			if roleBackend == benchmark.BackendDocker {
+				productEnv.Image = roleCfg.Image
+				productEnv.ImageRef = roleCfg.ImageRef
+				productEnv.ImageID = roleCfg.ImageID
+			}
+		}
+		var err error
+		productEnv, err = productEnv.Normalized("runtime.solver")
+		if err != nil {
+			return benchmark.ExecutionProfile{}, err
+		}
+		if inBenchProds {
+			bp := p.Benchmark.Products[productID]
+			bpEnv := benchmark.EnvironmentProfile{
+				ID:         productID,
+				Image:      bp.Image,
+				ImageRef:   bp.ImageRef,
+				ImageID:    bp.ImageID,
+				Platform:   bp.Platform,
+				WorkDir:    bp.WorkDir,
+				User:       bp.User,
+				Entrypoint: bp.Entrypoint,
+				Env:        bp.Env,
+			}
+			productEnv, err = benchmark.MergeEnvironmentOverlay(productEnv, bpEnv, "benchmark.products."+productID)
+			if err != nil {
+				return benchmark.ExecutionProfile{}, err
+			}
+		}
+
+		var matrixOverrides []benchmark.EnvironmentProfile
+		if envID != "" && p.Benchmark != nil && p.Benchmark.Matrix != nil {
+			if byProd, ok := p.Benchmark.Matrix[envID]; ok {
+				if mb, has := byProd[productID]; has {
+					ov, ok, mErr := mb.ForRole("solver")
+					if mErr != nil {
+						return benchmark.ExecutionProfile{}, mErr
+					}
+					if ok {
+						matrixOverrides = append(matrixOverrides, ov)
+					}
+				} else if mb, has := byProd["solver"]; has {
+					ov, ok, mErr := mb.ForRole("solver")
+					if mErr != nil {
+						return benchmark.ExecutionProfile{}, mErr
+					}
+					if ok {
+						matrixOverrides = append(matrixOverrides, ov)
+					}
+				}
+			}
+		}
+
+		willUseDocker := taskEnv.Backend == benchmark.BackendDocker || productEnv.Backend == benchmark.BackendDocker
+		hasMatrixWD, hasMatrixUser := false, false
+		for _, ov := range matrixOverrides {
+			if ov.Backend == benchmark.BackendDocker || ov.IsContainer() {
+				willUseDocker = true
+			}
+			if ov.WorkDir != "" {
+				hasMatrixWD = true
+			}
+			if ov.User != "" {
+				hasMatrixUser = true
+			}
+		}
+		if willUseDocker {
+			if taskEnv.WorkDir == "" && productEnv.WorkDir == "" && !hasMatrixWD {
+				productEnv.WorkDir = "/work"
+			}
+			if taskEnv.User == "" && productEnv.User == "" && !hasMatrixUser {
+				productEnv.User = "1000:1000"
+			}
+		}
+
+		ep, err := benchmark.ResolveExecutionProfile(taskEnv, productEnv, "solver", matrixOverrides...)
+		if err != nil {
+			return benchmark.ExecutionProfile{}, err
+		}
+		if roleCfg != nil {
+			ep.CPUs, ep.MemoryMiB, ep.PIDs = roleCfg.CPUs, roleCfg.MemoryMiB, roleCfg.PIDs
+		}
+		return ep, nil
+
+	default:
+		return benchmark.ExecutionProfile{}, fmt.Errorf("RUNTIME_CONFIG: unknown role %q", role)
+	}
 }
