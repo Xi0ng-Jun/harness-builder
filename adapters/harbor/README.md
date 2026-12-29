@@ -1,58 +1,79 @@
 # Harbor External Process Benchmark Adapter (`adapters/harbor`)
 
 `adapters/harbor` is a standalone external process adapter package (`schema = 1`,
-`id = "harbor"`, `source = "official"`, `capabilities = ["workspace", "docker", "offline", "replayable"]`)
+`id = "harbor"`, `source = "adapted"`, `capabilities = ["workspace", "docker", "offline", "replayable"]`)
 for running containerized single-container Linux Harbor tasks under Harness Builder's
 Universal Benchmark Runtime without modifying `internal/harborimport` (which intentionally
 continues to refuse Docker tasks for native file-case conversion).
+
+> **Provenance (`source = "adapted"`)**: `./score` is Harness Builder's stdlib-only adapted
+> offline Harbor verifier runner. `./official` is the independent conformance oracle backed by
+> pinned upstream **`harbor==0.24.0`** (`harbor.models.task.task.Task`,
+> `harbor.verifier.verifier.Verifier`, `harbor.models.trial.paths.TrialPaths`, and
+> `harbor.trial.artifact_handler.ArtifactHandler`) operating directly on the untouched
+> `private/<task_id>/raw_task/` directory. `./official` never imports `harbor_spec.py`, never
+> reads `resolved_task.json`, and fails closed with `HARBOR_OFFICIAL_UNAVAILABLE` whenever
+> `harbor==0.24.0` is missing or mismatched.
+
+## Pinned `harbor==0.24.0` Official Oracle Requirement
+
+`./official` locates `harbor==0.24.0` via `HB_HARBOR_PYTHON`, `HARBOR_PYTHON`, or the current
+Python interpreter (`sys.executable`):
+
+```sh
+uv venv /tmp/hb-harbor024-venv
+uv pip install --python /tmp/hb-harbor024-venv/bin/python harbor==0.24.0
+HARBOR_PYTHON=/tmp/hb-harbor024-venv/bin/python python3 -B -m unittest discover -s adapters/harbor -p 'test_*.py' -v
+```
+
+If `harbor` cannot be imported or `harbor.__version__ != "0.24.0"`, `./official` exits non-zero
+with `{"error":{"code":"HARBOR_OFFICIAL_UNAVAILABLE","reason":"..."}}` on stderr.
+
+## `0700` Grader-Exclusive Scratch Isolation (No `0777` Bind Mounts)
+
+`prepare`, `score`, and `official` never use `0755`, `0777`, or `0666` host permissions and
+never bind-mount world-writable host directories into containers:
+
+- Every grading run allocates a `0700` subdirectory under `HB_GRADER_SCRATCH` (defaulting to
+  `/tmp/hbharbor-uid<uid>/`, verified `0700` and owned by `os.getuid()`).
+- All scratch subdirectories use `0700` and all staged files use `0600` (`mode & 0o077 == 0`
+  throughout the entire grading window).
+- Container execution uses `docker create` -> `docker cp` (workspace/artifacts & `/tests` IN)
+  -> `docker start -a` -> `docker cp` (`/logs/verifier` OUT into `0700` scratch) ->
+  `docker inspect` -> `docker rm -f`, supporting non-root container users (such as `agent` or
+  `1000:1000`) without relaxing host directory permissions.
+- The `execution` report returned by both `./score` and `./official` is populated strictly from
+  actual `docker inspect` output (`Image`, `Config.WorkingDir`, `Config.User`,
+  `Config.Entrypoint`, `Config.Cmd`, `Config.Env`, `HostConfig.NetworkMode`).
 
 ## Prebuilt Image Lock Requirement (`images.lock.json`)
 
 To preserve deterministic offline execution and read-only `plan` previews, `adapters/harbor`
 **never** invokes `docker build` or `docker pull` during `prepare`, `score`, or `official`.
-Every containerized Harbor task must resolve to an immutable `sha256:<64hex>` image ID via:
+Every containerized Harbor task (including separate verifier `tests/Dockerfile` images) must
+resolve to an immutable `sha256:<64hex>` image ID via `images.lock.json` (or digest-pinned
+`docker_image = "repo/img@sha256:<64hex>"` when no `Dockerfile` is present).
 
-1. An `images.lock.json` file alongside the Harbor task or dataset directory:
-   ```json
-   {
-     "schema": 1,
-     "images": {
-       "hello-container": {
-         "docker_image": "local/harbor-hello-container:1.0",
-         "image_id": "sha256:...",
-         "platform": "linux/amd64",
-         "dockerfile_sha256": "<sha256 of environment/Dockerfile>"
-       }
-     }
-   }
-   ```
-   When `environment/Dockerfile` is present, `prepare` verifies `dockerfile_sha256` against the
-   exact bytes of `environment/Dockerfile` and fails closed on mismatch (`HARBOR_REFUSED_IMAGE_UNLOCKED`).
-2. Or, for tasks without a `Dockerfile`, a digest-pinned `docker_image = "repo/img@sha256:<64hex>"` in `task.toml`.
+## Upstream Acceptance Fixtures vs Synthetic Unit Fixture
 
-Operators assemble and pre-load images out of band before running `bench check` or trials:
-
-```sh
-docker build -t local/harbor-hello-container:1.0 adapters/harbor/testdata/hello-container/environment
-docker image inspect --format '{{.Id}}' local/harbor-hello-container:1.0
-```
+- `testdata/upstream/`: **4 real upstream Apache-2.0 Harbor tasks** ingested verbatim from
+  `https://github.com/harbor-framework/harbor/tree/main/examples/tasks/` (`hello-workdir`,
+  `hello-user`, `environment-env-single`, `secure-python-worker`), with provenance in
+  [`testdata/upstream/UPSTREAM.md`](testdata/upstream/UPSTREAM.md) and locked digests in
+  `testdata/upstream/images.lock.json`.
+- `testdata/hello-container/`: **Synthetic non-acceptance** fixture (`acceptance = false`, see
+  `SYNTHETIC_NON_ACCEPTANCE.md`) retained strictly for negative capability-refusal unit tests
+  and local CLI harness smoke tests.
 
 ## Supported vs Explicitly Refused Harbor Capabilities
 
 | Capability | Status | Details / Refusal Code |
 |---|---|---|
-| Standard Harbor directories (`task.toml`, `instruction.md`, `environment/`, `tests/`, `solution/`) | **Supported** | Prepared into sealed `catalog.json` + public/private split trees |
-| Container `docker_image`, `workdir`, `user`, static `env`, CPU/memory/timeout limits | **Supported** | Enforced via `docker run --pull=never --network none --workdir ... --user ...` |
+| Standard Harbor directories (`task.toml`, `instruction.md`, `environment/`, `tests/`, `solution/`, `shared` & `separate` verifier modes) | **Supported** | Prepared into sealed `catalog.json` + untouched `private/<id>/raw_task/` + `image_pin.json` |
+| `Dockerfile` & `task.toml` `WORKDIR`, `ENTRYPOINT`, `USER`, static/templated `env`, `artifacts`, CPU/memory/timeout limits | **Supported** | Executed via `docker create/cp/start/inspect/rm` and verified via `docker inspect` |
 | Official Harbor reward files (`/logs/verifier/reward.txt`, `/logs/verifier/reward.json`) | **Supported** | Validated in `[0.0, 1.0]`; missing/malformed reward raises verifier error (`infra_ok=false`), never silent `0.0` |
-| Patch submission capture & declared `artifacts` extraction | **Supported** | Preserves file additions, modifications, deletions, and executable bits |
-| Live internet (`allow_internet = true`, `allowed_hosts`, `mcp_servers`, `network_mode != "none"`) | **Refused** | `HARBOR_REFUSED_INTERNET` |
-| Multi-service Compose (`docker-compose.yml`, `services`, `sidecars`, `extra_hosts`) | **Refused** | `HARBOR_REFUSED_COMPOSE` |
+| Live internet (`allow_internet = true`, `allowed_hosts`, `mcp_servers`, explicit `network_mode != "no-network"`) | **Refused** | `HARBOR_REFUSED_INTERNET` |
+| Multi-service Compose (`docker-compose.yml`, `services`, `sidecars`, `extra_hosts`, `[[verifier.collect]]`) | **Refused** | `HARBOR_REFUSED_COMPOSE` |
 | Privileged containers (`privileged = true`, `docker_socket`, `cap_add`, `devices`, `pid_mode = "host"`) | **Refused** | `HARBOR_REFUSED_PRIVILEGED` |
 | Non-replayable state (`[[steps]]`, `replayable = false`, `external_state`, `live_judge`, host `volumes`, symlinks, non-Linux `os`) | **Refused** | `HARBOR_REFUSED_NON_REPLAYABLE` |
-| Unpinned tags or mismatched `Dockerfile` without `images.lock.json` | **Refused** | `HARBOR_REFUSED_IMAGE_UNLOCKED` |
-
-## Offline Unit Tests (Zero Docker Daemon Required)
-
-```sh
-python3 -B -m unittest discover -s adapters/harbor -p 'test_*.py'
-```
+| Unpinned tags or mismatched `Dockerfile` / `tests/Dockerfile` without `images.lock.json` | **Refused** | `HARBOR_REFUSED_IMAGE_UNLOCKED` |

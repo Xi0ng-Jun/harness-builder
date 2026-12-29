@@ -2,24 +2,34 @@
 """Prepare command for the standalone Harbor external process adapter."""
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True
+
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
+import shlex
 import shutil
 import subprocess
-import sys
-import tempfile
+
+os.umask(0o077)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harbor_spec import (  # noqa: E402
     HarborRefusalError,
     IDENT_RE,
     ResolvedHarborTask,
+    alloc_grader_run_dir,
     discover_harbor_tasks,
     load_image_locks,
     parse_and_validate_task,
+    stage_tree_0700,
     strict_json_loads,
+    tighten_tree_0700,
 )
 
 WORKSPACE_SKIP_NAMES = {
@@ -33,20 +43,59 @@ WORKSPACE_SKIP_NAMES = {
 }
 
 
-def _copy_regular(src: Path, dst: Path) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
+def _copy_regular(src: Path, dst: Path, *, force_exec: bool = False) -> None:
+    dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     shutil.copyfile(src, dst)
-    os.chmod(dst, 0o755 if (src.stat().st_mode & 0o111) else 0o644)
+    is_exec = force_exec or bool(src.stat().st_mode & 0o111)
+    os.chmod(dst, 0o700 if is_exec else 0o600)
 
 
-def _make_world_accessible(root: Path) -> None:
-    os.chmod(root, 0o777)
-    for cur, dirs, files in os.walk(root, followlinks=False):
-        for d in dirs:
-            os.chmod(Path(cur) / d, 0o777)
-        for f in files:
-            fp = Path(cur) / f
-            os.chmod(fp, 0o777 if (fp.stat().st_mode & 0o111) else 0o666)
+def _copy_tree(
+    src: Path,
+    dst: Path,
+    *,
+    skip_root_names: set[str] | None = None,
+    skip_rel_paths: set[str] | None = None,
+    exec_rel_paths: set[str] | None = None,
+) -> None:
+    dst.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(dst, 0o700)
+    for root, dirs, files in os.walk(src, followlinks=False):
+        rel = Path(root).relative_to(src)
+        dirs[:] = [
+            d for d in dirs
+            if d != "__pycache__" and not (rel == Path(".") and skip_root_names and d in skip_root_names)
+        ]
+        tdir = dst / rel
+        tdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(tdir, 0o700)
+        for fname in files:
+            if rel == Path(".") and skip_root_names and fname in skip_root_names:
+                continue
+            rel_posix = (rel / fname).as_posix() if rel != Path(".") else fname
+            if skip_rel_paths and rel_posix in skip_rel_paths:
+                continue
+            sp = Path(root) / fname
+            if sp.is_symlink() or not sp.is_file() or sp.stat().st_nlink != 1:
+                raise HarborRefusalError(
+                    "HARBOR_REFUSED_NON_REPLAYABLE",
+                    f"non-regular or hard-linked entry {sp}",
+                )
+            _copy_regular(sp, tdir / fname, force_exec=bool(exec_rel_paths and rel_posix in exec_rel_paths))
+
+
+def _materialize_no_solution_checks(ws_dir: Path, dest: Path, tid: str) -> dict[str, str]:
+    ref_dst = dest / "checks" / tid / "reference"
+    _copy_tree(ws_dir, ref_dst)
+    wrong_dst = dest / "checks" / tid / "wrong"
+    _copy_tree(ws_dir, wrong_dst)
+    marker = wrong_dst / ".harbor_wrong_sample"
+    marker.write_text("harbor-wrong-sample\n", encoding="utf-8")
+    os.chmod(marker, 0o600)
+    return {
+        "reference": f"checks/{tid}/reference",
+        "wrong": f"checks/{tid}/wrong",
+    }
 
 
 def _materialize_solution_checks(
@@ -58,17 +107,22 @@ def _materialize_solution_checks(
     tid = resolved.task_id
     solve_sh = (tdir / "solution" / "solve.sh").resolve(strict=True)
     sol_dir = solve_sh.parent
-    tmp_box = Path(tempfile.mkdtemp(prefix="hbharbor_prep_"))
-    os.chmod(tmp_box, 0o755)
+    run_dir = alloc_grader_run_dir("prep_")
     try:
-        ref_stage = tmp_box / "reference"
-        _copy_tree(ws_dir, ref_stage)
+        ref_stage = run_dir / "reference_in"
+        ws_execs = stage_tree_0700(ws_dir, ref_stage)
+        sol_stage = run_dir / "solution_in"
+        stage_tree_0700(sol_dir, sol_stage)
+        out_stage = run_dir / "reference_out"
+        out_stage.mkdir(mode=0o700)
+        logs_stage = run_dir / "agent_logs"
+        logs_stage.mkdir(mode=0o700)
 
         docker_bin = shutil.which("docker")
         use_docker = False
         if docker_bin:
             insp = subprocess.run(
-                [docker_bin, "image", "inspect", resolved.image_id],
+                [docker_bin, "image", "inspect", resolved.agent_image_id],
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -76,87 +130,131 @@ def _materialize_solution_checks(
             )
             use_docker = insp.returncode == 0
 
+        exec_after_solve: set[str] = set(ws_execs)
         if use_docker and docker_bin:
-            _make_world_accessible(ref_stage)
-            cmd = [
-                docker_bin, "run", "--rm", "--pull=never", "--network", "none",
-                "--workdir", resolved.workdir, "--user", resolved.user,
-                "--cpus", str(resolved.cpus), "--memory", f"{resolved.memory_mb}m",
-                "--pids-limit", "256", "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
-                "-e", f"HARBOR_WORKDIR={resolved.workdir}",
-                "--mount", f"type=bind,src={ref_stage},dst={resolved.workdir}",
-                "--mount", f"type=bind,src={sol_dir},dst=/solution,readonly",
+            cname = f"hb-harbor-prep-{secrets.token_hex(6)}"
+            awd = resolved.agent_workdir
+            chmod_parts = [shlex.quote("/solution/solve.sh")]
+            for rel_e in ws_execs:
+                chmod_parts.append(shlex.quote(f"{awd.rstrip('/')}/{rel_e}"))
+            shell_script = (
+                f"mkdir -p /logs/agent {shlex.quote(awd)} && "
+                f"(chmod +x {' '.join(chmod_parts)} 2>/dev/null || true) && "
+                "/solution/solve.sh && "
+                f"(cd {shlex.quote(awd)} && find . -maxdepth 4 -type f -perm /111 > /logs/agent/.hb_exec_list 2>/dev/null || true)"
+            )
+            create_cmd = [
+                docker_bin,
+                "create",
+                "--pull=never",
+                "--network",
+                "none",
+                "--name",
+                cname,
+                "--platform",
+                resolved.agent_platform,
             ]
-            for k, v in sorted(resolved.env.items()):
-                cmd.extend(["-e", f"{k}={v}"])
-            cmd.extend([resolved.image_id, "/bin/sh", "/solution/solve.sh"])
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=resolved.timeout_sec, check=False)
+            if awd and awd != "/":
+                create_cmd.extend(["--workdir", awd])
+            if resolved.agent_user:
+                create_cmd.extend(["--user", resolved.agent_user])
+            create_cmd.extend(["-e", f"HARBOR_WORKDIR={awd}"])
+            for k, v in sorted(resolved.agent_env.items()):
+                create_cmd.extend(["-e", f"{k}={v}"])
+            create_cmd.extend([resolved.agent_image_id, "/bin/sh", "-c", shell_script])
+
+            cproc = subprocess.run(create_cmd, capture_output=True, text=True, timeout=30, check=False)
+            if cproc.returncode != 0:
+                raise RuntimeError(f"docker create failed for {tid} solution: {cproc.stderr.strip()}")
+            cid = cproc.stdout.strip()
+            try:
+                if any(ref_stage.iterdir()):
+                    subprocess.run([docker_bin, "cp", f"{ref_stage}/.", f"{cid}:{awd}"], capture_output=True, text=True, check=True)
+                subprocess.run([docker_bin, "cp", f"{sol_stage}/.", f"{cid}:/solution"], capture_output=True, text=True, check=True)
+                proc = subprocess.run([docker_bin, "start", "-a", cid], capture_output=True, text=True, timeout=resolved.timeout_sec, check=False)
+                if proc.returncode != 0:
+                    raise RuntimeError(f"solution/solve.sh failed for {tid} (rc={proc.returncode}): {proc.stderr.strip()}")
+                subprocess.run([docker_bin, "cp", f"{cid}:{awd}/.", str(out_stage)], capture_output=True, text=True, check=True)
+                tighten_tree_0700(out_stage)
+                subprocess.run([docker_bin, "cp", f"{cid}:/logs/agent/.", str(logs_stage)], capture_output=True, text=True, check=False)
+                tighten_tree_0700(logs_stage)
+                elist_file = logs_stage / ".hb_exec_list"
+                if elist_file.is_file():
+                    for ln in elist_file.read_text(encoding="utf-8").splitlines():
+                        cleaned = ln.strip().removeprefix("./")
+                        if cleaned:
+                            exec_after_solve.add(cleaned)
+            finally:
+                subprocess.run([docker_bin, "rm", "-f", cid], capture_output=True, text=True, check=False)
         else:
+            _copy_tree(ws_dir, out_stage)
             clean_env = {
                 "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-                "HOME": str(tmp_box),
-                "TMPDIR": str(tmp_box),
+                "HOME": str(run_dir),
+                "TMPDIR": str(run_dir),
                 "LANG": "C.UTF-8",
                 "LC_ALL": "C.UTF-8",
-                "HARBOR_WORKDIR": str(ref_stage),
+                "HARBOR_WORKDIR": str(out_stage),
             }
-            clean_env.update(resolved.env)
+            clean_env.update(resolved.agent_env)
             proc = subprocess.run(
                 ["/bin/sh", str(solve_sh)],
-                cwd=str(ref_stage),
+                cwd=str(out_stage),
                 env=clean_env,
                 capture_output=True,
                 text=True,
                 timeout=resolved.timeout_sec,
                 check=False,
             )
-        if proc.returncode != 0:
-            raise RuntimeError(f"solution/solve.sh failed for {tid} (rc={proc.returncode}): {proc.stderr.strip()}")
+            if proc.returncode != 0:
+                raise RuntimeError(f"solution/solve.sh failed for {tid} (rc={proc.returncode}): {proc.stderr.strip()}")
+            for cur, _, files in os.walk(out_stage, followlinks=False):
+                rel_d = Path(cur).relative_to(out_stage)
+                for fn in files:
+                    fp = Path(cur) / fn
+                    if fp.stat().st_mode & 0o111:
+                        exec_after_solve.add((rel_d / fn).as_posix() if rel_d != Path(".") else fn)
+            tighten_tree_0700(out_stage)
 
         ref_dst = dest / "checks" / tid / "reference"
-        _copy_tree(ref_stage, ref_dst)
+        _copy_tree(out_stage, ref_dst, exec_rel_paths=exec_after_solve)
 
         wrong_dst = dest / "checks" / tid / "wrong"
-        _copy_tree(ws_dir, wrong_dst)
+        _copy_tree(ws_dir, wrong_dst, exec_rel_paths=set(ws_execs))
         for cur, _, files in os.walk(ref_dst, followlinks=False):
             rel_dir = Path(cur).relative_to(ref_dst)
             for fname in files:
                 rel_file = rel_dir / fname
                 if not (ws_dir / rel_file).exists():
                     wtarget = wrong_dst / rel_file
-                    wtarget.parent.mkdir(parents=True, exist_ok=True)
+                    wtarget.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     wtarget.write_text("HARBOR_WRONG_SAMPLE\n", encoding="utf-8")
-                    os.chmod(wtarget, 0o644)
+                    os.chmod(wtarget, 0o600)
         marker = wrong_dst / ".harbor_wrong_sample"
         marker.write_text("harbor-wrong-sample\n", encoding="utf-8")
-        os.chmod(marker, 0o644)
+        os.chmod(marker, 0o600)
         return {
             "reference": f"checks/{tid}/reference",
             "wrong": f"checks/{tid}/wrong",
         }
     finally:
-        shutil.rmtree(tmp_box, ignore_errors=True)
+        shutil.rmtree(run_dir, ignore_errors=True)
 
 
-def _copy_tree(src: Path, dst: Path, *, skip_root_names: set[str] | None = None) -> None:
-    dst.mkdir(parents=True, exist_ok=True)
-    for root, dirs, files in os.walk(src, followlinks=False):
-        rel = Path(root).relative_to(src)
-        dirs[:] = [
-            d for d in dirs
-            if d != "__pycache__" and not (rel == Path(".") and skip_root_names and d in skip_root_names)
-        ]
-        (dst / rel).mkdir(parents=True, exist_ok=True)
-        for fname in files:
-            if rel == Path(".") and skip_root_names and fname in skip_root_names:
-                continue
-            sp = Path(root) / fname
-            if sp.is_symlink() or not sp.is_file() or sp.stat().st_nlink != 1:
-                raise HarborRefusalError(
-                    "HARBOR_REFUSED_NON_REPLAYABLE",
-                    f"non-regular or hard-linked entry {sp}",
-                )
-            _copy_regular(sp, dst / rel / fname)
+def _env_profile_key(resolved: ResolvedHarborTask) -> str:
+    payload = json.dumps(
+        {
+            "image_id": resolved.image_id,
+            "platform": resolved.platform,
+            "workdir": resolved.workdir,
+            "user": resolved.user,
+            "entrypoint": resolved.entrypoint,
+            "env": resolved.env,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return "env-" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 def main() -> int:
@@ -176,28 +274,73 @@ def main() -> int:
     for tdir in task_dirs:
         resolved = parse_and_validate_task(tdir, locks)
         tid = resolved.task_id
-        env_key = f"img-{resolved.image_id.split(':', 1)[1][:16]}"
-        environments[env_key] = {
+        env_key = _env_profile_key(resolved)
+        env_decl: dict[str, object] = {
             "backend": "docker",
             "docker_image": resolved.docker_image,
             "image_id": resolved.image_id,
             "platform": resolved.platform,
             "workdir": resolved.workdir,
             "user": resolved.user,
+            "environment_mode": resolved.environment_mode,
             "network": "none",
         }
+        if resolved.entrypoint:
+            env_decl["entrypoint"] = resolved.entrypoint
+        if resolved.env:
+            env_decl["env"] = resolved.env
+        environments[env_key] = env_decl
 
         pub_dir = dest / "tasks" / tid
         ws_dir = pub_dir / "workspace"
-        ws_dir.mkdir(parents=True, exist_ok=True)
+        ws_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(ws_dir, 0o700)
         _copy_regular(tdir / "instruction.md", pub_dir / "instruction.md")
 
         env_src = tdir / "environment"
         if env_src.is_dir():
-            _copy_tree(env_src, ws_dir, skip_root_names=WORKSPACE_SKIP_NAMES)
+            _copy_tree(
+                env_src,
+                ws_dir,
+                skip_root_names=WORKSPACE_SKIP_NAMES,
+                skip_rel_paths=set(resolved.non_workspace_env_files),
+            )
 
         priv_dir = dest / "private" / tid
-        priv_dir.mkdir(parents=True, exist_ok=True)
+        priv_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(priv_dir, 0o700)
+
+        # Untouched verbatim upstream task directory for the genuine Harbor 0.24.0 official oracle
+        _copy_tree(tdir, priv_dir / "raw_task")
+
+        # Pure offline prebuilt image pin mapping (zero pre-parsed execution config)
+        pin_path = priv_dir / "image_pin.json"
+        pin_path.write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "task_id": tid,
+                    "agent": {
+                        "docker_image": resolved.agent_docker_image,
+                        "image_id": resolved.agent_image_id,
+                        "platform": resolved.agent_platform,
+                        "dockerfile_sha256": resolved.agent_dockerfile_sha256,
+                    },
+                    "verifier": {
+                        "docker_image": resolved.docker_image,
+                        "image_id": resolved.image_id,
+                        "platform": resolved.platform,
+                        "dockerfile_sha256": resolved.dockerfile_sha256,
+                    },
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(pin_path, 0o600)
+
+        # Adapted runner metadata consumed exclusively by ./score (never by ./official)
         _copy_regular(tdir / "task.toml", priv_dir / "task.toml")
         _copy_tree(tdir / "tests", priv_dir / "tests")
         if (tdir / "solution").is_dir():
@@ -205,7 +348,8 @@ def main() -> int:
         if (env_src / "Dockerfile").is_file():
             _copy_regular(env_src / "Dockerfile", priv_dir / "Dockerfile")
 
-        (priv_dir / "resolved_task.json").write_text(
+        res_path = priv_dir / "resolved_task.json"
+        res_path.write_text(
             json.dumps(
                 {
                     "schema": 1,
@@ -214,20 +358,33 @@ def main() -> int:
                     "image_id": resolved.image_id,
                     "platform": resolved.platform,
                     "workdir": resolved.workdir,
+                    "dockerfile_workdir": resolved.dockerfile_workdir,
                     "user": resolved.user,
+                    "entrypoint": resolved.entrypoint,
+                    "dockerfile_entrypoint": resolved.dockerfile_entrypoint,
+                    "environment_mode": resolved.environment_mode,
+                    "network_mode": resolved.network_mode,
                     "cpus": resolved.cpus,
                     "memory_mb": resolved.memory_mb,
                     "timeout_sec": resolved.timeout_sec,
                     "env": resolved.env,
                     "verifier_argv": resolved.verifier_argv,
                     "artifacts": resolved.artifacts,
+                    "artifact_targets": resolved.artifact_targets,
                     "dockerfile_sha256": resolved.dockerfile_sha256,
+                    "agent_docker_image": resolved.agent_docker_image,
+                    "agent_image_id": resolved.agent_image_id,
+                    "agent_platform": resolved.agent_platform,
+                    "agent_workdir": resolved.agent_workdir,
+                    "agent_user": resolved.agent_user,
+                    "agent_dockerfile_sha256": resolved.agent_dockerfile_sha256,
                 },
                 indent=2,
             )
             + "\n",
             encoding="utf-8",
         )
+        os.chmod(res_path, 0o600)
 
         entry: dict[str, object] = {
             "id": tid,
@@ -251,6 +408,8 @@ def main() -> int:
             }
         elif (tdir / "solution" / "solve.sh").is_file():
             entry["checks"] = _materialize_solution_checks(tdir, ws_dir, dest, resolved)
+        else:
+            entry["checks"] = _materialize_no_solution_checks(ws_dir, dest, tid)
         catalog_tasks.append(entry)
 
     raw_ds_name = re.sub(r"[^A-Za-z0-9._-]+", "-", source.name).strip("-") or "harbor-pack"
@@ -263,7 +422,9 @@ def main() -> int:
         "environments": environments,
         "tasks": catalog_tasks,
     }
-    (dest / "catalog.json").write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
+    cat_path = dest / "catalog.json"
+    cat_path.write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
+    os.chmod(cat_path, 0o600)
     sys.stdout.write(json.dumps({"schema": 1, "catalog": "catalog.json"}, separators=(",", ":")))
     return 0
 

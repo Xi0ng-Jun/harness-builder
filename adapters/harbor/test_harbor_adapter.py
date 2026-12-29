@@ -1,18 +1,41 @@
-"""Offline stdlib unittest suite for adapters/harbor (no Docker daemon required)."""
+"""Offline stdlib unittest suite for adapters/harbor (no Docker daemon required).
+
+Covers:
+1. Static provenance & permission invariants (`source = "adapted"`, `official` AST isolation, zero 0755/0777/0666).
+2. Capability refusal gates, strict JSON parsing, and Harbor reward file validation.
+3. Fail-closed `HARBOR_OFFICIAL_UNAVAILABLE` when `harbor==0.24.0` is absent or wrong version.
+4. All 4 real upstream Apache-2.0 Harbor tasks (`hello-workdir`, `hello-user`,
+   `environment-env-single`, `secure-python-worker`) end-to-end through `prepare`,
+   `score`, and genuine `harbor==0.24.0` `official` oracle, with mid-grading `0700`/`0600`
+   (`mode & 0o077 == 0`) scratch assertions via `testdata/fake_docker.py`.
+5. Deliberate `workdir`, `entrypoint`, and `env` mutation detection between `score` and `official`.
+"""
 from __future__ import annotations
 
+import sys
+
+sys.dont_write_bytecode = True
+
+import ast
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import subprocess
-import sys
 import tempfile
+import tomllib
 import unittest
 
 ADAPTER_DIR = Path(__file__).resolve().parent
-FIXTURE_DIR = ADAPTER_DIR / "testdata" / "hello-container"
+TESTDATA_DIR = ADAPTER_DIR / "testdata"
+UPSTREAM_DIR = TESTDATA_DIR / "upstream"
+SYNTHETIC_FIXTURE_DIR = TESTDATA_DIR / "hello-container"
+FAKE_DOCKER_PY = TESTDATA_DIR / "fake_docker.py"
+DEFAULT_HARBOR_PYTHON = os.environ.get("HB_HARBOR_PYTHON") or os.environ.get("HARBOR_PYTHON") or "/tmp/hb-harbor024-venv/bin/python"
+
 if str(ADAPTER_DIR) not in sys.path:
     sys.path.insert(0, str(ADAPTER_DIR))
 
@@ -20,9 +43,9 @@ import harbor_spec  # noqa: E402
 from harbor_spec import HarborRefusalError  # noqa: E402
 
 
-def _copy_fixture(dst: Path) -> Path:
+def _copy_synthetic_fixture(dst: Path) -> Path:
     task_dst = dst / "hello-container"
-    shutil.copytree(FIXTURE_DIR, task_dst, symlinks=False)
+    shutil.copytree(SYNTHETIC_FIXTURE_DIR, task_dst, symlinks=False)
     return task_dst
 
 
@@ -43,29 +66,489 @@ def _refresh_lock(task_dir: Path) -> None:
     (task_dir / "images.lock.json").write_text(json.dumps(lock, indent=2) + "\n", encoding="utf-8")
 
 
+def _install_fake_docker_bin(bin_dir: Path) -> None:
+    bin_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    wrapper = bin_dir / "docker"
+    wrapper.write_text(
+        f"#!/bin/sh\nexec {sys.executable} -B {str(FAKE_DOCKER_PY)!r} \"$@\"\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o700)
+
+
+def _normalize_execution(exec_doc: dict[str, object]) -> dict[str, object]:
+    norm = json.loads(json.dumps(exec_doc))
+    for svc in norm.get("services", []):
+        cname = str(svc.get("container", ""))
+        if cname.startswith("hb-harbor-"):
+            svc["container"] = "hb-harbor-<random>"
+    return norm
+
+
+def _compare_score_vs_oracle(score_resp: dict[str, object], oracle_resp: dict[str, object]) -> list[str]:
+    diffs: list[str] = []
+    if abs(float(score_resp["score"]) - float(oracle_resp["score"])) > 1e-6:  # type: ignore[arg-type]
+        diffs.append(f"score: {score_resp['score']} != {oracle_resp['score']}")
+    if score_resp.get("failure_class") != oracle_resp.get("failure_class"):
+        diffs.append(f"failure_class: {score_resp.get('failure_class')} != {oracle_resp.get('failure_class')}")
+    se = _normalize_execution(score_resp["execution"])  # type: ignore[arg-type]
+    oe = _normalize_execution(oracle_resp["execution"])  # type: ignore[arg-type]
+    for field in ("cwd", "entrypoint", "env", "mounts", "image_id", "services"):
+        if se.get(field) != oe.get(field):
+            diffs.append(f"execution.{field}: {se.get(field)!r} != {oe.get(field)!r}")
+    return diffs
+
+
+class TestHarborStaticProvenanceAndPermissions(unittest.TestCase):
+    def test_adapter_toml_declares_adapted_source(self) -> None:
+        doc = tomllib.loads((ADAPTER_DIR / "adapter.toml").read_text(encoding="utf-8"))
+        self.assertEqual(doc.get("source"), "adapted", "adapters/harbor must declare source = 'adapted', never 'official'")
+
+    def test_official_oracle_isolation_from_harbor_spec_and_resolved_task(self) -> None:
+        src = (ADAPTER_DIR / "official").read_text(encoding="utf-8")
+        tree = ast.parse(src, filename="official")
+        imported_modules: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported_modules.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported_modules.add(node.module.split(".")[0])
+        self.assertNotIn("harbor_spec", imported_modules)
+        self.assertNotIn("harbor_spec", src)
+        self.assertNotIn("resolved_task.json", src)
+        self.assertIn("harbor", imported_modules)
+        self.assertIn("0.24.0", src)
+        self.assertIn("HARBOR_OFFICIAL_UNAVAILABLE", src)
+
+    def test_zero_group_or_world_chmod_literals_in_adapter_runners(self) -> None:
+        forbidden_octal = {0o755, 0o777, 0o666, 0o644}
+        bad_text_re = re.compile(r"\b0o?(?:755|777|666|644)\b")
+        for rel in ("prepare", "score", "official", "harbor_spec.py"):
+            path = ADAPTER_DIR / rel
+            src = path.read_text(encoding="utf-8")
+            self.assertIsNone(
+                bad_text_re.search(src),
+                f"{rel} contains forbidden group/world permission literal: {bad_text_re.search(src)}",
+            )
+            tree = ast.parse(src, filename=rel)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    fn_name = ""
+                    if isinstance(node.func, ast.Attribute):
+                        fn_name = node.func.attr
+                    elif isinstance(node.func, ast.Name):
+                        fn_name = node.func.id
+                    if fn_name in ("chmod", "mkdir", "makedirs"):
+                        for arg in [*node.args, *(kw.value for kw in node.keywords)]:
+                            if isinstance(arg, ast.Constant) and isinstance(arg.value, int):
+                                self.assertNotIn(arg.value, forbidden_octal, f"{rel} uses forbidden mode {oct(arg.value)}")
+
+    def test_upstream_fixtures_present_with_provenance_and_synthetic_demoted(self) -> None:
+        self.assertTrue((UPSTREAM_DIR / "UPSTREAM.md").is_file())
+        self.assertTrue((UPSTREAM_DIR / "images.lock.json").is_file())
+        expected_files = [
+            "hello-workdir/task.toml",
+            "hello-workdir/environment/Dockerfile",
+            "hello-workdir/solution/solve.sh",
+            "hello-workdir/tests/test.sh",
+            "hello-user/task.toml",
+            "hello-user/environment/Dockerfile",
+            "hello-user/solution/solve.sh",
+            "hello-user/tests/test.sh",
+            "environment-env-single/task.toml",
+            "environment-env-single/environment/Dockerfile",
+            "environment-env-single/environment/entrypoint.sh",
+            "environment-env-single/tests/test.sh",
+            "secure-python-worker/task.toml",
+            "secure-python-worker/environment/Dockerfile",
+            "secure-python-worker/environment/solution.py",
+            "secure-python-worker/solution/solve.sh",
+            "secure-python-worker/tests/Dockerfile",
+            "secure-python-worker/tests/check.py",
+            "secure-python-worker/tests/test.sh",
+        ]
+        for rel in expected_files:
+            self.assertTrue((UPSTREAM_DIR / rel).is_file(), f"missing upstream task file {rel}")
+        self.assertTrue((SYNTHETIC_FIXTURE_DIR / "SYNTHETIC_NON_ACCEPTANCE.md").is_file())
+        synth_toml = tomllib.loads((SYNTHETIC_FIXTURE_DIR / "task.toml").read_text(encoding="utf-8"))
+        self.assertIs(synth_toml["metadata"].get("acceptance"), False)
+
+
+class TestOfficialHarborOracleFailClosed(unittest.TestCase):
+    def test_official_fails_closed_when_harbor_024_missing_or_wrong_version(self) -> None:
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            os.chmod(td, 0o700)
+            req_payload = json.dumps({
+                "schema": 1,
+                "op": "oracle",
+                "task_id": "hello-workdir",
+                "base": str(td),
+                "submission": str(td),
+                "private": str(td),
+                "output": str(td / "out"),
+            })
+
+            # Case A: interpreter lacking `harbor` package
+            no_harbor_py = td / "no_harbor_py.sh"
+            no_harbor_py.write_text(f"#!/bin/sh\nexec {sys.executable} -B -S \"$@\"\n", encoding="utf-8")
+            no_harbor_py.chmod(0o700)
+            env_missing = dict(os.environ, HARBOR_PYTHON=str(no_harbor_py), HB_GRADER_SCRATCH=str(td / "scratch_a"))
+            env_missing.pop("HB_HARBOR_PYTHON", None)
+            env_missing.pop("_HB_HARBOR_REEXEC", None)
+            proc_missing = subprocess.run(
+                [sys.executable, "-B", str(ADAPTER_DIR / "official")],
+                input=req_payload,
+                env=env_missing,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc_missing.returncode, 0)
+            err_missing = harbor_spec.strict_json_loads(proc_missing.stderr.strip())
+            self.assertEqual(err_missing["error"]["code"], "HARBOR_OFFICIAL_UNAVAILABLE")
+
+            # Case B: wrong harbor.__version__ (e.g. 0.23.0)
+            fake_pkg = td / "fake_site" / "harbor"
+            fake_pkg.mkdir(mode=0o700, parents=True)
+            (fake_pkg / "__init__.py").write_text('__version__ = "0.23.0"\n', encoding="utf-8")
+            wrong_ver_py = td / "wrong_ver_py.sh"
+            wrong_ver_py.write_text(
+                f"#!/bin/sh\nPYTHONPATH={str(td / 'fake_site')!r} exec {sys.executable} -B \"$@\"\n",
+                encoding="utf-8",
+            )
+            wrong_ver_py.chmod(0o700)
+            env_wrong = dict(os.environ, HARBOR_PYTHON=str(wrong_ver_py), HB_GRADER_SCRATCH=str(td / "scratch_b"))
+            env_wrong.pop("HB_HARBOR_PYTHON", None)
+            env_wrong.pop("_HB_HARBOR_REEXEC", None)
+            proc_wrong = subprocess.run(
+                [sys.executable, "-B", str(ADAPTER_DIR / "official")],
+                input=req_payload,
+                env=env_wrong,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc_wrong.returncode, 0)
+            err_wrong = harbor_spec.strict_json_loads(proc_wrong.stderr.strip())
+            self.assertEqual(err_wrong["error"]["code"], "HARBOR_OFFICIAL_UNAVAILABLE")
+
+
+class TestUpstreamTasksConformanceAnd0700Isolation(unittest.TestCase):
+    def _run_adapter_op(
+        self,
+        prog: str,
+        payload: dict[str, object],
+        env: dict[str, str],
+    ) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(ADAPTER_DIR / prog)],
+            input=json.dumps(payload),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"{prog} failed (rc={proc.returncode}): stderr={proc.stderr}")
+        return proc, harbor_spec.strict_json_loads(proc.stdout)
+
+    def test_all_four_upstream_tasks_agree_and_enforce_0700_mid_grading(self) -> None:
+        self.assertTrue(
+            Path(DEFAULT_HARBOR_PYTHON).is_file(),
+            f"Harbor 0.24.0 python venv required at {DEFAULT_HARBOR_PYTHON}",
+        )
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            os.chmod(td, 0o700)
+            fake_bin = td / "bin"
+            _install_fake_docker_bin(fake_bin)
+            state_dir = td / "docker_state"
+            state_dir.mkdir(mode=0o700)
+            scratch_dir = td / "grader_scratch"
+            audit_log = td / "perm_audit.jsonl"
+            dest_data = td / "prepared_upstream"
+            dest_data.mkdir(mode=0o700)
+
+            env = dict(
+                os.environ,
+                PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+                FAKE_DOCKER_STATE_DIR=str(state_dir),
+                FAKE_DOCKER_AUDIT_LOG=str(audit_log),
+                HB_GRADER_SCRATCH=str(scratch_dir),
+                HARBOR_PYTHON=DEFAULT_HARBOR_PYTHON,
+            )
+            env.pop("_HB_HARBOR_REEXEC", None)
+
+            _, prep_out = self._run_adapter_op(
+                "prepare",
+                {"schema": 1, "op": "prepare", "source": str(UPSTREAM_DIR), "dest": str(dest_data)},
+                env,
+            )
+            self.assertEqual(prep_out, {"schema": 1, "catalog": "catalog.json"})
+
+            catalog = harbor_spec.strict_json_loads((dest_data / "catalog.json").read_text(encoding="utf-8"))
+            task_ids = [str(t["id"]) for t in catalog["tasks"]]  # type: ignore[index]
+            self.assertEqual(
+                task_ids,
+                ["environment-env-single", "hello-user", "hello-workdir", "secure-python-worker"],
+            )
+            upstream_locks = harbor_spec.strict_json_loads((UPSTREAM_DIR / "images.lock.json").read_text(encoding="utf-8"))["images"]  # type: ignore[index]
+
+            for tid in task_ids:
+                priv = dest_data / "private" / tid
+                self.assertTrue((priv / "raw_task" / "task.toml").is_file(), f"{tid} missing untouched raw_task/task.toml")
+                self.assertEqual(
+                    (priv / "raw_task" / "task.toml").read_bytes(),
+                    (UPSTREAM_DIR / tid / "task.toml").read_bytes(),
+                )
+                self.assertTrue((priv / "image_pin.json").is_file(), f"{tid} missing image_pin.json")
+                pin_doc = harbor_spec.strict_json_loads((priv / "image_pin.json").read_text(encoding="utf-8"))
+                self.assertNotIn("workdir", pin_doc)
+                self.assertNotIn("verifier_argv", pin_doc)
+
+                ws_base = dest_data / "tasks" / tid / "workspace"
+                ws_ref = dest_data / "checks" / tid / "reference"
+                ws_wrong = dest_data / "checks" / tid / "wrong"
+
+                # Reference sample must score 1.0 on BOTH score and official, with identical docker inspect execution!
+                _, s_ref = self._run_adapter_op(
+                    "score",
+                    {"schema": 1, "op": "score", "task_id": tid, "base": str(ws_base), "submission": str(ws_ref), "private": str(priv), "output": str(td / f"out_{tid}_s_ref")},
+                    env,
+                )
+                _, o_ref = self._run_adapter_op(
+                    "official",
+                    {"schema": 1, "op": "oracle", "task_id": tid, "base": str(ws_base), "submission": str(ws_ref), "private": str(priv), "output": str(td / f"out_{tid}_o_ref")},
+                    env,
+                )
+                self.assertEqual(s_ref["score"], 1.0, f"{tid} score reference != 1.0: {s_ref}")
+                self.assertEqual(o_ref["score"], 1.0, f"{tid} official reference != 1.0: {o_ref}")
+                self.assertEqual(_compare_score_vs_oracle(s_ref, o_ref), [], f"{tid} conformance diff on reference")
+
+                exec_doc = s_ref["execution"]  # type: ignore[assignment]
+                if tid == "hello-workdir":
+                    self.assertEqual(exec_doc["cwd"], "/custom-workdir")  # type: ignore[index]
+                elif tid == "hello-user":
+                    self.assertEqual(exec_doc["cwd"], "/app")  # type: ignore[index]
+                    self.assertEqual((ws_ref / "whoami.txt").read_text(encoding="utf-8").strip(), "agent")
+                elif tid == "environment-env-single":
+                    self.assertEqual(exec_doc["entrypoint"], "/usr/local/bin/harbor-env-test-entrypoint")  # type: ignore[index]
+                    self.assertEqual(exec_doc["env"]["HARBOR_STARTUP_ENV_TEST"], "single-container-injected")  # type: ignore[index]
+                elif tid == "secure-python-worker":
+                    self.assertEqual(exec_doc["image_id"], upstream_locks[tid]["verifier_image_id"])  # type: ignore[index]
+                    self.assertEqual(exec_doc["env"]["LITELLM_LOCAL_MODEL_COST_MAP"], "True")  # type: ignore[index]
+
+                # Wrong sample must also match between score and official (and score 0.0 on tasks with solutions)
+                _, s_w = self._run_adapter_op(
+                    "score",
+                    {"schema": 1, "op": "score", "task_id": tid, "base": str(ws_base), "submission": str(ws_wrong), "private": str(priv), "output": str(td / f"out_{tid}_s_w")},
+                    env,
+                )
+                _, o_w = self._run_adapter_op(
+                    "official",
+                    {"schema": 1, "op": "oracle", "task_id": tid, "base": str(ws_base), "submission": str(ws_wrong), "private": str(priv), "output": str(td / f"out_{tid}_o_w")},
+                    env,
+                )
+                self.assertEqual(_compare_score_vs_oracle(s_w, o_w), [], f"{tid} conformance diff on wrong")
+                if tid in ("hello-workdir", "hello-user", "secure-python-worker"):
+                    self.assertEqual(s_w["score"], 0.0, f"{tid} wrong sample should fail")
+
+            # Verify mid-grading host permission audit log!
+            self.assertTrue(audit_log.is_file())
+            records = [json.loads(ln) for ln in audit_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertGreater(len(records), 20)
+            ops_seen = {str(r["op"]) for r in records}
+            self.assertTrue({"cp_in", "start", "cp_out_post"}.issubset(ops_seen), f"missing mid-grading ops: {ops_seen}")
+            for rec in records:
+                self.assertEqual(rec["group_other_bits"], 0, f"insecure mid-grading file mode: {rec}")
+                if rec["is_dir"]:
+                    self.assertEqual(rec["mode"], "0o700", f"scratch subdir must be 0o700: {rec}")
+                else:
+                    self.assertEqual(rec["mode"], "0o600", f"staged file must be 0o600: {rec}")
+            self.assertEqual(stat.S_IMODE(os.lstat(scratch_dir).st_mode), 0o700)
+            self.assertEqual(os.lstat(scratch_dir).st_uid, os.getuid())
+
+    def test_default_uid_scratch_and_synthetic_executable_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            os.chmod(td, 0o700)
+            fake_bin = td / "bin"
+            _install_fake_docker_bin(fake_bin)
+            state_dir = td / "docker_state"
+            state_dir.mkdir(mode=0o700)
+            audit_log = td / "default_uid_audit.jsonl"
+            dest_data = td / "prepared_synth"
+            dest_data.mkdir(mode=0o700)
+
+            env = dict(
+                os.environ,
+                PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+                FAKE_DOCKER_STATE_DIR=str(state_dir),
+                FAKE_DOCKER_AUDIT_LOG=str(audit_log),
+                HARBOR_PYTHON=DEFAULT_HARBOR_PYTHON,
+            )
+            env.pop("HB_GRADER_SCRATCH", None)
+            env.pop("_HB_HARBOR_REEXEC", None)
+
+            self._run_adapter_op(
+                "prepare",
+                {"schema": 1, "op": "prepare", "source": str(SYNTHETIC_FIXTURE_DIR), "dest": str(dest_data)},
+                env,
+            )
+            ws_base = dest_data / "tasks" / "hello-container" / "workspace"
+            ws_ref = dest_data / "checks" / "hello-container" / "reference"
+            ws_wrong = dest_data / "checks" / "hello-container" / "wrong"
+            priv = dest_data / "private" / "hello-container"
+
+            _, s_w = self._run_adapter_op(
+                "score",
+                {"schema": 1, "op": "score", "task_id": "hello-container", "base": str(ws_base), "submission": str(ws_wrong), "private": str(priv), "output": str(td / "sw")},
+                env,
+            )
+            _, o_w = self._run_adapter_op(
+                "official",
+                {"schema": 1, "op": "oracle", "task_id": "hello-container", "base": str(ws_base), "submission": str(ws_wrong), "private": str(priv), "output": str(td / "ow")},
+                env,
+            )
+            self.assertEqual([s_w["score"], o_w["score"]], [0.5, 0.5])
+            self.assertEqual(_compare_score_vs_oracle(s_w, o_w), [])
+
+            _, s_r = self._run_adapter_op(
+                "score",
+                {"schema": 1, "op": "score", "task_id": "hello-container", "base": str(ws_base), "submission": str(ws_ref), "private": str(priv), "output": str(td / "sr")},
+                env,
+            )
+            _, o_r = self._run_adapter_op(
+                "official",
+                {"schema": 1, "op": "oracle", "task_id": "hello-container", "base": str(ws_base), "submission": str(ws_ref), "private": str(priv), "output": str(td / "or")},
+                env,
+            )
+            self.assertEqual([s_r["score"], o_r["score"]], [1.0, 1.0])
+            self.assertEqual(_compare_score_vs_oracle(s_r, o_r), [])
+
+            default_root = Path(f"/tmp/hbharbor-uid{os.getuid()}")
+            self.assertTrue(default_root.is_dir())
+            self.assertEqual(stat.S_IMODE(os.lstat(default_root).st_mode), 0o700)
+            self.assertEqual(os.lstat(default_root).st_uid, os.getuid())
+
+
+class TestDeliberateExecutionAndRewardMismatchCaught(unittest.TestCase):
+    def test_deliberate_workdir_entrypoint_and_env_mismatches_caught(self) -> None:
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            os.chmod(td, 0o700)
+            fake_bin = td / "bin"
+            _install_fake_docker_bin(fake_bin)
+            state_dir = td / "docker_state"
+            state_dir.mkdir(mode=0o700)
+            scratch_dir = td / "grader_scratch"
+            dest_data = td / "prepared"
+            dest_data.mkdir(mode=0o700)
+
+            env = dict(
+                os.environ,
+                PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+                FAKE_DOCKER_STATE_DIR=str(state_dir),
+                HB_GRADER_SCRATCH=str(scratch_dir),
+                HARBOR_PYTHON=DEFAULT_HARBOR_PYTHON,
+            )
+            env.pop("_HB_HARBOR_REEXEC", None)
+
+            prep = subprocess.run(
+                [sys.executable, "-B", str(ADAPTER_DIR / "prepare")],
+                input=json.dumps({"schema": 1, "op": "prepare", "source": str(UPSTREAM_DIR), "dest": str(dest_data)}),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(prep.returncode, 0, prep.stderr)
+
+            def _grade_both(tid: str, label: str) -> tuple[dict[str, object], dict[str, object]]:
+                ws_base = dest_data / "tasks" / tid / "workspace"
+                ws_ref = dest_data / "checks" / tid / "reference"
+                priv = dest_data / "private" / tid
+                ps = subprocess.run(
+                    [sys.executable, "-B", str(ADAPTER_DIR / "score")],
+                    input=json.dumps({"schema": 1, "op": "score", "task_id": tid, "base": str(ws_base), "submission": str(ws_ref), "private": str(priv), "output": str(td / f"m_{label}_s")}),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(ps.returncode, 0, ps.stderr)
+                po = subprocess.run(
+                    [sys.executable, "-B", str(ADAPTER_DIR / "official")],
+                    input=json.dumps({"schema": 1, "op": "oracle", "task_id": tid, "base": str(ws_base), "submission": str(ws_ref), "private": str(priv), "output": str(td / f"m_{label}_o")}),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(po.returncode, 0, po.stderr)
+                return harbor_spec.strict_json_loads(ps.stdout), harbor_spec.strict_json_loads(po.stdout)
+
+            # 1) Mutate workdir in hello-workdir resolved_task.json (official reads ONLY raw_task, so official stays /custom-workdir!)
+            hw_res_file = dest_data / "private" / "hello-workdir" / "resolved_task.json"
+            hw_orig = hw_res_file.read_text(encoding="utf-8")
+            hw_mut = json.loads(hw_orig)
+            hw_mut["workdir"] = "/tmp"
+            hw_res_file.write_text(json.dumps(hw_mut, indent=2) + "\n", encoding="utf-8")
+            s_hw, o_hw = _grade_both("hello-workdir", "workdir")
+            hw_res_file.write_text(hw_orig, encoding="utf-8")
+            hw_diffs = _compare_score_vs_oracle(s_hw, o_hw)
+            self.assertTrue(any("execution.cwd" in d for d in hw_diffs), f"expected cwd mismatch, got {hw_diffs}")
+
+            # 2) Mutate entrypoint in environment-env-single resolved_task.json -> both execution.entrypoint AND score mismatch!
+            ees_res_file = dest_data / "private" / "environment-env-single" / "resolved_task.json"
+            ees_orig = ees_res_file.read_text(encoding="utf-8")
+            ees_ep_mut = json.loads(ees_orig)
+            ees_ep_mut["entrypoint"] = []
+            ees_res_file.write_text(json.dumps(ees_ep_mut, indent=2) + "\n", encoding="utf-8")
+            s_ep, o_ep = _grade_both("environment-env-single", "entrypoint")
+            ees_res_file.write_text(ees_orig, encoding="utf-8")
+            ep_diffs = _compare_score_vs_oracle(s_ep, o_ep)
+            self.assertEqual(s_ep["score"], 0.0)
+            self.assertEqual(o_ep["score"], 1.0)
+            self.assertTrue(any("execution.entrypoint" in d for d in ep_diffs), f"expected entrypoint diff, got {ep_diffs}")
+            self.assertTrue(any("score:" in d for d in ep_diffs), f"expected reward diff, got {ep_diffs}")
+
+            # 3) Mutate env in environment-env-single resolved_task.json -> both execution.env AND score mismatch!
+            ees_env_mut = json.loads(ees_orig)
+            ees_env_mut["env"] = {"HARBOR_STARTUP_ENV_TEST": "tampered-env-value"}
+            ees_res_file.write_text(json.dumps(ees_env_mut, indent=2) + "\n", encoding="utf-8")
+            s_env, o_env = _grade_both("environment-env-single", "env")
+            ees_res_file.write_text(ees_orig, encoding="utf-8")
+            env_diffs = _compare_score_vs_oracle(s_env, o_env)
+            self.assertEqual(s_env["score"], 0.0)
+            self.assertEqual(o_env["score"], 1.0)
+            self.assertTrue(any("execution.env" in d for d in env_diffs), f"expected env diff, got {env_diffs}")
+            self.assertTrue(any("score:" in d for d in env_diffs), f"expected reward diff, got {env_diffs}")
+
+
 class TestHarborSpecAndRefusals(unittest.TestCase):
-    def test_valid_hello_container_fixture_parses(self) -> None:
-        locks = harbor_spec.load_image_locks(FIXTURE_DIR)
-        resolved = harbor_spec.parse_and_validate_task(FIXTURE_DIR, locks)
+    def test_valid_synthetic_hello_container_fixture_parses(self) -> None:
+        locks = harbor_spec.load_image_locks(SYNTHETIC_FIXTURE_DIR)
+        resolved = harbor_spec.parse_and_validate_task(SYNTHETIC_FIXTURE_DIR, locks)
         self.assertEqual(resolved.task_id, "hello-container")
         self.assertEqual(resolved.workdir, "/app")
         self.assertEqual(resolved.user, "1000:1000")
         self.assertEqual(resolved.docker_image, "local/harbor-hello-container:1.0")
         self.assertTrue(resolved.image_id.startswith("sha256:"))
         self.assertEqual(resolved.artifacts, ["app.py"])
-        self.assertEqual(resolved.verifier_argv, ["/bin/sh", "/tests/test.sh"])
         self.assertEqual(resolved.env, {"APP_ENV": "offline-test"})
 
     def test_refuse_live_internet_and_allowed_hosts(self) -> None:
         cases = [
-            ("env_internet", ('[verifier]\n', '[agent]\nallow_internet = true\n[verifier]\n'), "HARBOR_REFUSED_INTERNET"),
+            ("env_internet", ('[agent]\n', '[agent]\nallow_internet = true\n'), "HARBOR_REFUSED_INTERNET"),
             ("allowed_hosts", ('[verifier]\n', '[verifier]\nallowed_hosts = ["pypi.org"]\n'), "HARBOR_REFUSED_INTERNET"),
-            ("mcp_servers", ('[verifier]\n', '[agent]\nmcp_servers = ["https://mcp.example"]\n[verifier]\n'), "HARBOR_REFUSED_INTERNET"),
-            ("bridge_net", ('network_mode = "none"', 'network_mode = "bridge"'), "HARBOR_REFUSED_INTERNET"),
+            ("mcp_servers", ('[agent]\n', '[agent]\nmcp_servers = ["https://mcp.example"]\n'), "HARBOR_REFUSED_INTERNET"),
+            ("public_net", ('network_mode = "no-network"', 'network_mode = "public"'), "HARBOR_REFUSED_INTERNET"),
         ]
         for label, (old_s, new_s), want_code in cases:
             with self.subTest(label=label), tempfile.TemporaryDirectory() as td:
-                tdir = _copy_fixture(Path(td))
+                tdir = _copy_synthetic_fixture(Path(td))
                 toml_file = tdir / "task.toml"
                 txt = toml_file.read_text(encoding="utf-8")
                 self.assertIn(old_s, txt)
@@ -76,7 +559,7 @@ class TestHarborSpecAndRefusals(unittest.TestCase):
 
     def test_refuse_compose_services_and_privileged(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            tdir = _copy_fixture(Path(td))
+            tdir = _copy_synthetic_fixture(Path(td))
             (tdir / "environment" / "docker-compose.yaml").write_text("services:\n  db:\n    image: redis\n", encoding="utf-8")
             with self.assertRaises(HarborRefusalError) as ctx:
                 harbor_spec.parse_and_validate_task(tdir)
@@ -88,10 +571,10 @@ class TestHarborSpecAndRefusals(unittest.TestCase):
             ('\n[verifier.environment]\ndocker_socket = true\n', "HARBOR_REFUSED_PRIVILEGED"),
         ]:
             with tempfile.TemporaryDirectory() as td:
-                tdir = _copy_fixture(Path(td))
+                tdir = _copy_synthetic_fixture(Path(td))
                 raw = (tdir / "task.toml").read_text(encoding="utf-8")
                 if "[environment]" in snippet:
-                    raw = raw.replace('[environment]\n', snippet + '')
+                    raw = raw.replace('[environment]\n', snippet)
                 else:
                     raw += snippet
                 (tdir / "task.toml").write_text(raw, encoding="utf-8")
@@ -106,28 +589,28 @@ class TestHarborSpecAndRefusals(unittest.TestCase):
             '\nlive_judge = "https://judge.example"\n',
         ]:
             with tempfile.TemporaryDirectory() as td:
-                tdir = _copy_fixture(Path(td))
+                tdir = _copy_synthetic_fixture(Path(td))
                 (tdir / "task.toml").write_text(snippet + (tdir / "task.toml").read_text(encoding="utf-8"), encoding="utf-8")
                 with self.assertRaises(HarborRefusalError) as ctx:
                     harbor_spec.parse_and_validate_task(tdir)
                 self.assertEqual(ctx.exception.code, "HARBOR_REFUSED_NON_REPLAYABLE")
 
         with tempfile.TemporaryDirectory() as td:
-            tdir = _copy_fixture(Path(td))
+            tdir = _copy_synthetic_fixture(Path(td))
             os.symlink("app.py", tdir / "environment" / "link.py")
             with self.assertRaises(HarborRefusalError) as ctx:
                 harbor_spec.parse_and_validate_task(tdir)
             self.assertEqual(ctx.exception.code, "HARBOR_REFUSED_NON_REPLAYABLE")
 
         with tempfile.TemporaryDirectory() as td:
-            tdir = _copy_fixture(Path(td))
+            tdir = _copy_synthetic_fixture(Path(td))
             (tdir / "images.lock.json").unlink()
             with self.assertRaises(HarborRefusalError) as ctx:
                 harbor_spec.parse_and_validate_task(tdir, {})
             self.assertEqual(ctx.exception.code, "HARBOR_REFUSED_IMAGE_UNLOCKED")
 
         with tempfile.TemporaryDirectory() as td:
-            tdir = _copy_fixture(Path(td))
+            tdir = _copy_synthetic_fixture(Path(td))
             (tdir / "environment" / "Dockerfile").write_text("FROM alpine:3.20\n", encoding="utf-8")
             with self.assertRaises(HarborRefusalError) as ctx:
                 harbor_spec.parse_and_validate_task(tdir)
@@ -138,7 +621,7 @@ class TestRewardMappingAndJSONProtocol(unittest.TestCase):
     def test_reward_mapping_valid_missing_out_of_bounds_and_conflict(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             logs = Path(td) / "logs"
-            logs.mkdir()
+            logs.mkdir(mode=0o700)
             with self.assertRaises(RuntimeError) as ctx:
                 harbor_spec.parse_verifier_reward(logs)
             self.assertIn("HARBOR_REWARD_MISSING", str(ctx.exception))
@@ -173,163 +656,17 @@ class TestRewardMappingAndJSONProtocol(unittest.TestCase):
         with self.assertRaises(ValueError):
             harbor_spec.strict_json_loads('{"schema": 1, "score": Infinity}')
 
-
-class TestHarborSubprocessProtocolEndToEnd(unittest.TestCase):
-    def _write_fake_docker(self, bin_dir: Path, record_file: Path) -> None:
-        fake_docker = bin_dir / "docker"
-        script = f"""#!/usr/bin/env python3
-import json, os, subprocess, sys
-args = sys.argv[1:]
-if args[:2] == ["image", "inspect"]:
-    raise SystemExit(1)
-assert args[:2] == ["run", "--rm"], args
-assert "--pull=never" in args, args
-net_idx = args.index("--network")
-assert args[net_idx + 1] == "none", args
-w_idx = args.index("--workdir")
-workdir = args[w_idx + 1]
-u_idx = args.index("--user")
-user = args[u_idx + 1]
-mounts = {{}}
-for i, token in enumerate(args):
-    if token == "--mount":
-        parts = args[i + 1].split(",")
-        kv = dict(p.split("=", 1) for p in parts if "=" in p)
-        mounts[kv["dst"]] = {{"src": kv["src"], "ro": "readonly" in parts}}
-ws_stat = os.stat(mounts[workdir]["src"]).st_mode & 0o777
-logs_stat = os.stat(mounts["/logs/verifier"]["src"]).st_mode & 0o777
-parent_stat = os.stat(os.path.dirname(mounts[workdir]["src"])).st_mode & 0o777
-with open({str(record_file)!r}, "w", encoding="utf-8") as fh:
-    json.dump({{"workdir": workdir, "user": user, "mounts": mounts, "args": args, "modes": {{"parent": parent_stat, "ws": ws_stat, "logs": logs_stat}}}}, fh)
-env = dict(os.environ)
-env["HARBOR_WORKDIR"] = mounts[workdir]["src"]
-env["HARBOR_VERIFIER_LOGS"] = mounts["/logs/verifier"]["src"]
-test_py = os.path.join(mounts["/tests"]["src"], "test_outputs.py")
-proc = subprocess.run([sys.executable, "-B", test_py], env=env)
-raise SystemExit(proc.returncode)
-"""
-        fake_docker.write_text(script, encoding="utf-8")
-        fake_docker.chmod(0o755)
-
-    def test_prepare_score_and_official_oracle_roundtrip_without_docker_daemon(self) -> None:
-        with tempfile.TemporaryDirectory() as td_raw:
-            td = Path(td_raw)
-            dest_data = td / "prepared_data"
-            dest_data.mkdir()
-
-            fake_bin = td / "fake_bin"
-            fake_bin.mkdir()
-            rec_file = td / "docker_call.json"
-            self._write_fake_docker(fake_bin, rec_file)
-            env = dict(os.environ, PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
-
-            prep = subprocess.run(
-                [sys.executable, "-B", str(ADAPTER_DIR / "prepare")],
-                input=json.dumps({"schema": 1, "op": "prepare", "source": str(FIXTURE_DIR), "dest": str(dest_data)}),
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(prep.returncode, 0, prep.stderr)
-            prep_out = harbor_spec.strict_json_loads(prep.stdout)
-            self.assertEqual(prep_out, {"schema": 1, "catalog": "catalog.json"})
-
-            cat = harbor_spec.strict_json_loads((dest_data / "catalog.json").read_text(encoding="utf-8"))
-            self.assertEqual(len(cat["tasks"]), 1)
-            task_entry = cat["tasks"][0]
-            self.assertEqual(task_entry["id"], "hello-container")
-            self.assertEqual(
-                task_entry.get("checks"),
-                {
-                    "reference": "checks/hello-container/reference",
-                    "wrong": "checks/hello-container/wrong",
-                },
-            )
-
-            ws_buggy = dest_data / "tasks" / "hello-container" / "workspace"
-            ws_ref = dest_data / "checks" / "hello-container" / "reference"
-            ws_wrong = dest_data / "checks" / "hello-container" / "wrong"
-            priv = dest_data / "private" / "hello-container"
-            self.assertTrue((ws_ref / "app.py").is_file())
-            self.assertTrue((ws_wrong / "app.py").is_file())
-
-            # 1) Prepared checks/wrong sample scores identically (< 1.0) on BOTH score and official
-            wrong_scores = []
-            for op, prog in [("score", "score"), ("oracle", "official")]:
-                out_w = td / f"out_wrong_{op}"
-                out_w.mkdir()
-                proc_w = subprocess.run(
-                    [sys.executable, "-B", str(ADAPTER_DIR / prog)],
-                    input=json.dumps({
-                        "schema": 1,
-                        "op": op,
-                        "task_id": "hello-container",
-                        "base": str(ws_buggy),
-                        "submission": str(ws_wrong),
-                        "private": str(priv),
-                        "output": str(out_w),
-                    }),
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(proc_w.returncode, 0, proc_w.stderr)
-                w_resp = harbor_spec.strict_json_loads(proc_w.stdout)
-                self.assertEqual(w_resp["status"], "scored")
-                self.assertLess(w_resp["score"], 1.0)
-                self.assertEqual(w_resp["failure_class"], "verifier_below_pass")
-                wrong_scores.append(w_resp["score"])
-            self.assertEqual(wrong_scores, [0.5, 0.5])
-
-            docker_cap = json.loads(rec_file.read_text(encoding="utf-8"))
-            self.assertEqual(docker_cap["workdir"], "/app")
-            self.assertEqual(docker_cap["user"], "1000:1000")
-            self.assertTrue(docker_cap["mounts"]["/tests"]["ro"])
-            self.assertEqual(docker_cap["modes"]["parent"], 0o755)
-            self.assertEqual(docker_cap["modes"]["ws"], 0o777)
-            self.assertEqual(docker_cap["modes"]["logs"], 0o777)
-
-            # 2) Prepared checks/reference sample scores 1.0 identically on BOTH score and official
-            for op, prog in [("score", "score"), ("oracle", "official")]:
-                op_out = td / f"out_ref_{op}"
-                op_out.mkdir()
-                proc = subprocess.run(
-                    [sys.executable, "-B", str(ADAPTER_DIR / prog)],
-                    input=json.dumps({
-                        "schema": 1,
-                        "op": op,
-                        "task_id": "hello-container",
-                        "base": str(ws_buggy),
-                        "submission": str(ws_ref),
-                        "private": str(priv),
-                        "output": str(op_out),
-                    }),
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                resp = harbor_spec.strict_json_loads(proc.stdout)
-                self.assertEqual(resp["score"], 1.0)
-                self.assertNotIn("failure_class", resp)
-                self.assertEqual(resp["execution"]["cwd"], "/app")
-                for ev in resp["evidence"]:
-                    self.assertTrue((op_out / ev).is_file())
-
     def test_prepare_subprocess_emits_structured_json_error_on_refusal(self) -> None:
         with tempfile.TemporaryDirectory() as td_raw:
             td = Path(td_raw)
-            tdir = _copy_fixture(td)
+            tdir = _copy_synthetic_fixture(td)
             _refresh_lock(tdir)
             (tdir / "task.toml").write_text(
-                (tdir / "task.toml").read_text(encoding="utf-8") + "\n[agent]\nallow_internet = true\n",
+                (tdir / "task.toml").read_text(encoding="utf-8").replace("[agent]\n", "[agent]\nallow_internet = true\n", 1),
                 encoding="utf-8",
             )
             dest = td / "out"
-            dest.mkdir()
+            dest.mkdir(mode=0o700)
             proc = subprocess.run(
                 [sys.executable, "-B", str(ADAPTER_DIR / "prepare")],
                 input=json.dumps({"schema": 1, "op": "prepare", "source": str(tdir), "dest": str(dest)}),

@@ -1,3 +1,4 @@
+# SYNTHETIC NON-ACCEPTANCE FIXTURE (unit-test & negative-refusal harness only; real upstream tasks live in ../upstream/)
 version = "1.0"
 artifacts = ["/app/app.py"]
 
@@ -6,17 +7,22 @@ author = "harness-builder-fixtures"
 difficulty = "easy"
 category = "log-processing"
 split = "practice"
+synthetic_fixture = true
+acceptance = false
 
 [environment]
 docker_image = "local/harbor-hello-container:1.0"
 workdir = "/app"
-user = "1000:1000"
 cpus = 2
 memory_mb = 1024
-network_mode = "none"
+network_mode = "no-network"
 
 [environment.env]
 APP_ENV = "offline-test"
 
+[agent]
+user = "1000:1000"
+
 [verifier]
 timeout_sec = 60
+user = "1000:1000"

@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "images": {
+    "environment-env-single": {
+      "docker_image": "local/harbor-upstream-environment-env-single:0.24.0",
+      "image_id": "sha256:224e955b8b8675578e5e77dde6f5b712d934e1523f79e16d72d67664dbb557b4",
+      "platform": "linux/amd64",
+      "dockerfile_sha256": "da848742cf1e9225a223def27d46817135628bd2e81b0a6801d457b846d8d2e1"
+    },
+    "hello-user": {
+      "docker_image": "local/harbor-upstream-hello-user:0.24.0",
+      "image_id": "sha256:ec549e97721e364de2e4b4da93b1dbacd467c1402c38704501c15ea9d059c9cc",
+      "platform": "linux/amd64",
+      "dockerfile_sha256": "6a654ee4be47acfa3a63d6041f4be72466dadd7d99bee31aee5a53ddcbccfb6a"
+    },
+    "hello-workdir": {
+      "docker_image": "local/harbor-upstream-hello-workdir:0.24.0",
+      "image_id": "sha256:9bfc8b92789755fe3b702b6fd87418ff087a111e5807b1d504fad7b0d945f0a4",
+      "platform": "linux/amd64",
+      "dockerfile_sha256": "816135c3f5676d7819bf57583727752bc98a547e58071b1a32ee4e236606a383"
+    },
+    "secure-python-worker": {
+      "docker_image": "local/harbor-upstream-secure-python-worker:0.24.0",
+      "image_id": "sha256:b483e7544ed7f5295a5cbeebe219ac9730717065e0f607bc3e9cbaaab5080713",
+      "platform": "linux/amd64",
+      "dockerfile_sha256": "db71eb460b2d66222a11882efbb88012ebc6d1b6d5f55c8eeac31aad0ccc8058",
+      "verifier_docker_image": "local/harbor-upstream-secure-python-worker-verifier:0.24.0",
+      "verifier_image_id": "sha256:a8db7cc47a8cd463533457bd35bf6d9e9e5febc4848c30a936a7a9bd1c4fb876",
+      "verifier_platform": "linux/amd64",
+      "verifier_dockerfile_sha256": "ebb0e01607d82b2de1fab059f6603e1b1c09786b2093ae8e7d362681ab9a0413"
+    }
+  }
+}

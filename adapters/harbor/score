@@ -1,83 +1,120 @@
 #!/usr/bin/env python3
-"""Score command for the standalone Harbor external process adapter."""
+"""Score command for the standalone Harbor external process adapter.
+
+Enforces 0700/0600 grader-exclusive scratch isolation (`mode & 0o077 == 0`), executes
+offline verification via `docker create` -> `docker cp` -> `docker start -a` ->
+`docker cp` -> `docker inspect` -> `docker rm -f` (zero world-writable bind mounts),
+and derives `execution` strictly from actual `docker inspect`.
+"""
 from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
 
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import secrets
+import shlex
 import shutil
 import subprocess
-import sys
+
+os.umask(0o077)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harbor_spec import (  # noqa: E402
     HarborRefusalError,
+    alloc_grader_run_dir,
     extract_submission_artifacts,
     parse_and_validate_task,
+    parse_docker_inspect_execution,
     parse_verifier_reward,
+    stage_tree_0700,
     strict_json_loads,
+    tighten_tree_0700,
 )
-
-
-def _alloc_sandbox() -> Path:
-    for _ in range(16):
-        cand = Path(f"/tmp/hbharbor_{secrets.token_hex(6)}")
-        try:
-            cand.mkdir(mode=0o755, parents=False, exist_ok=False)
-            os.chmod(cand, 0o755)
-            return cand
-        except FileExistsError:
-            continue
-    raise RuntimeError("unable to allocate temporary Harbor sandbox")
-
-
-def _make_container_accessible(ws_root: Path) -> None:
-    os.chmod(ws_root, 0o777)
-    for cur, dirs, files in os.walk(ws_root, followlinks=False):
-        for d in dirs:
-            os.chmod(Path(cur) / d, 0o777)
-        for f in files:
-            fp = Path(cur) / f
-            is_exec = bool(fp.stat().st_mode & 0o111)
-            os.chmod(fp, 0o777 if is_exec else 0o666)
 
 
 def _load_resolved_task(priv_dir: Path, task_id: str) -> dict[str, object]:
     resolved_path = priv_dir / "resolved_task.json"
-    if resolved_path.is_file():
-        doc = strict_json_loads(resolved_path.read_text(encoding="utf-8"))
-        # Re-validate task.toml capability gates on disk so tampered packs fail closed.
-        lock_stub = {
-            priv_dir.name: {
-                "docker_image": doc["docker_image"],
-                "image_id": doc["image_id"],
-                "platform": doc.get("platform", "linux/amd64"),
-                "dockerfile_sha256": doc.get("dockerfile_sha256", ""),
-            }
-        }
-        if (priv_dir / "task.toml").is_file() and (priv_dir / "tests").is_dir():
-            check_dir = priv_dir
-            # Temporarily verify task.toml capability gates if full private layout present.
-            _verify_private_task_toml(check_dir, task_id, lock_stub[priv_dir.name])
-        return doc
-    raise RuntimeError(f"missing resolved_task.json in {priv_dir}")
+    if not resolved_path.is_file():
+        raise RuntimeError(f"missing resolved_task.json in {priv_dir}")
+    doc = strict_json_loads(resolved_path.read_text(encoding="utf-8"))
+
+    lock_entry: dict[str, object] = {
+        "docker_image": doc.get("agent_docker_image") or doc["docker_image"],
+        "image_id": doc.get("agent_image_id") or doc["image_id"],
+        "platform": doc.get("agent_platform") or doc.get("platform", "linux/amd64"),
+        "dockerfile_sha256": doc.get("agent_dockerfile_sha256", doc.get("dockerfile_sha256", "")),
+        "verifier_docker_image": doc["docker_image"],
+        "verifier_image_id": doc["image_id"],
+        "verifier_platform": doc.get("platform", "linux/amd64"),
+        "verifier_dockerfile_sha256": doc.get("dockerfile_sha256", ""),
+    }
+    raw_task_dir = priv_dir / "raw_task"
+    if (raw_task_dir / "task.toml").is_file():
+        check_box = alloc_grader_run_dir("chk_")
+        try:
+            tcopy = check_box / task_id
+            stage_tree_0700(raw_task_dir, tcopy)
+            parse_and_validate_task(tcopy, {task_id: lock_entry})
+        finally:
+            shutil.rmtree(check_box, ignore_errors=True)
+    elif (priv_dir / "task.toml").is_file() and (priv_dir / "tests").is_dir():
+        check_box = alloc_grader_run_dir("chk_")
+        try:
+            tdir = check_box / task_id
+            tdir.mkdir(mode=0o700, parents=True)
+            shutil.copyfile(priv_dir / "task.toml", tdir / "task.toml")
+            os.chmod(tdir / "task.toml", 0o600)
+            (tdir / "instruction.md").write_text("sealed\n", encoding="utf-8")
+            os.chmod(tdir / "instruction.md", 0o600)
+            stage_tree_0700(priv_dir / "tests", tdir / "tests")
+            if (priv_dir / "Dockerfile").is_file():
+                (tdir / "environment").mkdir(mode=0o700)
+                shutil.copyfile(priv_dir / "Dockerfile", tdir / "environment" / "Dockerfile")
+                os.chmod(tdir / "environment" / "Dockerfile", 0o600)
+            parse_and_validate_task(tdir, {task_id: lock_entry})
+        finally:
+            shutil.rmtree(check_box, ignore_errors=True)
+    return doc
 
 
-def _verify_private_task_toml(priv_dir: Path, task_id: str, lock_entry: dict[str, object]) -> None:
-    tmp_check = _alloc_sandbox()
-    try:
-        tdir = tmp_check / task_id
-        tdir.mkdir(parents=True)
-        shutil.copy2(priv_dir / "task.toml", tdir / "task.toml")
-        (tdir / "instruction.md").write_text("sealed\n", encoding="utf-8")
-        shutil.copytree(priv_dir / "tests", tdir / "tests", symlinks=False)
-        if (priv_dir / "Dockerfile").is_file():
-            (tdir / "environment").mkdir()
-            shutil.copy2(priv_dir / "Dockerfile", tdir / "environment" / "Dockerfile")
-        parse_and_validate_task(tdir, {task_id: lock_entry})
-    finally:
-        shutil.rmtree(tmp_check, ignore_errors=True)
+def _stage_separate_artifacts(
+    sub_dir: Path,
+    stage_dir: Path,
+    artifact_targets: dict[str, str],
+) -> tuple[list[tuple[Path, str]], list[str]]:
+    uploads: list[tuple[Path, str]] = []
+    exec_container_paths: list[str] = []
+    stage_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(stage_dir, 0o700)
+    for idx, (rel_sub, c_target) in enumerate(sorted(artifact_targets.items())):
+        if ".." in PurePosixPath(rel_sub).parts or rel_sub.startswith("/"):
+            raise ValueError(f"escaping artifact path {rel_sub!r}")
+        sp = sub_dir / rel_sub
+        if sp.is_symlink():
+            raise ValueError(f"refusing symlink artifact {rel_sub!r}")
+        if not sp.exists():
+            continue
+        slot = stage_dir / f"art_{idx}"
+        slot.mkdir(mode=0o700)
+        if sp.is_dir():
+            sub_Dst = slot / sp.name
+            rel_execs = stage_tree_0700(sp, sub_Dst)
+            uploads.append((sub_Dst, c_target))
+            for re_p in rel_execs:
+                exec_container_paths.append(f"{c_target.rstrip('/')}/{re_p}")
+        elif sp.is_file():
+            fp = slot / sp.name
+            shutil.copyfile(sp, fp)
+            os.chmod(fp, 0o600)
+            uploads.append((fp, c_target))
+            if sp.stat().st_mode & 0o111:
+                exec_container_paths.append(c_target)
+    return uploads, exec_container_paths
+
 
 
 def main() -> int:
@@ -89,48 +126,84 @@ def main() -> int:
     sub_dir = Path(str(req["submission"]))
     priv_dir = Path(str(req["private"]))
     out_dir = Path(str(req["output"]))
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     spec = _load_resolved_task(priv_dir, task_id)
     workdir = str(spec["workdir"])
-    user = str(spec["user"])
+    dockerfile_workdir = str(spec.get("dockerfile_workdir") or "")
+    agent_workdir = str(spec.get("agent_workdir") or workdir or "/")
+    user = str(spec.get("user") or "")
     image_id = str(spec["image_id"])
-    verifier_argv = [str(x) for x in spec["verifier_argv"]]
-    timeout_sec = int(spec["timeout_sec"])
-    cpus = float(spec["cpus"])
-    memory_mb = int(spec["memory_mb"])
-    artifacts_cfg = [str(x) for x in spec.get("artifacts", [])]
+    platform = str(spec.get("platform") or "linux/amd64")
+    environment_mode = str(spec.get("environment_mode") or "shared")
+    network_mode = str(spec.get("network_mode") or "none")
+    entrypoint = [str(x) for x in spec.get("entrypoint", [])]  # type: ignore[union-attr]
+    dockerfile_entrypoint = [str(x) for x in spec.get("dockerfile_entrypoint", [])]  # type: ignore[union-attr]
+    verifier_argv = [str(x) for x in spec["verifier_argv"]]  # type: ignore[union-attr]
+    timeout_sec = int(spec["timeout_sec"])  # type: ignore[arg-type]
+    cpus = float(spec["cpus"])  # type: ignore[arg-type]
+    memory_mb = int(spec["memory_mb"])  # type: ignore[arg-type]
+    artifacts_cfg = [str(x) for x in spec.get("artifacts", [])]  # type: ignore[union-attr]
+    raw_targets = spec.get("artifact_targets")
+    if isinstance(raw_targets, dict):
+        artifact_targets = {str(k): str(v) for k, v in raw_targets.items()}
+    else:
+        artifact_targets = {rel: f"{agent_workdir.rstrip('/')}/{rel}" for rel in artifacts_cfg}
 
     docker_bin = shutil.which("docker")
     if not docker_bin:
         raise RuntimeError("docker CLI not found on PATH; Harbor container tasks require offline Docker runtime")
 
-    sandbox = _alloc_sandbox()
+    run_dir = alloc_grader_run_dir("score_")
     try:
-        ws_stage = sandbox / "workspace"
-        shutil.copytree(sub_dir, ws_stage, symlinks=False)
-        _make_container_accessible(ws_stage)
-        logs_dir = sandbox / "logs_verifier"
-        logs_dir.mkdir(mode=0o777)
-        os.chmod(logs_dir, 0o777)
-        tests_dir = (priv_dir / "tests").resolve(strict=True)
-
+        ws_stage = run_dir / "workspace_in"
+        ws_rel_execs = stage_tree_0700(sub_dir, ws_stage)
         extracted = extract_submission_artifacts(ws_stage, artifacts_cfg)
-        container_name = f"hb-harbor-{secrets.token_hex(6)}"
 
-        docker_cmd = [
+        tests_src = (priv_dir / "tests").resolve(strict=True)
+        tests_stage = run_dir / "tests_in"
+        tests_rel_execs = stage_tree_0700(tests_src, tests_stage, skip_root_names={"Dockerfile"})
+
+        logs_in = run_dir / "logs_in"
+        logs_in.mkdir(mode=0o700)
+        logs_out = run_dir / "logs_out"
+        logs_out.mkdir(mode=0o700)
+
+        exec_container_paths: set[str] = {"/tests/test.sh"} if (tests_stage / "test.sh").is_file() else set()
+        for te in tests_rel_execs:
+            exec_container_paths.add(f"/tests/{te}")
+
+        art_uploads: list[tuple[Path, str]] = []
+        if environment_mode == "separate":
+            art_uploads, art_execs = _stage_separate_artifacts(sub_dir, run_dir / "artifacts_in", artifact_targets)
+            exec_container_paths.update(art_execs)
+        else:
+            base_prefix = "" if agent_workdir == "/" else agent_workdir.rstrip("/")
+            for we in ws_rel_execs:
+                exec_container_paths.add(f"{base_prefix}/{we}")
+
+        if verifier_argv == ["/tests/test.sh"] or verifier_argv == ["/bin/sh", "/tests/test.sh"]:
+            inner_exec = "(/tests/test.sh) > /logs/verifier/test-stdout.txt 2>&1"
+        else:
+            inner_exec = f"({shlex.join(verifier_argv)}) > /logs/verifier/test-stdout.txt 2>&1"
+
+        if exec_container_paths:
+            chmod_clause = f"(chmod +x {' '.join(shlex.quote(p) for p in sorted(exec_container_paths))} 2>/dev/null || true); "
+        else:
+            chmod_clause = ""
+        shell_cmd = chmod_clause + inner_exec
+
+        container_name = f"hb-harbor-{secrets.token_hex(6)}"
+        create_cmd = [
             docker_bin,
-            "run",
-            "--rm",
+            "create",
             "--pull=never",
             "--network",
-            "none",
+            network_mode,
             "--name",
             container_name,
-            "--workdir",
-            workdir,
-            "--user",
-            user,
+            "--platform",
+            platform,
             "--cpus",
             str(cpus),
             "--memory",
@@ -141,34 +214,59 @@ def main() -> int:
             "no-new-privileges",
             "--cap-drop",
             "ALL",
-            "--mount",
-            f"type=bind,src={ws_stage},dst={workdir}",
-            "--mount",
-            f"type=bind,src={tests_dir},dst=/tests,readonly",
-            "--mount",
-            f"type=bind,src={logs_dir},dst=/logs/verifier",
         ]
+        if (workdir and workdir != "/") or (workdir == "/" and dockerfile_workdir != ""):
+            create_cmd.extend(["--workdir", workdir])
+        if user:
+            create_cmd.extend(["--user", user])
+        if entrypoint != dockerfile_entrypoint:
+            if len(entrypoint) > 1:
+                raise RuntimeError("multi-argument entrypoint override unsupported by docker create --entrypoint")
+            create_cmd.extend(["--entrypoint", entrypoint[0] if entrypoint else ""])
+
         env_map = spec.get("env") if isinstance(spec.get("env"), dict) else {}
         for k, v in sorted(env_map.items()):
-            docker_cmd.extend(["-e", f"{k}={v}"])
-        docker_cmd.append(image_id)
-        docker_cmd.extend(verifier_argv)
+            create_cmd.extend(["-e", f"{k}={v}"])
+        create_cmd.extend([image_id, "/bin/sh", "-c", shell_cmd])
 
-        proc = subprocess.run(
-            docker_cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            check=False,
-        )
-        log_text = f"=== stdout ===\n{proc.stdout}\n=== stderr ===\n{proc.stderr}\n"
+        cproc = subprocess.run(create_cmd, capture_output=True, text=True, timeout=30, check=False)
+        if cproc.returncode != 0:
+            raise RuntimeError(f"docker create failed (rc={cproc.returncode}): {cproc.stderr.strip()}")
+        cid = cproc.stdout.strip()
+        try:
+            subprocess.run([docker_bin, "cp", f"{logs_in}/.", f"{cid}:/logs/verifier"], capture_output=True, text=True, check=True)
+            if environment_mode == "separate":
+                for host_art, c_dst in art_uploads:
+                    cp_src = f"{host_art}/." if host_art.is_dir() else str(host_art)
+                    subprocess.run([docker_bin, "cp", cp_src, f"{cid}:{c_dst}"], capture_output=True, text=True, check=True)
+            else:
+                if any(ws_stage.iterdir()):
+                    subprocess.run([docker_bin, "cp", f"{ws_stage}/.", f"{cid}:{agent_workdir}"], capture_output=True, text=True, check=True)
+            subprocess.run([docker_bin, "cp", f"{tests_stage}/.", f"{cid}:/tests"], capture_output=True, text=True, check=True)
+
+            proc = subprocess.run([docker_bin, "start", "-a", cid], capture_output=True, text=True, timeout=timeout_sec, check=False)
+            cp_logs = subprocess.run([docker_bin, "cp", f"{cid}:/logs/verifier/.", str(logs_out)], capture_output=True, text=True, check=False)
+            tighten_tree_0700(logs_out)
+            if cp_logs.returncode != 0:
+                raise RuntimeError(f"failed to copy /logs/verifier from container: {cp_logs.stderr.strip()}")
+
+            insp_proc = subprocess.run([docker_bin, "inspect", cid], capture_output=True, text=True, timeout=15, check=False)
+            if insp_proc.returncode != 0:
+                raise RuntimeError(f"docker inspect failed (rc={insp_proc.returncode}): {insp_proc.stderr.strip()}")
+            execution, inspect_meta = parse_docker_inspect_execution(insp_proc.stdout, container_name=container_name)
+        finally:
+            subprocess.run([docker_bin, "rm", "-f", cid], capture_output=True, text=True, check=False)
+
+        test_stdout = (logs_out / "test-stdout.txt").read_text(encoding="utf-8", errors="replace") if (logs_out / "test-stdout.txt").is_file() else ""
+        log_text = f"=== stdout ===\n{proc.stdout}{test_stdout}\n=== stderr ===\n{proc.stderr}\n"
         (out_dir / "verifier.log").write_text(log_text, encoding="utf-8")
 
-        reward, extra_metrics = parse_verifier_reward(logs_dir, proc.returncode)
+        reward, extra_metrics = parse_verifier_reward(logs_out, proc.returncode)
         metrics: dict[str, object] = {
             "verifier_exit_code": proc.returncode,
             "artifacts_present": sum(1 for v in extracted.values() if v is not None),
             "artifacts_declared": len(artifacts_cfg),
+            **inspect_meta,
         }
         metrics.update(extra_metrics)
 
@@ -179,6 +277,7 @@ def main() -> int:
                     "reward": reward,
                     "verifier_exit_code": proc.returncode,
                     "artifacts": extracted,
+                    "inspect": inspect_meta,
                     "metrics": metrics,
                 },
                 indent=2,
@@ -187,40 +286,20 @@ def main() -> int:
             encoding="utf-8",
         )
 
-        mounts = [
-            {"source": str(ws_stage), "target": workdir, "read_only": False},
-            {"source": str(tests_dir), "target": "/tests", "read_only": True},
-            {"source": str(logs_dir), "target": "/logs/verifier", "read_only": False},
-        ]
         resp: dict[str, object] = {
             "schema": 1,
             "status": "scored",
             "score": reward,
             "metrics": metrics,
             "evidence": ["verifier_result.json", "verifier.log"],
-            "execution": {
-                "cwd": workdir,
-                "image_id": image_id,
-                "mounts": mounts,
-                "services": [
-                    {
-                        "name": "harbor-verifier",
-                        "container": container_name,
-                        "argv": verifier_argv,
-                        "cwd": workdir,
-                        "image_id": image_id,
-                        "mounts": mounts,
-                        "exit_code": proc.returncode,
-                    }
-                ],
-            },
+            "execution": execution,
         }
         if reward < 1.0:
             resp["failure_class"] = "verifier_below_pass"
         sys.stdout.write(json.dumps(resp, separators=(",", ":")))
         return 0
     finally:
-        shutil.rmtree(sandbox, ignore_errors=True)
+        shutil.rmtree(run_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
