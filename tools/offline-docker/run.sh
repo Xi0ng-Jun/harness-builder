@@ -41,7 +41,7 @@ fi
 }
 image=$("${base[@]}" docker image inspect --format '{{.Id}}' python:3.12-bookworm)
 [[ $image =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'Invalid image ID' >&2; exit 1; }
-printf 'source=0d67e063780883f976b7539160bdb70c28a84596 uid=%s gid=%s image=%s\n' \
+printf 'source=0d67e063780883f976b7539160bdb70c28a84596 test_source=c1bcca1108fec990ee2f8f1034ca691fe9e58314 uid=%s gid=%s image=%s\n' \
     "$EUID" "$(id -g)" "$image" | tee "$out/summary.txt"
 base+=(HB_TEST_DOCKER=1 "HB_TEST_DOCKER_IMAGE=$image")
 check executor.test '^TestDockerLifecycle$' TestDockerLifecycle
