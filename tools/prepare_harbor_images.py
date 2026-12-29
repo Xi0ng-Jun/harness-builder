@@ -54,15 +54,24 @@ def run_docker(docker: str, *args: str) -> str:
 
 
 def inspect_image(docker: str, ref: str) -> tuple[str, str]:
-    out = run_docker(
-        docker, "image", "inspect", "--format",
-        "{{.Id}} {{.Os}}/{{.Architecture}}{{if .Variant}}/{{.Variant}}{{end}}", ref,
-    )
-    parts = out.split()
-    if not parts or not SHA256_ID_RE.match(parts[0]):
-        fail(f"docker image {ref!r} resolved to unexpected ID {out!r}")
-    platform = parts[1] if len(parts) > 1 and parts[1] else "linux/amd64"
-    return parts[0], platform
+    # Docker can omit Variant entirely, which makes even {{if .Variant}} fail.
+    try:
+        docs = json.loads(run_docker(docker, "image", "inspect", ref))
+    except json.JSONDecodeError:
+        fail(f"docker image inspect returned invalid JSON for {ref!r}")
+    if not isinstance(docs, list) or len(docs) != 1 or not isinstance(docs[0], dict):
+        fail(f"expected one inspected image for {ref!r}")
+    doc = docs[0]
+    image_id = doc.get("Id")
+    if not isinstance(image_id, str) or not SHA256_ID_RE.fullmatch(image_id):
+        fail(f"docker image {ref!r} has an invalid image ID")
+    parts = [doc.get("Os"), doc.get("Architecture")]
+    variant = doc.get("Variant")
+    if variant not in (None, ""):
+        parts.append(variant)
+    if not all(isinstance(p, str) and re.fullmatch(r"[a-z0-9._-]+", p) for p in parts):
+        fail(f"docker image {ref!r} has a missing or invalid platform")
+    return image_id, "/".join(parts)
 
 
 def task_dirs(source: Path) -> list[Path]:
