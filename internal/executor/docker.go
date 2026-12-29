@@ -32,13 +32,52 @@ type Docker struct {
 }
 
 var (
-	imageIDRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
-	cidRe     = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	envKeyRe  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	userRe    = regexp.MustCompile(`^([0-9]+):([0-9]+)$`)
-	labelRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$`)
-	nameRe    = regexp.MustCompile(`[^a-zA-Z0-9_.-]+`)
+	imageIDRe    = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	cidRe        = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	envKeyRe     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	userDigitsRe = regexp.MustCompile(`^[0-9]+$`)
+	userNameRe   = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$`)
+	platformRe   = regexp.MustCompile(`^[a-z0-9]+(/[a-z0-9._-]+)+$`)
+	labelRe      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$`)
+	nameRe       = regexp.MustCompile(`[^a-zA-Z0-9_.-]+`)
 )
+
+func checkNonRootToken(tok string) (isRoot, ok bool) {
+	if tok == "" {
+		return false, false
+	}
+	if userDigitsRe.MatchString(tok) {
+		return strings.TrimLeft(tok, "0") == "", true
+	}
+	if userNameRe.MatchString(tok) {
+		return strings.EqualFold(tok, "root"), true
+	}
+	return false, false
+}
+
+func validateContainerUser(user string) error {
+	if user == "" || strings.Count(user, ":") > 1 {
+		return fmt.Errorf("container user %q must be an explicit non-root user or uid[:gid]", user)
+	}
+	u, g, hasGroup := strings.Cut(user, ":")
+	uRoot, uOK := checkNonRootToken(u)
+	if !uOK {
+		return fmt.Errorf("container user %q is invalid", user)
+	}
+	if uRoot {
+		return fmt.Errorf("container user %q maps to root", user)
+	}
+	if hasGroup {
+		gRoot, gOK := checkNonRootToken(g)
+		if !gOK {
+			return fmt.Errorf("container user %q has invalid group", user)
+		}
+		if gRoot {
+			return fmt.Errorf("container user %q maps to root group", user)
+		}
+	}
+	return nil
+}
 
 type inspectMount struct {
 	Type        string
@@ -49,9 +88,17 @@ type inspectMount struct {
 
 // inspectDoc is the subset of `docker inspect` output that Prepare verifies.
 type inspectDoc struct {
-	ID    string `json:"Id"`
-	Name  string
-	Image string
+	ID                      string `json:"Id"`
+	Name                    string
+	Image                   string
+	Platform                string
+	ImageManifestDescriptor *struct {
+		Platform *struct {
+			OS           string `json:"os"`
+			Architecture string `json:"architecture"`
+			Variant      string `json:"variant"`
+		} `json:"platform"`
+	} `json:"ImageManifestDescriptor,omitempty"`
 	State struct {
 		Running               bool
 		ExitCode              int
@@ -80,10 +127,7 @@ type inspectDoc struct {
 // returns the effective user and resolved mounts.
 func validateDockerSpec(s Spec) (string, []Mount, error) {
 	user := s.User
-	if user == "" && os.Getuid() != 0 {
-		user = strconv.Itoa(os.Getuid()) + ":" + strconv.Itoa(os.Getgid())
-	}
-	m := userRe.FindStringSubmatch(user)
+	userErr := validateContainerUser(user)
 	switch {
 	case s.Backend != "docker":
 		return "", nil, fmt.Errorf("docker backend cannot run %q spec", s.Backend)
@@ -95,10 +139,10 @@ func validateDockerSpec(s Spec) (string, []Mount, error) {
 		return "", nil, errors.New("docker backend needs an absolute state dir for ownership records")
 	case !imageIDRe.MatchString(s.ImageID):
 		return "", nil, fmt.Errorf("image %q is not an immutable local image ID (sha256:<64 hex>)", s.ImageID)
-	case m == nil:
-		return "", nil, fmt.Errorf("container user %q must be numeric uid:gid", user)
-	case m[1] == "0" || strings.TrimLeft(m[1], "0") == "" || strings.TrimLeft(m[2], "0") == "":
-		return "", nil, fmt.Errorf("container user %q maps to root", user)
+	case s.Platform != "" && !platformRe.MatchString(s.Platform):
+		return "", nil, fmt.Errorf("platform %q is not a valid os/arch specifier", s.Platform)
+	case userErr != nil:
+		return "", nil, userErr
 	case !(s.CPUs > 0) || math.IsInf(s.CPUs, 0):
 		return "", nil, errors.New("docker backend needs a positive CPU limit")
 	case s.MemoryMiB <= 0:
@@ -109,8 +153,8 @@ func validateDockerSpec(s Spec) (string, []Mount, error) {
 		return "", nil, errors.New("docker backend needs a positive role timeout")
 	case len(s.Argv) == 0 || s.Argv[0] == "":
 		return "", nil, errors.New("empty argv")
-	case s.WorkDir != "" && (!filepath.IsAbs(s.WorkDir) || filepath.Clean(s.WorkDir) != s.WorkDir || badChars(s.WorkDir)):
-		return "", nil, fmt.Errorf("work dir %q must be a clean absolute container path", s.WorkDir)
+	case s.WorkDir != "" && (!filepath.IsAbs(s.WorkDir) || filepath.Clean(s.WorkDir) != s.WorkDir || s.WorkDir == "/" || badChars(s.WorkDir)):
+		return "", nil, fmt.Errorf("work dir %q must be a clean non-root absolute container path", s.WorkDir)
 	}
 	for _, kv := range s.Env {
 		k, v, ok := strings.Cut(kv, "=")
@@ -139,6 +183,9 @@ func createArgs(s Spec, name, user string, mounts []Mount) []string {
 		"--cap-drop=ALL", "--security-opt=no-new-privileges",
 		"--label=" + LabelOwner + "=" + s.Owner, "--label=" + LabelRun + "=" + s.ID,
 		"--label=" + LabelState + "=" + StateLabel(s.StateDir)}
+	if s.Platform != "" {
+		args = append(args, "--platform="+s.Platform)
+	}
 	if s.Stdin != nil {
 		args = append(args, "--interactive")
 	}
@@ -216,8 +263,41 @@ func randomSuffix() string {
 
 func notHost(mode string) bool { return mode != "host" }
 
+func verifyInspectPlatform(d inspectDoc, want string) error {
+	if want == "" {
+		return nil
+	}
+	if d.Platform == "" {
+		return fmt.Errorf("container platform %q differs from approved %q", d.Platform, want)
+	}
+	if strings.Contains(d.Platform, "/") {
+		if d.Platform != want {
+			return fmt.Errorf("container platform %q differs from approved %q", d.Platform, want)
+		}
+		return nil
+	}
+	wantOS, _, _ := strings.Cut(want, "/")
+	if d.Platform != wantOS {
+		return fmt.Errorf("container platform %q differs from approved %q", d.Platform, want)
+	}
+	if d.ImageManifestDescriptor != nil && d.ImageManifestDescriptor.Platform != nil {
+		mp := d.ImageManifestDescriptor.Platform
+		got := mp.OS + "/" + mp.Architecture
+		if mp.Variant != "" {
+			got += "/" + mp.Variant
+		}
+		if got != want {
+			return fmt.Errorf("container manifest platform %q differs from approved %q", got, want)
+		}
+	}
+	return nil
+}
+
 // verifyInspect compares the created container with what was approved.
 func verifyInspect(d inspectDoc, id string, s Spec, user string, mounts []Mount) error {
+	if err := verifyInspectPlatform(d, s.Platform); err != nil {
+		return err
+	}
 	h := d.HostConfig
 	want := map[string]string{LabelOwner: s.Owner, LabelRun: s.ID, LabelState: StateLabel(s.StateDir)}
 	switch {

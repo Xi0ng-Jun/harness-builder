@@ -433,6 +433,9 @@ func (m *Manifest) CallCommand(ctx context.Context, op string, req map[string]an
 		return nil, err
 	}
 	defer os.RemoveAll(home)
+	if err := os.Chmod(home, 0o700); err != nil {
+		return nil, err
+	}
 	env, err := cleanEnv(m, op, home, opts.Env)
 	if err != nil {
 		return nil, err

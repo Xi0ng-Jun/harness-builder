@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"harness-builder/internal/benchmark"
+	"harness-builder/internal/executor"
 	"harness-builder/internal/identity"
 	"harness-builder/internal/site"
 )
@@ -371,11 +372,38 @@ network = "none"`
 		if err != nil {
 			t.Fatal(err)
 		}
-		rep, err := benchmark.CheckConformance(context.Background(), pk, benchmark.ConformanceOptions{ProofDir: proofDir})
+		// A native-only conformance proof must NOT satisfy a docker verifier plan.
+		nativeRep, err := benchmark.CheckConformance(context.Background(), pk, benchmark.ConformanceOptions{ProofDir: proofDir})
+		if err != nil || nativeRep.Status != benchmark.ConformanceVerified {
+			t.Fatalf("native CheckConformance: %v %+v", err, nativeRep)
+		}
+		stalePlan, err := Resolve(f.root, "", method)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if staleProof, _ := stalePlan.Inputs["conformance_proof"].(Object); staleProof != nil {
+			t.Fatalf("docker verifier plan unexpectedly bound native proof: %v", staleProof)
+		}
+
+		// Produce a conformance proof matching the plan's docker verifier profile.
+		verifyDockerBin := installFakeDockerForVerifier(t, filepath.Join(t.TempDir(), "verify-docker.mark"))
+		confOpts := pl.VerifierConformanceOptions()
+		confOpts.ProofDir = proofDir
+		dr, err := benchmark.NewDockerVerifierRunner(benchmark.DockerVerifierOptions{
+			Profile:   *confOpts.Verifier,
+			DockerBin: filepath.Join(verifyDockerBin, "docker"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dr.Close()
+		confOpts.Runner = dr
+		rep, err := benchmark.CheckConformance(context.Background(), pk, confOpts)
 		if err != nil || rep.Status != benchmark.ConformanceVerified {
 			t.Fatalf("CheckConformance: %v %+v", err, rep)
 		}
 		os.Remove(f.sentinel)
+		os.Remove(f.dockerMark)
 
 		withProof, err := Resolve(f.root, "", method)
 		if err != nil {
@@ -383,6 +411,9 @@ network = "none"`
 		}
 		if _, err := os.Stat(f.sentinel); !os.IsNotExist(err) {
 			t.Fatal("Resolve with proof executed adapter script")
+		}
+		if _, err := os.Stat(f.dockerMark); !os.IsNotExist(err) {
+			t.Fatal("Resolve with proof executed docker CLI")
 		}
 		if withProof.ID == origPlanID {
 			t.Fatal("binding conformance proof must update plan_id")
@@ -720,6 +751,7 @@ if cmd == "create":
         if a.startswith("--name="): doc["Name"] = "/" + a.split("=", 1)[1]
         elif a.startswith("--network="): doc["HostConfig"]["NetworkMode"] = a.split("=", 1)[1]
         elif a.startswith("--user="): doc["Config"]["User"] = a.split("=", 1)[1]
+        elif a.startswith("--platform="): doc["Platform"] = a.split("=", 1)[1]
         elif a.startswith("--cpus="): doc["HostConfig"]["NanoCpus"] = int(round(float(a.split("=", 1)[1]) * 1e9))
         elif a.startswith("--memory="):
             v = a.split("=", 1)[1]
@@ -988,6 +1020,159 @@ backend = "trusted-native"`
 		t.Cleanup(func() { makeWritableBench(vState) })
 		if _, err := verifiedPlan.Freeze(context.Background(), vState, verifiedPlan.ID); err != nil {
 			t.Fatalf("Freeze with verified proof failed: %v", err)
+		}
+	})
+}
+
+func TestUnlockedTagRefusedAndMatrixBinding(t *testing.T) {
+	method := testMethod(t)
+
+	t.Run("mutable_tag_without_image_id_fails_IMAGE_UNLOCKED", func(t *testing.T) {
+		unlockedRuntime := `[runtime.solver]
+backend = "docker"
+image = "python:3.12-slim"
+network = "none"
+[runtime.developer]
+backend = "trusted-native"
+[runtime.verifier]
+backend = "trusted-native"`
+		f := newBenchPlanFixture(t, unlockedRuntime)
+		_, err := Resolve(f.root, "", method)
+		if err == nil || !strings.Contains(err.Error(), "IMAGE_UNLOCKED") {
+			t.Errorf("expected IMAGE_UNLOCKED for mutable tag without image_id, got err=%v", err)
+		}
+	})
+
+	t.Run("matrix_binds_into_condition_and_plan_id_and_rejects_conflicts", func(t *testing.T) {
+		matrixSection := `[benchmark.environments.env-a]
+backend = "docker"
+image_ref = "local/task-toolchain:1.0"
+image_id = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+platform = "linux/amd64"
+workdir = "/workspace"
+user = "agent"
+env = { TOOLCHAIN = "v1" }
+
+[benchmark.products.claude-a]
+product = "portable"
+image_ref = "local/product-runtime:1.0"
+image_id = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+[benchmark.matrix.env-a.claude-a]
+image_ref = "local/combined:1.0"
+image_id = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+platform = "linux/amd64"
+workdir = "/workspace"
+user = "agent"
+entrypoint = ["/usr/local/bin/combined-solver"]
+
+[runtime.solver]
+backend = "docker"
+image = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+network = "none"
+[runtime.developer]
+backend = "trusted-native"
+[runtime.verifier]
+backend = "trusted-native"`
+		f := newBenchPlanFixture(t, matrixSection)
+		rawProj, _ := os.ReadFile(filepath.Join(f.root, "project.toml"))
+		baseProj := strings.Replace(string(rawProj), "[agent]\nproduct = \"portable\"", "[agent]\nproduct = \"claude-a\"", 1)
+		writePlanBenchFile(t, filepath.Join(f.root, "project.toml"), baseProj, 0o600)
+
+		pl1, err := Resolve(f.root, "", method)
+		if err != nil {
+			t.Fatalf("expected locked matrix project to resolve, got err=%v", err)
+		}
+		ep, err := pl1.ResolveTaskExecution("p1", "claude-a", "solver")
+		if err != nil {
+			t.Fatalf("ResolveTaskExecution: %v", err)
+		}
+		if ep.ImageID != "sha256:"+strings.Repeat("c", 64) || ep.Platform != "linux/amd64" || ep.WorkDir != "/workspace" || ep.User != "agent" || ep.Env["TOOLCHAIN"] != "v1" || len(ep.Entrypoint) != 1 || ep.Entrypoint[0] != "/usr/local/bin/combined-solver" {
+			t.Fatalf("unexpected resolved ExecutionProfile: %+v", ep)
+		}
+		bind1, err := pl1.ExamBinding()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Mutating matrix entrypoint must alter condition_id, evaluation_id, plan_id, and ExamBinding.
+		mutProj := strings.Replace(baseProj, `combined-solver`, `combined-solver-v2`, 1)
+		writePlanBenchFile(t, filepath.Join(f.root, "project.toml"), mutProj, 0o600)
+		pl2, err := Resolve(f.root, "", method)
+		if err != nil {
+			t.Fatalf("expected mutated matrix project to resolve, got err=%v", err)
+		}
+		bind2, err := pl2.ExamBinding()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pl1.Inputs["condition_id"] == pl2.Inputs["condition_id"] || pl1.Inputs["evaluation_id"] == pl2.Inputs["evaluation_id"] || pl1.ID == pl2.ID || bind1["digest"] == bind2["digest"] {
+			t.Fatalf("matrix binding did not alter condition_id/evaluation_id/plan_id/ExamBinding")
+		}
+
+		// Removing matrix binding when task env image != product image must fail with ENVIRONMENT_INCOMPATIBLE.
+		noMatrixIdx := strings.Index(baseProj, "[benchmark.matrix.env-a.claude-a]")
+		rtIdx := strings.Index(baseProj, "[runtime.solver]")
+		noMatrixProj := baseProj[:noMatrixIdx] + baseProj[rtIdx:]
+		writePlanBenchFile(t, filepath.Join(f.root, "project.toml"), noMatrixProj, 0o600)
+		if _, err := Resolve(f.root, "", method); !benchmark.IsEnvironmentError(err, benchmark.ErrCodeEnvironmentIncompatible) {
+			t.Errorf("expected ENVIRONMENT_INCOMPATIBLE when task toolchain image conflicts with product image without matrix, got err=%v", err)
+		}
+
+		// Conflicting platform without compatible resolution must fail with ENVIRONMENT_INCOMPATIBLE.
+		conflictProj := strings.Replace(mutProj,
+			"platform = \"linux/amd64\"\nworkdir = \"/workspace\"\nuser = \"agent\"\nentrypoint",
+			"platform = \"linux/arm64\"\nworkdir = \"/workspace\"\nuser = \"agent\"\nentrypoint", 1)
+		writePlanBenchFile(t, filepath.Join(f.root, "project.toml"), conflictProj, 0o600)
+		if _, err := Resolve(f.root, "", method); !benchmark.IsEnvironmentError(err, benchmark.ErrCodeEnvironmentIncompatible) {
+			t.Errorf("expected ENVIRONMENT_INCOMPATIBLE on platform conflict, got err=%v", err)
+		}
+	})
+
+	t.Run("executor_platform_and_named_non_root_user_agent", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "docker.calls")
+		dockerDir := installFakeDockerForVerifier(t, marker)
+		stateDir := t.TempDir()
+		workRoot := t.TempDir()
+		workSub := filepath.Join(workRoot, "run1")
+		if err := os.MkdirAll(workSub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		baseSpec := executor.Spec{
+			ID:        "matrix-exec-1",
+			Role:      "solver",
+			Backend:   "docker",
+			ImageID:   "sha256:" + strings.Repeat("d", 64),
+			Platform:  "linux/amd64",
+			WorkDir:   "/workspace",
+			User:      "agent",
+			Argv:      []string{"/bin/true"},
+			Mounts:    []executor.Mount{{Source: workSub, Target: "/workspace", ReadOnly: false}},
+			CPUs:      1,
+			MemoryMiB: 256,
+			PIDs:      64,
+			Timeout:   5_000_000_000,
+			StateDir:  stateDir,
+			Owner:     "hb-test",
+			DockerBin: filepath.Join(dockerDir, "docker"),
+			Policy:    executor.MountPolicy{WritableRoots: []string{workRoot}},
+		}
+		prep, err := (executor.Docker{Bin: baseSpec.DockerBin}).Prepare(context.Background(), baseSpec)
+		if err != nil {
+			t.Fatalf("Prepare with Platform=linux/amd64 and User=agent failed: %v", err)
+		}
+		_ = prep.Close(context.Background())
+		callsRaw, _ := os.ReadFile(marker)
+		if !strings.Contains(string(callsRaw), "--platform=linux/amd64") || !strings.Contains(string(callsRaw), "--user=agent") {
+			t.Fatalf("expected --platform=linux/amd64 and --user=agent in docker create args, got:\n%s", callsRaw)
+		}
+
+		for _, badUser := range []string{"", "0", "0:1000", "root", "root:1000", "1000:0"} {
+			bad := baseSpec
+			bad.User = badUser
+			if _, err := (executor.Docker{Bin: bad.DockerBin}).Prepare(context.Background(), bad); err == nil {
+				t.Errorf("expected executor.Docker.Prepare to reject user %q", badUser)
+			}
 		}
 	})
 }
