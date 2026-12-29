@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -68,6 +69,125 @@ func TestBridgeMarkerAndExitCode(t *testing.T) {
 	}
 	if leftovers, _ := filepath.Glob(filepath.Join(dir, ".marker*")); len(leftovers) != 0 {
 		t.Fatalf("temporary marker files left: %v", leftovers)
+	}
+}
+
+// compiledBridge exposes the test binary as "hb-host", whose TestMain path
+// runs main() and therefore the real `_bridge` entrypoint in a separate
+// process (its own pid, its own exit code).
+func compiledBridge(t *testing.T) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "hb-host")
+	if err := os.Symlink(exe, link); err != nil {
+		t.Fatal(err)
+	}
+	return link
+}
+
+func readBridgeMarker(t *testing.T, path string) (map[string]any, string) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("marker: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("marker %q: %v", raw, err)
+	}
+	return m, string(raw)
+}
+
+func markerInt(m map[string]any, key string) int {
+	f, _ := m[key].(float64)
+	return int(f)
+}
+
+// A solver binary that cannot be started must never be reported as
+// agent_started: the bridge exits non-zero and leaves agent_start_failed.
+func TestBridgeStartFailedMarkerNeverClaimsAgentStarted(t *testing.T) {
+	for _, mode := range []string{"in_process", "compiled"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			marker := filepath.Join(dir, "agent_started.json")
+			missing := filepath.Join(dir, "no-such-solver")
+			args := []string{"_bridge", "--socket", filepath.Join(dir, "none.sock"), "--marker", marker, "--", missing}
+			code, bridgePID := 0, os.Getpid()
+			if mode == "in_process" {
+				code, _ = bridgeCLI(args)
+			} else {
+				cmd := exec.Command(compiledBridge(t), args...)
+				err := cmd.Run()
+				code = cmd.ProcessState.ExitCode()
+				bridgePID = cmd.Process.Pid
+				if err == nil {
+					code = 0
+				}
+			}
+			if code == 0 {
+				t.Fatalf("bridge exit code = 0 for a nonexistent solver")
+			}
+			m, raw := readBridgeMarker(t, marker)
+			if m["event"] != "agent_start_failed" || strings.Contains(raw, `"agent_started"`) {
+				t.Fatalf("marker must record agent_start_failed, never agent_started; got %s", raw)
+			}
+			if e, _ := m["error"].(string); e == "" || markerInt(m, "bridge_pid") != bridgePID || markerInt(m, "pid") != 0 {
+				t.Fatalf("agent_start_failed marker lacks error/bridge_pid or claims a child pid: %s", raw)
+			}
+			if _, ok := m["mono_ns"].(float64); !ok {
+				t.Fatalf("agent_start_failed marker lacks mono_ns: %s", raw)
+			}
+		})
+	}
+}
+
+// The agent_started marker carries the real child pid (the pid the child
+// itself observes as $$), distinct from the bridge's own pid.
+func TestBridgeMarkerRecordsRealChildPID(t *testing.T) {
+	for _, mode := range []string{"in_process", "compiled"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			marker := filepath.Join(dir, "agent_started.json")
+			pidFile := filepath.Join(dir, "child.pid")
+			args := []string{"_bridge", "--socket", filepath.Join(dir, "none.sock"), "--marker", marker, "--", "sh", "-c", `echo $$ > "$0"`, pidFile}
+			before := time.Now()
+			code, bridgePID := 0, os.Getpid()
+			if mode == "in_process" {
+				code, _ = bridgeCLI(args)
+			} else {
+				cmd := exec.Command(compiledBridge(t), args...)
+				if err := cmd.Run(); err != nil {
+					code = cmd.ProcessState.ExitCode()
+				}
+				bridgePID = cmd.Process.Pid
+			}
+			if code != 0 {
+				t.Fatalf("bridge exit = %d", code)
+			}
+			rawPID, err := os.ReadFile(pidFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			childPID, _ := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+			m, raw := readBridgeMarker(t, marker)
+			if m["event"] != "agent_started" || childPID <= 0 || markerInt(m, "pid") != childPID {
+				t.Fatalf("marker pid must be the child's own pid %d; got %s", childPID, raw)
+			}
+			if markerInt(m, "bridge_pid") != bridgePID || markerInt(m, "pid") == markerInt(m, "bridge_pid") {
+				t.Fatalf("marker must distinguish bridge_pid %d from child pid %d: %s", bridgePID, childPID, raw)
+			}
+			startedAt, _ := m["started_at"].(string)
+			at, err := time.Parse(time.RFC3339Nano, startedAt)
+			if err != nil || at.Before(before.Add(-time.Second)) || at.After(time.Now().Add(time.Second)) {
+				t.Fatalf("marker started_at %q invalid: %v (%s)", startedAt, err, raw)
+			}
+			if mono, _ := m["mono_ns"].(float64); mono <= 0 {
+				t.Fatalf("marker lacks positive mono_ns: %s", raw)
+			}
+		})
 	}
 }
 

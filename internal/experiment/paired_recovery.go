@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
 
 	"harness-builder/internal/benchmark"
+	"harness-builder/internal/clockmono"
 	"harness-builder/internal/exam"
 	"harness-builder/internal/identity"
 	"harness-builder/internal/ledger"
@@ -36,6 +38,8 @@ type c1ArmTrace struct {
 	abortedState   string
 	agentStarted   bool
 	startedAt      time.Time
+	pid            int
+	startRecovered bool
 	monoOffsetNS   int64
 	hasMonoOffset  bool
 	startOrder     int
@@ -175,6 +179,9 @@ func (ps *PairedSitting) parseAndApplyC1Ledger(ctx context.Context, pack *benchm
 					at.hasMonoOffset = true
 				}
 				at.startOrder = intOf(data["start_order"])
+				if pid, ok := int64Of(data["pid"]); ok {
+					at.pid = int(pid)
+				}
 				timeline = append(timeline, c1TimelineEvent{
 					seq: rec.Seq, reserveSeq: bt.reserveSeq, kind: "agent_started",
 					blockID: bid, arm: armID, at: at.startedAt,
@@ -261,6 +268,9 @@ func (ps *PairedSitting) parseAndApplyC1Ledger(ctx context.Context, pack *benchm
 		return nil
 	})
 	if err != nil && !errors.Is(err, ledger.ErrMissing) {
+		return nil, nil, err
+	}
+	if timeline, err = ps.recoverStartsFromMarkers(traces, timeline, writeRecovery); err != nil {
 		return nil, nil, err
 	}
 
@@ -361,10 +371,16 @@ func (ps *PairedSitting) applyC1ChronologicalRecovery(
 			if ev.hasMonoOffset && !bt.acquiredAt.IsZero() {
 				startAt = bt.acquiredAt.Add(time.Duration(ev.monoOffsetNS))
 			}
-			if !startAt.IsZero() {
+			// Replay the recorded start instant itself; the dispatcher orders
+			// arms by it, independent of ledger arrival order.
+			var err error
+			if startAt.IsZero() {
+				err = ps.dispatcher.MarkStarted(ev.blockID, ev.arm)
+			} else {
 				ps.clock.SetOverride(startAt)
+				err = ps.dispatcher.MarkStartedAt(ev.blockID, ev.arm, startAt)
 			}
-			if err := ps.dispatcher.MarkStarted(ev.blockID, ev.arm); err != nil {
+			if err != nil {
 				return nil, err
 			}
 		case "skew_breach":
@@ -445,15 +461,22 @@ func (ps *PairedSitting) applyC1ChronologicalRecovery(
 				}
 				if !at.batchCommitted && !hasSub && (at.hasIntent || at.agentStarted) {
 					execStatus := "start_unconfirmed"
-					if at.agentStarted {
+					switch {
+					case at.agentStarted:
 						execStatus = "crashed"
+					case at.abortedState == string(StartNotStarted):
+						execStatus = string(StartNotStarted)
+					}
+					startOrder := at.startOrder
+					if startOrder == 0 && at.agentStarted {
+						startOrder = ps.startOrderOf(b.ID, armID)
 					}
 					ps.recordIncompleteArm(b.ID, armID, incompleteArmInfo{
 						execStatus: execStatus,
 						reason:     reason,
 						runUID:     at.runUID,
 						startedAt:  at.startedAt,
-						startOrder: at.startOrder,
+						startOrder: startOrder,
 					})
 				}
 			}
@@ -742,4 +765,61 @@ func (ps *PairedSitting) buildOrVerifyDiskRecord(at *c1ArmTrace, armSpec PairedA
 		return nil, err
 	}
 	return rec, nil
+}
+
+// recoverStartsFromMarkers classifies arms whose ledger stops at
+// launch_intent: a host crash between the bridge's cmd.Start and the ledger
+// flush leaves the outcome only in the bridge's on-disk marker. A proven
+// agent_started (real child pid) is replayed with its preserved pid and
+// start instant; agent_start_failed proves not_started; anything else stays
+// start_unconfirmed and is re-inspected on the next recovery. With
+// writeRecovery the proven outcomes are appended to the ledger so later
+// replays see the same fact.
+func (ps *PairedSitting) recoverStartsFromMarkers(traces map[string]*c1BlockTrace, timeline []c1TimelineEvent, writeRecovery bool) ([]c1TimelineEvent, error) {
+	var recovered []event
+	for _, b := range ps.cfg.Blocks {
+		bt := traces[b.ID]
+		if bt == nil || bt.settled {
+			continue
+		}
+		for _, armID := range b.OrderedArms {
+			at := bt.arms[armID]
+			if at == nil || !at.hasIntent || at.agentStarted || at.abortedState != "" || at.runDir == "" {
+				continue
+			}
+			m, st := ClassifyStartMarkerFile(filepath.Join(at.runDir, "out", "logs", "agent_started.json"))
+			switch st {
+			case StartAgentStarted:
+				fact := ResolveStartFact(m, st, clockmono.Anchor{})
+				at.agentStarted, at.startRecovered = true, true
+				at.startedAt, at.pid = fact.StartedAt, fact.PID
+				timeline = append(timeline, c1TimelineEvent{
+					seq: math.MaxInt, reserveSeq: bt.reserveSeq, kind: "agent_started",
+					blockID: b.ID, arm: armID, at: fact.StartedAt,
+				})
+				ev := startFactEvent(ps.cfg.Spec.EvaluationID, b.ID, armID, at.runID, at.runUID, bt.acquiredAt, fact, 0)
+				ev["recovered_from"] = "bridge_marker"
+				recovered = append(recovered, event{"agent_started", ev})
+			case StartNotStarted:
+				at.abortedState = string(StartNotStarted)
+				recovered = append(recovered, event{"launch_aborted", Object{
+					"evaluation_id":  ps.cfg.Spec.EvaluationID,
+					"block_id":       b.ID,
+					"arm":            armID,
+					"run":            at.runID,
+					"run_uid":        at.runUID,
+					"start_state":    string(StartNotStarted),
+					"bridge_pid":     m.BridgePID,
+					"error":          m.Error,
+					"recovered_from": "bridge_marker",
+				}})
+			}
+		}
+	}
+	if writeRecovery && len(recovered) > 0 {
+		if err := ps.appendEvents(recovered...); err != nil {
+			return nil, err
+		}
+	}
+	return timeline, nil
 }

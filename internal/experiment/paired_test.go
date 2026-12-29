@@ -7,15 +7,20 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	"harness-builder/internal/clockmono"
 	"harness-builder/internal/exam"
 	"harness-builder/internal/executor"
+	"harness-builder/internal/ledger"
 	"harness-builder/internal/plan"
 )
 
@@ -677,5 +682,361 @@ metric = "first_attempt_score"
 	stDone, err := Compare(t.Context(), plRestored, CompareOptions{State: cmpState, Action: "status"})
 	if err != nil || stDone["stage"] != "finished" {
 		t.Fatalf("expected multi-pool round_barrier status=finished after resume, got st=%v err=%v", stDone, err)
+	}
+}
+
+// ---- Start-fact regression tests (fix-start-c1) ----
+
+type startLedgerEvent struct {
+	Kind string
+	Data map[string]any
+}
+
+func readEvalLedger(t *testing.T, rt *Runtime, evalID string) []startLedgerEvent {
+	t.Helper()
+	var out []startLedgerEvent
+	_, err := ledger.Read(rt.Log, func(rec ledger.Record) error {
+		var data map[string]any
+		if json.Unmarshal(rec.Data, &data) != nil || data["evaluation_id"] != evalID {
+			return nil
+		}
+		out = append(out, startLedgerEvent{Kind: rec.Kind, Data: data})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func armRunDirs(t *testing.T, rt *Runtime, area string, events []startLedgerEvent) map[string]string {
+	t.Helper()
+	dirs := map[string]string{}
+	for _, ev := range events {
+		if ev.Kind == "run_started" {
+			arm, _ := ev.Data["arm"].(string)
+			run, _ := ev.Data["run"].(string)
+			dirs[arm] = filepath.Join(rt.State, area, "runs", run)
+		}
+	}
+	return dirs
+}
+
+// A solver binary that cannot be exec'd is proven not_started end to end:
+// the bridge marker says agent_start_failed, the ledger never claims
+// agent_started, and recovery requeues the block.
+func TestPairedStartFailedSolverIsNotStarted(t *testing.T) {
+	_, rt := setupPairedUnitEnv(t, nil, nil)
+	cfg := makeTwoArmPairedCfg(t, rt, "start-failed")
+	cfg.WatchdogTicks = make(chan time.Time)
+	missing := filepath.Join(t.TempDir(), "no-such-solver")
+	ps, err := NewPairedSitting(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, spec := range ps.solverMap {
+		cp := *spec
+		cp.Entrypoint = []string{missing}
+		ps.solverMap[id] = &cp
+	}
+	_, runErr := ps.Run(t.Context())
+	events := readEvalLedger(t, rt, cfg.Spec.EvaluationID)
+	aborted := map[string]string{}
+	for _, ev := range events {
+		switch ev.Kind {
+		case "agent_started":
+			t.Fatalf("ledger claims agent_started for a solver that never started: %v", ev.Data)
+		case "launch_aborted":
+			aborted[ev.Data["arm"].(string)], _ = ev.Data["start_state"].(string)
+		}
+	}
+	for arm, dir := range armRunDirs(t, rt, cfg.Area, events) {
+		raw, rErr := os.ReadFile(filepath.Join(dir, "out", "logs", "agent_started.json"))
+		if rErr != nil || !strings.Contains(string(raw), `"agent_start_failed"`) || strings.Contains(string(raw), `"agent_started"`) {
+			t.Fatalf("arm %s marker must be agent_start_failed: %s (%v)", arm, raw, rErr)
+		}
+		if aborted[arm] != "not_started" {
+			t.Fatalf("arm %s launch_aborted start_state = %q, want not_started (all=%v)", arm, aborted[arm], aborted)
+		}
+	}
+	if runErr == nil {
+		t.Fatal("expected a failed run for a nonexistent solver binary")
+	}
+	ps2, err := NewPairedSitting(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := ps2.Recover(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rep.BlockActions[cfg.Blocks[0].ID]; got != "requeued" {
+		t.Fatalf("proven-not-started block recovery = %q, want requeued (%+v)", got, rep)
+	}
+}
+
+// Start order and skew come from when each child actually started, not from
+// when the host got around to recording it: arm A starts first but its
+// confirmation is delayed far past arm B's.
+func TestPairedStartSkewUsesRealStartNotObservation(t *testing.T) {
+	_, rt := setupPairedUnitEnv(t, nil, nil)
+	cfg := makeTwoArmPairedCfg(t, rt, "start-inversion")
+	cfg.Spec.Protocol.MaxStartSkewMS = 200
+	cfg.WatchdogTicks = make(chan time.Time) // isolate start-fact skew from the sibling watchdog
+	b := cfg.Blocks[0]
+	first, second := b.OrderedArms[0], b.OrderedArms[1]
+	cfg.InjectStartError = func(_, arm string) error {
+		if arm == second {
+			time.Sleep(40 * time.Millisecond) // B really starts ~40ms after A
+		}
+		return nil
+	}
+	cfg.BeforeAgentStart = func(_, arm string) {
+		if arm == first {
+			time.Sleep(400 * time.Millisecond) // A's confirmation lags far behind B's
+		}
+	}
+	ps, err := NewPairedSitting(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, runErr := ps.Run(t.Context())
+	if runErr != nil && strings.Contains(runErr.Error(), "INFRA_PAUSED") {
+		t.Fatalf("false INFRA_PAUSED from observation delay: %v", runErr)
+	}
+	st := ps.dispatcher.Status()
+	rec := st.Starts[b.ID]
+	if !rec.AllStarted || rec.SkewMS >= 200 || st.Paused {
+		t.Fatalf("skew must reflect real start gap (~40ms), not confirmation delay: skew=%dms paused=%v rec=%+v", rec.SkewMS, st.Paused, rec)
+	}
+	if len(rec.ActualOrder) != 2 || rec.ActualOrder[0] != first || rec.ActualOrder[1] != second {
+		t.Fatalf("actual order = %v, want [%s %s] (real start order)", rec.ActualOrder, first, second)
+	}
+	starts := map[string]time.Time{}
+	for _, ev := range readEvalLedger(t, rt, cfg.Spec.EvaluationID) {
+		if ev.Kind == "agent_started" {
+			at, _ := time.Parse(time.RFC3339Nano, ev.Data["started_at"].(string))
+			starts[ev.Data["arm"].(string)] = at
+		}
+	}
+	if !starts[first].Equal(rec.StartedAt[first]) || !starts[second].Equal(rec.StartedAt[second]) {
+		t.Fatalf("ledger started_at %v disagrees with dispatcher %v", starts, rec.StartedAt)
+	}
+	if runErr != nil {
+		t.Fatalf("run failed: %v", runErr)
+	}
+}
+
+// Startup crash matrix: the host crashed after the ledger's launch_intent but
+// before it flushed any start outcome. Recovery must classify the arm from the
+// bridge's on-disk marker, never silently dropping or inventing a start.
+func TestPairedRecoveryStartupMarkerMatrix(t *testing.T) {
+	startedAt := time.Date(2026, 12, 28, 12, 0, 1, 234567000, time.UTC)
+	cases := []struct {
+		name       string
+		marker     string
+		wantAction string
+		wantReason string
+		wantExec   string
+	}{
+		{name: "no_marker", wantAction: "incomplete", wantReason: "start_unconfirmed", wantExec: "start_unconfirmed"},
+		{name: "launch_intent_only", marker: `{"event":"launch_intent","bridge_pid":4241,"mono_ns":1000,"utc":"2026-12-28T12:00:01Z"}`,
+			wantAction: "incomplete", wantReason: "start_unconfirmed", wantExec: "start_unconfirmed"},
+		{name: "agent_start_failed", marker: `{"event":"agent_start_failed","bridge_pid":4241,"mono_ns":1000,"utc":"2026-12-28T12:00:01Z","error":"fork/exec /x: no such file or directory"}`,
+			wantAction: "requeued"},
+		{name: "agent_started_before_ledger_flush", marker: `{"event":"agent_started","pid":4242,"bridge_pid":4241,"mono_ns":2000,"started_at":"` + startedAt.Format(time.RFC3339Nano) + `","utc":"` + startedAt.Format(time.RFC3339Nano) + `"}`,
+			wantAction: "incomplete", wantReason: "interrupted_after_agent_started", wantExec: "crashed"},
+		{name: "unreadable_marker", marker: `{"event":"agent_sta`, wantAction: "incomplete", wantReason: "start_unconfirmed", wantExec: "start_unconfirmed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, rt := setupPairedUnitEnv(t, nil, nil)
+			cfg := makeTwoArmPairedCfg(t, rt, "startup-"+strings.ReplaceAll(tc.name, "_", "-"))
+			cfg.WatchdogTicks = make(chan time.Time)
+			first := cfg.Blocks[0].OrderedArms[0]
+			var once sync.Once
+			cfg.BoundaryHook = func(boundary, _, arm string) error {
+				var err error
+				if boundary == "after_launch_intent" && arm == first {
+					once.Do(func() { err = errInjectedBoundary })
+				}
+				return err
+			}
+			ps1, err := NewPairedSitting(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ps1.Run(t.Context()); err == nil {
+				t.Fatal("expected injected crash after launch_intent")
+			}
+			dirs := armRunDirs(t, rt, cfg.Area, readEvalLedger(t, rt, cfg.Spec.EvaluationID))
+			if tc.marker != "" {
+				logs := filepath.Join(dirs[first], "out", "logs")
+				if err := os.MkdirAll(logs, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(logs, "agent_started.json"), []byte(tc.marker+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg.BoundaryHook = nil
+			ps2, err := NewPairedSitting(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rep, err := ps2.Recover(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			bid := cfg.Blocks[0].ID
+			if rep.BlockActions[bid] != tc.wantAction || rep.IncompleteBlocks[bid] != tc.wantReason {
+				t.Fatalf("recovery action=%q reason=%q, want %q/%q", rep.BlockActions[bid], rep.IncompleteBlocks[bid], tc.wantAction, tc.wantReason)
+			}
+			if tc.wantExec == "" {
+				return
+			}
+			obs, _, _ := ps2.Observations()
+			var got *exam.Observation
+			for i := range obs {
+				if obs[i].Arm == first {
+					got = &obs[i]
+				}
+			}
+			if got == nil || got.ExecutionStatus != tc.wantExec {
+				t.Fatalf("arm %s observation = %+v, want execution_status %q", first, got, tc.wantExec)
+			}
+			if tc.wantExec != "crashed" {
+				return
+			}
+			if !got.StartedAt.Equal(startedAt) {
+				t.Fatalf("recovered start time %v, want marker time %v", got.StartedAt, startedAt)
+			}
+			var recovered map[string]any
+			for _, ev := range readEvalLedger(t, rt, cfg.Spec.EvaluationID) {
+				if ev.Kind == "agent_started" && ev.Data["arm"] == first {
+					recovered = ev.Data
+				}
+			}
+			if recovered == nil || recovered["pid"] != float64(4242) || recovered["started_at"] != startedAt.Format(time.RFC3339Nano) {
+				t.Fatalf("recovery must persist the marker's agent_started (pid 4242, %s): %v", startedAt.Format(time.RFC3339Nano), recovered)
+			}
+			// A second recovery replays the persisted fact identically.
+			ps3, err := NewPairedSitting(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep3, err := ps3.Recover(t.Context()); err != nil || rep3.IncompleteBlocks[bid] != tc.wantReason {
+				t.Fatalf("second recovery = %+v, %v", rep3, err)
+			}
+		})
+	}
+}
+
+// Case (d): the child started but agent_started cannot be persisted. The
+// child must be killed and reaped, the marker must not lie, and the launch
+// must fail (the bridge exits non-zero).
+func TestLaunchWithStartMarkerUnwritableAgentStartedKillsChild(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "agent_started.json")
+	pidFile := filepath.Join(dir, "child.pid")
+	cmd := exec.Command("sh", "-c", `echo $$ > "$0.tmp" && mv "$0.tmp" "$0"; exec sleep 30`, pidFile)
+	var written []string
+	write := func(path string, m StartMarker) error {
+		written = append(written, m.Event)
+		if m.Event == MarkerAgentStarted {
+			for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+				if _, err := os.Stat(pidFile); err == nil {
+					break
+				}
+			}
+			return errors.New("no space left on device")
+		}
+		return WriteStartMarker(path, m)
+	}
+	began := time.Now()
+	last, err := LaunchWithStartMarker(cmd, marker, LaunchOptions{Write: write})
+	if err == nil || !errors.Is(err, ErrStartMarker) {
+		t.Fatalf("launch must fail when agent_started cannot be persisted, got %v", err)
+	}
+	if time.Since(began) > 10*time.Second || cmd.ProcessState == nil {
+		t.Fatalf("child was not killed and reaped (state=%v)", cmd.ProcessState)
+	}
+	if ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); !ok || !ws.Signaled() || ws.Signal() != syscall.SIGKILL {
+		t.Fatalf("child exit = %v, want SIGKILL", cmd.ProcessState)
+	}
+	raw, _ := os.ReadFile(pidFile)
+	childPID, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if childPID <= 0 || childPID != cmd.Process.Pid || syscall.Kill(childPID, 0) == nil {
+		t.Fatalf("child %d (cmd pid %d) still alive or unknown", childPID, cmd.Process.Pid)
+	}
+	m, st := ClassifyStartMarkerFile(marker)
+	if st != StartUnconfirmed || m.Event != MarkerStartUnconfirmed || last.Event != MarkerStartUnconfirmed || m.PID != 0 {
+		t.Fatalf("marker after unpersisted start = %+v (%s), want start_unconfirmed", m, st)
+	}
+	if strings.Join(written, ",") != "launch_intent,agent_started,start_unconfirmed" {
+		t.Fatalf("marker writes = %v", written)
+	}
+}
+
+func TestStartMarkerClassificationAndMonotonicMapping(t *testing.T) {
+	for _, tc := range []struct {
+		m    StartMarker
+		want StartState
+	}{
+		{StartMarker{Event: MarkerLaunchIntent, BridgePID: 10}, StartLaunchIntent},
+		{StartMarker{Event: MarkerAgentStartFailed, BridgePID: 10, Error: "enoent"}, StartNotStarted},
+		{StartMarker{Event: MarkerAgentStarted, PID: 11, BridgePID: 10}, StartAgentStarted},
+		{StartMarker{Event: MarkerAgentStarted, PID: 10}, StartUnconfirmed},                // legacy: written before Start with the bridge pid
+		{StartMarker{Event: MarkerAgentStarted, PID: 10, BridgePID: 10}, StartUnconfirmed}, // not a child
+		{StartMarker{Event: MarkerStartUnconfirmed, BridgePID: 10}, StartUnconfirmed},
+		{StartMarker{Event: "bogus"}, StartUnconfirmed},
+	} {
+		if got := tc.m.State(); got != tc.want {
+			t.Errorf("%+v.State() = %s, want %s", tc.m, got, tc.want)
+		}
+	}
+	dir := t.TempDir()
+	if _, st := ClassifyStartMarkerFile(filepath.Join(dir, "missing.json")); st != StartUnconfirmed {
+		t.Fatalf("missing marker = %s", st)
+	}
+	intent := filepath.Join(dir, "intent.json")
+	if err := WriteStartMarker(intent, StartMarker{Event: MarkerLaunchIntent, BridgePID: 10}); err != nil {
+		t.Fatal(err)
+	}
+	if _, st := ClassifyStartMarkerFile(intent); st != StartUnconfirmed {
+		t.Fatalf("intent-only marker after exit = %s, want start_unconfirmed", st)
+	}
+	if f := WaitStartFact(t.Context(), intent, 30*time.Millisecond, clockmono.Sample()); f.State != StartUnconfirmed || f.Error == "" {
+		t.Fatalf("intent-only wait = %+v", f)
+	}
+
+	// The host maps the bridge's monotonic reading through its own anchor: a
+	// wall-clock jump on the bridge side (its started_at is an hour off)
+	// cannot distort the start instant.
+	anchor := clockmono.Sample()
+	mono := anchor.MonoNS + int64(3*time.Millisecond)
+	jumped := anchor.Wall.Add(time.Hour).UTC().Format(time.RFC3339Nano)
+	m := StartMarker{Event: MarkerAgentStarted, PID: 11, BridgePID: 10, MonoNS: mono, StartedAt: jumped, ClockSource: clockmono.Source()}
+	f := ResolveStartFact(m, m.State(), anchor)
+	if clockmono.Comparable(m.ClockSource) {
+		if !f.StartedAt.Equal(anchor.Wall.Add(3*time.Millisecond)) || f.ClockSource != "host_monotonic+bridge_marker" {
+			t.Fatalf("monotonic mapping = %v (%s), want anchor+3ms", f.StartedAt, f.ClockSource)
+		}
+	}
+	if f.PID != 11 || f.BridgePID != 10 || f.BridgeUTC != jumped {
+		t.Fatalf("fact = %+v", f)
+	}
+
+	// A marker that turns terminal while polling is picked up.
+	late := filepath.Join(dir, "late.json")
+	if err := WriteStartMarker(late, StartMarker{Event: MarkerLaunchIntent, BridgePID: 10}); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		_ = WriteStartMarker(late, StartMarker{Event: MarkerAgentStartFailed, BridgePID: 10, Error: "enoent"})
+	}()
+	if f := WaitStartFact(t.Context(), late, 5*time.Second, clockmono.Sample()); f.State != StartNotStarted || f.Error != "enoent" || f.PID != 0 {
+		t.Fatalf("late agent_start_failed = %+v", f)
 	}
 }
