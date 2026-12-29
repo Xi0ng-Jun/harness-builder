@@ -3,7 +3,9 @@ package experiment
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"harness-builder/internal/benchmark"
 	"harness-builder/internal/exam"
@@ -310,6 +313,32 @@ func TestBenchmarkWorkerIsolationUnifiedGradeAndEditableGuard(t *testing.T) {
 	run1Dir := filepath.Join(rt.State, "dev/runs", rec1["run"].(string))
 	if _, err := os.Stat(filepath.Join(run1Dir, "execution.json")); err != nil {
 		t.Fatalf("missing execution.json: %v", err)
+	}
+	// Solver start, elapsed and result are all on the StartFact timeline; the
+	// container/process entry start and its startup overhead stay separate.
+	exec1 := readWorkerJSON(t, filepath.Join(run1Dir, "execution.json"))
+	runResult1 := readWorkerJSON(t, filepath.Join(run1Dir, "run_result.json"))
+	agentAt, _ := time.Parse(time.RFC3339Nano, exec1["agent_started_at"].(string))
+	startedP, _ := time.Parse(time.RFC3339, fmt.Sprint(runResult1["started"]))
+	if exec1["agent_started_at"] == nil || !startedP.Equal(agentAt.Truncate(time.Second)) {
+		t.Fatalf("run_result started %v is not the StartFact agent_started_at %v", runResult1["started"], exec1["agent_started_at"])
+	}
+	recRun, _ := rec1["run_result"].(Object)
+	recStartedP, _ := time.Parse(time.RFC3339, fmt.Sprint(recRun["started"]))
+	if !recStartedP.Equal(agentAt.Truncate(time.Second)) {
+		t.Fatalf("record started %v disagrees with StartFact agent_started_at %v", recRun["started"], exec1["agent_started_at"])
+	}
+	processAt, _ := time.Parse(time.RFC3339Nano, exec1["process_started_at"].(string))
+	if processAt.After(agentAt) {
+		t.Fatalf("process_started_at %v after StartFact start %v", processAt, agentAt)
+	}
+	overhead, _ := exec1["container_start_overhead_seconds"].(float64)
+	if overhead < 0 || math.Abs(overhead-agentAt.Sub(processAt).Seconds()) > 0.002 {
+		t.Fatalf("container_start_overhead_seconds %v does not record agent start - process start (%v)", exec1["container_start_overhead_seconds"], agentAt.Sub(processAt))
+	}
+	if runResult1["elapsed_seconds"] != exec1["elapsed_seconds"] ||
+		runResult1["container_start_overhead_seconds"] != exec1["container_start_overhead_seconds"] {
+		t.Fatalf("run_result.json %v disagrees with execution.json %v", runResult1, exec1)
 	}
 	if _, err := benchmark.ReadSubmission(filepath.Join(run1Dir, "submission")); err != nil {
 		t.Fatalf("ReadSubmission failed: %v", err)
@@ -1205,4 +1234,17 @@ func assertMatrixAndDriftRecords(
 	if !sawWrapperEntry {
 		t.Fatal("expected custom matrix Entrypoint to be invoked")
 	}
+}
+
+func readWorkerJSON(t *testing.T, path string) map[string]any {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
+	return out
 }

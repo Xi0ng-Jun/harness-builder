@@ -104,7 +104,7 @@ func (p *Plan) scenarioSummary(raw, samples Object, materials []any) error {
 	p.Summary = Object{"schema_version": 1, "stage": "evaluation", "ready": false, "issues": []any{},
 		"name": filepath.Base(sc.Root), "target": p.ScenarioScope.Target, "method": method, "method_id": p.Method["method_id"],
 		"launch_issues": p.Project.Station.LaunchIssues(), "tasks": Object{"practice": len(sc.Practice), "exam": len(sc.Exam)},
-		"models": Object{"solver": sc.Models["solver"], "developer": sc.Models["developer"]},
+		"models":    Object{"solver": sc.Models["solver"], "developer": sc.Models["developer"]},
 		"developer": p.Project.Developer.Product, "solver": "native", "budget": budget,
 		"scoring": Object{"failure_score": exam["failure_score"], "invalid_reruns": reruns, "aggregate": exam["aggregate"],
 			"direction": "higher", "rule": raw["rule"], "field": field},

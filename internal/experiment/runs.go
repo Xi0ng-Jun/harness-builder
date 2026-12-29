@@ -230,11 +230,12 @@ func (r *Runtime) solve(ctx context.Context, dir string, a attempt) (Object, Obj
 	var runMetaErr error
 	if r.Plan.Scenario == nil && result != nil {
 		runMeta := Object{
-			"timed_out":       result["timed_out"],
-			"elapsed_seconds": result["seconds"],
-			"exit_code":       result["exit_code"],
-			"started":         result["started"],
-			"error":           result["error"],
+			"timed_out":                        result["timed_out"],
+			"elapsed_seconds":                  result["seconds"],
+			"exit_code":                        result["exit_code"],
+			"started":                          result["started"],
+			"error":                            result["error"],
+			"container_start_overhead_seconds": result["container_start_overhead_seconds"],
 		}
 		runMetaErr = store(filepath.Join(dir, "run_result.json"), runMeta)
 	}

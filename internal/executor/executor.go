@@ -66,11 +66,29 @@ type Backend interface {
 }
 
 // Prepared is a verified, not yet started role. Run releases it and calls
-// onStart exactly once when the real role entry starts; Close is idempotent
-// and uses its own bounded cleanup context.
+// onStart exactly once when the real role entry starts. onStart may return an
+// authoritative role start time (the host StartFact); a zero time keeps the
+// backend-observed entry start, and a non-zero time is clamped into
+// [observed, now] and anchors the role timeout. onStart's error aborts the run.
+// Close is idempotent and uses its own bounded cleanup context.
 type Prepared interface {
-	Run(context.Context, func(time.Time) error) (Result, error)
+	Run(context.Context, func(time.Time) (time.Time, error)) (Result, error)
 	Close(context.Context) error
+}
+
+// effectiveStart picks the timeout anchor from the authoritative start
+// returned by onStart, keeping it within the observed process lifetime.
+func effectiveStart(observed, auth time.Time) time.Time {
+	if auth.IsZero() {
+		return observed
+	}
+	if auth.Before(observed) {
+		return observed
+	}
+	if now := time.Now(); auth.After(now) {
+		return now
+	}
+	return auth
 }
 
 // CleanupEvidence records what Close (or a failed Prepare/Run) did to release

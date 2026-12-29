@@ -642,7 +642,11 @@ requests = 10
 			if err != nil {
 				t.Fatalf("%s: Resolve failed: %v", name, err)
 			}
-			mutKey, err := benchmark.ProofKey(pkLoaded, plMut.VerifierConformanceOptions())
+			mutOpts, err := plMut.VerifierConformanceOptions()
+			if err != nil {
+				t.Fatalf("%s: VerifierConformanceOptions failed: %v", name, err)
+			}
+			mutKey, err := benchmark.ProofKey(pkLoaded, mutOpts)
 			if err != nil {
 				t.Fatalf("%s: ProofKey failed: %v", name, err)
 			}

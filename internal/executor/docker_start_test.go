@@ -59,10 +59,10 @@ func TestDockerStartConfirmation(t *testing.T) {
 		var res Result
 		go func() {
 			defer close(done)
-			res, err = p.Run(context.Background(), func(at time.Time) error {
+			res, err = p.Run(context.Background(), func(at time.Time) (time.Time, error) {
 				f.onStartHit.Add(1)
 				go p.Close(context.Background())
-				return nil
+				return time.Time{}, nil
 			})
 		}()
 		select {

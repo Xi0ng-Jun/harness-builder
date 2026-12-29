@@ -715,13 +715,19 @@ func (ps *PairedSitting) buildOrVerifyDiskRecord(at *c1ArmTrace, armSpec PairedA
 	}
 
 	makeWritableTreeLocal(at.runDir)
-	runRes := Object{"timed_out": false, "exit_code": 0, "seconds": 0.0}
+	// The recorded arm start is the ledger StartFact; the run result only
+	// supplies elapsed/exit fields, with the StartFact start as its fallback.
+	runRes := Object{"started": formatTimeOrNil(at.startedAt), "timed_out": false, "exit_code": 0, "seconds": 0.0}
 	if rrRaw, rErr := os.ReadFile(filepath.Join(at.runDir, "run_result.json")); rErr == nil {
 		if rrVal, dErr := identity.Decode(rrRaw); dErr == nil {
 			rrObj, _ := rrVal.(Object)
 			runRes = Object{
-				"started": rrObj["started"], "timed_out": rrObj["timed_out"],
+				"started": formatTimeOrNil(at.startedAt), "timed_out": rrObj["timed_out"],
 				"exit_code": rrObj["exit_code"], "seconds": rrObj["elapsed_seconds"], "error": rrObj["error"],
+				"container_start_overhead_seconds": rrObj["container_start_overhead_seconds"],
+			}
+			if runRes["started"] == nil {
+				runRes["started"] = rrObj["started"]
 			}
 		}
 	}

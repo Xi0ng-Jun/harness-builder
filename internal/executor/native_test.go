@@ -37,10 +37,10 @@ func TestNativeRunExitCodeAndOnStart(t *testing.T) {
 	p := prepareNative(t, spec)
 	var calls atomic.Int32
 	var seen time.Time
-	res, err := p.Run(context.Background(), func(at time.Time) error {
+	res, err := p.Run(context.Background(), func(at time.Time) (time.Time, error) {
 		calls.Add(1)
 		seen = at
-		return nil
+		return time.Time{}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -74,7 +74,7 @@ func TestNativeTimeoutCountsFromActualStart(t *testing.T) {
 	spec.Timeout = 900 * time.Millisecond
 	p := prepareNative(t, spec)
 	time.Sleep(1200 * time.Millisecond) // preparation time is not role time
-	res, err := p.Run(context.Background(), func(time.Time) error { return nil })
+	res, err := p.Run(context.Background(), func(time.Time) (time.Time, error) { return time.Time{}, nil })
 	if err != nil || res.TimedOut || res.ExitCode != 0 {
 		t.Fatalf("res=%+v err=%v", res, err)
 	}
@@ -102,6 +102,29 @@ func waitGone(t *testing.T, pidFile string) {
 			t.Fatalf("grandchild %d survived process-group termination", pid)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestNativeTimeoutAnchorsAtReturnedStartFact(t *testing.T) {
+	spec := nativeSpec("sh", "-c", "sleep 30")
+	spec.Timeout = 800 * time.Millisecond
+	spec.KillGrace = 50 * time.Millisecond
+	p := prepareNative(t, spec)
+	begin := time.Now()
+	res, err := p.Run(context.Background(), func(observed time.Time) (time.Time, error) {
+		time.Sleep(400 * time.Millisecond) // delayed confirmation, as the bridge marker is
+		return observed.Add(400 * time.Millisecond), nil
+	})
+	if err != nil || !res.TimedOut {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	// The solver timeout runs from the confirmed StartFact (~400ms in): the
+	// 400ms startup confirmation must not eat into the 800ms solver timeout.
+	if elapsed := time.Since(begin); elapsed < 1150*time.Millisecond || elapsed > 1600*time.Millisecond {
+		t.Fatalf("timeout not anchored at the returned StartFact: %v (want ~1200ms)", elapsed)
+	}
+	if res.Started.IsZero() || res.Ended.Before(res.Started) {
+		t.Fatalf("observed process start not kept separately: %+v", res)
 	}
 }
 
@@ -145,7 +168,7 @@ func TestNativeOnStartFailureStopsChild(t *testing.T) {
 	spec := nativeSpec("sleep", "30")
 	p := prepareNative(t, spec)
 	begin := time.Now()
-	_, err := p.Run(context.Background(), func(time.Time) error { return errors.New("ledger down") })
+	_, err := p.Run(context.Background(), func(time.Time) (time.Time, error) { return time.Time{}, errors.New("ledger down") })
 	if err == nil || !strings.Contains(err.Error(), "ledger down") || time.Since(begin) > 5*time.Second {
 		t.Fatalf("err=%v after %v", err, time.Since(begin))
 	}
@@ -168,7 +191,7 @@ func TestNativeCloseStopsRunningRole(t *testing.T) {
 	started := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		_, err := p.Run(context.Background(), func(time.Time) error { close(started); return nil })
+		_, err := p.Run(context.Background(), func(time.Time) (time.Time, error) { close(started); return time.Time{}, nil })
 		done <- err
 	}()
 	<-started

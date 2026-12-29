@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -155,9 +156,13 @@ func TestHarborAdapterAndExamplesConformance(t *testing.T) {
 			}
 			writeFile(t, filepath.Join(fakeBin, "docker"),
 				"#!/bin/sh\nexport FAKE_DOCKER_STATE_DIR=\""+fakeState+"\"\nexec python3 \""+fakeDockerPy+"\" \"$@\"\n", 0o755)
-			if _, vErr := os.Stat("/tmp/hb-harbor024-venv/bin/python"); vErr == nil {
-				t.Setenv("HARBOR_PYTHON", "/tmp/hb-harbor024-venv/bin/python")
-				hasHarbor024 = true
+			// Only honor an explicitly configured HARBOR_PYTHON; ordinary tests
+			// never probe an implicit /tmp venv. Without it, the adapter must
+			// fail closed (infra_ok=false) and the subtest still passes.
+			if hp := strings.TrimSpace(os.Getenv("HARBOR_PYTHON")); hp != "" {
+				if out, vErr := exec.Command(hp, "-c", "import harbor; print(harbor.__version__)").Output(); vErr == nil && strings.TrimSpace(string(out)) == "0.24.0" {
+					hasHarbor024 = true
+				}
 			}
 		} else {
 			writeFile(t, filepath.Join(fakeBin, "docker"), `#!/usr/bin/env python3

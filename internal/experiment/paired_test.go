@@ -783,7 +783,8 @@ func TestPairedStartSkewUsesRealStartNotObservation(t *testing.T) {
 	_, rt := setupPairedUnitEnv(t, nil, nil)
 	cfg := makeTwoArmPairedCfg(t, rt, "start-inversion")
 	cfg.Spec.Protocol.MaxStartSkewMS = 200
-	cfg.WatchdogTicks = make(chan time.Time) // isolate start-fact skew from the sibling watchdog
+	// Default watchdog stays enabled: a delayed confirmation must not leave a
+	// false INFRA_PAUSED once the real StartFact proves the spread is small.
 	b := cfg.Blocks[0]
 	first, second := b.OrderedArms[0], b.OrderedArms[1]
 	cfg.InjectStartError = func(_, arm string) error {
@@ -1103,7 +1104,10 @@ json.dump({"schema": 1, "status": "scored", "score": score, "evidence": ["verdic
 	}
 	// Verify proof using plNative.VerifierConformanceOptions().
 	proofDir := filepath.Join(filepath.Dir(pk.Root), "proofs")
-	confOpts := plNative.VerifierConformanceOptions()
+	confOpts, err := plNative.VerifierConformanceOptions()
+	if err != nil {
+		t.Fatal(err)
+	}
 	confOpts.ProofDir = proofDir
 	rep, err := benchmark.CheckConformance(t.Context(), pk, confOpts)
 	if err != nil || rep.Status != benchmark.ConformanceVerified {

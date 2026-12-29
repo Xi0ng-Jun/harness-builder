@@ -192,7 +192,10 @@ func verifyRescoreConformance(opts RescoreOptions, pack *benchmark.Pack, srcReal
 	requireConf := pack.Manifest != nil && pack.Manifest.Source == "adapted"
 
 	if p := opts.Plan; p != nil && p.IsBenchmark() && p.Project != nil && p.Project.Pack != nil && p.Project.Pack.Lock.PackID == pack.Lock.PackID {
-		confOpts := p.VerifierConformanceOptions()
+		confOpts, err := p.VerifierConformanceOptions()
+		if err != nil {
+			return benchmark.ExecutionProfile{}, nil, err
+		}
 		vp, err := p.ResolveTaskExecution("", "verifier", "verifier")
 		if err != nil {
 			return benchmark.ExecutionProfile{}, nil, err

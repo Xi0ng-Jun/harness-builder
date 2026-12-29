@@ -283,7 +283,7 @@ func (r *Runtime) solverRulesForSpec(spec *benchmarkSolverSpec) ([]gateway.Rule,
 }
 
 func createShortLease(ctx context.Context, proxy *gateway.Gateway, key string) (*gateway.Lease, string, func(), error) {
-	parent, err := os.MkdirTemp("/tmp", "hbl-")
+	parent, err := os.MkdirTemp("", "hbl-")
 	if err != nil {
 		return nil, "", nil, err
 	}
@@ -918,24 +918,31 @@ func (r *Runtime) executePreparedSolver(
 	anchor := newStartAnchor()
 	var agentStarted bool
 	fact := StartFact{State: StartLaunchIntent, ClockSource: "unconfirmed"}
+	// factStart is the confirmed StartFact start on the host timeline, taken
+	// before test-clock refinement: it anchors the solver timeout and the
+	// separate container/process startup overhead.
+	var factStart time.Time
 
-	execRes, runErr := prep.Run(ctx, func(_ time.Time) error {
+	execRes, runErr := prep.Run(ctx, func(_ time.Time) (time.Time, error) {
 		waitLimit := min(10*time.Second, max(100*time.Millisecond, spec.Timeout))
 		fact = WaitStartFact(ctx, markerHost, waitLimit, anchor)
 		switch fact.State {
 		case StartAgentStarted:
 		case StartNotStarted:
 			fact.ClockSource = "not_started_bridge_marker"
-			return fmt.Errorf("%w: %s", executor.ErrNotStarted, fact.Error)
+			return time.Time{}, fmt.Errorf("%w: %s", executor.ErrNotStarted, fact.Error)
 		default:
 			fact.ClockSource = "unconfirmed_no_bridge_marker"
-			return fmt.Errorf("%w: %s", executor.ErrStartUnconfirmed, fact.Error)
+			return time.Time{}, fmt.Errorf("%w: %s", executor.ErrStartUnconfirmed, fact.Error)
 		}
+		factStart = fact.StartedAt
 		agentStarted = true
 		if actx.hooks != nil && actx.hooks.onAgentStart != nil {
-			return actx.hooks.onAgentStart(&fact)
+			if err := actx.hooks.onAgentStart(&fact); err != nil {
+				return time.Time{}, err
+			}
 		}
-		return nil
+		return factStart, nil
 	})
 	var agentStartedAt time.Time
 	if agentStarted {
@@ -946,20 +953,27 @@ func (r *Runtime) executePreparedSolver(
 	_ = prep.Close(ctx)
 	closeLease()
 
-	startWin := execRes.Started
+	processStart := execRes.Started
 	endWin := execRes.Ended
-	if startWin.IsZero() {
-		startWin = time.Now()
+	if processStart.IsZero() {
+		processStart = time.Now()
 	}
 	if endWin.IsZero() {
 		endWin = time.Now()
 	}
+	// Start time, elapsed time and the persisted run result all use the
+	// StartFact timeline; the backend's process/container entry start is kept
+	// only as process_started_at with its startup overhead recorded apart.
+	startWin := processStart
+	if agentStarted && !agentStartedAt.IsZero() {
+		startWin = agentStartedAt
+	}
 	// The gateway seal window opens at the recorded agent start when it is
 	// on the host timeline inside the process window (requests cannot
 	// precede the child); otherwise at the process start.
-	sealStart := startWin
-	if agentStarted && fact.ClockSource == "host_monotonic+bridge_marker" && !fact.StartedAt.Before(startWin) && !fact.StartedAt.After(endWin) {
-		sealStart = fact.StartedAt
+	sealStart := processStart
+	if agentStarted && !agentStartedAt.Before(processStart) && !agentStartedAt.After(endWin) {
+		sealStart = agentStartedAt
 	}
 	finishWindow(sealStart, endWin)
 
@@ -967,16 +981,24 @@ func (r *Runtime) executePreparedSolver(
 	if elapsed < 0 {
 		elapsed = 0
 	}
+	containerOverhead := 0.0
+	if agentStarted && !factStart.IsZero() {
+		containerOverhead = math.RoundToEven(factStart.Sub(processStart).Seconds()*1000) / 1000
+		if containerOverhead < 0 {
+			containerOverhead = 0
+		}
+	}
 	var errVal any
 	if runErr != nil && !execRes.TimedOut {
 		errVal = runErr.Error()
 	}
 	result := Object{
-		"started":   startWin.UTC().Format(stamp),
-		"timed_out": execRes.TimedOut,
-		"error":     errVal,
-		"exit_code": execRes.ExitCode,
-		"seconds":   elapsed,
+		"started":                          startWin.UTC().Format(stamp),
+		"timed_out":                        execRes.TimedOut,
+		"error":                            errVal,
+		"exit_code":                        execRes.ExitCode,
+		"seconds":                          elapsed,
+		"container_start_overhead_seconds": containerOverhead,
 	}
 
 	var cleanupEv any
@@ -984,45 +1006,54 @@ func (r *Runtime) executePreparedSolver(
 		cleanupEv = ev.Evidence()
 	}
 	execDoc := Object{
-		"schema":             1,
-		"run":                filepath.Base(dir),
-		"run_uid":            actx.runUID,
-		"product":            solverSpec.ProductID,
-		"base_product":       solverSpec.BaseProduct,
-		"backend":            backendName,
-		"isolation_passed":   isDocker,
-		"agent_started":      agentStarted,
-		"agent_started_at":   formatTimeOrNil(agentStartedAt),
-		"agent_started_utc":  emptyToNil(bridgeUTC),
-		"clock_source":       clockSource,
-		"start_state":        string(fact.State),
-		"agent_pid":          zeroToNil(fact.PID),
-		"bridge_pid":         zeroToNil(fact.BridgePID),
-		"agent_mono_ns":      zeroToNil(fact.MonoNS),
-		"start_error":        emptyToNil(fact.Error),
-		"process_started_at": startWin.UTC().Format(time.RFC3339Nano),
-		"process_ended_at":   endWin.UTC().Format(time.RFC3339Nano),
-		"elapsed_seconds":    elapsed,
-		"exit_code":          execRes.ExitCode,
-		"timed_out":          execRes.TimedOut,
-		"error":              errVal,
-		"spec":               spec.Redacted(),
-		"cleanup":            cleanupEv,
+		"schema":                           1,
+		"run":                              filepath.Base(dir),
+		"run_uid":                          actx.runUID,
+		"product":                          solverSpec.ProductID,
+		"base_product":                     solverSpec.BaseProduct,
+		"backend":                          backendName,
+		"isolation_passed":                 isDocker,
+		"agent_started":                    agentStarted,
+		"agent_started_at":                 formatTimeOrNil(agentStartedAt),
+		"agent_started_utc":                emptyToNil(bridgeUTC),
+		"clock_source":                     clockSource,
+		"start_state":                      string(fact.State),
+		"agent_pid":                        zeroToNil(fact.PID),
+		"bridge_pid":                       zeroToNil(fact.BridgePID),
+		"agent_mono_ns":                    zeroToNil(fact.MonoNS),
+		"start_error":                      emptyToNil(fact.Error),
+		"process_started_at":               processStart.UTC().Format(time.RFC3339Nano),
+		"process_ended_at":                 endWin.UTC().Format(time.RFC3339Nano),
+		"container_start_overhead_seconds": containerOverhead,
+		"elapsed_seconds":                  elapsed,
+		"exit_code":                        execRes.ExitCode,
+		"timed_out":                        execRes.TimedOut,
+		"error":                            errVal,
+		"spec":                             spec.Redacted(),
+		"cleanup":                          cleanupEv,
 	}
-	if wDoc, wErr := wire(execDoc); wErr == nil {
-		_ = storeReplace(filepath.Join(dir, "execution.json"), wDoc)
+	if isDocker {
+		execDoc["container_user"] = spec.User
+	}
+	wDoc, wErr := wire(execDoc)
+	if wErr == nil {
+		wErr = storeReplace(filepath.Join(dir, "execution.json"), wDoc)
+	}
+	if wErr != nil {
+		return result, errors.Join(runErr, fmt.Errorf("save execution evidence: %w", wErr))
 	}
 
 	metaDoc := Object{
-		"backend":           backendName,
-		"isolation_passed":  isDocker || products.Builtin(solverSpec.BaseProduct),
-		"agent_started":     agentStarted,
-		"model":             solverSpec.Model,
-		"settings":          solverSpec.Settings,
-		"timed_out":         execRes.TimedOut,
-		"elapsed_seconds":   elapsed,
-		"exit_code":         execRes.ExitCode,
-		"collection_status": "not_started",
+		"backend":                          backendName,
+		"isolation_passed":                 isDocker || products.Builtin(solverSpec.BaseProduct),
+		"agent_started":                    agentStarted,
+		"model":                            solverSpec.Model,
+		"settings":                         solverSpec.Settings,
+		"timed_out":                        execRes.TimedOut,
+		"elapsed_seconds":                  elapsed,
+		"container_start_overhead_seconds": containerOverhead,
+		"exit_code":                        execRes.ExitCode,
+		"collection_status":                "not_started",
 	}
 	if runErr != nil && !execRes.TimedOut && ctx.Err() == nil {
 		_ = storeReplace(filepath.Join(dir, "out", "meta.json"), metaDoc)

@@ -387,7 +387,10 @@ network = "none"`
 
 		// Produce a conformance proof matching the plan's docker verifier profile.
 		verifyDockerBin := installFakeDockerForVerifier(t, filepath.Join(t.TempDir(), "verify-docker.mark"))
-		confOpts := pl.VerifierConformanceOptions()
+		confOpts, err := pl.VerifierConformanceOptions()
+		if err != nil {
+			t.Fatal(err)
+		}
 		confOpts.ProofDir = proofDir
 		dr, err := benchmark.NewDockerVerifierRunner(benchmark.DockerVerifierOptions{
 			Profile:   *confOpts.Verifier,

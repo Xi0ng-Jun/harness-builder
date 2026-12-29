@@ -260,7 +260,7 @@ func TestBenchmarkExamBinding(t *testing.T) {
 	tokFile := filepath.Join(t.TempDir(), "exam.token")
 	writeCLIBenchFile(t, tokFile, token+"\n", 0o600)
 
-	sockDir, err := os.MkdirTemp("/tmp", "hbb-")
+	sockDir, err := os.MkdirTemp("", "hbb-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -628,7 +628,7 @@ func TestBenchmarkExamLeak(t *testing.T) {
 	studyTokFile := filepath.Join(t.TempDir(), "study.token")
 	writeCLIBenchFile(t, studyTokFile, studyGrantOut["token"].(string)+"\n", 0o600)
 
-	sockDir, err := os.MkdirTemp("/tmp", "hbl-")
+	sockDir, err := os.MkdirTemp("", "hbl-")
 	if err != nil {
 		t.Fatal(err)
 	}

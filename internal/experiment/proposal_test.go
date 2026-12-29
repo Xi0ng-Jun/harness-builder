@@ -68,10 +68,10 @@ func TestProposalIngestionRefusalExportAndResearcherPackage(t *testing.T) {
 	runSeq := len(entries) - 1
 
 	proposal := Object{
-		"schema_version":     1,
-		"unexpected_key":     "should_be_refused",
-		"nominated_harness":  "v1",
-		"researcher_change":  Object{"note": "sweep params first"},
+		"schema_version":    1,
+		"unexpected_key":    "should_be_refused",
+		"nominated_harness": "v1",
+		"researcher_change": Object{"note": "sweep params first"},
 		"skills": []any{
 			Object{"path": "tools/analog-debug", "name": "analog-failure-diagnosis", "description": "compare waveforms", "dependencies": []any{"python3"}, "task_type": []any{"analog.amplifier"}, "evidence": []any{Object{"record": runSeq}}},
 			Object{"path": "tools/bad-skill", "name": "bad-skill"},

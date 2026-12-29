@@ -276,7 +276,11 @@ func (ps *PairedSitting) persistNewAlertsLocked() {
 	for ps.emittedAlerts < len(st.Alerts) {
 		al := st.Alerts[ps.emittedAlerts]
 		ps.emittedAlerts++
-		_ = ps.cfg.Runtime.append(event{"skew_breach", Object{
+		ledgerKind := "skew_breach"
+		if al.Kind == "skew_retracted" {
+			ledgerKind = "skew_retracted"
+		}
+		_ = ps.cfg.Runtime.append(event{ledgerKind, Object{
 			"evaluation_id": ps.cfg.Spec.EvaluationID,
 			"kind":          al.Kind,
 			"block_id":      al.BlockID,
@@ -447,6 +451,7 @@ func (ps *PairedSitting) isBlockIncomplete(blockID string) bool {
 func (ps *PairedSitting) markBlockIncomplete(blockID, reason string) {
 	ps.ledgerMu.Lock()
 	if ps.incompleteBlocks[blockID] == "" {
+		ps.dispatcher.CloseStarts(blockID)
 		ps.incompleteBlocks[blockID] = reason
 	}
 	ps.ledgerMu.Unlock()
@@ -979,6 +984,7 @@ func (ps *PairedSitting) runPreparedArm(ctx context.Context, pack *benchmark.Pac
 	_ = storeReplace(filepath.Join(pa.runDir, "run_result.json"), Object{
 		"timed_out": runObj["timed_out"], "elapsed_seconds": runObj["seconds"],
 		"exit_code": runObj["exit_code"], "started": runObj["started"], "error": runObj["error"],
+		"container_start_overhead_seconds": runObj["container_start_overhead_seconds"],
 	})
 	if runErr != nil {
 		pa.armErr = runErr

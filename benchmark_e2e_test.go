@@ -16,7 +16,11 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
+
+	"harness-builder/internal/benchmark"
+	"harness-builder/internal/exam"
 )
 
 func sha256RegularFile(t *testing.T, path string) string {
@@ -909,29 +913,150 @@ pool = "pool-b"
 	}
 }
 
-func requireLiveDockerImageForAcceptance(t *testing.T, defaultImage string) (string, string) {
-	t.Helper()
+func inspectLiveDockerImage(tag string) (string, error) {
 	dockerBin, err := exec.LookPath("docker")
 	if err != nil {
-		t.Fatalf("UNVERIFIED: HB_TEST_DOCKER=1 set, but docker CLI was not found on PATH: %v", err)
+		return "", fmt.Errorf("docker CLI was not found on PATH: %w", err)
 	}
 	infoOut, err := exec.Command(dockerBin, "info").CombinedOutput()
 	if err != nil {
-		t.Fatalf("UNVERIFIED: HB_TEST_DOCKER=1 set, but Docker daemon is unavailable (%v): %s", err, strings.TrimSpace(string(infoOut)))
+		return "", fmt.Errorf("Docker daemon is unavailable (%v): %s", err, strings.TrimSpace(string(infoOut)))
 	}
+	idOut, err := exec.Command(dockerBin, "image", "inspect", "--format", "{{.Id}}", tag).CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("prebuilt image %q is not loaded locally (%v): %s", tag, err, strings.TrimSpace(string(idOut)))
+	}
+	imageID := strings.TrimSpace(string(idOut))
+	if !strings.HasPrefix(imageID, "sha256:") || len(imageID) != 71 {
+		return "", fmt.Errorf("docker image %q returned unexpected ID %q", tag, imageID)
+	}
+	return imageID, nil
+}
+
+func requireLiveDockerImageForAcceptance(t *testing.T, defaultImage string) (string, string) {
+	t.Helper()
 	img := strings.TrimSpace(os.Getenv("HB_TEST_DOCKER_IMAGE"))
 	if img == "" {
 		img = defaultImage
 	}
-	idOut, err := exec.Command(dockerBin, "image", "inspect", "--format", "{{.Id}}", img).CombinedOutput()
+	imageID, err := inspectLiveDockerImage(img)
 	if err != nil {
-		t.Fatalf("UNVERIFIED: HB_TEST_DOCKER=1 set, but prebuilt image %q is not loaded locally (%v): %s", img, err, strings.TrimSpace(string(idOut)))
-	}
-	imageID := strings.TrimSpace(string(idOut))
-	if !strings.HasPrefix(imageID, "sha256:") || len(imageID) != 71 {
-		t.Fatalf("UNVERIFIED: docker image %q returned unexpected ID %q", img, imageID)
+		t.Fatalf("UNVERIFIED: HB_TEST_DOCKER=1 set, but %v", err)
 	}
 	return img, imageID
+}
+
+// verifyApprovedHarborImageLock compares every image pinned in an approved
+// images.lock.json against the live Docker daemon. It never modifies the
+// lockfile: acceptance must prove the live images are the approved ones, not
+// re-lock whatever happens to be loaded locally.
+func verifyApprovedHarborImageLock(lockPath string, lookup func(tag string) (string, error)) (string, error) {
+	rawLock, err := os.ReadFile(lockPath)
+	if err != nil {
+		return "", err
+	}
+	var lockDoc struct {
+		Schema int                       `json:"schema"`
+		Images map[string]map[string]any `json:"images"`
+	}
+	if err := json.Unmarshal(rawLock, &lockDoc); err != nil {
+		return "", fmt.Errorf("IMAGE_LOCK_INVALID: %s: %w", lockPath, err)
+	}
+	if len(lockDoc.Images) == 0 {
+		return "", fmt.Errorf("IMAGE_LOCK_INVALID: %s locks no images", lockPath)
+	}
+	names := make([]string, 0, len(lockDoc.Images))
+	for name := range lockDoc.Images {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	first := ""
+	for _, taskName := range names {
+		entry := lockDoc.Images[taskName]
+		tag, _ := entry["docker_image"].(string)
+		approved, _ := entry["image_id"].(string)
+		if tag == "" || !strings.HasPrefix(approved, "sha256:") || len(approved) != 71 {
+			return "", fmt.Errorf("IMAGE_LOCK_INVALID: task %s requires docker_image and sha256 image_id (got tag=%q image_id=%q)", taskName, tag, approved)
+		}
+		liveID, err := lookup(tag)
+		if err != nil {
+			return "", fmt.Errorf("UNVERIFIED: live image %q for task %s is unavailable: %w", tag, taskName, err)
+		}
+		if liveID != approved {
+			return "", fmt.Errorf("IMAGE_LOCK_MISMATCH: task %s live image %q is %s but the approved lock pins %s", taskName, tag, liveID, approved)
+		}
+		if first == "" {
+			first = approved
+		}
+		if vTag, ok := entry["verifier_docker_image"].(string); ok && vTag != "" {
+			vApproved, _ := entry["verifier_image_id"].(string)
+			vLiveID, err := lookup(vTag)
+			if err != nil {
+				return "", fmt.Errorf("UNVERIFIED: live verifier image %q for task %s is unavailable: %w", vTag, taskName, err)
+			}
+			if vLiveID != vApproved {
+				return "", fmt.Errorf("IMAGE_LOCK_MISMATCH: task %s live verifier image %q is %s but the approved lock pins %s", taskName, vTag, vLiveID, vApproved)
+			}
+		}
+	}
+	return first, nil
+}
+
+// TestHarborApprovedImageLockIsVerifiedWithoutMutation proves acceptance
+// compares strictly against the approved lock and leaves it untouched.
+func TestHarborApprovedImageLockIsVerifiedWithoutMutation(t *testing.T) {
+	idA := "sha256:" + strings.Repeat("a", 64)
+	idB := "sha256:" + strings.Repeat("b", 64)
+	idC := "sha256:" + strings.Repeat("c", 64)
+	lock := `{"schema":1,"images":{"t1":{"docker_image":"local/t1:locked","image_id":"` + idA + `"},"t2":{"docker_image":"local/t2:locked","image_id":"` + idA + `","verifier_docker_image":"local/t2-ver:locked","verifier_image_id":"` + idB + `"}}}`
+	path := filepath.Join(t.TempDir(), "images.lock.json")
+	writeCLIBenchFile(t, path, lock, 0o600)
+	before := sha256RegularFile(t, path)
+	live := map[string]string{"local/t1:locked": idA, "local/t2:locked": idA, "local/t2-ver:locked": idB}
+	lookup := func(tag string) (string, error) {
+		id, ok := live[tag]
+		if !ok {
+			return "", fmt.Errorf("no such image %s", tag)
+		}
+		return id, nil
+	}
+	first, err := verifyApprovedHarborImageLock(path, lookup)
+	if err != nil || first != idA {
+		t.Fatalf("approved lock rejected: first=%q err=%v", first, err)
+	}
+	for name, mutate := range map[string]func() func(tag string) (string, error){
+		"agent_drift": func() func(string) (string, error) {
+			return func(tag string) (string, error) {
+				if tag == "local/t2:locked" {
+					return idC, nil
+				}
+				return lookup(tag)
+			}
+		},
+		"verifier_drift": func() func(string) (string, error) {
+			return func(tag string) (string, error) {
+				if tag == "local/t2-ver:locked" {
+					return idC, nil
+				}
+				return lookup(tag)
+			}
+		},
+		"missing_image": func() func(string) (string, error) {
+			return func(tag string) (string, error) {
+				if tag == "local/t1:locked" {
+					return "", fmt.Errorf("no such image")
+				}
+				return lookup(tag)
+			}
+		},
+	} {
+		if _, err := verifyApprovedHarborImageLock(path, mutate()); err == nil {
+			t.Errorf("%s: lock drift accepted", name)
+		}
+	}
+	if after := sha256RegularFile(t, path); after != before {
+		t.Fatalf("acceptance modified the input image lock: %s -> %s", before, after)
+	}
 }
 
 func TestBenchmarkProductMatrix(t *testing.T) {
@@ -1130,13 +1255,379 @@ pool = "pool-script"
 	})
 }
 
+// TestLiveDockerNonRootOwnershipWorkdirLogsExecScore exercises a real Docker
+// daemon end to end (solver and verifier both in containers) and asserts what
+// fake backends cannot prove: the solver runs as a non-root user, its cwd is
+// the configured workdir, it can write the logs dir, host-side files carry
+// that user's ownership, the submission executable bit survives capture and
+// storage, and the real adapter grades the submission. It is opt-in via
+// HB_TEST_DOCKER=1; a missing daemon/image or a root host is UNVERIFIED.
+func TestLiveDockerNonRootOwnershipWorkdirLogsExecScore(t *testing.T) {
+	if os.Getenv("HB_TEST_DOCKER") != "1" {
+		t.Skip("HB_TEST_DOCKER not set")
+	}
+	hostUID, hostGID := os.Getuid(), os.Getgid()
+	if hostUID == 0 {
+		t.Fatalf("UNVERIFIED: live non-root Docker acceptance requires a non-root host user; bind directories are prepared 0700 owned by the invoking user and the harness does not chown them")
+	}
+	containerUser := fmt.Sprintf("%d:%d", hostUID, hostGID)
+	_, imageID := requireLiveDockerImageForAcceptance(t, "python:3.12-slim")
+	hbBin, _ := compileFixedHBHostBinary(t)
+	repoRoot, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	workDir := t.TempDir()
+	t.Cleanup(func() { makeWritableCLITree(workDir) })
+	copyBenchExampleTree(t, filepath.Join(repoRoot, "examples/benchmark/file-answer"), workDir)
+
+	prepEnv := []string{"HB_TRUSTED_NATIVE=1"}
+	code, _, _, stderr := runHBHostJSON(t, hbBin, workDir, prepEnv,
+		"bench", "prepare", "--adapter", "adapters/file-answer", "--source", "data", "--out", "packs/file-answer", "--allow-dynamic", "--require-disjoint-groups")
+	if code != 0 {
+		t.Fatalf("live docker bench prepare failed: %s", stderr)
+	}
+	code, _, _, stderr = runHBHostJSON(t, hbBin, workDir, prepEnv,
+		"bench", "check", "--pack", "packs/file-answer", "--conformance", "all")
+	if code != 0 {
+		t.Fatalf("live docker bench check failed: %s", stderr)
+	}
+	code, _, _, stderr = runHBHostJSON(t, hbBin, workDir, prepEnv, "prepare", "--local", "--apply", "--model", "offline-mock")
+	if code != 0 {
+		t.Fatalf("live docker site prepare failed: %s", stderr)
+	}
+
+	const probeWorkDir = "/hb-probe-workdir"
+	probeSolverPy := `#!/usr/bin/env python3
+from __future__ import annotations
+import json, os, statistics
+from pathlib import Path
+
+
+def solve_item(item):
+    op = str(item.get("operation", ""))
+    params = item.get("params") or {}
+    if not isinstance(params, dict):
+        return None
+    if op == "hours_to_minutes":
+        return float(params["hours"]) * 60.0
+    if op == "mean":
+        return statistics.fmean([float(x) for x in params["values"]])
+    if op == "median":
+        return statistics.median([float(x) for x in params["values"]])
+    if op == "downtime_minutes":
+        return round(float(params["window_minutes"]) * (1.0 - float(params["availability"])), 6)
+    if op == "p95_headroom":
+        return round(float(params["capacity"]) - float(params["peak"]) * 1.05, 6)
+    if op == "format_shard":
+        return f"{params['tier']}-s{params['shard']}"
+    return None
+
+
+def main() -> int:
+    cwd = Path.cwd()
+    doc = json.loads((cwd / "input.json").read_text(encoding="utf-8"))
+    answers = {}
+    for item in doc.get("items", []):
+        val = solve_item(item)
+        if val is not None:
+            answers[str(item["id"])] = val
+    answer = cwd / "answer.json"
+    answer.write_text(json.dumps({"answers": answers}, indent=2) + "\n", encoding="utf-8")
+    os.chmod(answer, 0o755)
+    st = answer.stat()
+    logs_dir = Path(os.environ["HB_LOGS"])
+    probe = {
+        "uid": os.getuid(),
+        "gid": os.getgid(),
+        "cwd": str(cwd),
+        "hb_logs": str(logs_dir),
+        "hb_harness": os.environ.get("HB_HARNESS", ""),
+        "answer": str(answer),
+        "answer_uid": st.st_uid,
+        "answer_gid": st.st_gid,
+        "answer_mode": oct(st.st_mode & 0o777),
+    }
+    (logs_dir / "docker_probe.json").write_text(json.dumps(probe, sort_keys=True) + "\n", encoding="utf-8")
+    (Path(os.environ["HOME"]) / "scratch_writable.txt").write_text("ok\n", encoding="utf-8")
+    (Path(os.environ["TMPDIR"]) / "tmp_writable.txt").write_text("ok\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+`
+	writeCLIBenchFile(t, filepath.Join(workDir, "versions/improved/solve.py"), probeSolverPy, 0o755)
+
+	liveProj := fmt.Sprintf(`format = 2
+name = "file-answer-live-docker"
+mode = "benchmark"
+
+[benchmark]
+adapter = "adapters/file-answer"
+pack = "packs/file-answer"
+protocol = "protocols/comparison.toml"
+
+[benchmark.products.script-b]
+product = "hb-file-program"
+entrypoint = ["python3", "-B", "{harness}/solve.py"]
+
+[runtime.solver]
+backend = "docker"
+image = %q
+user = %q
+workdir = %q
+cpus = 1
+memory_mib = 512
+pids = 128
+network = "none"
+
+[runtime.developer]
+backend = "docker"
+image = %q
+user = %q
+network = "none"
+
+[runtime.verifier]
+backend = "docker"
+image = %q
+user = %q
+network = "none"
+
+[agent]
+product = "script-b"
+model = "offline-mock"
+hours_per_task = 0.1
+
+[developer]
+product = "portable"
+model = "offline-mock"
+hours = 0.5
+requests = 20
+
+[limits]
+parallel_runs = 2
+score_seconds = 90
+enter_seconds = 60
+
+[limits.run_budget]
+requests = 10
+`, imageID, containerUser, probeWorkDir, imageID, containerUser, imageID, containerUser)
+	writeCLIBenchFile(t, filepath.Join(workDir, "project.toml"), liveProj, 0o600)
+
+	protoRaw, err := os.ReadFile(filepath.Join(workDir, "protocols/comparison.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	protoLive := strings.Replace(string(protoRaw), "repeats = 2", "repeats = 1", 1)
+	protoLive = strings.Replace(protoLive, "parallel_runs = 2", "parallel_runs = 4", 1)
+	protoLive = strings.Replace(protoLive, "max_start_skew_ms = 5000", "max_start_skew_ms = 30000", 1)
+	protoLive = strings.Replace(protoLive, "stop_skew_ms = 30000", "stop_skew_ms = 60000", 1)
+	writeCLIBenchFile(t, filepath.Join(workDir, "protocols/comparison.toml"), protoLive, 0o644)
+
+	liveComparisonTOML := `split = "practice"
+
+[[arms]]
+id = "stock-script"
+product = "script-b"
+harness = "versions/stock"
+
+[[arms]]
+id = "probe-script"
+product = "script-b"
+harness = "versions/improved"
+
+[[comparisons]]
+id = "effect-probe"
+arms = ["stock-script", "probe-script"]
+pool = "pool-live"
+`
+	writeCLIBenchFile(t, filepath.Join(workDir, "comparisons.toml"), liveComparisonTOML, 0o644)
+
+	// Pure Docker roles must run without host trust.
+	untrustedEnv := []string{"HB_TRUSTED_NATIVE=0"}
+	code, prevObj, _, stderr := runHBHostJSON(t, hbBin, workDir, untrustedEnv,
+		"--state", "states/live-docker", "compare", "plan", "--spec", "comparisons.toml")
+	if code != 0 || prevObj["ready"] != true {
+		t.Fatalf("live docker compare plan failed: code=%d obj=%v stderr=%s", code, prevObj, stderr)
+	}
+	code, runObj, _, stderr := runHBHostJSON(t, hbBin, workDir, untrustedEnv,
+		"--state", "states/live-docker", "compare", "run", "--spec", "comparisons.toml", "--accept-plan", prevObj["plan_id"].(string))
+	if code != 0 || runObj["ready"] != true {
+		t.Fatalf("live docker compare run failed: code=%d obj=%v stderr=%s", code, runObj, stderr)
+	}
+
+	runsRoot := filepath.Join(workDir, "states", "live-docker", "compare", "runs")
+	entries, err := os.ReadDir(runsRoot)
+	if err != nil {
+		t.Fatalf("read compare runs: %v", err)
+	}
+	probeRuns, stockRuns := 0, 0
+	for _, ent := range entries {
+		if !ent.IsDir() || !strings.HasPrefix(ent.Name(), "r") {
+			continue
+		}
+		runDir := filepath.Join(runsRoot, ent.Name())
+		recRaw, err := os.ReadFile(filepath.Join(runDir, "record.json"))
+		if err != nil {
+			t.Fatalf("%s: read record.json: %v", ent.Name(), err)
+		}
+		var rec struct {
+			Arm   string `json:"arm"`
+			Task  string `json:"task"`
+			Score any    `json:"score"`
+		}
+		if err := json.Unmarshal(recRaw, &rec); err != nil {
+			t.Fatalf("%s: parse record.json: %v", ent.Name(), err)
+		}
+		gradeRaw, err := os.ReadFile(filepath.Join(runDir, "score", "evidence.json"))
+		if err != nil {
+			t.Fatalf("%s (%s): read evidence.json: %v", ent.Name(), rec.Arm, err)
+		}
+		var grade struct {
+			TaskID      string   `json:"task_id"`
+			Validity    string   `json:"validity"`
+			GradeStatus string   `json:"grade_status"`
+			RawScore    *float64 `json:"raw_score"`
+			InfraOK     bool     `json:"infra_ok"`
+			Reason      string   `json:"reason"`
+		}
+		if err := json.Unmarshal(gradeRaw, &grade); err != nil {
+			t.Fatalf("%s (%s): parse evidence.json: %v", ent.Name(), rec.Arm, err)
+		}
+		if !grade.InfraOK || grade.GradeStatus != "graded" || grade.Validity != "valid" || grade.RawScore == nil {
+			t.Fatalf("%s (%s/%s): real grade failed: infra_ok=%v status=%s validity=%s score=%v reason=%s",
+				ent.Name(), rec.Arm, rec.Task, grade.InfraOK, grade.GradeStatus, grade.Validity, grade.RawScore, grade.Reason)
+		}
+		switch rec.Arm {
+		case "stock-script":
+			stockRuns++
+		case "probe-script":
+			probeRuns++
+			if *grade.RawScore != 1.0 {
+				t.Fatalf("%s (%s): real adapter score = %v, want 1.0", ent.Name(), rec.Task, *grade.RawScore)
+			}
+			if rec.Score == nil {
+				t.Fatalf("%s: record.json score is null despite valid grade", ent.Name())
+			}
+			verifyProbeRunArtifacts(t, ent.Name(), runDir, hostUID, hostGID, probeWorkDir)
+			verifyExecutableSubmission(t, ent.Name(), runDir)
+		}
+	}
+	if probeRuns == 0 {
+		t.Fatalf("no probe-script runs found under %s", runsRoot)
+	}
+	if stockRuns == 0 {
+		t.Fatalf("no stock-script runs found under %s", runsRoot)
+	}
+}
+
+func verifyProbeRunArtifacts(t *testing.T, runName, runDir string, hostUID, hostGID int, wantWorkDir string) {
+	t.Helper()
+	probePath := filepath.Join(runDir, "out", "logs", "docker_probe.json")
+	info, err := os.Lstat(probePath)
+	if err != nil {
+		t.Fatalf("%s: logs dir file missing at %s: %v", runName, probePath, err)
+	}
+	if !info.Mode().IsRegular() {
+		t.Fatalf("%s: %s is not a regular file", runName, probePath)
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("%s: cannot stat %s ownership", runName, probePath)
+	}
+	if int(st.Uid) != hostUID || int(st.Gid) != hostGID {
+		t.Fatalf("%s: %s owner = %d:%d, want %d:%d", runName, probePath, st.Uid, st.Gid, hostUID, hostGID)
+	}
+	raw, err := os.ReadFile(probePath)
+	if err != nil {
+		t.Fatalf("%s: read probe: %v", runName, err)
+	}
+	var probe struct {
+		UID        int    `json:"uid"`
+		GID        int    `json:"gid"`
+		Cwd        string `json:"cwd"`
+		HBLogs     string `json:"hb_logs"`
+		HBHarness  string `json:"hb_harness"`
+		AnswerUID  int    `json:"answer_uid"`
+		AnswerGID  int    `json:"answer_gid"`
+		AnswerMode string `json:"answer_mode"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		t.Fatalf("%s: parse probe: %v", runName, err)
+	}
+	if probe.UID == 0 || probe.UID != hostUID || probe.GID != hostGID {
+		t.Fatalf("%s: container uid:gid = %d:%d, want non-root %d:%d", runName, probe.UID, probe.GID, hostUID, hostGID)
+	}
+	if probe.Cwd != wantWorkDir {
+		t.Fatalf("%s: container cwd = %q, want %q", runName, probe.Cwd, wantWorkDir)
+	}
+	if probe.HBLogs != "/hb/logs" || probe.HBHarness != "/hb/harness" {
+		t.Fatalf("%s: unexpected container env HB_LOGS=%q HB_HARNESS=%q", runName, probe.HBLogs, probe.HBHarness)
+	}
+	if probe.AnswerUID != hostUID || probe.AnswerGID != hostGID {
+		t.Fatalf("%s: solver-created answer.json owner = %d:%d, want %d:%d", runName, probe.AnswerUID, probe.AnswerGID, hostUID, hostGID)
+	}
+	if probe.AnswerMode != "0o755" {
+		t.Fatalf("%s: solver chmod answer.json mode = %s, want 0o755", runName, probe.AnswerMode)
+	}
+}
+
+func verifyExecutableSubmission(t *testing.T, runName, runDir string) {
+	t.Helper()
+	manifestRaw, err := os.ReadFile(filepath.Join(runDir, "submission", "manifest.json"))
+	if err != nil {
+		t.Fatalf("%s: read submission manifest: %v", runName, err)
+	}
+	var manifest struct {
+		Changes []struct {
+			Path       string `json:"path"`
+			Op         string `json:"op"`
+			Type       string `json:"type"`
+			Executable bool   `json:"executable"`
+		} `json:"changes"`
+		Violation any `json:"violation"`
+	}
+	if err := json.Unmarshal(manifestRaw, &manifest); err != nil {
+		t.Fatalf("%s: parse submission manifest: %v", runName, err)
+	}
+	if manifest.Violation != nil {
+		t.Fatalf("%s: unexpected submission violation: %v", runName, manifest.Violation)
+	}
+	found := false
+	for _, c := range manifest.Changes {
+		if c.Path != "answer.json" {
+			continue
+		}
+		found = true
+		if c.Type != "file" || !c.Executable {
+			t.Fatalf("%s: manifest answer.json = %+v, want executable regular file", runName, c)
+		}
+	}
+	if !found {
+		t.Fatalf("%s: submission manifest has no answer.json change: %+v", runName, manifest.Changes)
+	}
+	content := filepath.Join(runDir, "submission", "content", "answer.json")
+	info, err := os.Lstat(content)
+	if err != nil {
+		t.Fatalf("%s: stored submission content missing: %v", runName, err)
+	}
+	if info.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("%s: stored submission answer.json mode %o lost the executable bit", runName, info.Mode().Perm())
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("%s: stored submission answer.json mode = %o, want 755", runName, info.Mode().Perm())
+	}
+}
+
 func requireHarbor024PythonForAcceptance(t *testing.T) string {
 	t.Helper()
 	var candidates []string
 	if envPy := strings.TrimSpace(os.Getenv("HARBOR_PYTHON")); envPy != "" {
 		candidates = append(candidates, envPy)
 	}
-	candidates = append(candidates, "/tmp/hb-harbor024-venv/bin/python", "python3")
+	candidates = append(candidates, "python3")
 	for _, cand := range candidates {
 		bin, err := exec.LookPath(cand)
 		if err != nil {
@@ -1159,10 +1650,10 @@ func TestHarbor024ConformanceAndMismatchBlocksPlan(t *testing.T) {
 	}
 	harborPy := strings.TrimSpace(os.Getenv("HARBOR_PYTHON"))
 	if harborPy == "" {
-		harborPy = "/tmp/hb-harbor024-venv/bin/python"
+		t.Skip("HARBOR_PYTHON not set; skipping genuine harbor==0.24.0 conformance acceptance test")
 	}
 	if out, vErr := exec.Command(harborPy, "-c", "import harbor; assert harbor.__version__ == '0.24.0'").CombinedOutput(); vErr != nil {
-		t.Fatalf("harbor==0.24.0 required at %s: %v (%s)", harborPy, vErr, strings.TrimSpace(string(out)))
+		t.Fatalf("UNVERIFIED: HARBOR_PYTHON=%s does not provide harbor==0.24.0: %v (%s)", harborPy, vErr, strings.TrimSpace(string(out)))
 	}
 
 	workDir := t.TempDir()
@@ -1468,7 +1959,6 @@ func TestHarborContainer(t *testing.T) {
 		t.Skip("HB_TEST_DOCKER not set")
 	}
 	// Fail closed (exit 1 UNVERIFIED) when Docker CLI, live Docker daemon, prebuilt upstream images, or harbor==0.24.0 are unavailable.
-	_, _ = requireLiveDockerImageForAcceptance(t, "local/harbor-upstream-hello-workdir:0.24.0")
 	harborPy := requireHarbor024PythonForAcceptance(t)
 
 	hbBin, _ := compileFixedHBHostBinary(t)
@@ -1482,35 +1972,14 @@ func TestHarborContainer(t *testing.T) {
 	copyBenchExampleTree(t, filepath.Join(repoRoot, "adapters/harbor"), filepath.Join(workDir, "adapters/harbor"))
 	copyBenchExampleTree(t, filepath.Join(repoRoot, "adapters/harbor/testdata/upstream"), filepath.Join(workDir, "dataset"))
 
-	// Verify all real upstream task & verifier images are loaded in the live Docker daemon and bind their live local sha256 IDs.
+	// Strictly compare every live task & verifier image against the approved
+	// input lock; acceptance never rewrites the lock. Prepare/lock images
+	// separately with tools/prepare_harbor_images.py.
 	lockPath := filepath.Join(workDir, "dataset/images.lock.json")
-	rawLock, err := os.ReadFile(lockPath)
+	firstImgID, err := verifyApprovedHarborImageLock(lockPath, inspectLiveDockerImage)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var lockDoc struct {
-		Schema int                       `json:"schema"`
-		Images map[string]map[string]any `json:"images"`
-	}
-	if err := json.Unmarshal(rawLock, &lockDoc); err != nil {
-		t.Fatal(err)
-	}
-	var firstImgID string
-	for taskName, entry := range lockDoc.Images {
-		tag, _ := entry["docker_image"].(string)
-		_, liveID := requireLiveDockerImageForAcceptance(t, tag)
-		entry["image_id"] = liveID
-		if firstImgID == "" {
-			firstImgID = liveID
-		}
-		if vTag, ok := entry["verifier_docker_image"].(string); ok && vTag != "" {
-			_, vLiveID := requireLiveDockerImageForAcceptance(t, vTag)
-			entry["verifier_image_id"] = vLiveID
-		}
-		lockDoc.Images[taskName] = entry
-	}
-	updatedLock, _ := json.MarshalIndent(lockDoc, "", "  ")
-	writeCLIBenchFile(t, lockPath, string(updatedLock)+"\n", 0o600)
 
 	workerSolutionPy := "import json, sys\nrows = json.loads(sys.stdin.read())\nprint(json.dumps([sum(r) for r in rows]))\n"
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1642,5 +2111,91 @@ requests = 10
 	code, runObj, _, stderr := runHBHostJSON(t, hbBin, workDir, env, "--state", "states/harbor-cmp", "compare", "run", "--spec", "comparisons.toml", "--accept-plan", prevObj["plan_id"].(string))
 	if code != 0 || runObj["ready"] != true {
 		t.Fatalf("harbor compare run failed: code=%d obj=%v stderr=%s", code, runObj, stderr)
+	}
+	verifyHarborPairs(t, workDir, lockPath, runObj["report"])
+}
+
+func verifyHarborPairs(t *testing.T, root, lockPath string, report any) {
+	t.Helper()
+	var rep exam.Report
+	data, err := json.Marshal(report)
+	if err != nil || json.Unmarshal(data, &rep) != nil || rep.ProtocolFailed || rep.PlannedSlots != 8 || len(rep.Comparisons) != 1 {
+		t.Fatalf("expected one successful 8-slot Harbor comparison: %v", report)
+	}
+	c := rep.Comparisons[0]
+	if !c.Paired || len(c.Contrasts) != 1 || c.Contrasts[0].PlannedPairs != 4 || c.Contrasts[0].ScorablePairs != 4 {
+		t.Fatalf("expected four scorable pairs: %+v", c)
+	}
+	read := func(path string, dst any) {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(raw, dst); err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+	}
+	var lock struct {
+		Images map[string]struct {
+			Solver   string `json:"image_id"`
+			Verifier string `json:"verifier_image_id"`
+		} `json:"images"`
+	}
+	read(lockPath, &lock)
+	// The startup-env task checks the image entrypoint itself, even for a no-op solver.
+	want := map[string]float64{}
+	for _, task := range []string{"hello-workdir", "hello-user", "environment-env-single", "secure-python-worker"} {
+		want[task+"/stock"] = 0
+		want[task+"/solved"] = 1
+	}
+	want["environment-env-single/stock"] = 1
+	runs := filepath.Join(root, "states/harbor-cmp/compare/runs")
+	entries, err := os.ReadDir(runs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "r") {
+			continue
+		}
+		dir := filepath.Join(runs, e.Name())
+		var rec struct{ Task, Arm string }
+		read(filepath.Join(dir, "record.json"), &rec)
+		key := rec.Task + "/" + rec.Arm
+		score, ok := want[key]
+		if !ok {
+			t.Fatalf("duplicate or unexpected Harbor slot %s", key)
+		}
+		delete(want, key)
+		g, err := benchmark.ReadGrade(filepath.Join(dir, benchmark.GradeFile))
+		if err != nil {
+			t.Fatalf("%s: %v", key, err)
+		}
+		if g.TaskID != rec.Task || !g.InfraOK || g.Validity != benchmark.ValidityValid || g.GradeStatus != benchmark.GradeGraded || g.RawScore == nil || *g.RawScore != score {
+			t.Fatalf("%s: expected valid score %.0f, got %+v", key, score, g)
+		}
+		var execution struct {
+			Backend  string
+			Started  bool   `json:"agent_started"`
+			ExitCode *int   `json:"exit_code"`
+			User     string `json:"container_user"`
+			Spec     struct{ ImageID, WorkDir string }
+		}
+		read(filepath.Join(dir, "execution.json"), &execution)
+		pin := lock.Images[rec.Task]
+		if pin.Verifier == "" {
+			pin.Verifier = pin.Solver
+		}
+		if !execution.Started || execution.ExitCode == nil || *execution.ExitCode != 0 || execution.Backend != "docker" || pin.Solver == "" || execution.Spec.ImageID != pin.Solver || g.Execution == nil || g.Execution.ImageID != pin.Verifier {
+			t.Fatalf("%s: unexpected runtime: solver=%+v verifier=%+v pins=%+v", key, execution, g.Execution, pin)
+		}
+		if rec.Task == "hello-workdir" && execution.Spec.WorkDir != "/custom-workdir" || rec.Task == "hello-user" && execution.User != "agent" {
+			t.Fatalf("%s: ignored task environment: %+v", key, execution.Spec)
+		}
+		t.Logf("%s: score=%g solver=%s verifier=%s", key, score, pin.Solver, pin.Verifier)
+	}
+	if len(want) > 0 {
+		t.Fatalf("missing Harbor slots: %v", want)
 	}
 }

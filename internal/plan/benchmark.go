@@ -57,15 +57,17 @@ func (p *Plan) StageAgentRuntime(dest string) (bool, error) {
 // VerifierConformanceOptions returns the canonical benchmark.ConformanceOptions
 // (including resolved verifier ExecutionProfile, task environment digests,
 // project-declared required samples, and score timeout) bound by this plan.
-func (p *Plan) VerifierConformanceOptions() benchmark.ConformanceOptions {
+// A resolution failure is returned explicitly so callers fail closed instead
+// of approving against zero-value options.
+func (p *Plan) VerifierConformanceOptions() (benchmark.ConformanceOptions, error) {
 	if p == nil || p.Project == nil || !p.Project.IsBenchmark() {
-		return benchmark.ConformanceOptions{}
+		return benchmark.ConformanceOptions{}, errors.New("BENCHMARK_CONFIG: not a benchmark plan")
 	}
 	opts, _, err := resolvePlanVerifierConformance(p.Project)
 	if err != nil {
-		return benchmark.ConformanceOptions{}
+		return benchmark.ConformanceOptions{}, err
 	}
-	return opts
+	return opts, nil
 }
 
 // ResolveTaskExecution resolves the immutable ExecutionProfile for

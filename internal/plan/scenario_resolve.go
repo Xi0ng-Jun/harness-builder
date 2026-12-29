@@ -144,7 +144,7 @@ func ResolveScenario(dir, state, exe string, method Object, scope ScenarioScope)
 	}
 	grading := Object{"files": files, "rule": raw["rule"], "direction": "higher", "tasks": config["tasks"],
 		"commands": config["commands"], "split": config["split"], "score": config["score"], "groups": groups,
-		"grading": Object{"failure_score": examCfg["failure_score"], "invalid_reruns": examCfg["invalid_reruns"], "aggregate": examCfg["aggregate"]},
+		"grading":       Object{"failure_score": examCfg["failure_score"], "invalid_reruns": examCfg["invalid_reruns"], "aggregate": examCfg["aggregate"]},
 		"score_seconds": limits.(Object)["score_seconds"]}
 	eid, err := identity.Digest(grading)
 	if err != nil {

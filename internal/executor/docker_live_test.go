@@ -68,7 +68,7 @@ id -u`}
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := p.Run(ctx, func(time.Time) error { return nil })
+	res, err := p.Run(ctx, func(time.Time) (time.Time, error) { return time.Time{}, nil })
 	if cerr := p.Close(ctx); cerr != nil {
 		t.Error(cerr)
 	}
@@ -88,7 +88,7 @@ id -u`}
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err = p.Run(ctx, func(time.Time) error { return nil })
+	res, err = p.Run(ctx, func(time.Time) (time.Time, error) { return time.Time{}, nil })
 	if cerr := p.Close(ctx); cerr != nil {
 		t.Error(cerr)
 	}
@@ -112,7 +112,7 @@ id -u`}
 	}
 	cctx, ccancel := context.WithCancel(ctx)
 	time.AfterFunc(3*time.Second, ccancel)
-	_, err = p.Run(cctx, func(time.Time) error { return nil })
+	_, err = p.Run(cctx, func(time.Time) (time.Time, error) { return time.Time{}, nil })
 	if cerr := p.Close(ctx); cerr != nil {
 		t.Error(cerr)
 	}

@@ -54,6 +54,26 @@ Every containerized Harbor task (including separate verifier `tests/Dockerfile` 
 resolve to an immutable `sha256:<64hex>` image ID via `images.lock.json` (or digest-pinned
 `docker_image = "repo/img@sha256:<64hex>"` when no `Dockerfile` is present).
 
+## Preparing and Locking Images (Separate from Acceptance)
+
+Image preparation and locking is an explicit, standalone step and is never
+performed by acceptance tests, `prepare`, `score`, or `official`:
+
+```sh
+# Use an isolated checkout and a unique namespace on a dedicated Docker host.
+# Preview only: no Docker calls, builds or writes. Review the proposed tags.
+python3 -B tools/prepare_harbor_images.py --source adapters/harbor/testdata/upstream --namespace hb-review-123
+# Build the images and write a candidate lock. Review it before acceptance.
+python3 -B tools/prepare_harbor_images.py --source adapters/harbor/testdata/upstream --namespace hb-review-123 --apply
+
+# Or lock already-loaded local images without building
+python3 -B tools/prepare_harbor_images.py --source adapters/harbor/testdata/upstream --no-build --apply
+```
+
+Live acceptance (`TestHarborContainer`, `HB_TEST_DOCKER=1`) strictly compares
+every live Docker image ID against the approved `images.lock.json` and fails on
+any drift; it never modifies the input lock.
+
 ## Upstream Acceptance Fixtures vs Synthetic Unit Fixture
 
 - `testdata/upstream/`: **4 real upstream Apache-2.0 Harbor tasks** ingested verbatim from

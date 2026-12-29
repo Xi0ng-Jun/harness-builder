@@ -84,7 +84,7 @@ func (p *nativePrepared) isStopped() bool {
 	}
 }
 
-func (p *nativePrepared) Run(ctx context.Context, onStart func(time.Time) error) (Result, error) {
+func (p *nativePrepared) Run(ctx context.Context, onStart func(time.Time) (time.Time, error)) (Result, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -149,6 +149,7 @@ func (p *nativePrepared) Run(ctx context.Context, onStart func(time.Time) error)
 		p.reaped = gone
 		p.mu.Unlock()
 	}
+	timeoutStart := res.Started
 	if onStart != nil {
 		if p.isStopped() {
 			signalGroup(pgid, syscall.SIGKILL)
@@ -157,17 +158,19 @@ func (p *nativePrepared) Run(ctx context.Context, onStart func(time.Time) error)
 			finish()
 			return res, ErrClosed
 		}
-		if err := onStart(res.Started); err != nil {
+		auth, err := onStart(res.Started)
+		if err != nil {
 			signalGroup(pgid, syscall.SIGKILL)
 			<-waitCh
 			p.ev.action("SIGKILL process group %d: start callback failed", pgid)
 			finish()
 			return res, fmt.Errorf("executor: start callback: %w", err)
 		}
+		timeoutStart = effectiveStart(res.Started, auth)
 	}
 	var timeout <-chan time.Time
 	if s.Timeout > 0 {
-		t := time.NewTimer(s.Timeout - time.Since(res.Started)) // measured from actual start
+		t := time.NewTimer(s.Timeout - time.Since(timeoutStart)) // measured from the confirmed StartFact start
 		defer t.Stop()
 		timeout = t.C
 	}

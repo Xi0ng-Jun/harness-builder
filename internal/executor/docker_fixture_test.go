@@ -139,4 +139,7 @@ func (f *dockerFixture) prepare() (Prepared, error) {
 	return Docker{}.Prepare(context.Background(), f.spec)
 }
 
-func (f *dockerFixture) onStart(time.Time) error { f.onStartHit.Add(1); return nil }
+func (f *dockerFixture) onStart(time.Time) (time.Time, error) {
+	f.onStartHit.Add(1)
+	return time.Time{}, nil
+}

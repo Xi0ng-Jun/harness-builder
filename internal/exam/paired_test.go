@@ -622,6 +622,67 @@ func TestPairedDispatcherSkewThresholds(t *testing.T) {
 	})
 }
 
+func TestPairedIncompleteBudget(t *testing.T) {
+	spec := testSpec(4, 1, 2, twoPools()[0])
+	spec.Protocol.MaxSkewBreachesPerPool = 1
+	d, _, clk := newTestDispatcher(t, spec)
+	for i := 0; i < 2; i++ {
+		b := nextIn(t, d, "a")
+		if _, err := d.TryAcquire(b.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.MarkStarted(b.ID, b.OrderedArms[0]); err != nil {
+			t.Fatal(err)
+		}
+		clk.Advance(6 * time.Second)
+		d.CheckWatchdog()
+		if err := d.CompleteBlock(b.ID); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			if err := d.AckSkew(b.ID, "test"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if s := d.Status(); !s.ProtocolFailed || s.PoolBreaches["a"] != 2 {
+		t.Fatalf("incomplete siblings must exhaust the budget: %+v", s)
+	}
+}
+
+func TestPairedLateHardConfirmation(t *testing.T) {
+	for _, tc := range []struct {
+		gap            time.Duration
+		paused, failed bool
+	}{
+		{50 * time.Millisecond, false, false}, {6 * time.Second, true, false}, {31 * time.Second, true, true},
+	} {
+		t.Run(tc.gap.String(), func(t *testing.T) {
+			d, _, clk := newTestDispatcher(t, testSpec(4, 1, 2, twoPools()[0]))
+			b := nextIn(t, d, "a")
+			if _, err := d.TryAcquire(b.ID); err != nil {
+				t.Fatal(err)
+			}
+			ts := clk.Now()
+			if err := d.MarkStarted(b.ID, b.OrderedArms[0]); err != nil {
+				t.Fatal(err)
+			}
+			clk.Advance(31 * time.Second)
+			d.CheckWatchdog()
+			if err := d.AckSkew(b.ID, "test"); !errors.Is(err, ErrProtocolFailed) {
+				t.Fatalf("timeout must block acknowledgement: %v", err)
+			}
+			if err := d.MarkStartedAt(b.ID, b.OrderedArms[1], ts.Add(tc.gap)); err != nil {
+				t.Fatal(err)
+			}
+			s := d.Status()
+			if s.ProtocolFailed != tc.failed || s.Paused != tc.paused || (len(s.FailReasons) > 0) != tc.failed {
+				t.Fatalf("incorrect state after confirmation: %+v", s)
+			}
+		})
+	}
+}
+
 func TestPairedDispatcherWatchdog(t *testing.T) {
 	d, _, clk := newTestDispatcher(t, testSpec(4, 1, 2, twoPools()[0]))
 	b := nextIn(t, d, "a")

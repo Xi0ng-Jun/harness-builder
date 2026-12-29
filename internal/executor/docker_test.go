@@ -45,7 +45,35 @@ func TestDockerMockLifecycle(t *testing.T) {
 	if !slices.Equal(verbs, want) {
 		t.Fatalf("lifecycle %v, want %v\n%s", verbs, want, strings.Join(calls, "\n"))
 	}
-	create := calls[0]
+	// Assert the required lifecycle partial order and call counts without
+	// assuming fixed array indices (start-confirmation polling may interleave
+	// extra inspect calls, and cleanup may run in any order relative to them).
+	indexOf := func(pred func(string) bool) int {
+		for i, c := range calls {
+			if pred(c) {
+				return i
+			}
+		}
+		return -1
+	}
+	createIdx := indexOf(func(c string) bool { return c == "create" || strings.HasPrefix(c, "create ") })
+	firstInspectIdx := indexOf(func(c string) bool { return strings.HasPrefix(c, "inspect ") })
+	startIdx := indexOf(func(c string) bool { return c == "start -a "+f.id })
+	rmIdx := indexOf(func(c string) bool { return c == "rm -f "+f.id })
+	lastInspectIdx := -1
+	for i, c := range calls {
+		if strings.HasPrefix(c, "inspect ") {
+			lastInspectIdx = i
+		}
+	}
+	if f.countCalls("create ") != 1 || f.countCalls("start -a "+f.id) != 1 || f.countCalls("rm -f "+f.id) != 1 {
+		t.Errorf("expected exactly one create, one start and one rm, got calls=%v", calls)
+	}
+	if createIdx < 0 || firstInspectIdx < 0 || startIdx < 0 || rmIdx < 0 || lastInspectIdx < 0 ||
+		!(createIdx < firstInspectIdx && firstInspectIdx < startIdx && startIdx < rmIdx && rmIdx < lastInspectIdx) {
+		t.Errorf("lifecycle partial order violated (create < inspect < start < rm < inspect): calls=%v", calls)
+	}
+	create := calls[createIdx]
 	for _, flag := range []string{"--pull=never", "--network=none", "--user=1000:1000", "--cpus=1.5",
 		"--memory=512m", "--memory-swap=512m", "--pids-limit=128", "--read-only", "--tmpfs=/tmp:",
 		"--cap-drop=ALL", "--security-opt=no-new-privileges", "--label=hb.owner=hb-test-owner",
@@ -66,9 +94,6 @@ func TestDockerMockLifecycle(t *testing.T) {
 	env, _ := os.ReadFile(filepath.Join(f.dir, "create.env"))
 	if string(envFile) != "HB_MODEL_KEY=hb-secret-value\n" || strings.Contains(string(env), "hb-secret-value") {
 		t.Errorf("credential must travel only through the env-file pipe: file=%q", envFile)
-	}
-	if calls[2] != "start -a "+f.id || f.countCalls("rm -f "+f.id) != 1 {
-		t.Errorf("unexpected start/rm calls: %q %q", calls[2], calls[4])
 	}
 	ev := p.(Evidencer).Evidence()
 	if !ev.Verified || ev.Target != f.id || len(ev.Errors) != 0 {
@@ -242,6 +267,38 @@ func TestDockerTimeoutAndCancellation(t *testing.T) {
 	}
 }
 
+func TestDockerTimeoutAnchorsAtStartFact(t *testing.T) {
+	f := newDockerFixture(t)
+	f.setAfter(137)
+	f.write("start.sh", "sleep 30\n")
+	f.spec.Timeout = 800 * time.Millisecond
+	f.spec.KillGrace = 50 * time.Millisecond
+	p, err := f.prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close(context.Background())
+	begin := time.Now()
+	res, err := p.Run(context.Background(), func(observed time.Time) (time.Time, error) {
+		time.Sleep(400 * time.Millisecond)
+		return observed.Add(400 * time.Millisecond), nil
+	})
+	if err != nil || !res.TimedOut {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	// The solver timeout runs from the confirmed StartFact (~400ms in): the
+	// 400ms startup confirmation must not eat into the 800ms solver timeout.
+	if elapsed := time.Since(begin); elapsed < 1150*time.Millisecond || elapsed > 1600*time.Millisecond {
+		t.Fatalf("timeout not anchored at the returned StartFact: %v (want ~1200ms)", elapsed)
+	}
+	if res.Started.IsZero() {
+		t.Fatalf("observed container start not kept separately: %+v", res)
+	}
+	if f.countCalls("kill "+f.id) != 1 {
+		t.Fatalf("container not killed: %v", f.calls())
+	}
+}
+
 func TestDockerRunFailures(t *testing.T) {
 	f := newDockerFixture(t) // no after-*.json: the container never reports a start
 	p, err := f.prepare()
@@ -261,7 +318,7 @@ func TestDockerRunFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := q.Run(context.Background(), func(time.Time) error { return errors.New("ledger down") }); err == nil {
+	if _, err := q.Run(context.Background(), func(time.Time) (time.Time, error) { return time.Time{}, errors.New("ledger down") }); err == nil {
 		t.Fatal("onStart failure ignored")
 	}
 	if g.countCalls("kill "+g.id) != 1 {

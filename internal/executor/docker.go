@@ -442,7 +442,7 @@ func (p *dockerPrepared) kill(ctx context.Context, why string) {
 	}
 }
 
-func (p *dockerPrepared) Run(ctx context.Context, onStart func(time.Time) error) (Result, error) {
+func (p *dockerPrepared) Run(ctx context.Context, onStart func(time.Time) (time.Time, error)) (Result, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -508,22 +508,26 @@ func (p *dockerPrepared) Run(ctx context.Context, onStart func(time.Time) error)
 		if at, ok := p.startedAt(ctx, spawned); ok {
 			res.Started = at
 			if onStart != nil {
-				cause = errors.Join(cause, onStart(at))
+				_, sErr := onStart(at)
+				cause = errors.Join(cause, sErr)
 			}
 			return res, cause
 		}
 		return res, errors.Join(ErrStartUnconfirmed, cause)
 	}
 	res.Started = started
+	timeoutStart := started
 	var runErr error
 	if onStart != nil {
-		if err := onStart(res.Started); err != nil {
+		auth, err := onStart(res.Started)
+		if err != nil {
 			stopAll("start callback failed")
 			res.Ended = time.Now()
 			return res, fmt.Errorf("executor: start callback: %w", err)
 		}
+		timeoutStart = effectiveStart(res.Started, auth)
 	}
-	t := time.NewTimer(p.spec.Timeout - time.Since(res.Started)) // measured from actual start
+	t := time.NewTimer(p.spec.Timeout - time.Since(timeoutStart)) // measured from the confirmed StartFact start
 	defer t.Stop()
 	select {
 	case <-cliDone:

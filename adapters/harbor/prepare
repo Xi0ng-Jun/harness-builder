@@ -120,102 +120,84 @@ def _materialize_solution_checks(
         logs_stage.mkdir(mode=0o700)
 
         docker_bin = shutil.which("docker")
-        use_docker = False
-        if docker_bin:
-            insp = subprocess.run(
-                [docker_bin, "image", "inspect", resolved.agent_image_id],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
+        if not docker_bin:
+            raise HarborRefusalError(
+                "HARBOR_DOCKER_REQUIRED",
+                f"solution/solve.sh for {tid} requires Docker, but the docker CLI was not found on PATH",
+                task_id=tid,
             )
-            use_docker = insp.returncode == 0
+        insp = subprocess.run(
+            [docker_bin, "image", "inspect", resolved.agent_image_id],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if insp.returncode != 0:
+            raise HarborRefusalError(
+                "HARBOR_IMAGE_MISSING",
+                f"solution/solve.sh for {tid} requires locked local image {resolved.agent_image_id}, which is not available: {insp.stderr.strip()}",
+                task_id=tid,
+                field="image_id",
+            )
 
+        # solve.sh is untrusted task code: it only ever runs inside the locked
+        # container image. There is no host fallback.
         exec_after_solve: set[str] = set(ws_execs)
-        if use_docker and docker_bin:
-            cname = f"hb-harbor-prep-{secrets.token_hex(6)}"
-            awd = resolved.agent_workdir
-            chmod_parts = [shlex.quote("/solution/solve.sh")]
-            for rel_e in ws_execs:
-                chmod_parts.append(shlex.quote(f"{awd.rstrip('/')}/{rel_e}"))
-            shell_script = (
-                f"mkdir -p /logs/agent {shlex.quote(awd)} && "
-                f"(chmod +x {' '.join(chmod_parts)} 2>/dev/null || true) && "
-                "/solution/solve.sh && "
-                f"(cd {shlex.quote(awd)} && find . -maxdepth 4 -type f -perm /111 > /logs/agent/.hb_exec_list 2>/dev/null || true)"
-            )
-            create_cmd = [
-                docker_bin,
-                "create",
-                "--pull=never",
-                "--network",
-                "none",
-                "--name",
-                cname,
-                "--platform",
-                resolved.agent_platform,
-            ]
-            if awd and awd != "/":
-                create_cmd.extend(["--workdir", awd])
-            if resolved.agent_user:
-                create_cmd.extend(["--user", resolved.agent_user])
-            create_cmd.extend(["-e", f"HARBOR_WORKDIR={awd}"])
-            for k, v in sorted(resolved.agent_env.items()):
-                create_cmd.extend(["-e", f"{k}={v}"])
-            create_cmd.extend([resolved.agent_image_id, "/bin/sh", "-c", shell_script])
+        cname = f"hb-harbor-prep-{secrets.token_hex(6)}"
+        awd = resolved.agent_workdir
+        chmod_parts = [shlex.quote("/solution/solve.sh")]
+        for rel_e in ws_execs:
+            chmod_parts.append(shlex.quote(f"{awd.rstrip('/')}/{rel_e}"))
+        shell_script = (
+            f"mkdir -p /logs/agent {shlex.quote(awd)} && "
+            f"(chmod +x {' '.join(chmod_parts)} 2>/dev/null || true) && "
+            "/solution/solve.sh && "
+            f"(cd {shlex.quote(awd)} && find . -maxdepth 4 -type f -perm /111 > /logs/agent/.hb_exec_list 2>/dev/null || true)"
+        )
+        create_cmd = [
+            docker_bin,
+            "create",
+            "--pull=never",
+            "--network",
+            "none",
+            "--name",
+            cname,
+            "--platform",
+            resolved.agent_platform,
+        ]
+        if awd and awd != "/":
+            create_cmd.extend(["--workdir", awd])
+        if resolved.agent_user:
+            create_cmd.extend(["--user", resolved.agent_user])
+        create_cmd.extend(["-e", f"HARBOR_WORKDIR={awd}"])
+        for k, v in sorted(resolved.agent_env.items()):
+            create_cmd.extend(["-e", f"{k}={v}"])
+        create_cmd.extend([resolved.agent_image_id, "/bin/sh", "-c", shell_script])
 
-            cproc = subprocess.run(create_cmd, capture_output=True, text=True, timeout=30, check=False)
-            if cproc.returncode != 0:
-                raise RuntimeError(f"docker create failed for {tid} solution: {cproc.stderr.strip()}")
-            cid = cproc.stdout.strip()
-            try:
-                if any(ref_stage.iterdir()):
-                    subprocess.run([docker_bin, "cp", f"{ref_stage}/.", f"{cid}:{awd}"], capture_output=True, text=True, check=True)
-                subprocess.run([docker_bin, "cp", f"{sol_stage}/.", f"{cid}:/solution"], capture_output=True, text=True, check=True)
-                proc = subprocess.run([docker_bin, "start", "-a", cid], capture_output=True, text=True, timeout=resolved.timeout_sec, check=False)
-                if proc.returncode != 0:
-                    raise RuntimeError(f"solution/solve.sh failed for {tid} (rc={proc.returncode}): {proc.stderr.strip()}")
-                subprocess.run([docker_bin, "cp", f"{cid}:{awd}/.", str(out_stage)], capture_output=True, text=True, check=True)
-                tighten_tree_0700(out_stage)
-                subprocess.run([docker_bin, "cp", f"{cid}:/logs/agent/.", str(logs_stage)], capture_output=True, text=True, check=False)
-                tighten_tree_0700(logs_stage)
-                elist_file = logs_stage / ".hb_exec_list"
-                if elist_file.is_file():
-                    for ln in elist_file.read_text(encoding="utf-8").splitlines():
-                        cleaned = ln.strip().removeprefix("./")
-                        if cleaned:
-                            exec_after_solve.add(cleaned)
-            finally:
-                subprocess.run([docker_bin, "rm", "-f", cid], capture_output=True, text=True, check=False)
-        else:
-            _copy_tree(ws_dir, out_stage)
-            clean_env = {
-                "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-                "HOME": str(run_dir),
-                "TMPDIR": str(run_dir),
-                "LANG": "C.UTF-8",
-                "LC_ALL": "C.UTF-8",
-                "HARBOR_WORKDIR": str(out_stage),
-            }
-            clean_env.update(resolved.agent_env)
-            proc = subprocess.run(
-                ["/bin/sh", str(solve_sh)],
-                cwd=str(out_stage),
-                env=clean_env,
-                capture_output=True,
-                text=True,
-                timeout=resolved.timeout_sec,
-                check=False,
-            )
+        cproc = subprocess.run(create_cmd, capture_output=True, text=True, timeout=30, check=False)
+        if cproc.returncode != 0:
+            raise RuntimeError(f"docker create failed for {tid} solution: {cproc.stderr.strip()}")
+        cid = cproc.stdout.strip()
+        try:
+            if any(ref_stage.iterdir()):
+                subprocess.run([docker_bin, "cp", f"{ref_stage}/.", f"{cid}:{awd}"], capture_output=True, text=True, check=True)
+            subprocess.run([docker_bin, "cp", f"{sol_stage}/.", f"{cid}:/solution"], capture_output=True, text=True, check=True)
+            proc = subprocess.run([docker_bin, "start", "-a", cid], capture_output=True, text=True, timeout=resolved.timeout_sec, check=False)
             if proc.returncode != 0:
                 raise RuntimeError(f"solution/solve.sh failed for {tid} (rc={proc.returncode}): {proc.stderr.strip()}")
-            for cur, _, files in os.walk(out_stage, followlinks=False):
-                rel_d = Path(cur).relative_to(out_stage)
-                for fn in files:
-                    fp = Path(cur) / fn
-                    if fp.stat().st_mode & 0o111:
-                        exec_after_solve.add((rel_d / fn).as_posix() if rel_d != Path(".") else fn)
+            subprocess.run([docker_bin, "cp", f"{cid}:{awd}/.", str(out_stage)], capture_output=True, text=True, check=True)
             tighten_tree_0700(out_stage)
+            subprocess.run([docker_bin, "cp", f"{cid}:/logs/agent/.", str(logs_stage)], capture_output=True, text=True, check=False)
+            tighten_tree_0700(logs_stage)
+            elist_file = logs_stage / ".hb_exec_list"
+            if elist_file.is_file():
+                for ln in elist_file.read_text(encoding="utf-8").splitlines():
+                    cleaned = ln.strip().removeprefix("./")
+                    if cleaned:
+                        exec_after_solve.add(cleaned)
+        finally:
+            subprocess.run([docker_bin, "rm", "-f", cid], capture_output=True, text=True, check=False)
 
         ref_dst = dest / "checks" / tid / "reference"
         _copy_tree(out_stage, ref_dst, exec_rel_paths=exec_after_solve)

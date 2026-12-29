@@ -180,7 +180,10 @@ func verifyLiveBenchmarkConformance(p *plan.Plan) error {
 	if pack == nil {
 		return errors.New("PACK_INVALID: benchmark pack is not loaded")
 	}
-	confOpts := p.VerifierConformanceOptions()
+	confOpts, err := p.VerifierConformanceOptions()
+	if err != nil {
+		return err
+	}
 	req, _ := p.Inputs["require_conformance"].(bool)
 	if !req && p.Project.Benchmark != nil && pack.Manifest != nil {
 		req = p.Project.Benchmark.RequireConformance || pack.Manifest.Source == "adapted"

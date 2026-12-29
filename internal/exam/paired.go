@@ -41,7 +41,8 @@ type SkewAck struct {
 	At       time.Time `json:"at"`
 }
 
-// Alert kinds: soft_skew, hard_skew, unstarted_sibling, breach_budget.
+// Alert kinds: soft_skew, hard_skew, unstarted_sibling, breach_budget,
+// confirmation_timeout (missing start evidence) and skew_retracted.
 type Alert struct {
 	Kind    string    `json:"kind"`
 	BlockID string    `json:"block_id"`
@@ -67,36 +68,39 @@ type DispatchStatus struct {
 }
 
 type blockState struct {
-	block     Block
-	acquired  bool
-	completed bool
-	starts    map[string]time.Time
-	order     []string
-	breached  bool
-	hard      bool
+	block        Block
+	acquired     bool
+	completed    bool
+	starts       map[string]time.Time
+	order        []string
+	breached     bool
+	provisional  bool // breach came from the unstarted_sibling watchdog before all start facts arrived
+	hard         bool
+	startsClosed bool
 }
 
 func (s *blockState) inFlight() bool { return s.acquired && !s.completed }
 
 type Dispatcher struct {
-	mu        sync.Mutex
-	proto     Protocol
-	now       func() time.Time
-	states    map[string]*blockState
-	poolOrder map[string][]*blockState
-	capacity  int
-	available int
-	poolBusy  map[string]string
-	remaining map[int]int
-	pending   map[string]bool
-	failed    bool
-	reasons   []string
-	breaches  map[string]int
-	acks      []SkewAck
-	alerts    []Alert
-	inflight  int
-	completed int
-	changed   chan struct{}
+	mu                   sync.Mutex
+	proto                Protocol
+	now                  func() time.Time
+	states               map[string]*blockState
+	poolOrder            map[string][]*blockState
+	capacity             int
+	available            int
+	poolBusy             map[string]string
+	remaining            map[int]int
+	pending              map[string]bool
+	confirmationTimeouts map[string]string
+	failed               bool
+	reasons              []string
+	breaches             map[string]int
+	acks                 []SkewAck
+	alerts               []Alert
+	inflight             int
+	completed            int
+	changed              chan struct{}
 }
 
 // BlockDispatcher is an alias kept for callers that name the block policy.
@@ -117,6 +121,7 @@ func NewDispatcher(spec Spec, blocks []Block, clock func() time.Time) (*Dispatch
 		capacity: spec.Protocol.ParallelRuns, available: spec.Protocol.ParallelRuns,
 		poolBusy: map[string]string{}, remaining: map[int]int{}, pending: map[string]bool{},
 		breaches: map[string]int{}, changed: make(chan struct{}),
+		confirmationTimeouts: map[string]string{},
 	}
 	for _, b := range blocks {
 		b.OrderedArms = slices.Clone(b.OrderedArms)
@@ -209,6 +214,8 @@ func (d *Dispatcher) tryLocked(id string) (Lease, error) {
 		return Lease{}, fmt.Errorf("%w: block %q is out of planned order in pool %q", ErrScheduleInvalid, id, st.block.Pool)
 	case d.failed:
 		return Lease{}, fmt.Errorf("%w: %v", ErrProtocolFailed, d.reasons)
+	case len(d.confirmationTimeouts) > 0:
+		return Lease{}, fmt.Errorf("%w: awaiting start confirmation for %v", ErrProtocolFailed, sortedKeys(d.confirmationTimeouts))
 	case len(d.pending) > 0:
 		return Lease{}, fmt.Errorf("%w: awaiting acknowledgement of %v", ErrInfraPaused, sortedKeys(d.pending))
 	}
@@ -282,7 +289,7 @@ func (d *Dispatcher) MarkStartedAt(id, arm string, startedAt time.Time) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	st, ok := d.states[id]
-	if !ok || !st.inFlight() {
+	if !ok || !st.inFlight() || st.startsClosed {
 		return fmt.Errorf("%w: block %q is not in flight", ErrScheduleInvalid, id)
 	}
 	if !slices.Contains(st.block.OrderedArms, arm) {
@@ -301,9 +308,37 @@ func (d *Dispatcher) MarkStartedAt(id, arm string, startedAt time.Time) error {
 		return planned(a) - planned(b)
 	})
 	if d.proto.paired() && len(st.starts) == len(st.block.OrderedArms) {
-		d.assessLocked(st, spread(st.starts), "soft_skew")
+		realSkew := spread(st.starts)
+		if _, expired := d.confirmationTimeouts[id]; expired {
+			delete(d.confirmationTimeouts, id)
+			if realSkew > time.Duration(d.proto.MaxStartSkewMS)*time.Millisecond && realSkew <= time.Duration(d.proto.StopSkewMS)*time.Millisecond {
+				d.alerts = append(d.alerts, Alert{Kind: "skew_retracted", BlockID: id, Pool: st.block.Pool, SkewMS: realSkew.Milliseconds(), At: d.now(), Detail: "confirmation timeout cleared; confirmed soft breach remains"})
+			}
+		}
+		// An unstarted_sibling breach is provisional: it was judged from the
+		// observation clock while a sibling's confirmation was still in
+		// flight. Once every real start fact has arrived, a genuine start
+		// spread within max_start_skew_ms disproves it and it is retracted.
+		if st.provisional && realSkew <= time.Duration(d.proto.MaxStartSkewMS)*time.Millisecond {
+			d.retractProvisionalBreachLocked(st, realSkew)
+		}
+		d.assessLocked(st, realSkew, "soft_skew")
 	}
 	return nil
+}
+
+func (d *Dispatcher) retractProvisionalBreachLocked(st *blockState, realSkew time.Duration) {
+	b := st.block
+	st.breached = false
+	st.provisional = false
+	if d.breaches[b.Pool] <= 1 {
+		delete(d.breaches, b.Pool)
+	} else {
+		d.breaches[b.Pool]--
+	}
+	delete(d.pending, b.ID)
+	d.alerts = append(d.alerts, Alert{Kind: "skew_retracted", BlockID: b.ID, Pool: b.Pool, SkewMS: realSkew.Milliseconds(), At: d.now(),
+		Detail: fmt.Sprintf("provisional unstarted_sibling breach retracted: real start skew %dms within max_start_skew_ms %d", realSkew.Milliseconds(), d.proto.MaxStartSkewMS)})
 }
 
 func spread(starts map[string]time.Time) time.Duration {
@@ -335,26 +370,47 @@ func (d *Dispatcher) assessLocked(st *blockState, skew time.Duration, kind strin
 	b := st.block
 	ms := skew.Milliseconds()
 	now := d.now()
-	if skew > time.Duration(d.proto.StopSkewMS)*time.Millisecond && !st.hard {
+	if skew > time.Duration(d.proto.StopSkewMS)*time.Millisecond && kind == "unstarted_sibling" {
+		// Stop immediately, but don't turn an observation delay into a
+		// permanent failure until all start facts arrive or the block closes.
+		if _, seen := d.confirmationTimeouts[b.ID]; !seen {
+			reason := fmt.Sprintf("block %s still missing start confirmation after %dms", b.ID, ms)
+			d.confirmationTimeouts[b.ID] = reason
+			d.alerts = append(d.alerts, Alert{Kind: "confirmation_timeout", BlockID: b.ID, Pool: b.Pool, SkewMS: ms, At: now, Detail: reason})
+		}
+	} else if skew > time.Duration(d.proto.StopSkewMS)*time.Millisecond && !st.hard {
 		st.hard = true
 		d.alerts = append(d.alerts, Alert{Kind: "hard_skew", BlockID: b.ID, Pool: b.Pool, SkewMS: ms, At: now,
 			Detail: fmt.Sprintf("%s: skew %dms exceeds stop_skew_ms %d", kind, ms, d.proto.StopSkewMS)})
 		d.failLocked(fmt.Sprintf("block %s start skew %dms exceeds stop_skew_ms %d", b.ID, ms, d.proto.StopSkewMS))
 	}
-	if skew > time.Duration(d.proto.MaxStartSkewMS)*time.Millisecond && !st.breached {
-		st.breached = true
-		d.breaches[b.Pool]++
-		d.pending[b.ID] = true
-		d.alerts = append(d.alerts, Alert{Kind: kind, BlockID: b.ID, Pool: b.Pool, SkewMS: ms, At: now,
-			Detail: fmt.Sprintf("skew %dms exceeds max_start_skew_ms %d; new dispatch paused", ms, d.proto.MaxStartSkewMS)})
-		if d.breaches[b.Pool] > d.proto.MaxSkewBreachesPerPool {
-			d.alerts = append(d.alerts, Alert{Kind: "breach_budget", BlockID: b.ID, Pool: b.Pool, SkewMS: ms, At: now,
-				Detail: fmt.Sprintf("pool breaches %d exceed %d", d.breaches[b.Pool], d.proto.MaxSkewBreachesPerPool)})
-			d.failLocked(fmt.Sprintf("pool %s skew breaches %d exceed max_skew_breaches_per_pool %d",
-				b.Pool, d.breaches[b.Pool], d.proto.MaxSkewBreachesPerPool))
+	if skew > time.Duration(d.proto.MaxStartSkewMS)*time.Millisecond {
+		if !st.breached {
+			st.breached = true
+			st.provisional = kind == "unstarted_sibling"
+			d.breaches[b.Pool]++
+			d.pending[b.ID] = true
+			d.alerts = append(d.alerts, Alert{Kind: kind, BlockID: b.ID, Pool: b.Pool, SkewMS: ms, At: now,
+				Detail: fmt.Sprintf("skew %dms exceeds max_start_skew_ms %d; new dispatch paused", ms, d.proto.MaxStartSkewMS)})
+			if !st.provisional {
+				d.checkBreachBudgetLocked(b, ms, now)
+			}
+		} else if st.provisional && kind != "unstarted_sibling" {
+			// Real start facts confirmed the breach; apply the pool budget now.
+			st.provisional = false
+			d.checkBreachBudgetLocked(b, ms, now)
 		}
 	}
 	d.broadcastLocked()
+}
+
+func (d *Dispatcher) checkBreachBudgetLocked(b Block, ms int64, now time.Time) {
+	if d.breaches[b.Pool] > d.proto.MaxSkewBreachesPerPool {
+		d.alerts = append(d.alerts, Alert{Kind: "breach_budget", BlockID: b.ID, Pool: b.Pool, SkewMS: ms, At: now,
+			Detail: fmt.Sprintf("pool breaches %d exceed %d", d.breaches[b.Pool], d.proto.MaxSkewBreachesPerPool)})
+		d.failLocked(fmt.Sprintf("pool %s skew breaches %d exceed max_skew_breaches_per_pool %d",
+			b.Pool, d.breaches[b.Pool], d.proto.MaxSkewBreachesPerPool))
+	}
 }
 
 func (d *Dispatcher) failLocked(reason string) {
@@ -374,7 +430,7 @@ func (d *Dispatcher) CheckWatchdog() {
 	now := d.now()
 	for _, id := range sortedKeys(d.states) {
 		st := d.states[id]
-		if st.inFlight() && len(st.starts) > 0 && len(st.starts) < len(st.block.OrderedArms) {
+		if st.inFlight() && !st.startsClosed && len(st.starts) > 0 && len(st.starts) < len(st.block.OrderedArms) {
 			d.assessLocked(st, now.Sub(firstStart(st.starts)), "unstarted_sibling")
 		}
 	}
@@ -407,6 +463,8 @@ func (d *Dispatcher) AckSkew(id, operator string) error {
 		return errors.New("skew acknowledgement requires an operator")
 	case d.failed:
 		return fmt.Errorf("%w: hard stop cannot be acknowledged: %v", ErrProtocolFailed, d.reasons)
+	case len(d.confirmationTimeouts) > 0:
+		return fmt.Errorf("%w: unresolved start confirmation for %v", ErrProtocolFailed, sortedKeys(d.confirmationTimeouts))
 	case !d.pending[id]:
 		return fmt.Errorf("no unacknowledged skew breach for block %q", id)
 	}
@@ -414,6 +472,37 @@ func (d *Dispatcher) AckSkew(id, operator string) error {
 	d.acks = append(d.acks, SkewAck{BlockID: id, Operator: operator, At: d.now()})
 	d.broadcastLocked()
 	return nil
+}
+
+// CloseStarts finalizes an incomplete launch without releasing its round barrier.
+func (d *Dispatcher) CloseStarts(id string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if st := d.states[id]; st != nil && st.inFlight() {
+		d.closeStartsLocked(st)
+	}
+}
+
+func (d *Dispatcher) closeStartsLocked(st *blockState) {
+	if st.startsClosed {
+		return
+	}
+	st.startsClosed = true
+	if !d.proto.paired() || len(st.starts) == 0 || len(st.starts) == len(st.block.OrderedArms) {
+		return
+	}
+	b := st.block
+	now := d.now()
+	elapsed := now.Sub(firstStart(st.starts))
+	d.assessLocked(st, elapsed, "unstarted_sibling")
+	if reason, expired := d.confirmationTimeouts[b.ID]; expired {
+		delete(d.confirmationTimeouts, b.ID)
+		d.failLocked(reason)
+	}
+	if st.provisional {
+		st.provisional = false
+		d.checkBreachBudgetLocked(b, elapsed.Milliseconds(), now)
+	}
 }
 
 // CompleteBlock releases the block's slots and its pool. Call it only after
@@ -425,9 +514,7 @@ func (d *Dispatcher) CompleteBlock(id string) error {
 	if !ok || !st.inFlight() {
 		return fmt.Errorf("%w: block %q is not in flight", ErrScheduleInvalid, id)
 	}
-	if d.proto.paired() && len(st.starts) > 0 && len(st.starts) < len(st.block.OrderedArms) {
-		d.assessLocked(st, d.now().Sub(firstStart(st.starts)), "unstarted_sibling")
-	}
+	d.closeStartsLocked(st)
 	st.completed = true
 	d.available += d.width(st.block)
 	if d.poolBusy[st.block.Pool] == id {
@@ -450,6 +537,10 @@ func (d *Dispatcher) Status() DispatchStatus {
 		ProtocolFailed: d.failed, FailReasons: slices.Clone(d.reasons),
 		PoolBreaches: map[string]int{}, Acks: slices.Clone(d.acks), Alerts: slices.Clone(d.alerts),
 		Starts: map[string]StartRecord{},
+	}
+	for _, id := range sortedKeys(d.confirmationTimeouts) {
+		s.ProtocolFailed = true
+		s.FailReasons = append(s.FailReasons, d.confirmationTimeouts[id])
 	}
 	for pool, n := range d.breaches {
 		s.PoolBreaches[pool] = n

@@ -22,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -34,7 +35,34 @@ TESTDATA_DIR = ADAPTER_DIR / "testdata"
 UPSTREAM_DIR = TESTDATA_DIR / "upstream"
 SYNTHETIC_FIXTURE_DIR = TESTDATA_DIR / "hello-container"
 FAKE_DOCKER_PY = TESTDATA_DIR / "fake_docker.py"
-DEFAULT_HARBOR_PYTHON = os.environ.get("HB_HARBOR_PYTHON") or os.environ.get("HARBOR_PYTHON") or "/tmp/hb-harbor024-venv/bin/python"
+def _find_harbor024_python() -> str | None:
+    """Resolve an explicit or discoverable harbor==0.24.0 interpreter.
+
+    Ordinary tests never assume a private /tmp virtualenv. They use an explicit
+    HB_HARBOR_PYTHON / HARBOR_PYTHON when set, otherwise probe the current and
+    PATH interpreters; harbor-dependent tests skip when none provides 0.24.0.
+    """
+    explicit = os.environ.get("HB_HARBOR_PYTHON") or os.environ.get("HARBOR_PYTHON")
+    candidates: list[str] = []
+    if explicit:
+        candidates.append(explicit)
+    else:
+        candidates.extend([sys.executable, shutil.which("python3") or "python3"])
+    for cand in candidates:
+        if not cand or not Path(cand).is_file():
+            continue
+        proc = subprocess.run(
+            [cand, "-c", "import harbor; print(harbor.__version__)"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip() == "0.24.0":
+            return cand
+    return None
+
+
+HARBOR024_PYTHON = _find_harbor024_python()
 
 if str(ADAPTER_DIR) not in sys.path:
     sys.path.insert(0, str(ADAPTER_DIR))
@@ -253,11 +281,9 @@ class TestUpstreamTasksConformanceAnd0700Isolation(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"{prog} failed (rc={proc.returncode}): stderr={proc.stderr}")
         return proc, harbor_spec.strict_json_loads(proc.stdout)
 
+    @unittest.skipUnless(HARBOR024_PYTHON, "harbor==0.24.0 python unavailable (set HARBOR_PYTHON)")
     def test_all_four_upstream_tasks_agree_and_enforce_0700_mid_grading(self) -> None:
-        self.assertTrue(
-            Path(DEFAULT_HARBOR_PYTHON).is_file(),
-            f"Harbor 0.24.0 python venv required at {DEFAULT_HARBOR_PYTHON}",
-        )
+        assert HARBOR024_PYTHON is not None
         with tempfile.TemporaryDirectory() as td_raw:
             td = Path(td_raw)
             os.chmod(td, 0o700)
@@ -276,7 +302,7 @@ class TestUpstreamTasksConformanceAnd0700Isolation(unittest.TestCase):
                 FAKE_DOCKER_STATE_DIR=str(state_dir),
                 FAKE_DOCKER_AUDIT_LOG=str(audit_log),
                 HB_GRADER_SCRATCH=str(scratch_dir),
-                HARBOR_PYTHON=DEFAULT_HARBOR_PYTHON,
+                HARBOR_PYTHON=HARBOR024_PYTHON,
             )
             env.pop("_HB_HARBOR_REEXEC", None)
 
@@ -369,7 +395,9 @@ class TestUpstreamTasksConformanceAnd0700Isolation(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.lstat(scratch_dir).st_mode), 0o700)
             self.assertEqual(os.lstat(scratch_dir).st_uid, os.getuid())
 
+    @unittest.skipUnless(HARBOR024_PYTHON, "harbor==0.24.0 python unavailable (set HARBOR_PYTHON)")
     def test_default_uid_scratch_and_synthetic_executable_preservation(self) -> None:
+        assert HARBOR024_PYTHON is not None
         with tempfile.TemporaryDirectory() as td_raw:
             td = Path(td_raw)
             os.chmod(td, 0o700)
@@ -386,7 +414,7 @@ class TestUpstreamTasksConformanceAnd0700Isolation(unittest.TestCase):
                 PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
                 FAKE_DOCKER_STATE_DIR=str(state_dir),
                 FAKE_DOCKER_AUDIT_LOG=str(audit_log),
-                HARBOR_PYTHON=DEFAULT_HARBOR_PYTHON,
+                HARBOR_PYTHON=HARBOR024_PYTHON,
             )
             env.pop("HB_GRADER_SCRATCH", None)
             env.pop("_HB_HARBOR_REEXEC", None)
@@ -434,7 +462,9 @@ class TestUpstreamTasksConformanceAnd0700Isolation(unittest.TestCase):
 
 
 class TestDeliberateExecutionAndRewardMismatchCaught(unittest.TestCase):
+    @unittest.skipUnless(HARBOR024_PYTHON, "harbor==0.24.0 python unavailable (set HARBOR_PYTHON)")
     def test_deliberate_workdir_entrypoint_and_env_mismatches_caught(self) -> None:
+        assert HARBOR024_PYTHON is not None
         with tempfile.TemporaryDirectory() as td_raw:
             td = Path(td_raw)
             os.chmod(td, 0o700)
@@ -451,7 +481,7 @@ class TestDeliberateExecutionAndRewardMismatchCaught(unittest.TestCase):
                 PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
                 FAKE_DOCKER_STATE_DIR=str(state_dir),
                 HB_GRADER_SCRATCH=str(scratch_dir),
-                HARBOR_PYTHON=DEFAULT_HARBOR_PYTHON,
+                HARBOR_PYTHON=HARBOR024_PYTHON,
             )
             env.pop("_HB_HARBOR_REEXEC", None)
 
@@ -655,6 +685,64 @@ class TestRewardMappingAndJSONProtocol(unittest.TestCase):
             harbor_spec.strict_json_loads('{"schema": 1, "score": NaN}')
         with self.assertRaises(ValueError):
             harbor_spec.strict_json_loads('{"schema": 1, "score": Infinity}')
+
+    def _prepare_missing_env_case(self, *, with_fake_docker_failing_image_inspect: bool):
+        """Prepare a task with solution/solve.sh in an environment lacking Docker or the locked image.
+
+        The old fallback ran solve.sh on the host. These tests assert fail-closed
+        behavior and that the host marker written by solve.sh never appears.
+        """
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            os.chmod(td, 0o700)
+            dataset = td / "dataset"
+            task_dst = dataset / "hello-container"
+            shutil.copytree(SYNTHETIC_FIXTURE_DIR, task_dst, symlinks=False)
+            marker = td / "HOST_SOLVE_FALLBACK_RAN"
+            solve = task_dst / "solution" / "solve.sh"
+            solve.write_text(
+                "#!/bin/sh\necho ran > " + shlex.quote(str(marker)) + "\necho ran > host_fallback_ran.txt\n",
+                encoding="utf-8",
+            )
+            solve.chmod(0o700)
+            # Keep the Dockerfile hash consistent with images.lock.json.
+            _refresh_lock(task_dst)
+            shutil.move(str(task_dst / "images.lock.json"), str(dataset / "images.lock.json"))
+            dest = td / "dest"
+            dest.mkdir(mode=0o700)
+            empty_bin = td / "empty_bin"
+            empty_bin.mkdir(mode=0o700)
+            path_parts = []
+            if with_fake_docker_failing_image_inspect:
+                failing_docker = empty_bin / "docker"
+                failing_docker.write_text("#!/bin/sh\nif [ \"$1\" = \"image\" ] && [ \"$2\" = \"inspect\" ]; then echo 'No such image' >&2; exit 1; fi\necho unexpected-docker-call >&2; exit 97\n", encoding="utf-8")
+                failing_docker.chmod(0o700)
+            path_parts.append(str(empty_bin))
+            env = dict(os.environ, PATH=":".join(path_parts))
+            for key in ("HARBOR_PYTHON", "HB_HARBOR_PYTHON", "_HB_HARBOR_REEXEC"):
+                env.pop(key, None)
+            proc = subprocess.run(
+                [sys.executable, "-B", str(ADAPTER_DIR / "prepare")],
+                input=json.dumps({"schema": 1, "op": "prepare", "source": str(dataset), "dest": str(dest)}),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0, f"prepare must fail closed without a usable container environment: stdout={proc.stdout}")
+            self.assertFalse(marker.exists(), "host fallback executed solution/solve.sh outside Docker")
+            self.assertFalse((dest / "checks" / "hello-container" / "reference").exists(), "reference checks materialized despite missing container environment")
+            return proc, dest
+
+    def test_prepare_fails_closed_when_docker_missing_no_host_fallback(self) -> None:
+        proc, _ = self._prepare_missing_env_case(with_fake_docker_failing_image_inspect=False)
+        err_doc = harbor_spec.strict_json_loads(proc.stderr.strip())
+        self.assertEqual(err_doc["error"]["code"], "HARBOR_DOCKER_REQUIRED")
+
+    def test_prepare_fails_closed_when_locked_image_missing_no_host_fallback(self) -> None:
+        proc, _ = self._prepare_missing_env_case(with_fake_docker_failing_image_inspect=True)
+        err_doc = harbor_spec.strict_json_loads(proc.stderr.strip())
+        self.assertEqual(err_doc["error"]["code"], "HARBOR_IMAGE_MISSING")
 
     def test_prepare_subprocess_emits_structured_json_error_on_refusal(self) -> None:
         with tempfile.TemporaryDirectory() as td_raw:
