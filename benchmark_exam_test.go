@@ -888,16 +888,19 @@ func TestBenchmarkSharedDockerRefusesBlind(t *testing.T) {
 	// when domain is separate-uid on the same machine, shared privileged Docker access MUST refuse blind = true!
 	fakeSock := filepath.Join(t.TempDir(), "docker.sock")
 	writeCLIBenchFile(t, fakeSock, "", 0o660)
-	if shared, detail := experiment.CheckSharedPrivilegedDockerForTest(examproto.DomainSeparateUID, os.Geteuid()+100, fakeSock, 0, true); !shared || detail == "" {
+	const devUID, graderUID = 61001, 61002
+	if shared, detail := experiment.CheckSharedPrivilegedDockerForTest(examproto.DomainSeparateUID, devUID, graderUID, fakeSock, 0, true); !shared || detail == "" {
 		t.Fatalf("expected shared root-owned Docker socket to be flagged as unisolated, got shared=%v detail=%q", shared, detail)
 	}
 	// Rootless Docker socket owned exclusively by developer's own non-root UID (and not grader's UID) does NOT read grader's 0700 files.
-	devUID := 1000
-	if shared, _ := experiment.CheckSharedPrivilegedDockerForTest(examproto.DomainSeparateUID, 1001, fakeSock, devUID, true); shared {
+	if shared, _ := experiment.CheckSharedPrivilegedDockerForTest(examproto.DomainSeparateUID, devUID, graderUID, fakeSock, devUID, true); shared {
 		t.Fatal("rootless Docker socket owned by developer's own non-root UID should not be flagged as shared rootful daemon")
 	}
+	if shared, _ := experiment.CheckSharedPrivilegedDockerForTest(examproto.DomainSeparateUID, devUID, graderUID, fakeSock, graderUID, true); !shared {
+		t.Fatal("a writable grader-owned Docker socket must block blind grading")
+	}
 	// Remote machine domain does not share local host filesystem via local Docker socket.
-	if shared, _ := experiment.CheckSharedPrivilegedDockerForTest(examproto.DomainRemote, 1001, fakeSock, 0, true); shared {
+	if shared, _ := experiment.CheckSharedPrivilegedDockerForTest(examproto.DomainRemote, devUID, graderUID, fakeSock, 0, true); shared {
 		t.Fatal("remote machine domain should not be flagged for local Docker socket")
 	}
 }

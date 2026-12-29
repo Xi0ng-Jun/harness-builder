@@ -259,11 +259,7 @@ func evaluateSharedPrivilegedDockerSocket(domain string, devUID, graderUID int, 
 
 // CheckSharedPrivilegedDockerForTest evaluates shared-Docker blind-isolation policy
 // deterministically against an explicit developer/socket/grader UID configuration.
-func CheckSharedPrivilegedDockerForTest(domain string, graderUID int, sockPath string, sockOwnerUID int, writable bool) (bool, string) {
-	devUID := os.Geteuid()
-	if sockOwnerUID != 0 && devUID == 0 {
-		devUID = sockOwnerUID
-	}
+func CheckSharedPrivilegedDockerForTest(domain string, devUID, graderUID int, sockPath string, sockOwnerUID int, writable bool) (bool, string) {
 	return evaluateSharedPrivilegedDockerSocket(domain, devUID, graderUID, sockPath, sockOwnerUID, writable)
 }
 
