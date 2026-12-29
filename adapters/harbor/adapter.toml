@@ -1,7 +1,7 @@
 schema = 1
 id = "harbor"
 revision = "1.0.0"
-source = "official"
+source = "adapted"
 capabilities = ["workspace", "docker", "offline", "replayable"]
 
 [submission]
@@ -19,7 +19,7 @@ pass_at = 1.0
 tolerance = 0.000001
 
 [conformance]
-temp_prefixes = ["/tmp/hbharbor_"]
+temp_prefixes = ["/tmp/hbharbor_", "/tmp/hbharbor-"]
 container_prefixes = ["hb-harbor-"]
 
 [commands]
