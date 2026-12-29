@@ -1209,21 +1209,20 @@ def inspect_real_slot(
             errors.append("ledger_run_started_mismatch")
 
     usage_j, u_err = _read_regular_json(run_dir / "usage.json")
+    has_usage = u_err is None and usage_j is not None
+    pc: dict | None = None
+    counters_valid = False
     admitted = settled = in_flight = succ = up_err = 0
-    if u_err or usage_j is None:
+    if not has_usage or usage_j is None:
         errors.append(u_err or "missing_usage_json")
         usage_j = {}
     else:
-        refused_map = usage_j.get("refused") or {}
-        if not isinstance(refused_map, dict) or any(
-            not _is_nonneg_int(v) or int(v) > 0 for v in refused_map.values()
-        ):
-            errors.append(f"gateway_refused_requests:{refused_map!r}")
         inf = usage_j.get("inference")
-        pc = usage_j.get("param_checks")
-        if not isinstance(inf, dict) or not isinstance(pc, dict):
+        pc_raw = usage_j.get("param_checks")
+        if not isinstance(inf, dict) or not isinstance(pc_raw, dict):
             errors.append("usage_missing_inference_or_param_checks")
         else:
+            pc = pc_raw
             admitted = inf.get("admitted")
             settled = inf.get("settled")
             in_flight = inf.get("in_flight_at_close")
@@ -1234,10 +1233,9 @@ def inspect_real_slot(
                 errors.append("usage_non_integer_counters")
                 admitted = settled = in_flight = succ = up_err = 0
             else:
+                counters_valid = True
                 if not (0 <= up_err <= admitted and 0 <= succ <= admitted and admitted == settled + in_flight):
                     errors.append("usage_counter_inconsistency")
-                if pc.get("first_failure_path") is not None:
-                    errors.append(f"gateway_param_check_failed:{pc.get('first_failure_path')}")
                 if pc.get("checked") != admitted:
                     errors.append(f"param_checks_checked_mismatch:{pc.get('checked')}!={admitted}")
 
@@ -1314,6 +1312,8 @@ def inspect_real_slot(
     else:
         errors.append(f"model_drift_or_unexpected_response_models:{resp_models!r}")
 
+    sandbox_model_refusals = 0
+    non_aux_get_count = 0
     gw_log = slot_state / "model-requests.jsonl"
     if gw_log.is_symlink():
         errors.append("model_requests_jsonl_is_symlink")
@@ -1324,14 +1324,43 @@ def inspect_real_slot(
                 if not ln.strip():
                     continue
                 row = json.loads(ln)
+                if not isinstance(row, dict):
+                    raise ValueError("non-object row in model-requests.jsonl")
                 for rm in (row.get("response_models") or []):
                     if rm != LOCKED_RESPONSE_MODEL:
                         errors.append(f"gateway_log_model_drift:{rm!r}")
                 if row.get("owner") == "dev/runs/r0001":
-                    if row.get("refused") is not None:
-                        errors.append(f"gateway_log_refused:{row.get('refused')!r}")
+                    ref_val = row.get("refused")
+                    if ref_val is not None:
+                        st_val = row.get("status")
+                        if (
+                            _is_nonneg_int(st_val)
+                            and st_val == 403
+                            and isinstance(ref_val, str)
+                            and ref_val.startswith("model not allowed;")
+                            and row.get("category") is None
+                        ):
+                            sandbox_model_refusals += 1
+                        else:
+                            errors.append(f"gateway_log_refused:{ref_val!r}")
                     if row.get("category") == "inference":
                         inf_lines.append(row)
+                        if row.get("method") == "GET":
+                            in_tok = row.get("input_tokens", 0)
+                            out_tok = row.get("output_tokens", 0)
+                            row_rms = row.get("response_models")
+                            if (
+                                _is_nonneg_int(in_tok)
+                                and in_tok == 0
+                                and _is_nonneg_int(out_tok)
+                                and out_tok == 0
+                                and row_rms in ([], None)
+                            ):
+                                non_aux_get_count += 1
+                            else:
+                                errors.append(
+                                    f"gateway_log_unexpected_get_inference:in={in_tok!r},out={out_tok!r},models={row_rms!r}"
+                                )
             sum_succ = sum(int(r.get("successful_responses") or 0) for r in inf_lines)
             sum_err = sum(int(r.get("upstream_errors") or 0) for r in inf_lines)
             if in_flight == 0:
@@ -1359,6 +1388,68 @@ def inspect_real_slot(
     else:
         if settled != 0 or int(usage_j.get("requests") or 0) != 0 or bool(usage_j.get("refused")):
             errors.append("missing_model_requests_jsonl_for_settled_traffic")
+
+    if has_usage:
+        raw_refused = usage_j.get("refused")
+        refused_map = {} if raw_refused is None else raw_refused
+        refused_ok = (
+            isinstance(refused_map, dict)
+            and all(_is_nonneg_int(v) for v in refused_map.values())
+            and int(refused_map.get("model", 0)) == sandbox_model_refusals
+            and all(int(v) == 0 for k, v in refused_map.items() if k != "model")
+        )
+        if not refused_ok:
+            errors.append(f"gateway_refused_requests:{raw_refused!r}")
+
+    if counters_valid and pc is not None:
+        rules = pc.get("rules")
+        if pc.get("first_failure_path") is not None:
+            get_only_missing_ok = (
+                non_aux_get_count > 0
+                and isinstance(rules, list)
+                and len(rules) > 0
+                and all(
+                    isinstance(r, dict)
+                    and _is_nonneg_int(r.get("mismatched"))
+                    and int(r["mismatched"]) == 0
+                    and _is_nonneg_int(r.get("missing"))
+                    and int(r["missing"]) == non_aux_get_count
+                    for r in rules
+                )
+            )
+            if not get_only_missing_ok:
+                errors.append(f"gateway_param_check_failed:{pc.get('first_failure_path')}")
+            elif (
+                metrics_score_int == 1
+                and in_flight == 0
+                and verdict == "invalid"
+                and isinstance(invalid_reason, str)
+                and invalid_reason.startswith("gateway did not observe the configured")
+            ):
+                errors.append("gateway_get_false_invalid_on_passing_run")
+        elif not (
+            isinstance(rules, list)
+            and len(rules) > 0
+            and all(
+                isinstance(r, dict)
+                and _is_nonneg_int(r.get("mismatched"))
+                and int(r["mismatched"]) == 0
+                and _is_nonneg_int(r.get("missing"))
+                and int(r["missing"]) == 0
+                for r in rules
+            )
+        ):
+            bad_path = next(
+                (
+                    r.get("path")
+                    for r in (rules if isinstance(rules, list) else [])
+                    if isinstance(r, dict)
+                    and (r.get("mismatched") != 0 or r.get("missing") != 0)
+                    and isinstance(r.get("path"), str)
+                ),
+                "rules",
+            )
+            errors.append(f"gateway_param_check_failed:{bad_path}")
 
     sub_code = run_dir / "out/submission/code"
     if not sub_code.is_dir() or sub_code.is_symlink():
@@ -2381,7 +2472,7 @@ class TwoPoolPairedScheduler:
         if self.halt_event.is_set():
             return str(self.state.get("scheduler_status") or "PAUSED")
 
-        prev_sigint = prev_sigterm = None
+        prev_sigint = prev_sigterm = prev_sighup = None
         sig_count = 0
 
         def _on_sig(signum, _frame):
@@ -2398,6 +2489,8 @@ class TwoPoolPairedScheduler:
         if install_signal_handlers and threading.current_thread() is threading.main_thread():
             prev_sigint = signal.signal(signal.SIGINT, _on_sig)
             prev_sigterm = signal.signal(signal.SIGTERM, _on_sig)
+            if hasattr(signal, "SIGHUP"):
+                prev_sighup = signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
         try:
             try:
@@ -2503,6 +2596,8 @@ class TwoPoolPairedScheduler:
                 signal.signal(signal.SIGINT, prev_sigint)
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
+            if prev_sighup is not None and hasattr(signal, "SIGHUP"):
+                signal.signal(signal.SIGHUP, prev_sighup)
 
 
 class SimulatedPairExecutor:

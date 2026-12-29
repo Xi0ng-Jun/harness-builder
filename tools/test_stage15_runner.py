@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import tempfile
 import threading
@@ -1152,6 +1153,320 @@ class TestStage15RealSlotAuditRecoveryAndSmoke(unittest.TestCase):
                 s15.main(["simulate", "--sim-out", str(root / "exp"), "--clean-sim"]),
                 1,
             )
+
+    def test_r1_dsh_36_exact_get_probes_and_403_sandbox_refusals_recover_via_ack_infra_rescore(self) -> None:
+        from cvdp_matrix.templates_common import COMMON_PY
+        from cvdp_matrix.templates_invalid import INVALID_PY
+
+        row = next(r for r in s15.load_frozen_schedule() if r["pair_id"] == "R1-DSH-36")
+        pid, task = row["pair_id"], row["task"]
+        self.assertEqual(task, "cvdp_agentic_dynamic_equalizer_0004")
+        hashes = {arm: _make_64_hash(arm) for arm in s15.ARM_ORDER}
+        st_1a, st_2a = 1798525100.8990662, 1798525100.9583976
+
+        with tempfile.TemporaryDirectory(prefix="hb-s15-r1dsh36-") as tmp:
+            root = Path(tmp)
+            scens = {
+                "1a": _make_minimal_arm_scenario(root / "arm_1a", [task], score_val=0.0),
+                "2a": _make_minimal_arm_scenario(root / "arm_2a", [task], score_val=1.0),
+                "1c": _make_minimal_arm_scenario(root / "arm_1c", [task]),
+                "3a": _make_minimal_arm_scenario(root / "arm_3a", [task]),
+            }
+            for a in ("1a", "2a"):
+                (scens[a] / "common.py").write_text(COMMON_PY, encoding="utf-8")
+                inv_p = scens[a] / "invalid.py"
+                inv_p.write_text(INVALID_PY, encoding="utf-8")
+                inv_p.chmod(0o755)
+
+            state_root = root / "state_root"
+            s1a = state_root / "slots" / pid / "1a"
+            s2a = state_root / "slots" / pid / "2a"
+            rdir_1a = _populate_slot_run_files(
+                s1a, task=task, harness_hash=hashes["1a"], started_unix=st_1a,
+                verdict="invalid", score=0.0, admitted=60, settled=59, in_flight=1, succ=55, up_err=0,
+            )
+            _populate_slot_run_files(
+                s2a, task=task, harness_hash=hashes["2a"], started_unix=st_2a,
+                verdict="valid", score=1.0, admitted=41, settled=41, in_flight=0, succ=41, up_err=0,
+            )
+
+            # Rewrite 1a usage.json, record.json, and model-requests.jsonl to match R1-DSH-36 / 1a exactly:
+            u1a = json.loads((rdir_1a / "usage.json").read_text("utf-8"))
+            u1a["requests"] = 60  # 55 settled POST + 4 settled GET + 1 settled aux GET /v1/models
+            u1a["in_flight_at_close"] = 1
+            u1a["refused"] = {"model": 3}
+            u1a["inference"]["auxiliary_requests"] = 1
+            u1a["param_checks"] = {
+                "checked": 60,
+                "first_failure_path": "model",
+                "first_failure_rule": "model",
+                "rules": [
+                    {"name": "model", "path": "model", "expected": s15.LOCKED_MODEL_ROUTE, "missing": 4, "mismatched": 0},
+                    {"name": "reasoning_effort", "path": "output_config.effort", "expected": "max", "missing": 4, "mismatched": 0},
+                ],
+            }
+            (rdir_1a / "usage.json").write_text(json.dumps(u1a) + "\n", encoding="utf-8")
+            rec_1a = json.loads((rdir_1a / "record.json").read_text("utf-8"))
+            rec_1a["invalid"] = {"verdict": "invalid", "reason": "in-flight model requests remained unclosed"}
+            rec_1a["usage"] = u1a
+            (rdir_1a / "record.json").write_text(json.dumps(rec_1a) + "\n", encoding="utf-8")
+
+            gw_rows: list[dict[str, object]] = []
+            for _ in range(3):
+                gw_rows.append({
+                    "owner": "dev/runs/r0001", "pool": "baseline", "method": "POST", "path": "/v1/tools/search",
+                    "status": 403, "refused": f"model not allowed; this key may use {s15.LOCKED_MODEL_ROUTE}",
+                })
+            gw_rows.append({
+                "owner": "dev/runs/r0001", "pool": "baseline", "category": "auxiliary",
+                "method": "GET", "path": "/v1/models", "status": 200,
+                "requests": 1, "successful_responses": 1, "upstream_errors": 0,
+                "input_tokens": 0, "output_tokens": 0, "response_models": [],
+            })
+            for gpath in ("/", "/docs", "/openapi.json", "/health"):
+                gw_rows.append({
+                    "owner": "dev/runs/r0001", "pool": "baseline", "category": "inference",
+                    "method": "GET", "path": gpath, "status": 404,
+                    "requests": 1, "successful_responses": 0, "upstream_errors": 0,
+                    "input_tokens": 0, "output_tokens": 0, "response_models": [],
+                })
+            for _ in range(55):
+                gw_rows.append({
+                    "owner": "dev/runs/r0001", "pool": "baseline", "category": "inference",
+                    "method": "POST", "path": "/v1/messages", "status": 200,
+                    "requests": 1, "successful_responses": 1, "upstream_errors": 0,
+                    "input_tokens": 1200, "output_tokens": 300,
+                    "response_models": [s15.LOCKED_RESPONSE_MODEL],
+                })
+            (s1a / "model-requests.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in gw_rows) + "\n", encoding="utf-8"
+            )
+
+            insp_1a = s15.inspect_real_slot(
+                pair_id=pid, arm="1a", task=task, run_uid="R1-DSH-36-1a-test",
+                slot_state=s1a, arm_scen=scens["1a"], expected_64_hash=hashes["1a"],
+            )
+            self.assertTrue(insp_1a["infra_ok"], insp_1a["infra_errors"])
+            self.assertEqual(insp_1a["verdict"], "invalid")
+            self.assertEqual(insp_1a["invalid_reason"], "in-flight model requests remained unclosed")
+            self.assertEqual(insp_1a["score"], 0)
+            self.assertEqual(insp_1a["model"], s15.LOCKED_RESPONSE_MODEL)
+
+            executor = s15.RealHbHostPairExecutor(
+                hb_host=Path("/bin/false"),
+                arm_scenarios=scens,
+                harness_hashes=hashes,
+                state_root=state_root,
+                receipts_root=root / "receipts",
+            )
+            state_p = root / "scheduler_state.json"
+            sched = s15.TwoPoolPairedScheduler(schedule_rows=[row], state_path=state_p, executor=executor)
+            sched.initialize_or_resume(is_resume=False)
+            sched.state["scheduler_status"] = "PAUSED_INFRA_FAILURE"  # type: ignore[index]
+            sched.state["pairs"][pid]["status"] = "infra_failed"  # type: ignore[index]
+            sched.state["pairs"][pid]["slots"] = {  # type: ignore[index]
+                "1a": {"run_uid": "R1-DSH-36-1a-orig"},
+                "2a": {"run_uid": "R1-DSH-36-2a-orig"},
+            }
+            s15.atomic_write_json(state_p, sched.state)
+
+            custom_hup_called = False
+
+            def _custom_hup(_signum, _frame):
+                nonlocal custom_hup_called
+                custom_hup_called = True
+
+            old_hup = signal.signal(signal.SIGHUP, _custom_hup) if hasattr(signal, "SIGHUP") else None
+            try:
+                sched_res = s15.TwoPoolPairedScheduler(schedule_rows=[row], state_path=state_p, executor=executor)
+                sched_res.initialize_or_resume(is_resume=True, ack_infra_rescore=True)
+
+                def _clock_sending_hup() -> float:
+                    if hasattr(signal, "SIGHUP"):
+                        os.kill(os.getpid(), signal.SIGHUP)
+                    return time.time()
+
+                self.assertEqual(
+                    sched_res.run(install_signal_handlers=True, clock_fn=_clock_sending_hup),
+                    "COMPLETED",
+                )
+                self.assertFalse(custom_hup_called)
+                if hasattr(signal, "SIGHUP"):
+                    self.assertIs(signal.getsignal(signal.SIGHUP), _custom_hup)
+            finally:
+                if old_hup is not None and hasattr(signal, "SIGHUP"):
+                    signal.signal(signal.SIGHUP, old_hup)
+
+            pe = sched_res.state["pairs"][pid]  # type: ignore[index]
+            self.assertEqual(pe["status"], "completed")
+            self.assertAlmostEqual(float(pe["skew_seconds"]), round(abs(st_2a - st_1a), 6), places=6)
+            self.assertEqual(pe["slots"]["1a"]["started_unix"], st_1a)
+            self.assertEqual(pe["slots"]["2a"]["started_unix"], st_2a)
+            self.assertEqual(pe["slots"]["1a"]["verdict"], "invalid")
+            self.assertEqual(pe["slots"]["1a"]["invalid_reason"], "in-flight model requests remained unclosed")
+            self.assertEqual(pe["slots"]["1a"]["score"], 0)
+            self.assertEqual(pe["slots"]["2a"]["verdict"], "valid")
+            self.assertEqual(pe["slots"]["2a"]["score"], 1)
+
+    def test_passing_run_invalidated_solely_by_get_probe_fails_fairness_guard(self) -> None:
+        from cvdp_matrix.templates_common import COMMON_PY
+        from cvdp_matrix.templates_invalid import INVALID_PY
+
+        row = next(r for r in s15.load_frozen_schedule() if r["pair_id"] == "R1-DSH-36")
+        pid, task = row["pair_id"], row["task"]
+        hashes = {arm: _make_64_hash(arm) for arm in s15.ARM_ORDER}
+        with tempfile.TemporaryDirectory(prefix="hb-s15-getfair-") as tmp:
+            root = Path(tmp)
+            scens = {a: _make_minimal_arm_scenario(root / f"arm_{a}", [task], score_val=1.0) for a in s15.ARM_ORDER}
+            for a in ("1a", "2a"):
+                (scens[a] / "common.py").write_text(COMMON_PY, encoding="utf-8")
+                inv_p = scens[a] / "invalid.py"
+                inv_p.write_text(INVALID_PY, encoding="utf-8")
+                inv_p.chmod(0o755)
+
+            state_root = root / "state_root"
+            s1a = state_root / "slots" / pid / "1a"
+            s2a = state_root / "slots" / pid / "2a"
+            base_st = time.time() - 20.0
+            rdir_1a = _populate_slot_run_files(
+                s1a, task=task, harness_hash=hashes["1a"], started_unix=base_st,
+                verdict="invalid", score=1.0, admitted=21, settled=21, in_flight=0, succ=20, up_err=0,
+            )
+            _populate_slot_run_files(
+                s2a, task=task, harness_hash=hashes["2a"], started_unix=base_st + 0.05,
+                verdict="valid", score=1.0, admitted=20, settled=20, in_flight=0, succ=20, up_err=0,
+            )
+
+            u1a = json.loads((rdir_1a / "usage.json").read_text("utf-8"))
+            u1a["param_checks"] = {
+                "checked": 21,
+                "first_failure_path": "model",
+                "first_failure_rule": "model",
+                "rules": [
+                    {"name": "model", "path": "model", "expected": s15.LOCKED_MODEL_ROUTE, "missing": 1, "mismatched": 0},
+                    {"name": "reasoning_effort", "path": "output_config.effort", "expected": "max", "missing": 1, "mismatched": 0},
+                ],
+            }
+            (rdir_1a / "usage.json").write_text(json.dumps(u1a) + "\n", encoding="utf-8")
+            rec_1a = json.loads((rdir_1a / "record.json").read_text("utf-8"))
+            rec_1a["invalid"] = {"verdict": "invalid", "reason": "gateway did not observe the configured model"}
+            rec_1a["usage"] = u1a
+            (rdir_1a / "record.json").write_text(json.dumps(rec_1a) + "\n", encoding="utf-8")
+
+            gw_rows = [{
+                "owner": "dev/runs/r0001", "pool": "baseline", "category": "inference",
+                "method": "GET", "path": "/health", "status": 404,
+                "requests": 1, "successful_responses": 0, "upstream_errors": 0,
+                "input_tokens": 0, "output_tokens": 0, "response_models": [],
+            }]
+            for _ in range(20):
+                gw_rows.append({
+                    "owner": "dev/runs/r0001", "pool": "baseline", "category": "inference",
+                    "method": "POST", "path": "/v1/messages", "status": 200,
+                    "requests": 1, "successful_responses": 1, "upstream_errors": 0,
+                    "input_tokens": 800, "output_tokens": 200,
+                    "response_models": [s15.LOCKED_RESPONSE_MODEL],
+                })
+            (s1a / "model-requests.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in gw_rows) + "\n", encoding="utf-8"
+            )
+
+            res = s15.inspect_real_slot(
+                pair_id=pid, arm="1a", task=task, run_uid="uid-get-fairness",
+                slot_state=s1a, arm_scen=scens["1a"], expected_64_hash=hashes["1a"],
+            )
+            self.assertFalse(res["infra_ok"])
+            self.assertIn("gateway_get_false_invalid_on_passing_run", res["infra_errors"])  # type: ignore[arg-type]
+
+            # Also verify --ack-infra-rescore refuses to silently convert a passing score=1 run into 0:
+            executor = s15.RealHbHostPairExecutor(
+                hb_host=Path("/bin/false"), arm_scenarios=scens, harness_hashes=hashes,
+                state_root=state_root, receipts_root=root / "receipts",
+            )
+            state_p = root / "scheduler_state.json"
+            sched = s15.TwoPoolPairedScheduler(schedule_rows=[row], state_path=state_p, executor=executor)
+            sched.initialize_or_resume(is_resume=False)
+            sched.state["scheduler_status"] = "PAUSED_INFRA_FAILURE"  # type: ignore[index]
+            sched.state["pairs"][pid]["status"] = "infra_failed"  # type: ignore[index]
+            s15.atomic_write_json(state_p, sched.state)
+            with self.assertRaises(s15.Stage15Error):
+                sched_res = s15.TwoPoolPairedScheduler(schedule_rows=[row], state_path=state_p, executor=executor)
+                sched_res.initialize_or_resume(is_resume=True, ack_infra_rescore=True)
+
+    def test_genuine_param_check_mismatch_missing_post_and_budget_refusal_fail_infra_ok(self) -> None:
+        task = "cvdp_agentic_dynamic_equalizer_0004"
+        h1a = _make_64_hash("1a")
+        with tempfile.TemporaryDirectory(prefix="hb-s15-mismatch-") as tmp:
+            root = Path(tmp)
+            scen = _make_minimal_arm_scenario(root / "arm_1a", [task], score_val=0.0)
+            s_mis = root / "state_mis"
+            rdir = _populate_slot_run_files(
+                s_mis, task=task, harness_hash=h1a, started_unix=time.time() - 10.0,
+                verdict="invalid", score=0.0, admitted=10, settled=10, in_flight=0, succ=9, up_err=0,
+            )
+
+            # 1) Real mismatched: 1 on POST /v1/messages (even alongside 1 GET /health probe):
+            gw_rows = [{
+                "owner": "dev/runs/r0001", "pool": "baseline", "category": "inference",
+                "method": "GET", "path": "/health", "status": 404,
+                "requests": 1, "successful_responses": 0, "upstream_errors": 0,
+                "input_tokens": 0, "output_tokens": 0, "response_models": [],
+            }] + [{
+                "owner": "dev/runs/r0001", "pool": "baseline", "category": "inference",
+                "method": "POST", "path": "/v1/messages", "status": 200,
+                "requests": 1, "successful_responses": 1, "upstream_errors": 0,
+                "input_tokens": 500, "output_tokens": 100,
+                "response_models": [s15.LOCKED_RESPONSE_MODEL],
+            } for _ in range(9)]
+            (s_mis / "model-requests.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in gw_rows) + "\n", encoding="utf-8"
+            )
+            uj = json.loads((rdir / "usage.json").read_text("utf-8"))
+            uj["param_checks"] = {
+                "checked": 10,
+                "first_failure_path": "model",
+                "first_failure_rule": "model",
+                "rules": [
+                    {"name": "model", "path": "model", "expected": s15.LOCKED_MODEL_ROUTE, "missing": 1, "mismatched": 1},
+                    {"name": "reasoning_effort", "path": "output_config.effort", "expected": "max", "missing": 1, "mismatched": 0},
+                ],
+            }
+            (rdir / "usage.json").write_text(json.dumps(uj) + "\n", encoding="utf-8")
+            res_mis = s15.inspect_real_slot(
+                pair_id="R1-DSH-36", arm="1a", task=task, run_uid="uid-mis",
+                slot_state=s_mis, arm_scen=scen, expected_64_hash=h1a,
+            )
+            self.assertFalse(res_mis["infra_ok"])
+            self.assertIn("gateway_param_check_failed:model", res_mis["infra_errors"])  # type: ignore[arg-type]
+
+            # 2) POST missing model (missing=2 while non_aux_get_count=1):
+            uj["param_checks"]["rules"][0] = {
+                "name": "model", "path": "model", "expected": s15.LOCKED_MODEL_ROUTE, "missing": 2, "mismatched": 0,
+            }
+            (rdir / "usage.json").write_text(json.dumps(uj) + "\n", encoding="utf-8")
+            res_missing_post = s15.inspect_real_slot(
+                pair_id="R1-DSH-36", arm="1a", task=task, run_uid="uid-missing-post",
+                slot_state=s_mis, arm_scen=scen, expected_64_hash=h1a,
+            )
+            self.assertFalse(res_missing_post["infra_ok"])
+            self.assertIn("gateway_param_check_failed:model", res_missing_post["infra_errors"])  # type: ignore[arg-type]
+
+            # 3) Budget refusal (must never be treated as local sandbox model refusal):
+            uj["param_checks"]["rules"][0]["missing"] = 1
+            uj["refused"] = {"budget": 1}
+            (rdir / "usage.json").write_text(json.dumps(uj) + "\n", encoding="utf-8")
+            with (s_mis / "model-requests.jsonl").open("a", encoding="utf-8") as gf:
+                gf.write(json.dumps({
+                    "owner": "dev/runs/r0001", "pool": "baseline", "method": "POST", "path": "/v1/messages",
+                    "status": 403, "refused": "budget reached: requests 10 >= 10",
+                }) + "\n")
+            res_budget = s15.inspect_real_slot(
+                pair_id="R1-DSH-36", arm="1a", task=task, run_uid="uid-budget",
+                slot_state=s_mis, arm_scen=scen, expected_64_hash=h1a,
+            )
+            self.assertFalse(res_budget["infra_ok"])
+            self.assertTrue(any("gateway_refused_requests" in e for e in res_budget["infra_errors"]))  # type: ignore[union-attr]
+            self.assertTrue(any("gateway_log_refused" in e for e in res_budget["infra_errors"]))  # type: ignore[union-attr]
 
 
 if __name__ == "__main__":
