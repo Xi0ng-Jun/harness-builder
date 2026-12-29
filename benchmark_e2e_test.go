@@ -1279,9 +1279,27 @@ func TestLiveDockerNonRootOwnershipWorkdirLogsExecScore(t *testing.T) {
 	if os.Getenv("HB_TEST_DOCKER") != "1" {
 		t.Skip("HB_TEST_DOCKER not set")
 	}
-	hostUID, hostGID := os.Getuid(), os.Getgid()
 	containerUser := liveDockerBindUser(t)
 	_, imageID := requireLiveDockerImageForAcceptance(t, "python:3.12-slim")
+	runScriptComparison(t, imageID, containerUser, true)
+}
+
+// Preview the exact Docker project without a daemon, then exercise the same
+// script arms and grading assertions on the native backend in ordinary CI.
+func TestBenchmarkScriptComparison(t *testing.T) {
+	runScriptComparison(t, "sha256:"+strings.Repeat("1", 64), "1005:1006", false)
+}
+
+func runScriptComparison(t *testing.T, imageID, containerUser string, live bool) {
+	t.Helper()
+	// Compare validates the gateway even though both scripts run offline.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("offline script unexpectedly requested a model")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer upstream.Close()
+	t.Setenv("ANTHROPIC_BASE_URL", upstream.URL)
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "offline-script-test")
 	hbBin, _ := compileFixedHBHostBinary(t)
 	repoRoot, err := os.Getwd()
 	if err != nil {
@@ -1370,7 +1388,8 @@ if __name__ == "__main__":
 `
 	writeCLIBenchFile(t, filepath.Join(workDir, "versions/improved/solve.py"), probeSolverPy, 0o755)
 
-	liveProj := fmt.Sprintf(`format = 2
+	projectFor := func(roles string) string {
+		return fmt.Sprintf(`format = 2
 name = "file-answer-live-docker"
 mode = "benchmark"
 
@@ -1383,7 +1402,30 @@ protocol = "protocols/comparison.toml"
 product = "hb-file-program"
 entrypoint = ["python3", "-B", "{harness}/solve.py"]
 
-[runtime.solver]
+%s
+
+[agent]
+product = "script-b"
+model = "offline-mock"
+editable = ["harness/solve.py"]
+hours_per_task = 0.1
+
+[developer]
+product = "portable"
+model = "offline-mock"
+hours = 0.5
+requests = 20
+
+[limits]
+parallel_runs = 2
+score_seconds = 90
+enter_seconds = 60
+
+[limits.run_budget]
+requests = 10
+`, roles)
+	}
+	dockerRoles := fmt.Sprintf(`[runtime.solver]
 backend = "docker"
 image = %q
 user = %q
@@ -1404,27 +1446,8 @@ backend = "docker"
 image = %q
 user = %q
 network = "none"
-
-[agent]
-product = "script-b"
-model = "offline-mock"
-hours_per_task = 0.1
-
-[developer]
-product = "portable"
-model = "offline-mock"
-hours = 0.5
-requests = 20
-
-[limits]
-parallel_runs = 2
-score_seconds = 90
-enter_seconds = 60
-
-[limits.run_budget]
-requests = 10
 `, imageID, containerUser, probeWorkDir, imageID, containerUser, imageID, containerUser)
-	writeCLIBenchFile(t, filepath.Join(workDir, "project.toml"), liveProj, 0o600)
+	writeCLIBenchFile(t, filepath.Join(workDir, "project.toml"), projectFor(dockerRoles), 0o600)
 
 	protoRaw, err := os.ReadFile(filepath.Join(workDir, "protocols/comparison.toml"))
 	if err != nil {
@@ -1455,22 +1478,40 @@ pool = "pool-live"
 	writeCLIBenchFile(t, filepath.Join(workDir, "comparisons.toml"), liveComparisonTOML, 0o644)
 
 	// Pure Docker roles must run without host trust.
-	untrustedEnv := []string{"HB_TRUSTED_NATIVE=0"}
-	code, prevObj, _, stderr := runHBHostJSON(t, hbBin, workDir, untrustedEnv,
+	runEnv := []string{"HB_TRUSTED_NATIVE=0"}
+	code, prevObj, _, stderr := runHBHostJSON(t, hbBin, workDir, runEnv,
 		"--state", "states/live-docker", "compare", "plan", "--spec", "comparisons.toml")
 	if code != 0 || prevObj["ready"] != true {
 		t.Fatalf("live docker compare plan failed: code=%d obj=%v stderr=%s", code, prevObj, stderr)
 	}
-	code, runObj, _, stderr := runHBHostJSON(t, hbBin, workDir, untrustedEnv,
+	if !live {
+		writeCLIBenchFile(t, filepath.Join(workDir, "project.toml"), projectFor(`[runtime.solver]
+backend = "trusted-native"
+[runtime.developer]
+backend = "trusted-native"
+[runtime.verifier]
+backend = "trusted-native"`), 0o600)
+		runEnv = []string{"HB_TRUSTED_NATIVE=1"}
+		code, prevObj, _, stderr = runHBHostJSON(t, hbBin, workDir, runEnv,
+			"--state", "states/live-docker", "compare", "plan", "--spec", "comparisons.toml")
+		if code != 0 || prevObj["ready"] != true {
+			t.Fatalf("native compare plan failed: code=%d obj=%v stderr=%s", code, prevObj, stderr)
+		}
+	}
+	code, runObj, _, stderr := runHBHostJSON(t, hbBin, workDir, runEnv,
 		"--state", "states/live-docker", "compare", "run", "--spec", "comparisons.toml", "--accept-plan", prevObj["plan_id"].(string))
 	if code != 0 || runObj["ready"] != true {
-		t.Fatalf("live docker compare run failed: code=%d obj=%v stderr=%s", code, runObj, stderr)
+		t.Fatalf("script compare run failed: code=%d obj=%v stderr=%s", code, runObj, stderr)
 	}
 
 	runsRoot := filepath.Join(workDir, "states", "live-docker", "compare", "runs")
 	entries, err := os.ReadDir(runsRoot)
 	if err != nil {
 		t.Fatalf("read compare runs: %v", err)
+	}
+	pack, err := benchmark.LoadPack(filepath.Join(workDir, "packs/file-answer"))
+	if err != nil {
+		t.Fatal(err)
 	}
 	probeRuns, stockRuns := 0, 0
 	for _, ent := range entries {
@@ -1520,8 +1561,14 @@ pool = "pool-live"
 			if rec.Score == nil {
 				t.Fatalf("%s: record.json score is null despite valid grade", ent.Name())
 			}
-			verifyProbeRunArtifacts(t, ent.Name(), runDir, hostUID, hostGID, probeWorkDir)
-			verifyExecutableSubmission(t, ent.Name(), runDir)
+			if live {
+				verifyProbeRunArtifacts(t, ent.Name(), runDir, os.Getuid(), os.Getgid(), probeWorkDir)
+			}
+			tp, err := pack.TaskPaths(rec.Task)
+			if err != nil {
+				t.Fatal(err)
+			}
+			verifyExecutableSubmission(t, ent.Name(), runDir, tp.Workspace)
 		}
 	}
 	if probeRuns == 0 {
@@ -1583,26 +1630,12 @@ func verifyProbeRunArtifacts(t *testing.T, runName, runDir string, hostUID, host
 	}
 }
 
-func verifyExecutableSubmission(t *testing.T, runName, runDir string) {
+func verifyExecutableSubmission(t *testing.T, runName, runDir, baseDir string) {
 	t.Helper()
-	manifestRaw, err := os.ReadFile(filepath.Join(runDir, "submission", "manifest.json"))
+	replay := filepath.Join(t.TempDir(), "workspace")
+	manifest, err := benchmark.Apply(baseDir, filepath.Join(runDir, "submission"), replay)
 	if err != nil {
-		t.Fatalf("%s: read submission manifest: %v", runName, err)
-	}
-	var manifest struct {
-		Changes []struct {
-			Path       string `json:"path"`
-			Op         string `json:"op"`
-			Type       string `json:"type"`
-			Executable bool   `json:"executable"`
-		} `json:"changes"`
-		Violation any `json:"violation"`
-	}
-	if err := json.Unmarshal(manifestRaw, &manifest); err != nil {
-		t.Fatalf("%s: parse submission manifest: %v", runName, err)
-	}
-	if manifest.Violation != nil {
-		t.Fatalf("%s: unexpected submission violation: %v", runName, manifest.Violation)
+		t.Fatalf("%s: replay sealed submission: %v", runName, err)
 	}
 	found := false
 	for _, c := range manifest.Changes {
@@ -1617,16 +1650,18 @@ func verifyExecutableSubmission(t *testing.T, runName, runDir string) {
 	if !found {
 		t.Fatalf("%s: submission manifest has no answer.json change: %+v", runName, manifest.Changes)
 	}
-	content := filepath.Join(runDir, "submission", "content", "answer.json")
-	info, err := os.Lstat(content)
-	if err != nil {
-		t.Fatalf("%s: stored submission content missing: %v", runName, err)
-	}
-	if info.Mode().Perm()&0o111 == 0 {
-		t.Fatalf("%s: stored submission answer.json mode %o lost the executable bit", runName, info.Mode().Perm())
-	}
-	if info.Mode().Perm() != 0o755 {
-		t.Fatalf("%s: stored submission answer.json mode = %o, want 755", runName, info.Mode().Perm())
+	// The sealed run is owner-only and read-only. Replay restores the executable.
+	for path, want := range map[string]os.FileMode{
+		filepath.Join(runDir, "submission", "content", "answer.json"): 0o500,
+		filepath.Join(replay, "answer.json"):                          0o755,
+	} {
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatalf("%s: %s: %v", runName, path, err)
+		}
+		if !info.Mode().IsRegular() || info.Mode().Perm() != want {
+			t.Fatalf("%s: %s mode = %v, want regular file %o", runName, path, info.Mode(), want)
+		}
 	}
 }
 

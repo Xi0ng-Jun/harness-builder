@@ -215,6 +215,27 @@ paths = ["notes"]
 		t.Fatal("pure-docker role subsets should not require HB_TRUSTED_NATIVE=1")
 	}
 
+	t.Run("default script product uses the declared entrypoint instead of site registration", func(t *testing.T) {
+		doc := strings.Replace(validTOML, `product = "claude-code"`, `product = "hb-file-program"`, 1)
+		doc = strings.Replace(doc, `product = "claude-code"`, `product = "solver-a"`, 1)
+		doc = strings.Replace(doc, `settings = { reasoning_effort = "high", max_output_tokens = "4096" }`, "", 1)
+		writeBenchFile(t, filepath.Join(root, "project.toml"), doc, 0o600)
+		q, err := Load(root, "")
+		if err != nil || q.BenchmarkSolverBaseProduct() != "hb-file-program" || q.RequiresTrustedNative() {
+			t.Fatalf("mapped Docker file program: %v", err)
+		}
+		for name, invalid := range map[string]string{
+			"bare reserved name": strings.Replace(doc, `product = "solver-a"`, `product = "hb-file-program"`, 1),
+			"no entrypoint":      strings.Replace(doc, `entrypoint = ["/usr/local/bin/claude-entry"]`, "", 1),
+			"no editable":        strings.Replace(doc, `editable = ["harness"]`, "", 1),
+		} {
+			writeBenchFile(t, filepath.Join(root, "project.toml"), invalid, 0o600)
+			if _, err := Load(root, ""); err == nil || !strings.Contains(err.Error(), "BENCHMARK_CONFIG") {
+				t.Errorf("%s: expected benchmark configuration error, got %v", name, err)
+			}
+		}
+	})
+
 	t.Run("HB_TRUSTED_NATIVE required for trusted-native, official-runner, or omitted role", func(t *testing.T) {
 		for name, repl := range map[string]string{
 			"trusted-native verifier":  strings.Replace(validTOML, "[runtime.verifier]\nbackend = \"docker\"\nimage = \"sha256:3333333333333333333333333333333333333333333333333333333333333333\"\nnetwork = \"none\"", "[runtime.verifier]\nbackend = \"trusted-native\"", 1),

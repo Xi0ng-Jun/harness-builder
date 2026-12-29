@@ -540,6 +540,16 @@ func (p *Project) validateBenchmarkProducts(adapterDir, packDir, protoPath strin
 		if len(p.Agent.Editable) == 0 {
 			return errors.New("BENCHMARK_CONFIG: editable harness path required for file program")
 		}
+	case baseProduct == "hb-file-program":
+		// Script products supply their own command; the reserved base name
+		// cannot be registered in site.toml.
+		bp, ok := p.Benchmark.Products[p.Agent.Product]
+		if !ok || len(bp.Entrypoint) == 0 || strings.TrimSpace(bp.Entrypoint[0]) == "" {
+			return errors.New("BENCHMARK_CONFIG: hb-file-program requires an explicit benchmark product entrypoint")
+		}
+		if len(p.Agent.Editable) == 0 {
+			return errors.New("BENCHMARK_CONFIG: editable harness path required for file program")
+		}
 	case baseProduct == "portable":
 		if solverBackend != benchmark.BackendDocker && !p.Station.Products["portable"].Builtin {
 			return errors.New("portable solver product is not enabled in site.toml")
