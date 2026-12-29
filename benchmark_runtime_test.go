@@ -815,6 +815,7 @@ pool = "pool-a"
 				// Verify real bridge_marker clock_source recorded in C1 ledger and zero duplicate launches of hitBlock!
 				var hitStarts int
 				var sawBridgeMarker bool
+				var badStartFacts []string
 				_, lErr := ledger.Read(filepath.Join(cmpState, "ledger"), func(rec ledger.Record) error {
 					if rec.Kind == "agent_started" {
 						var row map[string]any
@@ -825,11 +826,17 @@ pool = "pool-a"
 						if strings.Contains(fmt.Sprint(row["clock_source"]), "bridge_marker") && fmt.Sprint(row["bridge_utc"]) != "" {
 							sawBridgeMarker = true
 						}
+						// Every agent_started fact names the real child, never the bridge.
+						pid, _ := row["pid"].(float64)
+						bridgePID, _ := row["bridge_pid"].(float64)
+						if row["start_state"] != "agent_started" || pid <= 0 || bridgePID <= 0 || pid == bridgePID {
+							badStartFacts = append(badStartFacts, string(rec.Data))
+						}
 					}
 					return nil
 				})
-				if lErr != nil || hitStarts != 2 || !sawBridgeMarker {
-					t.Fatalf("C1 ledger invariant failed: err=%v hitStarts=%d sawBridgeMarker=%v", lErr, hitStarts, sawBridgeMarker)
+				if lErr != nil || hitStarts != 2 || !sawBridgeMarker || len(badStartFacts) != 0 {
+					t.Fatalf("C1 ledger invariant failed: err=%v hitStarts=%d sawBridgeMarker=%v badStartFacts=%v", lErr, hitStarts, sawBridgeMarker, badStartFacts)
 				}
 			} else {
 				if err2 == nil || !strings.Contains(err2.Error(), "INCOMPLETE") {

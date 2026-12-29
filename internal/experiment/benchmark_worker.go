@@ -38,9 +38,8 @@ import (
 type benchAttemptKey struct{}
 
 type runLifecycleHooks struct {
-	clock          func() time.Time
 	onLaunchIntent func() error
-	onAgentStart   func(startedAt time.Time, bridgeUTC, clockSource string) error
+	onAgentStart   func(fact *StartFact) error // may refine StartedAt (injected test clock) before it is persisted
 	onSubSaved     func(sub *benchmark.SubmissionManifest, execRes executor.Result, subErr error) error
 	onScoreSaved   func(g *benchmark.Grade, gradeDigest string, invalid Object) error
 }
@@ -859,50 +858,35 @@ func (r *Runtime) executePreparedSolver(
 	spec executor.Spec, prep executor.Prepared, actx benchAttemptCtx,
 	closeLease func(), finishWindow func(time.Time, time.Time),
 ) (Object, error) {
-	nowFn := time.Now
-	baseClockSource := "host_monotonic"
-	if actx.hooks != nil && actx.hooks.clock != nil {
-		nowFn = actx.hooks.clock
-		baseClockSource = "injected_clock"
-	}
-
+	// One StartFact, resolved from the bridge marker on the host monotonic
+	// timeline, is the single source for agent_started everywhere below.
+	anchor := newStartAnchor()
 	var agentStarted bool
-	var agentStartedAt time.Time
-	var bridgeUTC string
-	clockSource := "unconfirmed"
+	fact := StartFact{State: StartLaunchIntent, ClockSource: "unconfirmed"}
 
 	execRes, runErr := prep.Run(ctx, func(_ time.Time) error {
 		waitLimit := min(10*time.Second, max(100*time.Millisecond, spec.Timeout))
-		deadline := time.Now().Add(waitLimit)
-		markerFound := false
-		for time.Now().Before(deadline) {
-			if raw, err := os.ReadFile(markerHost); err == nil {
-				var m struct {
-					UTC string `json:"utc"`
-				}
-				if json.Unmarshal(raw, &m) == nil && m.UTC != "" {
-					bridgeUTC = m.UTC
-					markerFound = true
-					break
-				}
-			}
-			if ctx.Err() != nil {
-				break
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-		if !markerFound {
-			clockSource = "unconfirmed_no_bridge_marker"
-			return executor.ErrStartUnconfirmed
+		fact = WaitStartFact(ctx, markerHost, waitLimit, anchor)
+		switch fact.State {
+		case StartAgentStarted:
+		case StartNotStarted:
+			fact.ClockSource = "not_started_bridge_marker"
+			return fmt.Errorf("%w: %s", executor.ErrNotStarted, fact.Error)
+		default:
+			fact.ClockSource = "unconfirmed_no_bridge_marker"
+			return fmt.Errorf("%w: %s", executor.ErrStartUnconfirmed, fact.Error)
 		}
 		agentStarted = true
-		agentStartedAt = nowFn()
-		clockSource = baseClockSource + "+bridge_marker"
 		if actx.hooks != nil && actx.hooks.onAgentStart != nil {
-			return actx.hooks.onAgentStart(agentStartedAt, bridgeUTC, clockSource)
+			return actx.hooks.onAgentStart(&fact)
 		}
 		return nil
 	})
+	var agentStartedAt time.Time
+	if agentStarted {
+		agentStartedAt = fact.StartedAt
+	}
+	bridgeUTC, clockSource := fact.BridgeUTC, fact.ClockSource
 
 	_ = prep.Close(ctx)
 	closeLease()
@@ -915,7 +899,14 @@ func (r *Runtime) executePreparedSolver(
 	if endWin.IsZero() {
 		endWin = time.Now()
 	}
-	finishWindow(startWin, endWin)
+	// The gateway seal window opens at the recorded agent start when it is
+	// on the host timeline inside the process window (requests cannot
+	// precede the child); otherwise at the process start.
+	sealStart := startWin
+	if agentStarted && fact.ClockSource == "host_monotonic+bridge_marker" && !fact.StartedAt.Before(startWin) && !fact.StartedAt.After(endWin) {
+		sealStart = fact.StartedAt
+	}
+	finishWindow(sealStart, endWin)
 
 	elapsed := math.RoundToEven(endWin.Sub(startWin).Seconds()*1000) / 1000
 	if elapsed < 0 {
@@ -949,6 +940,11 @@ func (r *Runtime) executePreparedSolver(
 		"agent_started_at":   formatTimeOrNil(agentStartedAt),
 		"agent_started_utc":  emptyToNil(bridgeUTC),
 		"clock_source":       clockSource,
+		"start_state":        string(fact.State),
+		"agent_pid":          zeroToNil(fact.PID),
+		"bridge_pid":         zeroToNil(fact.BridgePID),
+		"agent_mono_ns":      zeroToNil(fact.MonoNS),
+		"start_error":        emptyToNil(fact.Error),
 		"process_started_at": startWin.UTC().Format(time.RFC3339Nano),
 		"process_ended_at":   endWin.UTC().Format(time.RFC3339Nano),
 		"elapsed_seconds":    elapsed,
@@ -2180,7 +2176,6 @@ func DispatchBenchmarkHelperCLI(arg0 string, args []string) (int, bool) {
 // RunBenchmarkBridge mirrors bridge_cli.go for package-level tests where
 // os.Executable() is internal/experiment.test.
 func RunBenchmarkBridge(args []string, stderr io.Writer) int {
-	start := time.Now()
 	var socket, marker string
 	listen := "127.0.0.1:0"
 	i := 0
@@ -2251,27 +2246,11 @@ doneFlags:
 		<-signals
 		return 0
 	}
-	if marker != "" {
-		raw, _ := json.Marshal(map[string]any{
-			"event": "agent_started", "utc": time.Now().UTC().Format(time.RFC3339Nano),
-			"monotonic_ns": time.Since(start).Nanoseconds(), "pid": os.Getpid(),
-		})
-		tmp, err := os.CreateTemp(filepath.Dir(marker), ".marker-*")
-		if err != nil {
-			return 2
-		}
-		_, _ = tmp.Write(append(raw, '\n'))
-		_ = tmp.Sync()
-		_ = tmp.Close()
-		if os.Rename(tmp.Name(), marker) != nil {
-			_ = os.Remove(tmp.Name())
-			return 2
-		}
-	}
 	cmd := exec.Command(command[0], command[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.Env = append(os.Environ(), "HB_MODEL_URL=http://"+ln.Addr().String())
-	if err := cmd.Start(); err != nil {
+	// Same start protocol as bridge_cli.go (see start_fact.go).
+	if _, err := LaunchWithStartMarker(cmd, marker, LaunchOptions{}); err != nil {
 		fmt.Fprintln(stderr, "_bridge:", err)
 		return 2
 	}

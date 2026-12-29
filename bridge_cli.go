@@ -11,7 +11,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -22,9 +21,11 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"time"
+
+	"harness-builder/internal/clockmono"
+	"harness-builder/internal/experiment"
 )
 
 const bridgeUsage = "usage: _bridge --socket PATH [--marker FILE] [--listen 127.0.0.1:0] [-- command args...]"
@@ -45,7 +46,7 @@ func bridgeCLI(args []string) (int, bool) {
 }
 
 func runBridge(args []string, stderr io.Writer) int {
-	start := time.Now()
+	anchor := clockmono.Sample()
 	fail := func(format string, a ...any) int {
 		fmt.Fprintf(stderr, "_bridge: "+format+"\n", a...)
 		return 2
@@ -54,7 +55,7 @@ func runBridge(args []string, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprintln(stderr, bridgeUsage) }
 	socket := fs.String("socket", "", "gateway lease Unix socket")
-	marker := fs.String("marker", "", "write an agent_started marker here before starting the command")
+	marker := fs.String("marker", "", "record the command's start outcome (launch_intent, agent_started with the child pid, or agent_start_failed) here")
 	listen := fs.String("listen", "127.0.0.1:0", "loopback address to serve on")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -96,15 +97,11 @@ func runBridge(args []string, stderr io.Writer) int {
 	cmd := exec.Command(command[0], command[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.Env = append(os.Environ(), "HB_MODEL_URL="+modelURL)
-	if *marker != "" {
-		// Written immediately before cmd.Start, so the child pid is not yet
-		// known; pid is the bridge's own pid (the child's parent).
-		if err := bridgeMarker(*marker, start); err != nil {
-			return fail("marker: %v", err)
-		}
-	}
-	if err := cmd.Start(); err != nil {
-		return fail("start command: %v", err)
+	// The marker states the real outcome of cmd.Start: agent_started only
+	// after it succeeded, carrying the child's pid; agent_start_failed when
+	// it failed; a child whose start cannot be recorded is killed.
+	if _, err := experiment.LaunchWithStartMarker(cmd, *marker, experiment.LaunchOptions{Anchor: anchor}); err != nil {
+		return fail("%v", err)
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
@@ -156,33 +153,6 @@ func bridgeProxy(socket string) http.Handler {
 			io.WriteString(w, `{"type":"error","error":{"type":"api_error","message":"model gateway unavailable"}}`+"\n")
 		},
 	}
-}
-
-// bridgeMarker atomically writes the agent_started marker (temp file in the
-// same directory, fsync, rename).
-func bridgeMarker(path string, start time.Time) error {
-	data, err := json.Marshal(map[string]any{
-		"event":        "agent_started",
-		"utc":          time.Now().UTC().Format(time.RFC3339Nano),
-		"monotonic_ns": time.Since(start).Nanoseconds(),
-		"pid":          os.Getpid(),
-	})
-	if err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".marker-*")
-	if err != nil {
-		return err
-	}
-	_, err = tmp.Write(append(data, '\n'))
-	err = errors.Join(err, tmp.Sync(), tmp.Close())
-	if err == nil {
-		err = os.Rename(tmp.Name(), path)
-	}
-	if err != nil {
-		os.Remove(tmp.Name())
-	}
-	return err
 }
 
 func bridgeExitCode(cmd *exec.Cmd, err error, fail func(string, ...any) int) int {

@@ -606,10 +606,11 @@ func TestPairedDispatcherSkewThresholds(t *testing.T) {
 		}
 	})
 	t.Run("reversal", func(t *testing.T) {
-		d, _, _ := newTestDispatcher(t, testSpec(4, 1, 2, twoPools()[0]))
+		d, _, clk := newTestDispatcher(t, testSpec(4, 1, 2, twoPools()[0]))
 		b := nextIn(t, d, "a")
 		d.TryAcquire(b.ID)
 		d.MarkStarted(b.ID, b.OrderedArms[1])
+		clk.Advance(time.Millisecond) // a real reversal: the planned-second arm started earlier
 		d.MarkStarted(b.ID, b.OrderedArms[0])
 		if err := d.MarkStarted(b.ID, b.OrderedArms[0]); err == nil {
 			t.Fatal("double start accepted")
@@ -1076,4 +1077,79 @@ func TestPairedStats(t *testing.T) {
 			t.Fatalf("independent report %+v", r.Comparisons[0])
 		}
 	})
+}
+
+// Start facts arrive at the dispatcher in observation order, which can invert
+// the real start order (arm A's confirmation waits 150ms on a lock while arm
+// B, which started 3ms after A, records first). Order and skew must come from
+// the recorded start instants, with the planned index breaking ties.
+func TestPairedDispatcherMarkStartedAtUsesActualStartTime(t *testing.T) {
+	spec := testSpec(2, 1, 2, ComparisonSpec{ID: "c", Pool: "p", Arms: []string{"x", "y"}})
+	spec.Protocol.RoundBarrier = false
+	spec.Protocol.MaxStartSkewMS = 100
+	spec.Protocol.StopSkewMS = 1000
+	d, _, clk := newTestDispatcher(t, spec)
+
+	b := nextIn(t, d, "p")
+	if _, err := d.TryAcquire(b.ID); err != nil {
+		t.Fatal(err)
+	}
+	first, second := b.OrderedArms[0], b.OrderedArms[1]
+	t0 := clk.Now()
+	clk.Advance(3 * time.Millisecond)
+	if err := d.MarkStartedAt(b.ID, second, t0.Add(3*time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(150 * time.Millisecond) // first's confirmation is observed 150ms late
+	if err := d.MarkStartedAt(b.ID, first, t0); err != nil {
+		t.Fatal(err)
+	}
+	st := d.Status()
+	rec := st.Starts[b.ID]
+	if rec.SkewMS != 3 || st.Paused || len(st.Alerts) != 0 || len(st.PendingAcks) != 0 {
+		t.Fatalf("skew must be the 3ms start gap, not the 150ms observation lag: skew=%d paused=%v alerts=%v", rec.SkewMS, st.Paused, st.Alerts)
+	}
+	if !slices.Equal(rec.ActualOrder, []string{first, second}) || rec.Reversed {
+		t.Fatalf("actual order = %v reversed=%v, want [%s %s]", rec.ActualOrder, rec.Reversed, first, second)
+	}
+	if !rec.StartedAt[first].Equal(t0) || !rec.StartedAt[second].Equal(t0.Add(3*time.Millisecond)) {
+		t.Fatalf("recorded start instants changed: %v", rec.StartedAt)
+	}
+	if err := d.MarkStartedAt(b.ID, first, t0); !errors.Is(err, ErrScheduleInvalid) {
+		t.Fatalf("duplicate start accepted: %v", err)
+	}
+	if err := d.CompleteBlock(b.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Identical instants: the planned launch index breaks the tie no matter
+	// which confirmation arrived first.
+	b2 := nextIn(t, d, "p")
+	if _, err := d.TryAcquire(b2.ID); err != nil {
+		t.Fatal(err)
+	}
+	same := clk.Now()
+	for _, arm := range []string{b2.OrderedArms[1], b2.OrderedArms[0]} {
+		if err := d.MarkStartedAt(b2.ID, arm, same); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rec := d.Status().Starts[b2.ID]; !slices.Equal(rec.ActualOrder, b2.OrderedArms) || rec.SkewMS != 0 || rec.Reversed {
+		t.Fatalf("tie order = %v (planned %v) skew=%d", rec.ActualOrder, b2.OrderedArms, rec.SkewMS)
+	}
+}
+
+// The legacy MarkStarted stays a thin wrapper sampling the dispatcher clock.
+func TestPairedDispatcherMarkStartedLegacyWrapper(t *testing.T) {
+	spec := testSpec(1, 1, 2, ComparisonSpec{ID: "c", Pool: "p", Arms: []string{"x", "y"}})
+	d, _, clk := newTestDispatcher(t, spec)
+	b := nextIn(t, d, "p")
+	if _, err := d.TryAcquire(b.ID); err != nil {
+		t.Fatal(err)
+	}
+	startAll(t, d, clk, b, 7*time.Millisecond)
+	rec := d.Status().Starts[b.ID]
+	if rec.SkewMS != 7 || !slices.Equal(rec.ActualOrder, b.OrderedArms) {
+		t.Fatalf("legacy MarkStarted: %+v", rec)
+	}
 }

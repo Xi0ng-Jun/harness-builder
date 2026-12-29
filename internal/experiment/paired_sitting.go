@@ -593,6 +593,8 @@ type preparedPairedArm struct {
 
 	cleaned     sync.Once
 	started     bool
+	startState  StartState
+	startFact   StartFact
 	startedAt   time.Time
 	endedAt     time.Time
 	startOrder  int
@@ -910,45 +912,19 @@ func (ps *PairedSitting) runPreparedArm(ctx context.Context, pack *benchmark.Pac
 		}
 	}
 
-	var hookClock func() time.Time
-	if ps.cfg.Clock != nil {
-		hookClock = ps.clock.Now
-	}
 	hooks := &runLifecycleHooks{
-		clock: hookClock,
-		onAgentStart: func(_ time.Time, bridgeUTC, clockSource string) error {
+		onAgentStart: func(fact *StartFact) error {
 			if ps.cfg.BeforeAgentStart != nil {
 				ps.cfg.BeforeAgentStart(b.ID, pa.arm.ID)
 			}
-			ps.ledgerMu.Lock()
-			now := ps.clock.Now()
-			if mErr := ps.dispatcher.MarkStarted(b.ID, pa.arm.ID); mErr != nil {
-				ps.ledgerMu.Unlock()
-				return mErr
+			if ps.cfg.Clock != nil {
+				// An injected clock is the authoritative timeline in tests;
+				// it is sampled exactly once, before the ledger lock.
+				fact.StartedAt = ps.clock.Now()
+				fact.ClockSource = "injected_clock+bridge_marker"
 			}
-			st := ps.dispatcher.Status()
-			order := len(st.Starts[b.ID].ActualOrder)
-			pa.started = true
-			pa.startedAt = now
-			pa.startOrder = order
-			monoOffsetNS := max(int64(0), now.Sub(blockAcquiredAt).Nanoseconds())
-			wErr := rt.append(event{"agent_started", Object{
-				"evaluation_id":  ps.cfg.Spec.EvaluationID,
-				"block_id":       b.ID,
-				"arm":            pa.arm.ID,
-				"run":            pa.runID,
-				"run_uid":        pa.runUID,
-				"started_at":     now.UTC().Format(time.RFC3339Nano),
-				"mono_offset_ns": monoOffsetNS,
-				"bridge_utc":     bridgeUTC,
-				"clock_source":   clockSource,
-				"start_order":    order,
-			}})
-			ps.persistNewAlertsLocked()
-			ps.ledgerMu.Unlock()
-			ps.notifyChanged()
-			if wErr != nil {
-				return wErr
+			if err := ps.recordAgentStart(b, pa, blockAcquiredAt, *fact); err != nil {
+				return err
 			}
 			return ps.fireBoundary("after_agent_started", b.ID, pa.arm.ID)
 		},
@@ -964,6 +940,7 @@ func (ps *PairedSitting) runPreparedArm(ctx context.Context, pack *benchmark.Pac
 		if errors.Is(runErr, executor.ErrNotStarted) {
 			stateStr = "not_started"
 		}
+		pa.startState = StartState(stateStr)
 		_ = ps.appendEvents(event{"launch_aborted", Object{
 			"evaluation_id": ps.cfg.Spec.EvaluationID,
 			"block_id":      b.ID,
@@ -1004,6 +981,61 @@ func (ps *PairedSitting) runPreparedArm(ctx context.Context, pack *benchmark.Pac
 		return
 	}
 	pa.armErr = ps.persistSubmissionAndScore(ctx, pack, b, pa, runObj, usage)
+}
+
+// recordAgentStart threads one authoritative StartFact into the dispatcher
+// and the ledger. Its StartedAt was fixed when the child started; waiting for
+// ledgerMu here cannot move it, so a late confirmation can neither inflate
+// skew nor invert the actual start order.
+func (ps *PairedSitting) recordAgentStart(b exam.Block, pa *preparedPairedArm, blockAcquiredAt time.Time, fact StartFact) error {
+	if fact.State != StartAgentStarted || fact.StartedAt.IsZero() {
+		return fmt.Errorf("%w: arm %s has no confirmed start fact (%s)", executor.ErrStartUnconfirmed, pa.arm.ID, fact.State)
+	}
+	ps.ledgerMu.Lock()
+	if mErr := ps.dispatcher.MarkStartedAt(b.ID, pa.arm.ID, fact.StartedAt); mErr != nil {
+		ps.ledgerMu.Unlock()
+		return mErr
+	}
+	order := ps.startOrderOf(b.ID, pa.arm.ID)
+	pa.started = true
+	pa.startState = StartAgentStarted
+	pa.startFact = fact
+	pa.startedAt = fact.StartedAt
+	pa.startOrder = order
+	wErr := ps.cfg.Runtime.append(event{"agent_started", startFactEvent(ps.cfg.Spec.EvaluationID, b.ID, pa.arm.ID, pa.runID, pa.runUID, blockAcquiredAt, fact, order)})
+	ps.persistNewAlertsLocked()
+	ps.ledgerMu.Unlock()
+	ps.notifyChanged()
+	return wErr
+}
+
+// startFactEvent is the ledger form of an agent_started fact.
+func startFactEvent(evalID, blockID, arm, runID, runUID string, blockAcquiredAt time.Time, fact StartFact, order int) Object {
+	ev := Object{
+		"evaluation_id": evalID,
+		"block_id":      blockID,
+		"arm":           arm,
+		"run":           runID,
+		"run_uid":       runUID,
+		"started_at":    fact.StartedAt.UTC().Format(time.RFC3339Nano),
+		"start_state":   string(fact.State),
+		"pid":           fact.PID,
+		"bridge_pid":    fact.BridgePID,
+		"mono_ns":       fact.MonoNS,
+		"bridge_utc":    fact.BridgeUTC,
+		"clock_source":  fact.ClockSource,
+		"start_order":   order,
+	}
+	if !blockAcquiredAt.IsZero() {
+		ev["mono_offset_ns"] = fact.StartedAt.Sub(blockAcquiredAt).Nanoseconds()
+	}
+	return ev
+}
+
+// startOrderOf is the arm's 1-based position in the dispatcher's actual
+// (start-time sorted) order, or 0 when it has not started.
+func (ps *PairedSitting) startOrderOf(blockID, arm string) int {
+	return slices.Index(ps.dispatcher.Status().Starts[blockID].ActualOrder, arm) + 1
 }
 
 func (ps *PairedSitting) persistSubmissionAndScore(ctx context.Context, pack *benchmark.Pack, b exam.Block, pa *preparedPairedArm, runObj, usage Object) error {
@@ -1073,7 +1105,11 @@ func (ps *PairedSitting) persistSubmissionAndScore(ctx context.Context, pack *be
 	rec := maps.Clone(pa.baseRecord)
 	rec["started_at"] = pa.startedAt.UTC().Format(time.RFC3339Nano)
 	rec["ended_at"] = pa.endedAt.UTC().Format(time.RFC3339Nano)
+	if order := ps.startOrderOf(b.ID, pa.arm.ID); order > 0 {
+		pa.startOrder = order
+	}
 	rec["start_order"] = pa.startOrder
+	rec["agent_pid"] = zeroToNil(pa.startFact.PID)
 	rec["submission_hash"] = emptyToNil(g.SubmissionHash)
 	rec["judge_hash"] = g.JudgeHash
 	rec["grade_digest"] = gradeDigest
@@ -1231,6 +1267,9 @@ func (ps *PairedSitting) settleExecutedBlock(b exam.Block, prepared []*preparedP
 			execStatus := "crashed"
 			if !pa.started {
 				execStatus = "start_unconfirmed"
+				if pa.startState == StartNotStarted {
+					execStatus = string(StartNotStarted)
+				}
 			}
 			reason := "arm_execution_failed"
 			if pa.armErr != nil {

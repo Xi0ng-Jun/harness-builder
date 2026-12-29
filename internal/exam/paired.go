@@ -264,9 +264,21 @@ func (d *Dispatcher) Acquire(ctx context.Context, id string) (Lease, error) {
 	}
 }
 
-// MarkStarted records an arm's actual launch on the dispatcher clock. When
-// the last arm starts, the block's start skew is assessed.
+// MarkStarted records an arm's launch at the current dispatcher clock. It is
+// a thin wrapper over MarkStartedAt for callers without a start fact.
 func (d *Dispatcher) MarkStarted(id, arm string) error {
+	return d.MarkStartedAt(id, arm, d.now())
+}
+
+// MarkStartedAt records an arm's actual launch instant, as measured when the
+// child process started rather than when the start was observed. The actual
+// order is sorted by (startedAt, planned index), so confirmations that arrive
+// out of order cannot invert it. When the last arm starts, the block's start
+// skew is assessed from the recorded instants.
+func (d *Dispatcher) MarkStartedAt(id, arm string, startedAt time.Time) error {
+	if startedAt.IsZero() {
+		return fmt.Errorf("%w: arm %q of block %q has no start time", ErrScheduleInvalid, arm, id)
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	st, ok := d.states[id]
@@ -279,8 +291,15 @@ func (d *Dispatcher) MarkStarted(id, arm string) error {
 	if _, dup := st.starts[arm]; dup {
 		return fmt.Errorf("%w: arm %q of block %q already started", ErrScheduleInvalid, arm, id)
 	}
-	st.starts[arm] = d.now()
+	st.starts[arm] = startedAt
 	st.order = append(st.order, arm)
+	planned := func(a string) int { return slices.Index(st.block.OrderedArms, a) }
+	slices.SortStableFunc(st.order, func(a, b string) int {
+		if c := st.starts[a].Compare(st.starts[b]); c != 0 {
+			return c
+		}
+		return planned(a) - planned(b)
+	})
 	if d.proto.paired() && len(st.starts) == len(st.block.OrderedArms) {
 		d.assessLocked(st, spread(st.starts), "soft_skew")
 	}
