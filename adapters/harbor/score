@@ -23,6 +23,7 @@ import subprocess
 os.umask(0o077)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from docker_upload import upload_private  # noqa: E402
 from harbor_spec import (  # noqa: E402
     HarborRefusalError,
     alloc_grader_run_dir,
@@ -234,16 +235,13 @@ def main() -> int:
             raise RuntimeError(f"docker create failed (rc={cproc.returncode}): {cproc.stderr.strip()}")
         cid = cproc.stdout.strip()
         try:
-            # Docker cp does not create missing parents of the destination.
-            subprocess.run([docker_bin, "cp", "-a", str(logs_in), f"{cid}:/"], capture_output=True, text=True, check=True)
+            upload_private(docker_bin, cid, logs_in, "/logs")
             if environment_mode == "separate":
                 for host_art, c_dst in art_uploads:
-                    cp_src = f"{host_art}/." if host_art.is_dir() else str(host_art)
-                    subprocess.run([docker_bin, "cp", "-a", cp_src, f"{cid}:{c_dst}"], capture_output=True, text=True, check=True)
+                    upload_private(docker_bin, cid, host_art, c_dst)
             else:
-                if any(ws_stage.iterdir()):
-                    subprocess.run([docker_bin, "cp", "-a", f"{ws_stage}/.", f"{cid}:{agent_workdir}"], capture_output=True, text=True, check=True)
-            subprocess.run([docker_bin, "cp", "-a", f"{tests_stage}/.", f"{cid}:/tests"], capture_output=True, text=True, check=True)
+                upload_private(docker_bin, cid, ws_stage, agent_workdir, contents_only=True)
+            upload_private(docker_bin, cid, tests_stage, "/tests")
 
             proc = subprocess.run([docker_bin, "start", "-a", cid], capture_output=True, text=True, timeout=timeout_sec, check=False)
             cp_logs = subprocess.run([docker_bin, "cp", f"{cid}:/logs/verifier/.", str(logs_out)], capture_output=True, text=True, check=False)

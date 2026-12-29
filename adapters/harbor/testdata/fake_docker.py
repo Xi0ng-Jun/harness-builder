@@ -22,6 +22,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import tarfile
 
 os.umask(0o077)
 
@@ -551,7 +552,8 @@ def _cmd_create(args: list[str]) -> int:
             "Env": [f"{k}={v}" for k, v in env_map.items()],
             "Image": image_ref,
         },
-        "HostConfig": {"NetworkMode": network},
+        "HostConfig": {"NetworkMode": network, "CapDrop": ["ALL"] if "--cap-drop=ALL" in args[:i] or
+                       ("--cap-drop", "ALL") in zip(args[:i], args[1:i]) else []},
         "Mounts": mounts,
         "_has_rewardkit": bool(img.get("_has_rewardkit")),
     }
@@ -565,8 +567,30 @@ def _is_container_spec(spec: str) -> bool:
     return ":" in spec and not spec.startswith("/") and not spec.startswith(".")
 
 
+def _receive_private_archive(rootfs: Path) -> None:
+    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive:
+        for member in archive:
+            path = PurePosixPath(member.name)
+            if not path.parts or path.is_absolute() or ".." in path.parts or not (member.isdir() or member.isfile()):
+                raise ValueError(f"unexpected upload member: {member.name}")
+            if (member.uid, member.gid, member.uname, member.gname) != (0, 0, "", ""):
+                raise ValueError(f"host ownership in upload: {member.name}")
+            if member.mode != (0o700 if member.isdir() else 0o600):
+                raise ValueError(f"unexpected upload permissions: {member.name}")
+            target = rootfs / path
+            if not target.resolve().is_relative_to(rootfs.resolve()):
+                raise ValueError(f"invalid destination: {member.name}")
+            if member.isdir():
+                target.mkdir(mode=0o700, parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with archive.extractfile(member) as src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+            target.chmod(member.mode)
+
+
 def _cmd_cp(args: list[str]) -> int:
-    pos = [a for a in args if not a.startswith("-")]
+    pos = [a for a in args if a == "-" or not a.startswith("-")]
     if len(pos) != 2:
         sys.stderr.write("docker cp requires SRC DST\n")
         return 1
@@ -574,11 +598,21 @@ def _cmd_cp(args: list[str]) -> int:
     if not _is_container_spec(src_raw) and _is_container_spec(dst_raw):
         copy_contents = src_raw.endswith("/.") or src_raw.endswith("/./")
         host_src = Path(src_raw[:-2] if src_raw.endswith("/.") else src_raw)
-        _audit_scratch_permissions("cp_in", extra_host_path=host_src)
+        _audit_scratch_permissions("cp_in", extra_host_path=None if src_raw == "-" else host_src)
         cref, cpath = dst_raw.split(":", 1)
         cdir = _resolve_container_dir(cref)
         rootfs = cdir / "rootfs"
         target = rootfs / cpath.lstrip("/")
+        if src_raw == "-":
+            if cpath != "/" or "-a" not in args:
+                raise ValueError("expected archive upload via docker cp -a - CID:/")
+            _receive_private_archive(rootfs)
+            return 0
+        meta = json.loads((cdir / "meta.json").read_text())
+        # With no Config.User, archive mode preserves the host uid. Our
+        # user namespace maps that uid to root and would hide the failure.
+        if "-a" in args and not meta["Config"]["User"] and "ALL" in meta["HostConfig"]["CapDrop"]:
+            (cdir / "foreign_upload").write_text(cpath)
         if target != rootfs and not target.parent.is_dir():
             sys.stderr.write(f"docker cp: missing destination parent for {cpath}\n")
             return 1
@@ -666,6 +700,9 @@ def _cmd_start(args: list[str]) -> int:
         argv = ["/bin/true"]
     workdir = str(cfg.get("WorkingDir") or "/")
     uname = _effective_username(str(cfg.get("User") or ""))
+    if (cdir / "foreign_upload").exists():
+        sys.stderr.write("Permission denied: private upload owned by host uid with all capabilities dropped\n")
+        return 1
     if uname != "root":
         if "/logs/agent" in shlex.join(argv) and not (rootfs / "logs/agent").is_dir():
             sys.stderr.write("mkdir: cannot create directory '/logs': Permission denied\n")

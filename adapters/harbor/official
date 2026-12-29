@@ -94,6 +94,9 @@ import stat  # noqa: E402
 import subprocess  # noqa: E402
 import tempfile  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from docker_upload import upload_private  # noqa: E402
+
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
@@ -261,7 +264,7 @@ class OfflinePrebuiltDockerEnvironment(BaseEnvironment):
             self._exec_paths.add(target_path)
         self._staged_uploads.append((fp, target_path, False))
 
-    async def upload_dir(self, source_dir: Path | str, target_dir: str) -> None:
+    async def upload_dir(self, source_dir: Path | str, target_dir: str, *, contents_only: bool = False) -> None:
         sd = Path(source_dir)
         self._upload_seq += 1
         slot = self._run_dir / f"up_d_{self._upload_seq}"
@@ -270,7 +273,7 @@ class OfflinePrebuiltDockerEnvironment(BaseEnvironment):
         prefix = "" if target_dir == "/" else target_dir.rstrip("/")
         for rel_e in rel_execs:
             self._exec_paths.add(f"{prefix}/{rel_e}")
-        self._staged_uploads.append((slot, target_dir, True))
+        self._staged_uploads.append((slot, target_dir, contents_only))
 
     async def download_file(self, source_path: str, target_path: Path | str) -> None:
         if not self._cid:
@@ -356,13 +359,9 @@ class OfflinePrebuiltDockerEnvironment(BaseEnvironment):
 
         logs_seed = self._run_dir / "logs_seed" / "logs"
         (logs_seed / "verifier").mkdir(mode=0o700, parents=True, exist_ok=True)
-        subprocess.run([self._docker_bin, "cp", "-a", str(logs_seed), f"{self._cid}:/"], capture_output=True, text=True, check=True)
-        for host_src, c_dst, is_dir in self._staged_uploads:
-            if is_dir:
-                if any(host_src.iterdir()):
-                    subprocess.run([self._docker_bin, "cp", "-a", f"{host_src}/.", f"{self._cid}:{c_dst}"], capture_output=True, text=True, check=True)
-            else:
-                subprocess.run([self._docker_bin, "cp", "-a", str(host_src), f"{self._cid}:{c_dst}"], capture_output=True, text=True, check=True)
+        upload_private(self._docker_bin, self._cid, logs_seed, "/logs")
+        for host_src, c_dst, contents_only in self._staged_uploads:
+            upload_private(self._docker_bin, self._cid, host_src, c_dst, contents_only=contents_only)
 
         run_to = int(timeout_sec or self._timeout_sec)
         sproc = subprocess.run([self._docker_bin, "start", "-a", self._cid], capture_output=True, text=True, timeout=run_to, check=False)
@@ -600,7 +599,7 @@ async def _run_oracle(req: dict[str, object]) -> dict[str, object]:
                     target_artifacts_dir=EnvironmentPaths.for_os(env.os).artifacts_dir,
                 )
             else:
-                await env.upload_dir(sub_dir, agent_workdir)
+                await env.upload_dir(sub_dir, agent_workdir, contents_only=True)
 
             with env.with_default_user(task.config.verifier.user):
                 verifier = Verifier(

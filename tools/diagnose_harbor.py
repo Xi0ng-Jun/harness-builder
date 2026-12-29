@@ -10,11 +10,13 @@ import re
 import runpy
 import subprocess
 import sys
-import tarfile
 from unittest.mock import patch
 
 
 ADAPTER = Path(__file__).resolve().parents[1] / "adapters/harbor"
+sys.path.insert(0, str(ADAPTER))
+from docker_upload import upload_private  # noqa: E402
+
 SOURCE = ADAPTER / "testdata/upstream"
 TASKS = ("hello-workdir", "hello-user", "environment-env-single", "secure-python-worker")
 
@@ -43,7 +45,7 @@ def verify_lock(approved):
     return images
 
 
-def probe(out, image, *, normalized=False):
+def probe(out, image):
     # Same private modes, upload flags and capability set as the verifier.
     logs = out / "logs"
     (logs / "verifier").mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -60,24 +62,8 @@ if chmod u+x /tests/test.sh && /tests/test.sh; then echo script_ready=yes; else 
     if not re.fullmatch(r"[0-9a-f]{64}", cid):
         raise ValueError("invalid probe container ID")
     try:
-        if normalized:
-            # Only for the synthetic probe files on hello-workdir's default-user image.
-            def owner(info):
-                info.uid = info.gid = 0
-                info.uname = info.gname = ""
-                return info
-
-            buf = io.BytesIO()
-            with tarfile.open(fileobj=buf, mode="w") as archive:
-                for path in (logs, tests):
-                    archive.add(path, arcname=path.name, filter=owner)
-            result = subprocess.run(["docker", "cp", "-a", "-", f"{cid}:/"], input=buf.getvalue(),
-                                    capture_output=True, timeout=30)
-            if result.returncode:
-                raise RuntimeError(result.stderr.decode(errors="replace")[-1500:])
-        else:
-            docker("cp", "-a", str(logs), f"{cid}:/")
-            docker("cp", "-a", f"{tests}/.", f"{cid}:/tests")
+        upload_private("docker", cid, logs, "/logs")
+        upload_private("docker", cid, tests, "/tests")
         report = docker("start", "-a", cid)
         print(report)
         return "logs_writable=yes" in report and "script_ready=yes" in report
@@ -154,19 +140,10 @@ def main():
         parser.error("default local Docker daemon required")
     images = verify_lock(approved)
     print(f"=== private upload probe (host {os.getuid()}:{os.getgid()}) ===")
-    ready = False
-    for normalized in (False, True):
-        if normalized:
-            print("=== control: synthetic archive with uid:gid 0:0, unchanged runtime user ===")
-        try:
-            ok = probe(out, images["hello-workdir"]["image_id"], normalized=normalized)
-        except RuntimeError as exc:
-            print("Probe failed:", exc)
-            continue
-        if not normalized and ok:
-            ready = True
-            break
-    return references(out) or int(not ready)
+    if not probe(out, images["hello-workdir"]["image_id"]):
+        print("Private upload probe failed; skipping grading")
+        return 1
+    return references(out)
 
 
 if __name__ == "__main__":

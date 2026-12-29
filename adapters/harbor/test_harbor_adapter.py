@@ -26,9 +26,11 @@ import shlex
 import shutil
 import stat
 import subprocess
+import tarfile
 import tempfile
 import tomllib
 import unittest
+from unittest.mock import patch
 
 ADAPTER_DIR = Path(__file__).resolve().parent
 TESTDATA_DIR = ADAPTER_DIR / "testdata"
@@ -68,6 +70,7 @@ if str(ADAPTER_DIR) not in sys.path:
     sys.path.insert(0, str(ADAPTER_DIR))
 
 import harbor_spec  # noqa: E402
+from docker_upload import upload_private  # noqa: E402
 from harbor_spec import HarborRefusalError  # noqa: E402
 
 
@@ -127,6 +130,52 @@ def _compare_score_vs_oracle(score_resp: dict[str, object], oracle_resp: dict[st
     return diffs
 
 
+class TestPrivateUpload(unittest.TestCase):
+    def test_transport_normalizes_only_archive_and_preserves_workdir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "stage"
+            source.mkdir(mode=0o700)
+            script = source / "test.sh"
+            script.write_bytes(b"exit 0\n")
+            script.chmod(0o600)
+            original = script.stat()
+            uploads = []
+
+            def capture(cmd, *, stdin, **kwargs):
+                self.assertEqual(cmd, ["docker", "cp", "-a", "-", "cid:/"])
+                self.assertEqual(os.fstat(stdin.fileno()).st_mode & 0o077, 0)
+                with tarfile.open(fileobj=stdin) as archive:
+                    uploads.append(archive.getnames())
+                    for entry in archive:
+                        self.assertEqual((entry.uid, entry.gid, entry.uname, entry.gname), (0, 0, "", ""))
+                        self.assertEqual(entry.mode, 0o700 if entry.isdir() else 0o600)
+                        if entry.isfile():
+                            self.assertEqual(archive.extractfile(entry).read(), b"exit 0\n")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch("docker_upload.subprocess.run", side_effect=capture):
+                upload_private("docker", "cid", source, "/tests")
+                upload_private("docker", "cid", source, "/", contents_only=True)
+                upload_private("docker", "cid", source, "/work", contents_only=True)
+                upload_private("docker", "cid", script, "/app/renamed.sh")
+            self.assertEqual(uploads, [["tests", "tests/test.sh"], ["test.sh"], ["work/test.sh"], ["app/renamed.sh"]])
+            after = script.stat()
+            self.assertEqual((after.st_uid, after.st_gid, after.st_mode), (original.st_uid, original.st_gid, original.st_mode))
+
+    def test_invalid_upload_rejected_before_copy(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("docker_upload.subprocess.run") as run:
+            source = Path(tmp) / "stage"
+            source.mkdir(mode=0o700)
+            for target in ("/", "relative", "/app/../other", "//host"):
+                with self.assertRaises(ValueError):
+                    upload_private("docker", "cid", source, target)
+            (source / "link").symlink_to("missing")
+            with self.assertRaises(ValueError):
+                upload_private("docker", "cid", source, "/tests")
+            run.assert_not_called()
+
+
 class TestHarborStaticProvenanceAndPermissions(unittest.TestCase):
     def test_adapter_toml_declares_adapted_source(self) -> None:
         doc = tomllib.loads((ADAPTER_DIR / "adapter.toml").read_text(encoding="utf-8"))
@@ -152,7 +201,7 @@ class TestHarborStaticProvenanceAndPermissions(unittest.TestCase):
     def test_zero_group_or_world_chmod_literals_in_adapter_runners(self) -> None:
         forbidden_octal = {0o755, 0o777, 0o666, 0o644}
         bad_text_re = re.compile(r"\b0o?(?:755|777|666|644)\b")
-        for rel in ("prepare", "score", "official", "harbor_spec.py"):
+        for rel in ("prepare", "score", "official", "harbor_spec.py", "docker_upload.py"):
             path = ADAPTER_DIR / rel
             src = path.read_text(encoding="utf-8")
             self.assertIsNone(
