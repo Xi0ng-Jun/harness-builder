@@ -307,28 +307,49 @@ func createShortLease(ctx context.Context, proxy *gateway.Gateway, key string) (
 	return lease, leaseDir, cleanup, nil
 }
 
-func resolveLocalImageID(ctx context.Context, role, image string) (string, string, error) {
+func lookupLockedDockerBin(role string, profile benchmark.ExecutionProfile) (string, error) {
+	if err := benchmark.ValidateLockedImageID(profile.ImageID, profile.ImageRef, role); err != nil {
+		return "", err
+	}
 	dockerBin, err := exec.LookPath("docker")
 	if err != nil {
-		return "", "", fmt.Errorf("DOCKER_UNAVAILABLE: %s requires docker backend, but docker CLI was not found on PATH: %w", role, err)
+		return "", fmt.Errorf("DOCKER_UNAVAILABLE: %s requires docker backend, but docker CLI was not found on PATH: %w", role, err)
 	}
-	if strings.TrimSpace(image) == "" {
-		return "", "", fmt.Errorf("RUNTIME_CONFIG: runtime.%s.image is required for docker", role)
+	return dockerBin, nil
+}
+
+func mergeExecutionEnv(profile benchmark.ExecutionProfile, targetBin, defaultPath string, fixed []string) []string {
+	envMap := map[string]string{}
+	for _, kv := range profile.EnvList() {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
 	}
-	cmd := exec.CommandContext(ctx, dockerBin, "image", "inspect", "--format", "{{.Id}}", image)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", "", fmt.Errorf("DOCKER_UNAVAILABLE: %s docker image %s unavailable locally (%v): %s", role, image, err, strings.TrimSpace(string(out)))
+	basePath := defaultPath
+	if customPath := strings.TrimSpace(envMap["PATH"]); customPath != "" {
+		basePath = customPath
 	}
-	resolved := strings.TrimSpace(string(out))
-	if !strings.HasPrefix(resolved, "sha256:") || len(resolved) != 71 {
-		return "", "", fmt.Errorf("DOCKER_UNAVAILABLE: %s docker image %s resolved to invalid ID %q", role, image, resolved)
+	if envMap["LANG"] == "" {
+		envMap["LANG"] = "C.UTF-8"
 	}
-	return dockerBin, resolved, nil
+	if envMap["LC_ALL"] == "" {
+		envMap["LC_ALL"] = "C.UTF-8"
+	}
+	for _, kv := range fixed {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	envMap["PATH"] = targetBin + ":" + basePath
+	out := make([]string, 0, len(envMap))
+	for _, k := range slices.Sorted(maps.Keys(envMap)) {
+		out = append(out, k+"="+envMap[k])
+	}
+	return out
 }
 
 func replicateWritableTree(src, dst string) error {
-	if err := os.MkdirAll(dst, 0o755); err != nil {
+	if err := os.MkdirAll(dst, 0o700); err != nil {
 		return err
 	}
 	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
@@ -342,7 +363,7 @@ func replicateWritableTree(src, dst string) error {
 		target := filepath.Join(dst, rel)
 		switch {
 		case d.IsDir():
-			return os.MkdirAll(target, 0o755)
+			return os.MkdirAll(target, 0o700)
 		case d.Type().IsRegular():
 			return copyRegularWritable(path, target)
 		case d.Type()&fs.ModeSymlink != 0:
@@ -367,11 +388,11 @@ func copyRegularWritable(src, dst string) error {
 	if err != nil || !info.Mode().IsRegular() {
 		return fmt.Errorf("COPY_REFUSED: %s is not a regular file", src)
 	}
-	mode := os.FileMode(0o644)
+	mode := os.FileMode(0o600)
 	if info.Mode().Perm()&0o111 != 0 {
-		mode = 0o755
+		mode = 0o700
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return err
 	}
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
@@ -388,7 +409,7 @@ func copyRegularWritable(src, dst string) error {
 // stageHostBin prepares a clean bin directory with hb-host (symlink on native,
 // regular file copy for docker bind-mounting) plus optional hb/hb-base links.
 func stageHostBin(exe, binDir string, copyBinary, withDevShims bool) (string, error) {
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
 		return "", err
 	}
 	hostDst := filepath.Join(binDir, "hb-host")
@@ -400,7 +421,7 @@ func stageHostBin(exe, binDir string, copyBinary, withDevShims bool) (string, er
 		if err := copyRegularWritable(absExe, hostDst); err != nil {
 			return "", err
 		}
-		if err := os.Chmod(hostDst, 0o755); err != nil {
+		if err := os.Chmod(hostDst, 0o700); err != nil {
 			return "", err
 		}
 	} else {
@@ -490,7 +511,11 @@ func (r *Runtime) benchmarkRunSolver(ctx context.Context, pack *benchmark.Pack, 
 			return nil, err
 		}
 	}
-	backendName := r.Plan.Project.RoleBackend("solver")
+	profile, err := r.Plan.ResolveTaskExecution(task, solverSpec.ProductID, "solver")
+	if err != nil {
+		return nil, err
+	}
+	backendName := profile.Backend
 	if backendName != benchmark.BackendDocker && os.Getenv("HB_TRUSTED_NATIVE") != "1" {
 		return nil, errors.New("TRUSTED_NATIVE_REQUIRED: Set HB_TRUSTED_NATIVE=1 explicitly to allow host execution.")
 	}
@@ -528,7 +553,7 @@ func (r *Runtime) benchmarkRunSolver(ctx context.Context, pack *benchmark.Pack, 
 		}
 	}()
 	for _, d := range []string{logsDir, publicDir, homeDir, tmpDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(d, 0o700); err != nil {
 			return nil, err
 		}
 	}
@@ -569,7 +594,7 @@ func (r *Runtime) benchmarkRunSolver(ctx context.Context, pack *benchmark.Pack, 
 		return nil, err
 	}
 
-	spec, markerHost, err := r.buildSolverExecSpec(ctx, pack, solverSpec, backendName, dir, actx.runUID, vars, lease, leaseDir, workDir, logsDir, publicDir, scratchDir, binDir, instrIn, outFile, errFile, timeout)
+	spec, markerHost, err := r.buildSolverExecSpec(ctx, pack, profile, solverSpec, dir, actx.runUID, vars, lease, leaseDir, workDir, logsDir, publicDir, scratchDir, binDir, instrIn, outFile, errFile, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -592,10 +617,12 @@ func (r *Runtime) benchmarkRunSolver(ctx context.Context, pack *benchmark.Pack, 
 }
 
 func (r *Runtime) buildSolverExecSpec(
-	ctx context.Context, pack *benchmark.Pack, solverSpec *benchmarkSolverSpec, backendName, dir, runUID string,
+	ctx context.Context, pack *benchmark.Pack, profile benchmark.ExecutionProfile, solverSpec *benchmarkSolverSpec, dir, runUID string,
 	vars map[string]string, lease *gateway.Lease, leaseDir, workDir, logsDir, publicDir, scratchDir, binDir string,
 	stdin io.Reader, stdout, stderr io.Writer, timeout time.Duration,
 ) (executor.Spec, string, error) {
+	_ = ctx
+	backendName := profile.Backend
 	isDocker := backendName == benchmark.BackendDocker
 	harnessHost := vars["HB_HARNESS"]
 	markerHost := filepath.Join(logsDir, "agent_started.json")
@@ -613,17 +640,26 @@ func (r *Runtime) buildSolverExecSpec(
 	targetConfig := solverSpec.ConfigPath
 
 	var mounts []executor.Mount
-	var dockerBin, imageID string
+	var dockerBin, imageID, platform, user string
 	var cpus float64
 	var memMiB, pids int64
 
 	if isDocker {
 		var err error
-		dockerBin, imageID, err = resolveLocalImageID(ctx, "solver", solverSpec.Image)
+		dockerBin, err = lookupLockedDockerBin("solver", profile)
 		if err != nil {
 			return executor.Spec{}, "", err
 		}
-		targetWork = "/work"
+		if err := benchmark.ValidateContainerWorkDir(profile.WorkDir); err != nil {
+			return executor.Spec{}, "", err
+		}
+		if err := benchmark.ValidateContainerUser(profile.User); err != nil {
+			return executor.Spec{}, "", err
+		}
+		imageID = profile.ImageID
+		platform = profile.Platform
+		user = profile.User
+		targetWork = profile.WorkDir
 		targetHarness = "/hb/harness"
 		targetPublic = "/hb/public"
 		targetLogs = "/hb/logs"
@@ -633,7 +669,7 @@ func (r *Runtime) buildSolverExecSpec(
 		targetSock = "/hb/lease/model.sock"
 		targetMarker = "/hb/logs/agent_started.json"
 		mounts = []executor.Mount{
-			{Source: workDir, Target: "/work", ReadOnly: false},
+			{Source: workDir, Target: targetWork, ReadOnly: false},
 			{Source: harnessHost, Target: "/hb/harness", ReadOnly: true},
 			{Source: publicDir, Target: "/hb/public", ReadOnly: true},
 			{Source: logsDir, Target: "/hb/logs", ReadOnly: false},
@@ -661,18 +697,20 @@ func (r *Runtime) buildSolverExecSpec(
 				targetConfig = "/hb/public/product_config"
 			}
 		}
-		cfg := r.Plan.Project.RoleConfig("solver")
+		for _, em := range profile.Mounts {
+			if em.Source != "" {
+				mounts = append(mounts, executor.Mount{Source: em.Source, Target: em.Target, ReadOnly: em.ReadOnly})
+			}
+		}
 		cpus, memMiB, pids = 1, 1024, 128
-		if cfg != nil {
-			if cfg.CPUs > 0 {
-				cpus = cfg.CPUs
-			}
-			if cfg.MemoryMiB > 0 {
-				memMiB = cfg.MemoryMiB
-			}
-			if cfg.PIDs > 0 {
-				pids = cfg.PIDs
-			}
+		if profile.CPUs > 0 {
+			cpus = profile.CPUs
+		}
+		if profile.MemoryMiB > 0 {
+			memMiB = profile.MemoryMiB
+		}
+		if profile.PIDs > 0 {
+			pids = profile.PIDs
 		}
 	}
 
@@ -682,12 +720,9 @@ func (r *Runtime) buildSolverExecSpec(
 	if isDocker || hostPath == "" {
 		hostPath = "/usr/local/bin:/usr/bin:/bin"
 	}
-	env := []string{
+	fixedEnv := []string{
 		"HOME=" + targetHome,
 		"TMPDIR=" + targetTmp,
-		"PATH=" + targetBin + ":" + hostPath,
-		"LANG=C.UTF-8",
-		"LC_ALL=C.UTF-8",
 		"PYTHONNOUSERSITE=1",
 		"PYTHONUTF8=1",
 		"PYTHONDONTWRITEBYTECODE=1",
@@ -698,19 +733,37 @@ func (r *Runtime) buildSolverExecSpec(
 		"HB_MODEL_KEY=" + vars["HB_MODEL_KEY"],
 	}
 	if vars["HB_NO_MODEL"] == "1" {
-		env = append(env, "HB_NO_MODEL=1")
+		fixedEnv = append(fixedEnv, "HB_NO_MODEL=1")
 	}
 	if targetConfig != "" {
-		env = append(env, "HB_PRODUCT_CONFIG="+targetConfig)
+		fixedEnv = append(fixedEnv, "HB_PRODUCT_CONFIG="+targetConfig)
 	}
 
-	innerArgv, extraEnv, err := buildSolverInnerArgv(solverSpec, pack, harnessHost, publicDir, targetHarness, targetPublic, targetRuntime, targetConfig, targetInstr, targetHostExe, vars["HB_MODEL_KEY"])
+	solverSpecForArgv := solverSpec
+	var containerEntry []string
+	isProductEntry := len(solverSpec.Entrypoint) > 0 ||
+		(solverSpec.BaseProduct == "hb-file-program" && len(solverSpec.FileCommand) == 0 && len(profile.Entrypoint) > 0)
+	if isProductEntry {
+		if len(profile.Entrypoint) > 0 && !slices.Equal(profile.Entrypoint, solverSpec.Entrypoint) {
+			cp := *solverSpec
+			cp.Entrypoint = slices.Clone(profile.Entrypoint)
+			solverSpecForArgv = &cp
+		}
+	} else if len(profile.Entrypoint) > 0 {
+		containerEntry = slices.Clone(profile.Entrypoint)
+	}
+
+	innerArgv, extraEnv, err := buildSolverInnerArgv(solverSpecForArgv, pack, harnessHost, publicDir, targetHarness, targetPublic, targetRuntime, targetConfig, targetInstr, targetHostExe, vars["HB_MODEL_KEY"])
 	if err != nil {
 		return executor.Spec{}, "", err
 	}
-	env = append(env, extraEnv...)
+	fixedEnv = append(fixedEnv, extraEnv...)
+	env := mergeExecutionEnv(profile, targetBin, hostPath, fixedEnv)
 
 	argv := append([]string{targetHostExe, "_bridge", "--socket", targetSock, "--marker", targetMarker, "--"}, innerArgv...)
+	if len(containerEntry) > 0 {
+		argv = append(containerEntry, argv...)
+	}
 	runID := filepath.Base(dir)
 	if runUID != "" {
 		runID = strings.ReplaceAll(runUID, "/", "-")
@@ -724,7 +777,9 @@ func (r *Runtime) buildSolverExecSpec(
 		Role:      "solver",
 		Backend:   backendName,
 		ImageID:   imageID,
+		Platform:  platform,
 		WorkDir:   targetWork,
+		User:      user,
 		Argv:      argv,
 		Env:       env,
 		Mounts:    mounts,
@@ -803,7 +858,7 @@ func buildSolverInnerArgv(
 			return nil, nil, err
 		}
 		settingsHost := filepath.Join(publicDir, "product_settings.json")
-		if err := os.WriteFile(settingsHost, append(raw, '\n'), 0o644); err != nil {
+		if err := os.WriteFile(settingsHost, append(raw, '\n'), 0o600); err != nil {
 			return nil, nil, err
 		}
 		targetSettings := filepath.Join(targetPublic, "product_settings.json")
@@ -1031,312 +1086,19 @@ func emptyToNil(s string) any {
 	return s
 }
 
-func (r *Runtime) benchmarkVerifierRunner(ctx context.Context) (benchmark.Runner, error) {
-	backend := r.Plan.Project.RoleBackend("verifier")
-	switch backend {
-	case benchmark.BackendTrustedNative, benchmark.BackendOfficialRunner:
-		if os.Getenv("HB_TRUSTED_NATIVE") != "1" {
-			return nil, errors.New("TRUSTED_NATIVE_REQUIRED: Set HB_TRUSTED_NATIVE=1 explicitly to allow host verifier execution.")
-		}
-		return benchmark.NativeRunner{}, nil
-	case benchmark.BackendDocker:
-		cfg := r.Plan.Project.RoleConfig("verifier")
-		img := ""
-		if cfg != nil {
-			img = cfg.Image
-		}
-		dockerBin, imageID, err := resolveLocalImageID(ctx, "verifier", img)
-		if err != nil {
-			return nil, err
-		}
-		return &dockerBenchVerifierRunner{
-			dockerBin: dockerBin,
-			imageID:   imageID,
-			roleCfg:   cfg,
-			stateDir:  r.State,
-		}, nil
-	default:
-		return nil, fmt.Errorf("RUNTIME_CONFIG: unsupported verifier backend %q", backend)
+func (r *Runtime) benchmarkVerifierRunner() (benchmark.Runner, func(), error) {
+	if r.Plan == nil {
+		return nil, nil, errors.New("BENCHMARK_CONFIG: missing benchmark plan")
 	}
-}
-
-type dockerBenchVerifierRunner struct {
-	dockerBin string
-	imageID   string
-	roleCfg   *benchmark.RuntimeRoleConfig
-	stateDir  string
-	seq       int64
-	mu        sync.Mutex
-}
-
-func (d *dockerBenchVerifierRunner) Call(ctx context.Context, m *benchmark.Manifest, op string, req map[string]any, opts benchmark.CallOptions) (*benchmark.CallResult, error) {
-	argv := m.Commands.Score
-	if op == "oracle" {
-		argv = m.Commands.Oracle
-	}
-	if len(argv) == 0 {
-		return nil, &benchmark.InfraError{Op: op, Code: "MISSING_COMMAND", Detail: "not declared", ExitCode: -1}
-	}
-	d.mu.Lock()
-	d.seq++
-	runID := fmt.Sprintf("verifier-%d", d.seq)
-	d.mu.Unlock()
-
-	baseHost, _ := req["base"].(string)
-	subHost, _ := req["submission"].(string)
-	privHost, _ := req["private"].(string)
-	outHost, _ := req["output"].(string)
-
-	privInfo, err := os.Stat(privHost)
+	runner, cleanup, err := r.Plan.NewVerifierRunner(r.State)
 	if err != nil {
-		return nil, &benchmark.InfraError{Op: op, Code: "INPUT", Detail: "private path missing", ExitCode: -1, Err: err}
+		return nil, nil, err
 	}
-	privMountSrc := privHost
-	privContainerPath := "/hb/private"
-	if !privInfo.IsDir() {
-		stagePriv, err := os.MkdirTemp("", "hb-vpriv-")
-		if err != nil {
-			return nil, err
-		}
-		defer os.RemoveAll(stagePriv)
-		baseName := filepath.Base(privHost)
-		if err := copyRegularWritable(privHost, filepath.Join(stagePriv, baseName)); err != nil {
-			return nil, err
-		}
-		privMountSrc = stagePriv
-		privContainerPath = "/hb/private/" + baseName
+	if _, isDocker := runner.(*benchmark.DockerVerifierRunner); !isDocker && os.Getenv("HB_TRUSTED_NATIVE") != "1" {
+		cleanup()
+		return nil, nil, errors.New("TRUSTED_NATIVE_REQUIRED: Set HB_TRUSTED_NATIVE=1 explicitly to allow host verifier execution.")
 	}
-
-	cReq := map[string]any{
-		"schema": 1, "op": op, "task_id": req["task_id"],
-		"base": "/hb/base", "submission": "/hb/submission",
-		"private": privContainerPath, "output": "/hb/output", "empty": req["empty"],
-	}
-	reqBytes, err := json.Marshal(cReq)
-	if err != nil {
-		return nil, err
-	}
-	cpus, mem, pids := 1.0, int64(1024), int64(128)
-	if d.roleCfg != nil {
-		if d.roleCfg.CPUs > 0 {
-			cpus = d.roleCfg.CPUs
-		}
-		if d.roleCfg.MemoryMiB > 0 {
-			mem = d.roleCfg.MemoryMiB
-		}
-		if d.roleCfg.PIDs > 0 {
-			pids = d.roleCfg.PIDs
-		}
-	}
-	timeout := opts.Timeout
-	if timeout <= 0 {
-		timeout = benchmark.DefaultCallTimeout
-	}
-	stdoutBuf := &boundedVerifierBuffer{max: 1 << 20}
-	stderrBuf := &tailVerifierBuffer{max: 64 << 10}
-	spec := executor.Spec{
-		ID: runID, Role: "verifier", Backend: benchmark.BackendDocker, ImageID: d.imageID, WorkDir: "/hb/adapter",
-		Argv: append([]string{"/hb/adapter/" + filepath.Clean(argv[0])}, argv[1:]...),
-		Mounts: []executor.Mount{
-			{Source: m.Root, Target: "/hb/adapter", ReadOnly: true},
-			{Source: baseHost, Target: "/hb/base", ReadOnly: true},
-			{Source: subHost, Target: "/hb/submission", ReadOnly: true},
-			{Source: privMountSrc, Target: "/hb/private", ReadOnly: true},
-			{Source: outHost, Target: "/hb/output", ReadOnly: false},
-		},
-		CPUs: cpus, MemoryMiB: mem, PIDs: pids, Timeout: timeout,
-		Stdin: bytes.NewReader(reqBytes), Stdout: stdoutBuf, Stderr: stderrBuf,
-		StateDir: d.stateDir, Owner: "hb-verifier", DockerBin: d.dockerBin,
-		Policy: executor.MountPolicy{WritableRoots: []string{filepath.Dir(outHost)}},
-	}
-	prep, err := (executor.Docker{Bin: d.dockerBin}).Prepare(ctx, spec)
-	if err != nil {
-		return nil, &benchmark.InfraError{Op: op, Code: "DOCKER_PREPARE", Detail: "docker prepare failed", ExitCode: -1, Stderr: stderrBuf.String(), Err: err}
-	}
-	defer prep.Close(ctx)
-	res, err := prep.Run(ctx, nil)
-	if err != nil {
-		return nil, &benchmark.InfraError{Op: op, Code: "DOCKER_RUN", Detail: "docker run failed", ExitCode: -1, Stderr: stderrBuf.String(), Err: err}
-	}
-	if res.TimedOut {
-		return nil, &benchmark.InfraError{Op: op, Code: "TIMEOUT", Detail: "docker verifier timed out", ExitCode: res.ExitCode, TimedOut: true, Stderr: stderrBuf.String()}
-	}
-	if stdoutBuf.overflow {
-		return nil, &benchmark.InfraError{Op: op, Code: "OUTPUT_LIMIT", Detail: "verifier response exceeded 1048576 bytes", ExitCode: res.ExitCode, Stderr: stderrBuf.String()}
-	}
-	if res.ExitCode != 0 {
-		return nil, &benchmark.InfraError{Op: op, Code: "EXIT", Detail: fmt.Sprintf("exited with %d", res.ExitCode), ExitCode: res.ExitCode, Stderr: stderrBuf.String()}
-	}
-	obj, vErr := decodeAndValidateVerifierResponse(m, op, stdoutBuf.buf.Bytes())
-	if vErr != nil {
-		return nil, &benchmark.InfraError{Op: op, Code: "PROTOCOL", Detail: "invalid response", ExitCode: res.ExitCode, Stderr: stderrBuf.String(), Err: vErr}
-	}
-	return &benchmark.CallResult{Op: op, Output: obj, Stdout: stdoutBuf.buf.Bytes(), Stderr: stderrBuf.String(), ExitCode: res.ExitCode, Started: res.Started, Ended: res.Ended}, nil
-}
-
-type boundedVerifierBuffer struct {
-	buf      bytes.Buffer
-	max      int
-	overflow bool
-}
-
-func (b *boundedVerifierBuffer) Write(p []byte) (int, error) {
-	origLen := len(p)
-	if b.overflow {
-		return origLen, nil
-	}
-	rem := b.max - b.buf.Len()
-	if len(p) > rem {
-		if rem > 0 {
-			_, _ = b.buf.Write(p[:rem])
-		}
-		b.overflow = true
-		return origLen, nil
-	}
-	_, _ = b.buf.Write(p)
-	return origLen, nil
-}
-
-type tailVerifierBuffer struct {
-	keep []byte
-	max  int
-}
-
-func (t *tailVerifierBuffer) Write(p []byte) (int, error) {
-	t.keep = append(t.keep, p...)
-	if over := len(t.keep) - t.max; over > 0 {
-		t.keep = append(t.keep[:0], t.keep[over:]...)
-	}
-	return len(p), nil
-}
-
-func (t *tailVerifierBuffer) String() string {
-	return strings.ToValidUTF8(string(t.keep), "\uFFFD")
-}
-
-func decodeAndValidateVerifierResponse(m *benchmark.Manifest, op string, raw []byte) (map[string]any, error) {
-	v, err := identity.Decode(raw)
-	if err != nil {
-		return nil, err
-	}
-	obj, ok := v.(map[string]any)
-	if !ok {
-		return nil, errors.New("response must be a JSON object")
-	}
-	if err := checkFiniteJSONNumbers(obj); err != nil {
-		return nil, err
-	}
-	allowed := map[string]bool{
-		"schema": true, "status": true, "score": true, "reason": true,
-		"failure_class": true, "metrics": true, "evidence": true, "execution": true,
-	}
-	for k := range obj {
-		if !allowed[k] {
-			return nil, fmt.Errorf("unexpected response key %q", k)
-		}
-	}
-	if s, ok := obj["schema"].(json.Number); !ok || s.String() != "1" {
-		return nil, errors.New("response schema must be 1")
-	}
-	for _, key := range []string{"reason", "failure_class"} {
-		if val, exists := obj[key]; exists {
-			if _, isStr := val.(string); !isStr {
-				return nil, fmt.Errorf("%s must be a string", key)
-			}
-		}
-	}
-	switch obj["status"] {
-	case "scored":
-		score, ok := practiceNumber(obj["score"])
-		if !ok {
-			return nil, errors.New("scored response needs a numeric score")
-		}
-		if score < m.Score.Min || score > m.Score.Max {
-			return nil, fmt.Errorf("score %v outside [%v, %v]", score, m.Score.Min, m.Score.Max)
-		}
-	case "invalid":
-		if _, exists := obj["score"]; exists {
-			return nil, errors.New("invalid response must not carry a score")
-		}
-	default:
-		return nil, errors.New("status must be scored or invalid")
-	}
-	if mv, exists := obj["metrics"]; exists {
-		metrics, isObj := mv.(map[string]any)
-		if !isObj {
-			return nil, errors.New("metrics must be an object")
-		}
-		for k, item := range metrics {
-			switch item.(type) {
-			case json.Number, string, bool:
-			default:
-				return nil, fmt.Errorf("metric %q must be a number, string, or boolean", k)
-			}
-		}
-	}
-	if ev, exists := obj["evidence"]; exists {
-		items, isArr := ev.([]any)
-		if !isArr {
-			return nil, errors.New("evidence must be an array of relative paths")
-		}
-		for _, item := range items {
-			s, isStr := item.(string)
-			if !isStr || s == "" || !filepath.IsLocal(s) {
-				return nil, fmt.Errorf("invalid evidence path %v", item)
-			}
-		}
-	}
-	if ex, exists := obj["execution"]; exists {
-		exMap, isObj := ex.(map[string]any)
-		if !isObj {
-			return nil, errors.New("execution must be an object")
-		}
-		for k := range exMap {
-			if k != "cwd" && k != "services" {
-				return nil, fmt.Errorf("unexpected execution key %q", k)
-			}
-		}
-		if cwd, hasCwd := exMap["cwd"]; hasCwd {
-			if _, isStr := cwd.(string); !isStr {
-				return nil, errors.New("execution.cwd must be a string")
-			}
-		}
-		if svcs, hasSvcs := exMap["services"]; hasSvcs {
-			arr, isArr := svcs.([]any)
-			if !isArr {
-				return nil, errors.New("execution.services must be an array")
-			}
-			for _, item := range arr {
-				if _, isMap := item.(map[string]any); !isMap {
-					return nil, errors.New("execution service entry must be an object")
-				}
-			}
-		}
-	}
-	return obj, nil
-}
-
-func checkFiniteJSONNumbers(v any) error {
-	switch x := v.(type) {
-	case json.Number:
-		f, err := x.Float64()
-		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-			return errors.New("non-finite JSON number")
-		}
-	case []any:
-		for _, item := range x {
-			if err := checkFiniteJSONNumbers(item); err != nil {
-				return err
-			}
-		}
-	case map[string]any:
-		for _, item := range x {
-			if err := checkFiniteJSONNumbers(item); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return runner, cleanup, nil
 }
 
 func (r *Runtime) benchmarkScore(ctx context.Context, pack *benchmark.Pack, dir, task string, timeout time.Duration, vars map[string]string) (Object, error) {
@@ -1351,10 +1113,11 @@ func (r *Runtime) benchmarkScore(ctx context.Context, pack *benchmark.Pack, dir,
 	}
 	defer errFile.Close()
 
-	runner, err := r.benchmarkVerifierRunner(ctx)
+	runner, cleanup, err := r.benchmarkVerifierRunner()
 	if err != nil {
 		return nil, err
 	}
+	defer cleanup()
 	started := time.Now()
 	scoreDir := filepath.Join(dir, "score")
 	if err := os.MkdirAll(scoreDir, 0o700); err != nil {
@@ -1384,7 +1147,7 @@ func (r *Runtime) benchmarkScore(ctx context.Context, pack *benchmark.Pack, dir,
 			Ended:           time.Now(),
 		}
 		raw, _ := json.MarshalIndent(g, "", "  ")
-		if err := os.WriteFile(filepath.Join(dir, benchmark.GradeFile), append(raw, '\n'), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, benchmark.GradeFile), append(raw, '\n'), 0o600); err != nil {
 			return nil, err
 		}
 		elapsed := math.RoundToEven(g.Ended.Sub(started).Seconds()*1000) / 1000
@@ -1399,7 +1162,7 @@ func (r *Runtime) benchmarkScore(ctx context.Context, pack *benchmark.Pack, dir,
 	if violGrade != nil {
 		g = violGrade
 		raw, _ := json.MarshalIndent(g, "", "  ")
-		if err := os.WriteFile(filepath.Join(dir, benchmark.GradeFile), append(raw, '\n'), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, benchmark.GradeFile), append(raw, '\n'), 0o600); err != nil {
 			return nil, err
 		}
 	} else {
@@ -1636,7 +1399,11 @@ func (r *Runtime) benchmarkEnter(ctx context.Context, pack *benchmark.Pack, dir,
 	if len(args) == 0 {
 		return nil, errors.New("missing enter command")
 	}
-	backendName := r.Plan.Project.RoleBackend("solver")
+	profile, err := r.Plan.ResolveTaskExecution(task, "", "solver")
+	if err != nil {
+		return nil, err
+	}
+	backendName := profile.Backend
 	if backendName != benchmark.BackendDocker && os.Getenv("HB_TRUSTED_NATIVE") != "1" {
 		return nil, errors.New("TRUSTED_NATIVE_REQUIRED: Set HB_TRUSTED_NATIVE=1 explicitly to allow host execution.")
 	}
@@ -1666,7 +1433,7 @@ func (r *Runtime) benchmarkEnter(ctx context.Context, pack *benchmark.Pack, dir,
 		}
 	}()
 	for _, d := range []string{publicDir, filepath.Join(scratchDir, "home"), filepath.Join(scratchDir, "tmp")} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(d, 0o700); err != nil {
 			return nil, err
 		}
 	}
@@ -1695,21 +1462,25 @@ func (r *Runtime) benchmarkEnter(ctx context.Context, pack *benchmark.Pack, dir,
 	}
 
 	var mounts []executor.Mount
-	var dockerBin, imageID string
+	var dockerBin, imageID, platform, user string
 	var cpus float64
 	var memMiB, pids int64
 	var writableRoots []string
 	if isDocker {
-		cfg := r.Plan.Project.RoleConfig("solver")
-		img := ""
-		if cfg != nil {
-			img = cfg.Image
-		}
-		dockerBin, imageID, err = resolveLocalImageID(ctx, "solver", img)
+		dockerBin, err = lookupLockedDockerBin("solver", profile)
 		if err != nil {
 			return nil, err
 		}
-		targetCopy = "/work"
+		if err := benchmark.ValidateContainerWorkDir(profile.WorkDir); err != nil {
+			return nil, err
+		}
+		if err := benchmark.ValidateContainerUser(profile.User); err != nil {
+			return nil, err
+		}
+		imageID = profile.ImageID
+		platform = profile.Platform
+		user = profile.User
+		targetCopy = profile.WorkDir
 		targetInstr = "/hb/public/instruction.md"
 		targetHome = "/hb/scratch/home"
 		targetTmp = "/tmp"
@@ -1718,7 +1489,7 @@ func (r *Runtime) benchmarkEnter(ctx context.Context, pack *benchmark.Pack, dir,
 			argv[0] = "/hb/bin/hb-host"
 		}
 		mounts = []executor.Mount{
-			{Source: practiceCopy, Target: "/work", ReadOnly: false},
+			{Source: practiceCopy, Target: targetCopy, ReadOnly: false},
 			{Source: publicDir, Target: "/hb/public", ReadOnly: true},
 			{Source: scratchDir, Target: "/hb/scratch", ReadOnly: false},
 			{Source: binDir, Target: "/hb/bin", ReadOnly: true},
@@ -1729,17 +1500,20 @@ func (r *Runtime) benchmarkEnter(ctx context.Context, pack *benchmark.Pack, dir,
 			mounts = append(mounts, executor.Mount{Source: workHost, Target: "/hb/work", ReadOnly: false})
 			writableRoots = append(writableRoots, filepath.Dir(workHost))
 		}
+		for _, em := range profile.Mounts {
+			if em.Source != "" {
+				mounts = append(mounts, executor.Mount{Source: em.Source, Target: em.Target, ReadOnly: em.ReadOnly})
+			}
+		}
 		cpus, memMiB, pids = 1, 1024, 128
-		if cfg != nil {
-			if cfg.CPUs > 0 {
-				cpus = cfg.CPUs
-			}
-			if cfg.MemoryMiB > 0 {
-				memMiB = cfg.MemoryMiB
-			}
-			if cfg.PIDs > 0 {
-				pids = cfg.PIDs
-			}
+		if profile.CPUs > 0 {
+			cpus = profile.CPUs
+		}
+		if profile.MemoryMiB > 0 {
+			memMiB = profile.MemoryMiB
+		}
+		if profile.PIDs > 0 {
+			pids = profile.PIDs
 		}
 	}
 
@@ -1747,18 +1521,22 @@ func (r *Runtime) benchmarkEnter(ctx context.Context, pack *benchmark.Pack, dir,
 	if isDocker || hostPath == "" {
 		hostPath = "/usr/local/bin:/usr/bin:/bin"
 	}
-	env := []string{
-		"HOME=" + targetHome, "TMPDIR=" + targetTmp, "PATH=" + targetBin + ":" + hostPath,
-		"HB_WORK=" + targetWork, "HB_INSTRUCTION=" + targetInstr,
-		"LANG=C.UTF-8", "LC_ALL=C.UTF-8",
+	env := mergeExecutionEnv(profile, targetBin, hostPath, []string{
+		"HOME=" + targetHome,
+		"TMPDIR=" + targetTmp,
+		"HB_WORK=" + targetWork,
+		"HB_INSTRUCTION=" + targetInstr,
+	})
+	if len(profile.Entrypoint) > 0 {
+		argv = append(slices.Clone(profile.Entrypoint), argv...)
 	}
 	protected := []string{pack.Root, pack.DataDir()}
 	if r.Plan.Project != nil && r.Plan.Project.Root != "" {
 		protected = append(protected, r.Plan.Project.Root)
 	}
 	spec := executor.Spec{
-		ID: "enter-" + filepath.Base(dir), Role: "solver", Backend: backendName, ImageID: imageID, WorkDir: targetCopy,
-		Argv: argv, Env: env, Mounts: mounts, CPUs: cpus, MemoryMiB: memMiB, PIDs: pids, Timeout: timeout,
+		ID: "enter-" + filepath.Base(dir), Role: "solver", Backend: backendName, ImageID: imageID, Platform: platform,
+		WorkDir: targetCopy, User: user, Argv: argv, Env: env, Mounts: mounts, CPUs: cpus, MemoryMiB: memMiB, PIDs: pids, Timeout: timeout,
 		Stdout: outFile, Stderr: errFile, StateDir: r.State, Owner: "hb-enter", DockerBin: dockerBin,
 		Policy: executor.MountPolicy{Protected: protected, Hidden: hiddenPackPaths(pack, r.State), WritableRoots: writableRoots},
 	}
@@ -1781,7 +1559,11 @@ func (r *Runtime) benchmarkEnter(ctx context.Context, pack *benchmark.Pack, dir,
 }
 
 func (d *developer) launchBenchmarkDeveloper(child context.Context, key string, stderr *os.File) (int, error) {
-	backendName := d.Plan.Project.RoleBackend("developer")
+	devProfile, err := d.Plan.ResolveTaskExecution("", d.Plan.Project.Developer.Product, "developer")
+	if err != nil {
+		return -1, err
+	}
+	backendName := devProfile.Backend
 	if backendName != benchmark.BackendDocker && os.Getenv("HB_TRUSTED_NATIVE") != "1" {
 		return -1, errors.New("TRUSTED_NATIVE_REQUIRED: Set HB_TRUSTED_NATIVE=1 explicitly to allow host developer execution.")
 	}
@@ -1846,7 +1628,7 @@ func (d *developer) launchBenchmarkDeveloper(child context.Context, key string, 
 	}
 	defer closeLease()
 
-	code, runErr := d.runPreparedBenchmarkDeveloper(child, pack, backendName, isDocker, key, lease, leaseDir, binDir, homeDir, opsDir, devRecordsDir, stderr)
+	code, runErr := d.runPreparedBenchmarkDeveloper(child, pack, devProfile, backendName, isDocker, key, lease, leaseDir, binDir, homeDir, opsDir, devRecordsDir, stderr)
 	srv.Stop()
 	batchErr := d.waitBatches()
 	var evErr error
@@ -1858,14 +1640,14 @@ func (d *developer) launchBenchmarkDeveloper(child context.Context, key string, 
 }
 
 func (d *developer) runPreparedBenchmarkDeveloper(
-	child context.Context, pack *benchmark.Pack, backendName string, isDocker bool, key string,
+	child context.Context, pack *benchmark.Pack, devProfile benchmark.ExecutionProfile, backendName string, isDocker bool, key string,
 	lease *gateway.Lease, leaseDir, binDir, homeDir, opsDir, devRecordsDir string, stderr *os.File,
 ) (int, error) {
 	targetWS, targetHome, targetOps, targetTasks := d.workspace, homeDir, opsDir, d.practiceDir()
 	targetMaterials, targetRecords, targetVersions := d.materials, devRecordsDir, d.versionPath("")
 	targetBrief, targetBin, targetSock := d.brief, binDir, lease.Path()
 	var mounts []executor.Mount
-	var dockerBin, imageID string
+	var dockerBin, imageID, platform, user string
 	var cpus float64
 	var memMiB, pids int64
 
@@ -1879,18 +1661,19 @@ func (d *developer) runPreparedBenchmarkDeveloper(
 	}
 
 	if isDocker {
-		cfg := d.Plan.Project.RoleConfig("developer")
-		img := ""
-		if cfg != nil {
-			img = cfg.Image
-		}
 		var err error
-		dockerBin, imageID, err = resolveLocalImageID(child, "developer", img)
+		dockerBin, err = lookupLockedDockerBin("developer", devProfile)
 		if err != nil {
 			return -1, err
 		}
+		if err := benchmark.ValidateContainerUser(devProfile.User); err != nil {
+			return -1, err
+		}
+		imageID = devProfile.ImageID
+		platform = devProfile.Platform
+		user = devProfile.User
 		sessionStage := filepath.Join(d.dir, "session-ro")
-		if err := os.MkdirAll(sessionStage, 0o755); err != nil {
+		if err := os.MkdirAll(sessionStage, 0o700); err != nil {
 			return -1, err
 		}
 		if err := copyRegularWritable(d.brief, filepath.Join(sessionStage, "BRIEF.md")); err != nil {
@@ -1915,25 +1698,28 @@ func (d *developer) runPreparedBenchmarkDeveloper(
 			targetDevRuntime = "/hb/dev-runtime"
 			mounts = append(mounts, executor.Mount{Source: devRuntimeHost, Target: "/hb/dev-runtime", ReadOnly: true})
 		}
+		for _, em := range devProfile.Mounts {
+			if em.Source != "" {
+				mounts = append(mounts, executor.Mount{Source: em.Source, Target: em.Target, ReadOnly: em.ReadOnly})
+			}
+		}
 		baseCmd := []string{"/hb/bin/hb-host", "_developer"}
 		if product != "portable" {
 			baseCmd = []string{"/hb/bin/hb-host", "_develop-product", product}
 		}
 		baseRaw, _ := json.Marshal(baseCmd)
-		if err := os.WriteFile(filepath.Join(binDir, "base.json"), append(baseRaw, '\n'), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(binDir, "base.json"), append(baseRaw, '\n'), 0o600); err != nil {
 			return -1, err
 		}
 		cpus, memMiB, pids = 1, 1024, 128
-		if cfg != nil {
-			if cfg.CPUs > 0 {
-				cpus = cfg.CPUs
-			}
-			if cfg.MemoryMiB > 0 {
-				memMiB = cfg.MemoryMiB
-			}
-			if cfg.PIDs > 0 {
-				pids = cfg.PIDs
-			}
+		if devProfile.CPUs > 0 {
+			cpus = devProfile.CPUs
+		}
+		if devProfile.MemoryMiB > 0 {
+			memMiB = devProfile.MemoryMiB
+		}
+		if devProfile.PIDs > 0 {
+			pids = devProfile.PIDs
 		}
 	}
 
@@ -1942,25 +1728,26 @@ func (d *developer) runPreparedBenchmarkDeveloper(
 	if isDocker || hostPath == "" {
 		hostPath = "/usr/local/bin:/usr/bin:/bin"
 	}
-	env := []string{
-		"PATH=" + targetBin + ":" + hostPath, "HOME=" + targetHome, "HB_OPS=" + targetOps,
+	fixedEnv := []string{
+		"HOME=" + targetHome, "HB_OPS=" + targetOps,
 		"HB_MODEL_KEY=" + key, "HB_MODEL=" + d.Plan.Project.Developer.Model,
 		"HB_BRIEF=" + targetBrief, "HB_TASKS=" + targetTasks, "HB_WORKSPACE=" + targetWS,
 		"HB_MATERIALS=" + targetMaterials, "HB_RECORDS=" + targetRecords, "HB_VERSIONS=" + targetVersions,
-		"HB_BIN=" + targetBin, "LANG=C.UTF-8", "LC_ALL=C.UTF-8",
+		"HB_BIN=" + targetBin,
 	}
 	if targetDevRuntime != "" {
-		env = append(env, "HB_DEVELOPER_RUNTIME="+targetDevRuntime)
+		fixedEnv = append(fixedEnv, "HB_DEVELOPER_RUNTIME="+targetDevRuntime)
 	}
 	if d.Plan.Method["name"] == "research-v2" && !isDocker {
-		env = append(env, "HB_RESEARCHERS="+filepath.Join(d.State, "researcher/versions"), "HB_ROOT_BRIEF="+filepath.Join(d.dir, "rules.md"))
+		fixedEnv = append(fixedEnv, "HB_RESEARCHERS="+filepath.Join(d.State, "researcher/versions"), "HB_ROOT_BRIEF="+filepath.Join(d.dir, "rules.md"))
 	}
 	if d.researcher != "" && !isDocker {
-		env = append(env, "HB_RESEARCHER="+d.researcherPath(d.researcher))
+		fixedEnv = append(fixedEnv, "HB_RESEARCHER="+d.researcherPath(d.researcher))
 	}
 	if d.disabledTool != "" {
-		env = append(env, "HB_DISABLED_TOOL="+d.disabledTool)
+		fixedEnv = append(fixedEnv, "HB_DISABLED_TOOL="+d.disabledTool)
 	}
+	env := mergeExecutionEnv(devProfile, targetBin, hostPath, fixedEnv)
 	d.workerBaseEnv = slices.Clone(env)
 	d.workerOps = opsDir
 
@@ -1982,6 +1769,9 @@ func (d *developer) runPreparedBenchmarkDeveloper(
 		innerArgv = []string{targetHostExe, "_developer"}
 	}
 	argv := append([]string{targetHostExe, "_bridge", "--socket", targetSock, "--"}, innerArgv...)
+	if len(devProfile.Entrypoint) > 0 {
+		argv = append(slices.Clone(devProfile.Entrypoint), argv...)
+	}
 
 	var stdin io.Reader
 	if product == "portable" {
@@ -2003,8 +1793,8 @@ func (d *developer) runPreparedBenchmarkDeveloper(
 	hidden := hiddenPackPaths(pack, "")
 	hidden = append(hidden, filepath.Join(d.State, "ledger"), filepath.Join(d.State, "private-scoring"))
 	spec := executor.Spec{
-		ID: "dev-" + d.id, Role: "developer", Backend: backendName, ImageID: imageID, WorkDir: targetWS,
-		Argv: argv, Env: env, Mounts: mounts, CPUs: cpus, MemoryMiB: memMiB, PIDs: pids, Timeout: timeout,
+		ID: "dev-" + d.id, Role: "developer", Backend: backendName, ImageID: imageID, Platform: platform,
+		WorkDir: targetWS, User: user, Argv: argv, Env: env, Mounts: mounts, CPUs: cpus, MemoryMiB: memMiB, PIDs: pids, Timeout: timeout,
 		Stdin: stdin, Stdout: stderr, Stderr: stderr, StateDir: d.State, Owner: "hb-developer", DockerBin: dockerBin,
 		Policy: executor.MountPolicy{Protected: protected, Hidden: hidden, WritableRoots: []string{d.State, d.dir}},
 	}
@@ -2339,10 +2129,10 @@ func RunBenchmarkPortableSolver() error {
 		if !applied {
 			if single := os.Getenv("HB_SUBMISSION_SINGLE_FILE"); single != "" && filepath.IsLocal(single) {
 				target := filepath.Join(workDir, filepath.Clean(single))
-				if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 					return err
 				}
-				return os.WriteFile(target, []byte(reply), 0o644)
+				return os.WriteFile(target, []byte(reply), 0o600)
 			}
 			return nil
 		}
@@ -2494,11 +2284,11 @@ func applyPortableSolverReply(workDir, reply string) (done bool, applied bool, e
 			if pErr != nil {
 				return false, false, pErr
 			}
-			mode := os.FileMode(0o644)
+			mode := os.FileMode(0o600)
 			if st, sErr := os.Lstat(target); sErr == nil && st.Mode().Perm()&0o111 != 0 {
-				mode = 0o755
+				mode = 0o700
 			}
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 				return false, false, err
 			}
 			if err := os.WriteFile(target, []byte(content), mode); err != nil {
@@ -2516,7 +2306,7 @@ func applyPortableSolverReply(workDir, reply string) (done bool, applied bool, e
 			if pErr != nil {
 				return false, false, pErr
 			}
-			mode := os.FileMode(0o755)
+			mode := os.FileMode(0o700)
 			if mStr != "+x" {
 				parsed, pErr := strconv.ParseUint(mStr, 8, 32)
 				if pErr != nil {

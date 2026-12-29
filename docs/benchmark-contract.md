@@ -19,7 +19,7 @@
 | **跨题共享外部状态 / 在线不可快照裁判** | 每个 Trial 从干净基线副本启动，结束后销毁临时目录与容器；声明 `replayable = false`、`external_state`、`live_judge` 或宿主可变卷挂载的任务拒绝接入。 |
 | **通用 Docker Compose 解释器** | HB 核心不解析 `docker-compose.yml` 或编排 sidecar 拓扑（`HARBOR_REFUSED_COMPOSE`）。多服务复合评分如需运行，只能封装在判卷方显式批准的 `official-runner` 外部官方判分程序内。 |
 | **特权拓扑与宿主 Docker Socket 暴露** | 严禁向 Solver 或被评提交授予 `--privileged`、`cap_add`、`devices`、`pid=host` 或挂载 `/var/run/docker.sock`（`HARBOR_REFUSED_PRIVILEGED`）。 |
-| **未锁定可变镜像标签与隐式构建/拉取** | 运行期强制 `--pull=never` 并按不可变 `sha256:<64hex>` 镜像 ID 校验；`plan` 纯只读，绝不触发 `docker build` 或 `docker pull`。 |
+| **未锁定可变镜像标签与隐式构建/拉取** | 未绑定 `image_id = "sha256:<64hex>"` 的可变标签在规划、对拍、判卷与运行期统一拒绝（`IMAGE_UNLOCKED`）；须通过 `hb-host bench lock-images [--project DIR \| --pack DIR] [--lockfile FILE] --apply` 显式锁定 `image_id` 与 `platform`（`image_ref` 仅保留作来源溯源，运行期只执行锁定的 `image_id` 并强制 `--pull=never`，绝不重新解析可变标签）。 |
 
 ---
 
@@ -31,7 +31,7 @@
 
 | 后端 | 适用角色 | 隔离属性与 `HB_TRUSTED_NATIVE=1` 要求 |
 | --- | --- | --- |
-| `docker` | `solver`, `developer`, `verifier` | 本地 Docker CLI、`--pull=never`、`--network none`、非 root `uid:gid`、CPU/内存/PIDs 限额、只读基础挂载、独占模型租约 Socket。**纯 `docker` 角色运行无需设置 `HB_TRUSTED_NATIVE=1`**。 |
+| `docker` | `solver`, `developer`, `verifier` | 本地 Docker CLI、`--pull=never`、`--network none`、非 root 用户（支持具名非 root 用户如 `"agent"` 或数字 `uid:gid`，严禁空值/`root`/`0`）、CPU/内存/PIDs 限额、按任务 `profile.WorkDir` 挂载工作区（绝不硬编码 `/work`）、只读基础挂载、独占模型租约 Socket。**纯 `docker` 角色运行无需设置 `HB_TRUSTED_NATIVE=1`**。 |
 | `trusted-native` | `solver`, `developer`, `verifier` | 以当前 OS 用户启动受控进程组（超时连同子进程组 `SIGKILL`），不承诺防止同账号读取宿主可读文件。**任何角色使用或默认落入 `trusted-native` 时，执行命令必须显式设置 `HB_TRUSTED_NATIVE=1`**，否则立即拒绝（`TRUSTED_NATIVE_REQUIRED`）。 |
 | `official-runner` | 仅 `verifier` | 由判卷方显式批准的外部官方判卷编排程序执行，不向 Solver 开放。在宿主执行时同样要求 `HB_TRUSTED_NATIVE=1`。 |
 
@@ -52,7 +52,12 @@ HB 将“判分器来源声明”与“实测等价性证据”严格分离，�
   - `not_applicable`：无外部官方基准的纯自定义规则本地探索，报告中如实标注，不声称官方等价。
 
 > [!IMPORTANT]
-> 任何输入变更（`adapter.toml`、判分脚本一字节、任务目录、环境摘要或归一化规则）都会改变 `proof_key`，使旧证明自动失效。
+> `bench check --project DIR [--pack DIR] --conformance all` 与 `plan`、`optimize`/`go`、`compare`、`bench rescore` 共享同一套 Verifier 环境派生逻辑（`ResolveVerifierConformanceEnv`）：任何输入或执行环境变更（`adapter.toml`、判分脚本一字节、任务目录、Verifier `backend`/`image_id`/`platform`/`workdir`/`user`/`entrypoint`/`env`、`[benchmark.environments.*]`、任务抽样 `--sample` 或归一化规则）都会改变 `proof_key`，使旧证明自动失效并触发 `CONFORMANCE_REQUIRED`。
+
+### 2.3 不可变环境矩阵（`[benchmark.environments.*]` / `[benchmark.matrix.*.*]`）与 `0700` 判卷暂存隔离
+
+- **环境画像与兼容性矩阵**：任务包 `catalog.json` 的 `environments.<env>` 可结合 `project.toml` 中的 `[benchmark.environments.<env>]` 与 `[benchmark.matrix.<env>.<product>]`（及可选 `.solver` / `.developer` / `.verifier` 子表）解析为不可变 `ExecutionProfile`（`image_id`、`platform`、`workdir`、`user`、`entrypoint`、`env`、`mounts`）。任一冲突（如未显式覆盖的镜像或平台不匹配、缺失绑定或 root 用户）立即拒绝（`ENVIRONMENT_INCOMPATIBLE` / `ENVIRONMENT_INVALID`）；解析后的环境摘要纳入 `condition_id`、`evaluation_id`、`plan_id`、`exam-binding` 与 `rescore` 计划哈希。
+- **`0700` 判卷专属暂存与零全局可读泄露**：所有判卷暂存根目录（`HB_GRADER_SCRATCH` / `/tmp/hbharbor-uid<uid>`、`hb-grade-*`）及运行期暂存树强制使用 `0700` 目录与 `0600` 文件（冻结快照紧缩为 `0500`/`0400`），严禁 `0755`/`0777`/`0666`/`0644` 组或其他用户可读位；容器判卷（含 `DockerVerifierRunner` 与 Harbor）通过受控暂存或 `docker create` + `docker cp` + `docker start -a` + `docker inspect` + `docker rm -f` 隔离执行，不向同机非判卷账号暴露题目或提交。
 
 ---
 
@@ -62,7 +67,8 @@ HB 将“判分器来源声明”与“实测等价性证据”严格分离，�
 | --- | --- | --- | --- |
 | `hb-host plan`（不含 `--test`） | **0（严格禁止）** | **0（严格禁止）** | 纯只读预览 |
 | `hb-host bench prepare` | **0（严格禁止）** | 静态目录为 0；声明 `prepare` 时需 `--allow-dynamic` | 仅原子写入新 `--out` 目录 |
-| `hb-host bench check` | **0（严格禁止）** | 运行 `score`（`--conformance all` 时双路运行 `score` + `oracle`） | 仅写 `proofs/` 与可选 `--out` |
+| `hb-host bench lock-images` | **0（严格禁止）** | **0（严格禁止）** | 预览只读；`--apply` 写入锁定的 `image_id` 与 `platform` |
+| `hb-host bench check` | **0（严格禁止）** | 运行 `score`（`--conformance all` 时双路运行 `score` + `oracle`；推荐带 `--project DIR` 绑定项目 Verifier 环境） | 仅写 `0700` `proofs/` 与可选 `--out` |
 | `hb-host plan --test` / `optimize --test` | **0（严格禁止）** | 仅通过正式 Verifier 路径校验样本（`reference`/`wrong`/`nop`/`replay`） | 写 `task-check/` 验题缓存 |
 | `hb-host compare plan` | **0（严格禁止）** | **0（严格禁止）** | 纯只读计算确定性 `schedule.json` 摘要与总预算上限 |
 | `hb-host bench rescore` | **0（不启动网关/Solver/Developer）** | 预览为 0；`--accept-plan` 后仅对已封存提交幂等调用 `score` | 源状态 100% 只读，新审计账本写入 `--out` |
@@ -261,10 +267,10 @@ required_env = ["APP_ENV"]
 
 ### 5.1 确定性块排程与 `status` 故障/暂停语义
 
-1. **整块原子容量**：每个 `(comparison_id, repeat, task_alias)` 构成一个 `Block`，多臂按确定性轮转平衡先发位。调度器在单把互斥锁下原子扣减整块宽度容量（`available >= width && !poolBusy && !paused`），各臂完成 `Prepare` 后连续异步放行，由 `_bridge` 在真实角色子进程启动瞬间写入单调时钟标记，严禁按分数早停。
+1. **整块原子容量与四态启动确认**：每个 `(comparison_id, repeat, task_alias)` 构成一个 `Block`，多臂按确定性轮转平衡先发位。调度器在单把互斥锁下原子扣减整块宽度容量（`available >= width && !poolBusy && !paused`），各臂完成 `Prepare` 后在唤起 `_bridge` 前先落盘 `launch_intent`，再由 `_bridge` 在真实角色子进程（`child_pid != bridge_pid`）创建结果确定瞬间写入单调时钟启动事实（`StartFact`，宿主按单调时钟偏移换算，绝不轻信容器墙钟），严格区分四种启动状态：`launch_intent`（已发车待确认）、`agent_started`（真实 Agent 子进程已启动并记录单调时间戳）、`agent_start_failed`（子进程启动失败，确证未执行）、`start_unconfirmed`（`launch_intent` 后崩溃且缺失终态标记，启动状态不明）；严禁按分数早停。
 2. **C1 崩溃恢复边界**：
-   - `launch_intent` 前中断或证明全块未启动 → 整块回队，沿用原位置与预算。
-   - `launch_intent` 后启动状态不明或单侧已启动另一侧崩溃 → 标为 `INCOMPLETE`，持有轮次屏障，**严禁自动补跑替换**。
+   - `launch_intent` 前中断，或块内各位置均确证未启动（含 `agent_start_failed` 且 0 模型用量） → 整块安全回队，沿用原位置与预算。
+   - `launch_intent` 后处于 `start_unconfirmed`，或单侧已 `agent_started` 另一侧未启动/崩溃 → 标为 `INCOMPLETE`，持有轮次屏障，**严禁自动补跑替换**。
    - `submission_saved` 与收据已落盘但缺判分 → 恢复时**零模型权限**仅对原封存提交补跑同版本 Verifier。
    - 判分与 `record.json` 已落盘仅缺完成批次 → 校验哈希后幂等补写账本，不重复计费或重判。
 3. **五类标准状态 / 错误码**：
@@ -323,4 +329,4 @@ python3 -B examples/benchmark/offline_analyze.py observations.jsonl \
 - **参考样例**：
   - `examples/benchmark/file-answer/`：无 Docker 本地 JSON 连续分基准与独立精确算术 `official` oracle。
   - `examples/benchmark/repo-repair/`：`kind = "patch"` 多轮代码仓修复、CLI `+x` 权限位回放与隐藏测试集。
-  - `adapters/harbor/`：标准单容器 Linux Harbor 外部进程适配包（配合 `images.lock.json` 锁定预构建镜像 ID，含 `testdata/hello-container`）。
+  - `adapters/harbor/`：单容器离线 Linux Harbor 外部进程适配包（`adapter.toml` 如实声明 `source = "adapted"`，强制要求 `conformance = verified`）。`./official` 通过 `HARBOR_PYTHON` 直接调用锁定的真实上游 `harbor==0.24.0` 评测未经修改的 `raw_task/` 与 `image_pin.json`（缺失或版本不符时以 `HARBOR_OFFICIAL_UNAVAILABLE` 失败关闭）；真实上游 Apache-2.0 任务集位于 `adapters/harbor/testdata/upstream/`（`testdata/hello-container` 仅作合成单测夹具，不用于验收证明）。

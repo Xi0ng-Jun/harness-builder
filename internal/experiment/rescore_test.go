@@ -373,3 +373,180 @@ func TestRescoreExamDomainAndSubmissionSpecGuards(t *testing.T) {
 		t.Fatalf("expected RESCORE_INCOMPATIBLE on MaxBytes mismatch, got %v", err)
 	}
 }
+
+func TestRescoreConformanceGateAndVerifierEnvInvalidation(t *testing.T) {
+	t.Setenv("HB_TRUSTED_NATIVE", "1")
+	root := t.TempDir()
+	pl := buildBenchTestProject(t, root, "http://127.0.0.1:1", "")
+
+	// Build an adapted v2 pack (source = "adapted") declaring both score and oracle.
+	adapterAdapted := filepath.Join(root, "adapters", "patch-adapted-v2")
+	writeBenchFixtureFile(t, filepath.Join(adapterAdapted, "adapter.toml"), `schema = 1
+id = "patch-demo"
+revision = "v2-adapted"
+source = "adapted"
+capabilities = ["workspace", "offline"]
+[submission]
+kind = "patch"
+max_bytes = 65536
+max_files = 50
+[score]
+direction = "higher"
+min = 0
+max = 1
+failure = 0
+pass_at = 1
+[commands]
+score = ["./score"]
+oracle = ["./score"]
+`, 0o644)
+	scoreScript := `#!/usr/bin/env python3
+import json, os, sys
+req = json.load(sys.stdin)
+sub = req["submission"]
+priv = req["private"]
+out = req["output"]
+expected = open(os.path.join(priv, "expected.txt"), encoding="utf-8").read().strip()
+ans_path = os.path.join(sub, "answer.txt")
+got = open(ans_path, encoding="utf-8").read().strip() if os.path.isfile(ans_path) else ""
+score = 1.0 if got == expected else 0.0
+with open(os.path.join(out, "verdict.json"), "w", encoding="utf-8") as f:
+    json.dump({"got": got, "score": score}, f)
+json.dump({"schema": 1, "status": "scored", "score": score, "evidence": ["verdict.json"], "execution": {"cwd": "/work", "services": [{"name": "judge", "argv": ["cmp"], "exit_code": 0}]}}, sys.stdout)
+`
+	writeBenchFixtureFile(t, filepath.Join(adapterAdapted, "score"), scoreScript, 0o755)
+	adaptedPackDir := filepath.Join(root, "packs", "adapted-v2")
+	if err := os.MkdirAll(filepath.Dir(adaptedPackDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	adaptedPack, err := benchmark.Prepare(context.Background(), adapterAdapted, filepath.Join(root, "raw-data"), adaptedPackDir, benchmark.PrepareOptions{RequireDisjointGroups: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	extManifest := filepath.Join(t.TempDir(), "ext.json")
+	extRaw, _ := json.Marshal(Object{
+		"schema":      1,
+		"dataset_id":  "patch-demo",
+		"submissions": []Object{{"run_uid": "ext-1", "task_id": "p1", "split": "practice"}},
+	})
+	if err := os.WriteFile(extManifest, extRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Adapted pack without any conformance proof MUST fail closed with CONFORMANCE_REQUIRED.
+	if _, _, err := Rescore(t.Context(), RescoreOptions{
+		ExternalManifest: extManifest,
+		Pack:             adaptedPackDir,
+		Out:              filepath.Join(t.TempDir(), "out-no-proof"),
+	}); err == nil || !strings.Contains(err.Error(), "CONFORMANCE_REQUIRED") {
+		t.Fatalf("expected CONFORMANCE_REQUIRED for unverified adapted pack in Rescore, got %v", err)
+	}
+
+	// 2. Generate a native proof; native Rescore now succeeds, while Docker-verifier sourceState
+	// MUST invalidate the native proof and fail closed with CONFORMANCE_REQUIRED!
+	proofDir := filepath.Join(filepath.Dir(adaptedPack.Root), "proofs")
+	nativeOpts, _, err := benchmark.ResolveVerifierConformanceEnv(adaptedPack, benchmark.VerifierConformanceInput{ProofDir: proofDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repNative, err := benchmark.CheckConformance(t.Context(), adaptedPack, nativeOpts)
+	if err != nil || repNative.Status != benchmark.ConformanceVerified {
+		t.Fatalf("native CheckConformance failed: rep=%+v err=%v", repNative, err)
+	}
+	if _, _, err := Rescore(t.Context(), RescoreOptions{
+		ExternalManifest: extManifest,
+		Pack:             adaptedPackDir,
+		Out:              filepath.Join(t.TempDir(), "out-native-ok"),
+	}); err != nil {
+		t.Fatalf("expected native Rescore preview to pass with verified native proof, got %v", err)
+	}
+
+	// Source state with frozen Docker verifier role must NOT accept the native conformance proof!
+	srcDocker := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(srcDocker, "ledger"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.Append(filepath.Join(srcDocker, "ledger"), []ledger.Entry{
+		{Kind: "compare_registered", Data: json.RawMessage(`{"plan_id":"test"}`)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(srcDocker, "frozen"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dockerImg := "sha256:" + strings.Repeat("3", 64)
+	specJSON, _ := json.Marshal(Object{
+		"roles": Object{
+			"verifier": Object{
+				"backend":  "docker",
+				"image":    dockerImg,
+				"platform": "linux/amd64",
+				"workdir":  "/hb/adapter",
+				"user":     "agent",
+				"network":  "none",
+			},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(srcDocker, "frozen", "spec.json"), specJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Rescore(t.Context(), RescoreOptions{
+		SourceState: srcDocker,
+		Pack:        adaptedPackDir,
+		Out:         filepath.Join(t.TempDir(), "out-docker-unverified"),
+	}); err == nil || !strings.Contains(err.Error(), "CONFORMANCE_REQUIRED") {
+		t.Fatalf("expected CONFORMANCE_REQUIRED when sourceState uses Docker verifier but only native proof exists, got %v", err)
+	}
+
+	// 3. Generate the matching Docker verifier conformance proof and verify Rescore preview & execution succeed,
+	// then mutate verifier user ("agent" -> "1001:1001") and confirm CONFORMANCE_REQUIRED again!
+	dockerRole := &benchmark.RuntimeRoleConfig{
+		Backend: "docker", Image: dockerImg, Platform: "linux/amd64", WorkDir: "/hb/adapter", User: "agent", Network: "none",
+	}
+	dockerOpts, _, err := benchmark.ResolveVerifierConformanceEnv(adaptedPack, benchmark.VerifierConformanceInput{
+		Runtime:  &benchmark.RuntimeConfig{Verifier: dockerRole},
+		ProofDir: proofDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dockerOpts.Runner = &countingBenchRunner{}
+	repDocker, err := benchmark.CheckConformance(t.Context(), adaptedPack, dockerOpts)
+	if err != nil || repDocker.Status != benchmark.ConformanceVerified {
+		t.Fatalf("docker CheckConformance failed: rep=%+v err=%v", repDocker, err)
+	}
+	prevDocker, _, err := Rescore(t.Context(), RescoreOptions{
+		SourceState: srcDocker,
+		Pack:        adaptedPackDir,
+		Out:         filepath.Join(t.TempDir(), "out-docker-ok"),
+	})
+	if err != nil {
+		t.Fatalf("expected Docker-verifier Rescore preview to pass with matching proof, got %v", err)
+	}
+	_ = pl
+	_ = prevDocker
+
+	mutSpecJSON, _ := json.Marshal(Object{
+		"roles": Object{
+			"verifier": Object{
+				"backend":  "docker",
+				"image":    dockerImg,
+				"platform": "linux/amd64",
+				"workdir":  "/hb/adapter",
+				"user":     "1001:1001",
+				"network":  "none",
+			},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(srcDocker, "frozen", "spec.json"), mutSpecJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Rescore(t.Context(), RescoreOptions{
+		SourceState: srcDocker,
+		Pack:        adaptedPackDir,
+		Out:         filepath.Join(t.TempDir(), "out-docker-mutated"),
+	}); err == nil || !strings.Contains(err.Error(), "CONFORMANCE_REQUIRED") {
+		t.Fatalf("expected CONFORMANCE_REQUIRED after verifier user mutated, got %v", err)
+	}
+}

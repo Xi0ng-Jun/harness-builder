@@ -59,6 +59,9 @@ func (s *Store) AddPack(ctx context.Context, p *plan.Plan, version string) (Pack
 		if p.Project.Protocol == nil || p.Project.Pack == nil {
 			return PackMeta{}, errors.New("PROTOCOL_INVALID: configure [benchmark] protocol and pack in project.toml before packing")
 		}
+		if err := ValidateBenchmarkOwnerPlan(p); err != nil {
+			return PackMeta{}, err
+		}
 	}
 	binding, err := p.ExamBinding()
 	if err != nil {
@@ -216,5 +219,66 @@ func (s *Store) LoadPack(packID string) (PackMeta, error) {
 // descriptor; the pack's frozen scenario directory itself provides everything
 // needed for execution once opened.
 func (s *Store) openPackHandle(meta PackMeta, ownerPlan *plan.Plan) (*experiment.Pack, error) {
+	if meta.Mode == benchmark.ProjectMode {
+		if err := ValidateBenchmarkOwnerPlan(ownerPlan); err != nil {
+			return nil, err
+		}
+	}
 	return experiment.OpenPack(ownerPlan, filepath.Join(s.packDir(meta.ID), "data"))
+}
+
+// ValidateBenchmarkOwnerPlan verifies that a benchmark owner plan passes
+// conformance gating and resolves locked, non-root execution profiles
+// (sha256:<64 hex> image_id, platform, workdir, user) across every practice and
+// reserved task before packing or running an exam sitting.
+func ValidateBenchmarkOwnerPlan(p *plan.Plan) error {
+	if p == nil || !p.IsBenchmark() {
+		return nil
+	}
+	if err := p.CheckBenchmarkConformance(); err != nil {
+		return err
+	}
+	if p.Project == nil || p.Project.Pack == nil {
+		return errors.New("PACK_INVALID: benchmark pack not loaded")
+	}
+	checkDockerProfile := func(ep benchmark.ExecutionProfile, label string) error {
+		if ep.Backend != benchmark.BackendDocker {
+			return nil
+		}
+		if err := benchmark.ValidateLockedImageID(ep.ImageID, ep.ImageRef, label); err != nil {
+			return err
+		}
+		if err := benchmark.ValidatePlatform(ep.Platform); err != nil {
+			return err
+		}
+		if err := benchmark.ValidateContainerWorkDir(ep.WorkDir); err != nil {
+			return err
+		}
+		return benchmark.ValidateContainerUser(ep.User)
+	}
+	prods := []string{""}
+	if p.Project.Benchmark != nil {
+		for _, id := range slices.Sorted(maps.Keys(p.Project.Benchmark.Products)) {
+			prods = append(prods, id)
+		}
+	}
+	for _, t := range p.Project.Pack.Tasks() {
+		for _, prodID := range prods {
+			ep, err := p.ResolveTaskExecution(t.ID, prodID, "solver")
+			if err != nil {
+				return err
+			}
+			if err := checkDockerProfile(ep, "solver "+t.ID); err != nil {
+				return err
+			}
+		}
+		vp, err := p.ResolveTaskExecution(t.ID, "verifier", "verifier")
+		if err != nil {
+			return err
+		}
+		if err := checkDockerProfile(vp, "verifier "+t.ID); err != nil {
+			return err
+		}
+	}
+	return nil
 }

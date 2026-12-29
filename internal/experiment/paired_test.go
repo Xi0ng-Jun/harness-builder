@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"harness-builder/internal/benchmark"
 	"harness-builder/internal/clockmono"
 	"harness-builder/internal/exam"
 	"harness-builder/internal/executor"
@@ -1038,5 +1039,110 @@ func TestStartMarkerClassificationAndMonotonicMapping(t *testing.T) {
 	}()
 	if f := WaitStartFact(t.Context(), late, 5*time.Second, clockmono.Sample()); f.State != StartNotStarted || f.Error != "enoent" || f.PID != 0 {
 		t.Fatalf("late agent_start_failed = %+v", f)
+	}
+}
+
+func TestCompareVerifierEnvConformanceInvalidation(t *testing.T) {
+	t.Setenv("HB_TRUSTED_NATIVE", "1")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(Object{
+			"model":   "mock-model",
+			"content": []Object{{"type": "text", "text": `{"files":{"answer.txt":"solved-p1"},"done":true}`}},
+			"usage":   Object{"input_tokens": 6, "output_tokens": 4},
+		})
+	}))
+	defer upstream.Close()
+
+	root := t.TempDir()
+	pl := buildBenchTestProject(t, root, upstream.URL, "")
+	// Re-prepare pack with oracle = ["./score"] and require_conformance = true.
+	adapterTOMLPath := filepath.Join(root, "adapters", "patch-demo", "adapter.toml")
+	rawAd, err := os.ReadFile(adapterTOMLPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeBenchFixtureFile(t, adapterTOMLPath, string(rawAd)+"oracle = [\"./score\"]\n", 0o644)
+	writeBenchFixtureFile(t, filepath.Join(root, "adapters", "patch-demo", "score"), `#!/usr/bin/env python3
+import json, os, sys
+req = json.load(sys.stdin)
+expected = open(os.path.join(req["private"], "expected.txt"), encoding="utf-8").read().strip()
+ans_path = os.path.join(req["submission"], "answer.txt")
+got = open(ans_path, encoding="utf-8").read().strip() if os.path.isfile(ans_path) else ""
+score = 1.0 if got == expected else 0.0
+open(os.path.join(req["output"], "verdict.json"), "w").write("{}\n")
+json.dump({"schema": 1, "status": "scored", "score": score, "evidence": ["verdict.json"], "execution": {"cwd": "/work", "services": [{"name": "judge", "argv": ["cmp"], "exit_code": 0}]}}, sys.stdout)
+`, 0o755)
+	packDir := filepath.Join(root, "packs", "patch-demo")
+	makeWritableBenchTree(packDir)
+	if err := os.RemoveAll(packDir); err != nil {
+		t.Fatal(err)
+	}
+	pk, err := benchmark.Prepare(t.Context(), filepath.Join(root, "adapters", "patch-demo"), filepath.Join(root, "raw-data"), packDir, benchmark.PrepareOptions{RequireDisjointGroups: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawProj, err := os.ReadFile(filepath.Join(root, "project.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	projReq := strings.Replace(string(rawProj), "[benchmark]\n", "[benchmark]\nrequire_conformance = true\n", 1)
+	writeBenchFixtureFile(t, filepath.Join(root, "project.toml"), projReq, 0o600)
+
+	armsDir := t.TempDir()
+	for _, id := range []string{"a1", "a2"} {
+		writeBenchFixtureFile(t, filepath.Join(armsDir, id, "MANIFEST.md"), id+"\n", 0o644)
+		writeBenchFixtureFile(t, filepath.Join(armsDir, id, "harness", "PROMPT.md"), id+"\n", 0o644)
+	}
+	specPath := filepath.Join(armsDir, "comparisons.toml")
+	writeBenchFixtureFile(t, specPath, "split = \"practice\"\n[[arms]]\nid = \"a1\"\nproduct = \"portable\"\nharness = \"a1\"\n[[arms]]\nid = \"a2\"\nproduct = \"portable\"\nharness = \"a2\"\n[[comparisons]]\nid = \"ab\"\narms = [\"a1\", \"a2\"]\npool = \"pool-a\"\n", 0o644)
+
+	plNative, err := plan.Resolve(root, "", pl.Method)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Verify proof using plNative.VerifierConformanceOptions().
+	proofDir := filepath.Join(filepath.Dir(pk.Root), "proofs")
+	confOpts := plNative.VerifierConformanceOptions()
+	confOpts.ProofDir = proofDir
+	rep, err := benchmark.CheckConformance(t.Context(), pk, confOpts)
+	if err != nil || rep.Status != benchmark.ConformanceVerified {
+		t.Fatalf("CheckConformance failed: rep=%+v err=%v", rep, err)
+	}
+
+	plVerified, err := plan.Resolve(root, "", pl.Method)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmpState := filepath.Join(t.TempDir(), "cmp-live-proof")
+	t.Cleanup(func() { makeWritableTreeLocal(cmpState) })
+	prev, err := Compare(t.Context(), plVerified, CompareOptions{State: cmpState, Action: "plan", Spec: specPath})
+	if err != nil {
+		t.Fatalf("Compare plan with verified proof failed: %v", err)
+	}
+	planID := prev["plan_id"].(string)
+
+	// Switching verifier to docker invalidates native proof in Compare plan!
+	projDockerV := strings.Replace(projReq, "[runtime.verifier]\nbackend = \"trusted-native\"",
+		"[runtime.verifier]\nbackend = \"docker\"\nimage = \"sha256:"+strings.Repeat("4", 64)+"\"\nnetwork = \"none\"", 1)
+	writeBenchFixtureFile(t, filepath.Join(root, "project.toml"), projDockerV, 0o600)
+	plDockerV, err := plan.Resolve(root, "", pl.Method)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Compare(t.Context(), plDockerV, CompareOptions{State: filepath.Join(t.TempDir(), "cmp-dv"), Action: "plan", Spec: specPath}); err == nil || !strings.Contains(err.Error(), "CONFORMANCE_REQUIRED") {
+		t.Fatalf("expected CONFORMANCE_REQUIRED when verifier switched to docker without docker proof, got %v", err)
+	}
+
+	// Restore project.toml, freeze compare state, then remove the conformance proof file on disk:
+	// Compare run on an already-resolved Plan MUST live-check p.VerifierConformanceOptions() and fail closed with CONFORMANCE_REQUIRED!
+	writeBenchFixtureFile(t, filepath.Join(root, "project.toml"), projReq, 0o600)
+	if err := os.Remove(filepath.Join(proofDir, rep.ProofKey+".json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Compare(t.Context(), plVerified, CompareOptions{
+		State: cmpState, Action: "run", Spec: specPath, AcceptPlan: planID,
+	}); err == nil || !strings.Contains(err.Error(), "CONFORMANCE_REQUIRED") {
+		t.Fatalf("expected live Compare run to reject missing/invalidated proof for VerifierConformanceOptions, got %v", err)
 	}
 }
