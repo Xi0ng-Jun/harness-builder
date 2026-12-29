@@ -70,6 +70,25 @@ python3 -B tools/prepare_harbor_images.py --source adapters/harbor/testdata/upst
 python3 -B tools/prepare_harbor_images.py --source adapters/harbor/testdata/upstream --no-build --apply
 ```
 
+When BuildKit cannot reach a package index, download the verifier wheels on a
+Linux host matching the target architecture. Use a new directory outside the
+dataset, the host's approved package index, and a unique namespace:
+
+```sh
+wheels=$(mktemp -d)
+python3 -m pip download --only-binary=:all: --python-version 3.12 --implementation cp \
+  --abi cp312 --dest "$wheels" 'harbor-rewardkit==0.2.4'
+python3 -B tools/prepare_harbor_images.py --source adapters/harbor/testdata/upstream \
+  --namespace "hb-review-$(id -u)-$(date +%s)" --verifier-wheelhouse "$wheels" --apply
+```
+
+This option only supports the pinned `secure-python-worker` verifier. It builds
+from a temporary Dockerfile with a read-only wheel mount, `pip --no-index` and
+`docker build --network=none`. The original Dockerfile and tests remain untouched.
+The candidate lock records both the original digest and `verifier_offline_build`
+(derived Dockerfile digest and wheel hashes). Keep the wheel directory for replay.
+Missing dependencies fail the build without replacing the lock or retrying online.
+
 Live acceptance (`TestHarborContainer`, `HB_TEST_DOCKER=1`) strictly compares
 every live Docker image ID against the approved `images.lock.json` and fails on
 any drift; it never modifies the input lock.

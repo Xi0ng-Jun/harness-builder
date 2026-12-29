@@ -22,9 +22,12 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 SHA256_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+WORKER_VERIFIER_SHA256 = "ebb0e01607d82b2de1fab059f6603e1b1c09786b2093ae8e7d362681ab9a0413"
 
 
 def fail(msg: str) -> "None":
@@ -94,15 +97,65 @@ def load_lock(path: Path) -> dict[str, dict]:
     return images if isinstance(images, dict) else {}
 
 
-def build_image(docker: str, tag: str, dockerfile: Path, no_build: bool) -> None:
+def build_image(docker: str, tag: str, dockerfile: Path, no_build: bool, *, offline: bool = False) -> None:
     if no_build:
         return
-    proc = subprocess.run(
-        [docker, "build", "-t", tag, "-f", str(dockerfile), str(dockerfile.parent)],
-        capture_output=True, text=True,
-    )
+    cmd = [docker, "build"]
+    if offline:
+        cmd.append("--network=none")
+    cmd.extend(["-t", tag, "-f", str(dockerfile), str(dockerfile.parent)])
+    proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         fail(f"docker build {tag} from {dockerfile} failed: {(proc.stderr or proc.stdout).strip()}")
+
+
+@dataclass
+class OfflineVerifier:
+    source: Path
+    wheelhouse: Path
+    recipe: bytes
+    wheels: dict[str, str]
+
+    @classmethod
+    def plan(cls, tasks: list[Path], wheelhouse: Path) -> OfflineVerifier:
+        verifiers = [t / "tests/Dockerfile" for t in tasks if (t / "tests/Dockerfile").is_file()]
+        if len(verifiers) != 1 or verifiers[0].parent.parent.name != "secure-python-worker":
+            fail("--verifier-wheelhouse requires secure-python-worker as the only separate verifier")
+        source = verifiers[0]
+        raw = source.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != WORKER_VERIFIER_SHA256:
+            fail("unsupported secure-python-worker verifier Dockerfile; check upstream digest")
+        if wheelhouse.is_symlink() or not wheelhouse.is_dir():
+            fail("expected a local wheelhouse directory")
+        wheels = {}
+        for path in sorted(wheelhouse.iterdir()):
+            if path.is_symlink() or not path.is_file() or path.suffix != ".whl":
+                fail(f"expected only regular .whl files in wheelhouse, got {path.name!r}")
+            wheels[path.name] = sha256_file(path)
+        if not any(name.lower().startswith("harbor_rewardkit-") for name in wheels):
+            fail("wheelhouse lacks a harbor-rewardkit wheel")
+        # Only change pip's package source. The original requirement and scoring files are unchanged.
+        recipe = raw.replace(b"RUN pip install ",
+                             b"RUN --mount=type=bind,source=wheelhouse,target=/wheels,readonly "
+                             b"pip install --no-index --find-links=/wheels ", 1)
+        return cls(source, wheelhouse, recipe, wheels)
+
+    def metadata(self) -> dict:
+        return {"dockerfile_sha256": hashlib.sha256(self.recipe).hexdigest(), "wheels": self.wheels}
+
+    def build(self, docker: str, tag: str) -> None:
+        with tempfile.TemporaryDirectory(prefix="hb-verifier-") as tmp:
+            context = Path(tmp)
+            (context / "Dockerfile").write_bytes(self.recipe)
+            for name in ("test.sh", "check.py"):
+                shutil.copy2(self.source.parent / name, context / name)
+            (context / "wheelhouse").mkdir()
+            for name, digest in self.wheels.items():
+                dest = context / "wheelhouse" / name
+                shutil.copyfile(self.wheelhouse / name, dest)
+                if sha256_file(dest) != digest:
+                    fail(f"wheel changed after planning: {name}")
+            build_image(docker, tag, context / "Dockerfile", False, offline=True)
 
 
 def image_tags(task_id: str, existing: dict, namespace: str) -> tuple[str, str]:
@@ -112,7 +165,8 @@ def image_tags(task_id: str, existing: dict, namespace: str) -> tuple[str, str]:
             str(existing.get("verifier_docker_image") or f"local/harbor-{task_id}-verifier:locked"))
 
 
-def lock_task(docker: str, task_dir: Path, existing: dict, no_build: bool, namespace: str) -> tuple[str, dict]:
+def lock_task(docker: str, task_dir: Path, existing: dict, no_build: bool, namespace: str,
+              offline: OfflineVerifier | None = None) -> tuple[str, dict]:
     task_id = task_dir.name
     entry: dict[str, object] = {}
     env_df = task_dir / "environment" / "Dockerfile"
@@ -144,13 +198,19 @@ def lock_task(docker: str, task_dir: Path, existing: dict, no_build: bool, names
         fail(f"task {task_id}: no environment/Dockerfile and no locked image_id")
 
     if ver_df.is_file():
-        build_image(docker, vtag, ver_df, no_build)
+        if offline:
+            if offline.source != ver_df or sha256_file(ver_df) != WORKER_VERIFIER_SHA256:
+                fail("verifier Dockerfile changed after planning")
+            offline.build(docker, vtag)
+            entry["verifier_offline_build"] = offline.metadata()
+        else:
+            build_image(docker, vtag, ver_df, no_build)
         vid, vplat = inspect_image(docker, vtag)
         entry.update({
             "verifier_docker_image": vtag,
             "verifier_image_id": vid,
             "verifier_platform": vplat,
-            "verifier_dockerfile_sha256": sha256_file(ver_df),
+            "verifier_dockerfile_sha256": WORKER_VERIFIER_SHA256 if offline else sha256_file(ver_df),
         })
     return task_id, entry
 
@@ -159,7 +219,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--source", required=True, help="Harbor dataset directory (contains task dirs or one task.toml)")
     parser.add_argument("--apply", action="store_true", help="write the refreshed images.lock.json next to the dataset")
-    parser.add_argument("--no-build", action="store_true", help="do not build; only inspect and lock already-loaded images")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--no-build", action="store_true", help="do not build; only inspect and lock already-loaded images")
+    mode.add_argument("--verifier-wheelhouse", type=Path, help="build the upstream secure-python-worker verifier offline using local wheels")
     parser.add_argument("--namespace", default="", help="dedicated local image tag prefix for an isolated acceptance run")
     args = parser.parse_args()
     if args.namespace and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", args.namespace):
@@ -169,6 +231,7 @@ def main() -> int:
     lock_path = source / "images.lock.json"
     existing_images = load_lock(lock_path)
     tasks = task_dirs(source)
+    offline = OfflineVerifier.plan(tasks, args.verifier_wheelhouse) if args.verifier_wheelhouse else None
     if not args.apply:
         actions = []
         for task in tasks:
@@ -179,6 +242,8 @@ def main() -> int:
                 if df.is_file():
                     actions.append({"action": "inspect" if args.no_build else "build+inspect",
                                     "dockerfile": str(df), "tag": tag})
+                    if offline and df == offline.source:
+                        actions[-1]["verifier_offline_build"] = offline.metadata()
                 elif folder == "environment":
                     actions.append({"action": "verify-pin", "task": task.name, "image_id": existing.get("image_id")})
         print(json.dumps({"preview": True, "lock": str(lock_path), "actions": actions}, indent=2))
@@ -187,7 +252,8 @@ def main() -> int:
 
     images: dict[str, dict] = {}
     for task_dir in tasks:
-        task_id, entry = lock_task(docker, task_dir, existing_images.get(task_dir.name, {}), args.no_build, args.namespace)
+        task_id, entry = lock_task(docker, task_dir, existing_images.get(task_dir.name, {}),
+                                   args.no_build, args.namespace, offline)
         images[task_id] = entry
 
     doc = {"schema": 1, "images": images}
