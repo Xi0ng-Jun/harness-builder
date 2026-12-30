@@ -101,7 +101,7 @@ for dropping identity, and `DAC_OVERRIDE` for cleaning up worker-owned private
 scratch. The verifier still drops all other capabilities, has no mounts or
 network, and uses `no-new-privileges`. Tasks cannot request these flags.
 
-For an offline acceptance bundle, run `bash tools/run_harbor_live.sh APPROVED_RESULT_DIR --allow-rewardkit-worker`.
+For an offline acceptance bundle, run `bash tools/run_harbor_live.sh APPROVED_RESULT_DIR --allow-rewardkit-worker --align-solver-user`.
 This checks the approved lock, probes the actual RewardKit 0.2.4 worker's UID,
 capabilities and access to private paths, then writes `rewardkit-worker.image`
 only inside the run's private adapter copy. The file contains the single approved
@@ -111,6 +111,19 @@ adapter checkout after reviewing the verifier image. Never trust an approval
 file supplied by a task. Re-prepare and re-check conformance after any change.
 The policy also pins the upstream task and staged test bytes and checks Docker
 configuration before start. Other tasks retain the default drop-all policy.
+
+### Solver bind mounts
+
+The live test uses a local, non-remapped daemon and owner-only bind mounts.
+For unnamed solvers the matrix sets the invoking non-root UID:GID. For the
+`hello-user` solver, `--align-solver-user` preserves the `agent` username.
+When the image account differs, the helper stages only `/etc/passwd` and
+`/etc/group` in a never-started container, checks its filesystem diff and
+commits a uniquely tagged local **solver-only** image. It records the base ID,
+solver ID and host identity in `binding.json` for `HB_TEST_HARBOR_BINDING`.
+The helper probes executable access and writes before the comparison. The
+original images, dataset lock and verifier pins must remain unchanged.
+This is an adapted solver run, not evidence of byte-identical solver images.
 
 ## Upstream Acceptance Fixtures vs Synthetic Unit Fixture
 

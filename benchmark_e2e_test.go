@@ -1762,7 +1762,12 @@ func TestHarbor024ConformanceAndMismatchBlocksPlan(t *testing.T) {
 	defaultImg := catDoc.Environments[envIDs[0]].ImageID
 	var matrixBuf strings.Builder
 	for _, eid := range envIDs {
-		fmt.Fprintf(&matrixBuf, "\n[benchmark.matrix.%s.portable]\nimage_id = %q\n", eid, catDoc.Environments[eid].ImageID)
+		// Exercise the live solver-only override through check and both plan paths.
+		image, user := catDoc.Environments[eid].ImageID, "1005:1006"
+		if image == "sha256:ec549e97721e364de2e4b4da93b1dbacd467c1402c38704501c15ea9d059c9cc" {
+			image, user = "sha256:"+strings.Repeat("b", 64), "agent"
+		}
+		fmt.Fprintf(&matrixBuf, "\n[benchmark.matrix.%s.portable.solver]\nimage_id = %q\nuser = %q\n", eid, image, user)
 	}
 
 	code, _, _, stderr = runHBHostJSON(t, hbBin, workDir, baseEnv, "prepare", "--local", "--apply", "--model", "harbor-mock")
@@ -2001,6 +2006,46 @@ func verifyHarborDeliberateMismatchesBlockPlan(
 	}
 }
 
+// A named account is part of the task contract. Only its solver image may
+// have an explicitly pinned, host-aligned variant; never replace the grader.
+type harborBindProfile struct {
+	Base   string `json:"base_image"`
+	Solver string `json:"solver_image"`
+	Owner  string `json:"owner"`
+}
+
+func (p harborBindProfile) resolve(image, user, owner string) (string, string, error) {
+	if user == "" {
+		return image, owner, nil
+	}
+	if user != "agent" {
+		return "", "", fmt.Errorf("unexpected Harbor user %q", user)
+	}
+	if p == (harborBindProfile{}) {
+		return image, user, nil
+	}
+	if p.Base != image || p.Owner != owner || !benchmark.IsLockedImageID(p.Solver) {
+		return "", "", fmt.Errorf("Harbor solver binding does not match the approved base or host identity")
+	}
+	return p.Solver, user, nil
+}
+
+func TestHarborBindProfile(t *testing.T) {
+	base, variant := "sha256:"+strings.Repeat("a", 64), "sha256:"+strings.Repeat("b", 64)
+	p := harborBindProfile{base, variant, "1005:1006"}
+	for _, tc := range []struct{ user, wantImage, wantUser string }{{"", base, p.Owner}, {"agent", variant, "agent"}} {
+		image, user, err := p.resolve(base, tc.user, p.Owner)
+		if err != nil || image != tc.wantImage || user != tc.wantUser {
+			t.Fatalf("%+v: got %s %s %v", tc, image, user, err)
+		}
+	}
+	for _, bad := range []harborBindProfile{{variant, variant, p.Owner}, {base, "latest", p.Owner}, {base, variant, "1:2"}} {
+		if _, _, err := bad.resolve(base, "agent", p.Owner); err == nil {
+			t.Fatalf("accepted invalid binding %+v", bad)
+		}
+	}
+}
+
 func TestHarborContainer(t *testing.T) {
 	if os.Getenv("HB_TEST_DOCKER") == "" {
 		t.Skip("HB_TEST_DOCKER not set")
@@ -2023,6 +2068,20 @@ func TestHarborContainer(t *testing.T) {
 	// input lock; acceptance never rewrites the lock. Prepare/lock images
 	// separately with tools/prepare_harbor_images.py.
 	lockPath := filepath.Join(workDir, "dataset/images.lock.json")
+	owner := liveDockerBindUser(t)
+	var binding harborBindProfile
+	if path := os.Getenv("HB_TEST_HARBOR_BINDING"); path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil || json.Unmarshal(raw, &binding) != nil || binding == (harborBindProfile{}) {
+			t.Fatalf("invalid Harbor solver binding: %s", path)
+		}
+		if !benchmark.IsLockedImageID(binding.Solver) {
+			t.Fatal("Harbor solver binding requires an immutable image ID")
+		}
+		if got, err := inspectLiveDockerImage(binding.Solver); err != nil || got != binding.Solver {
+			t.Fatalf("approved solver image unavailable: %v", err)
+		}
+	}
 	firstImgID, err := verifyApprovedHarborImageLock(lockPath, inspectLiveDockerImage)
 	if err != nil {
 		t.Fatal(err)
@@ -2092,6 +2151,7 @@ func TestHarborContainer(t *testing.T) {
 	var catDoc struct {
 		Environments map[string]struct {
 			ImageID string `json:"image_id"`
+			User    string `json:"user"`
 		} `json:"environments"`
 	}
 	if err := json.Unmarshal(catRaw, &catDoc); err != nil {
@@ -2099,7 +2159,12 @@ func TestHarborContainer(t *testing.T) {
 	}
 	var matBuf strings.Builder
 	for eid, ev := range catDoc.Environments {
-		fmt.Fprintf(&matBuf, "\n[benchmark.matrix.%s.portable]\nimage_id = %q\n", eid, ev.ImageID)
+		image, user, err := binding.resolve(ev.ImageID, ev.User, owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("solver %s: base=%s image=%s user=%s", eid, ev.ImageID, image, user)
+		fmt.Fprintf(&matBuf, "\n[benchmark.matrix.%s.portable.solver]\nimage_id = %q\nuser = %q\n", eid, image, user)
 	}
 
 	writeCLIBenchFile(t, filepath.Join(workDir, "harness/PROMPT.md"), "STOCK\n", 0o600)
@@ -2157,12 +2222,20 @@ requests = 10
 	}
 	code, runObj, _, stderr := runHBHostJSON(t, hbBin, workDir, env, "--state", "states/harbor-cmp", "compare", "run", "--spec", "comparisons.toml", "--accept-plan", prevObj["plan_id"].(string))
 	if code != 0 || runObj["ready"] != true {
+		// t.TempDir is removed even on failure. Preserve only bounded diagnostics
+		// from this test's public fixtures and mock gateway, never the run env.
+		logs, _ := filepath.Glob(filepath.Join(workDir, "states/harbor-cmp/compare/runs/*/run.stderr"))
+		for _, log := range logs {
+			if raw, err := os.ReadFile(log); err == nil && len(raw) > 0 {
+				t.Logf("%s stderr: %q", filepath.Base(filepath.Dir(log)), raw[max(0, len(raw)-1200):])
+			}
+		}
 		t.Fatalf("harbor compare run failed: code=%d obj=%v stderr=%s", code, runObj, stderr)
 	}
-	verifyHarborPairs(t, workDir, lockPath, runObj["report"])
+	verifyHarborPairs(t, workDir, lockPath, binding, runObj["report"])
 }
 
-func verifyHarborPairs(t *testing.T, root, lockPath string, report any) {
+func verifyHarborPairs(t *testing.T, root, lockPath string, binding harborBindProfile, report any) {
 	t.Helper()
 	var rep exam.Report
 	data, err := json.Marshal(report)
@@ -2234,10 +2307,17 @@ func verifyHarborPairs(t *testing.T, root, lockPath string, report any) {
 		if pin.Verifier == "" {
 			pin.Verifier = pin.Solver
 		}
+		wantUser := liveDockerBindUser(t)
+		if rec.Task == "hello-user" {
+			pin.Solver, wantUser, err = binding.resolve(pin.Solver, "agent", wantUser)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
 		if !execution.Started || execution.ExitCode == nil || *execution.ExitCode != 0 || execution.Backend != "docker" || pin.Solver == "" || execution.Spec.ImageID != pin.Solver || g.Execution == nil || g.Execution.ImageID != pin.Verifier {
 			t.Fatalf("%s: unexpected runtime: solver=%+v verifier=%+v pins=%+v", key, execution, g.Execution, pin)
 		}
-		if rec.Task == "hello-workdir" && execution.Spec.WorkDir != "/custom-workdir" || rec.Task == "hello-user" && execution.User != "agent" {
+		if rec.Task == "hello-workdir" && execution.Spec.WorkDir != "/custom-workdir" || execution.User != wantUser {
 			t.Fatalf("%s: ignored task environment: %+v", key, execution.Spec)
 		}
 		t.Logf("%s: score=%g solver=%s verifier=%s", key, score, pin.Solver, pin.Verifier)
