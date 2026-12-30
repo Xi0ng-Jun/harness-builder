@@ -37,6 +37,10 @@
 
 此外，动态准备脚本（`commands.prepare`）和宿主机等价性对拍（`bench check --conformance all` 调用 `commands.oracle`）在宿主直接执行外部程序时，也必须显式传入 `--allow-dynamic`（针对 `prepare`）并设置 `HB_TRUSTED_NATIVE=1`。
 
+**Docker Solver 启动预检**：准备好本地站点与镜像后，运行 `hb-host bench check --project . --probe-solver portable`（将 `portable` 换成实际产品 ID）。每个任务环境只启动一次，使用矩阵解析后的镜像、用户、工作目录、环境变量、挂载和容器入口。入口必须将参数传递给 `_bridge`。探针检查非 root 身份、工作区和临时目录写入、子进程启动标记及到本地 Unix socket 的回环请求。它使用空白工作区、模拟输入，不加载真实产品配置、不运行 Agent、不调用模型。命令会实际运行镜像入口和项目声明的挂载，仅对已审查配置显式启用；`plan` 不启动容器。
+
+`SOLVER_PROBE_FAILED` 会按环境列出失败。私有 `0700` 挂载要求容器用户能够访问宿主文件；脚本入口需要该用户可读且可执行。预检不重写镜像或授权，不替代正式运行和判分等价性证明。可追加 `--conformance all`，预检失败时不会开始判分。
+
 ### 2.2 判分来源（`source`）× 等价性证明（`conformance`）
 
 HB 将“判分器来源声明”与“实测等价性证据”严格分离，构成 `3 × 4` 证据矩阵：
@@ -68,7 +72,7 @@ HB 将“判分器来源声明”与“实测等价性证据”严格分离，�
 | `hb-host plan`（不含 `--test`） | **0（严格禁止）** | **0（严格禁止）** | 纯只读预览 |
 | `hb-host bench prepare` | **0（严格禁止）** | 静态目录为 0；声明 `prepare` 时需 `--allow-dynamic` | 仅原子写入新 `--out` 目录 |
 | `hb-host bench lock-images` | **0（严格禁止）** | **0（严格禁止）** | 预览只读；`--apply` 写入锁定的 `image_id` 与 `platform` |
-| `hb-host bench check` | **0（严格禁止）** | 运行 `score`（`--conformance all` 时双路运行 `score` + `oracle`；推荐带 `--project DIR` 绑定项目 Verifier 环境） | 仅写 `0700` `proofs/` 与可选 `--out` |
+| `hb-host bench check` | **0（严格禁止）** | 默认检查已有证明；`--conformance all` 双路运行 `score` + `oracle`，`--probe-solver PRODUCT` 显式试启动 Docker 容器 | `0700` `proofs/`、可选 `--out`、临时探针目录 |
 | `hb-host plan --test` / `optimize --test` | **0（严格禁止）** | 仅通过正式 Verifier 路径校验样本（`reference`/`wrong`/`nop`/`replay`） | 写 `task-check/` 验题缓存 |
 | `hb-host compare plan` | **0（严格禁止）** | **0（严格禁止）** | 纯只读计算确定性 `schedule.json` 摘要与总预算上限 |
 | `hb-host bench rescore` | **0（不启动网关/Solver/Developer）** | 预览为 0；`--accept-plan` 后仅对已封存提交幂等调用 `score` | 源状态 100% 只读，新审计账本写入 `--out` |

@@ -767,7 +767,7 @@ func (ps *PairedSitting) prepareOneArm(ctx context.Context, pack *benchmark.Pack
 		vars["HB_NO_MODEL"] = "1"
 	}
 	timeout := time.Duration(runSeconds * float64(time.Second))
-	pa.spec, pa.markerHost, err = rt.buildSolverExecSpec(ctx, pack, profile, solver, runDir, runUID, vars, pa.lease, leaseDir, pa.workDir, logsDir, publicDir, pa.scratchDir, pa.binDir, pa.instrFile, pa.outFile, pa.errFile, timeout)
+	pa.spec, pa.markerHost, err = rt.buildSolverExecSpec(ctx, pack, profile, solver, runDir, runUID, vars, pa.lease.Path(), leaseDir, pa.workDir, logsDir, publicDir, pa.scratchDir, pa.binDir, pa.instrFile, pa.outFile, pa.errFile, timeout)
 	if err != nil {
 		return nil, err
 	}

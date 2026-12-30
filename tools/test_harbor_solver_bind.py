@@ -1,4 +1,6 @@
 import os
+import io
+import tarfile
 from pathlib import Path
 import tempfile
 import unittest
@@ -12,6 +14,24 @@ GROUP = "root:x:0:\nagent:x:1001:\n"
 
 
 class SolverBindTest(unittest.TestCase):
+    def test_entrypoint_repair_requires_exact_regular_file(self):
+        raw = (bind.SOURCE / "environment-env-single/environment/entrypoint.sh").read_bytes()
+        for mode, data, kind, expected in [(0o711, raw, tarfile.REGTYPE, True),
+                                           (0o755, raw, tarfile.REGTYPE, False),
+                                           (0o700, raw + b"x", tarfile.REGTYPE, None),
+                                           (0o711, raw, tarfile.SYMTYPE, None)]:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w") as tar:
+                item = tarfile.TarInfo("harbor-env-test-entrypoint")
+                item.mode, item.type, item.size = mode, kind, len(data)
+                tar.addfile(item, io.BytesIO(data))
+            with self.subTest(mode=mode, kind=kind):
+                if expected is None:
+                    with self.assertRaises(ValueError):
+                        bind.check_entrypoint(buf.getvalue())
+                else:
+                    self.assertEqual(bind.check_entrypoint(buf.getvalue()), expected)
+
     def test_only_numeric_agent_fields_change(self):
         self.assertEqual(bind.align_accounts(PASSWD, GROUP, 1005, 1006),
                          (PASSWD.replace("1001:1001", "1005:1006"), GROUP.replace("1001", "1006")))

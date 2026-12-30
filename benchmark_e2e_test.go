@@ -1479,6 +1479,9 @@ pool = "pool-live"
 
 	// Pure Docker roles must run without host trust.
 	runEnv := []string{"HB_TRUSTED_NATIVE=0"}
+	if live {
+		checkDockerSolverProbe(t, hbBin, workDir, runEnv, "script-b", 1)
+	}
 	code, prevObj, _, stderr := runHBHostJSON(t, hbBin, workDir, runEnv,
 		"--state", "states/live-docker", "compare", "plan", "--spec", "comparisons.toml")
 	if code != 0 || prevObj["ready"] != true {
@@ -1768,6 +1771,11 @@ func TestHarbor024ConformanceAndMismatchBlocksPlan(t *testing.T) {
 			image, user = "sha256:"+strings.Repeat("b", 64), "agent"
 		}
 		fmt.Fprintf(&matrixBuf, "\n[benchmark.matrix.%s.portable.solver]\nimage_id = %q\nuser = %q\n", eid, image, user)
+		if image == "sha256:224e955b8b8675578e5e77dde6f5b712d934e1523f79e16d72d67664dbb557b4" {
+			path := filepath.Join(t.TempDir(), harborStartupSHA)
+			copyBenchExampleTree(t, filepath.Join(repoRoot, "adapters/harbor/testdata/upstream/environment-env-single/environment/entrypoint.sh"), path)
+			fmt.Fprintf(&matrixBuf, "mounts = [{source = %q, target = %q, read_only = true}]\n", path, harborStartupPath)
+		}
 	}
 
 	code, _, _, stderr = runHBHostJSON(t, hbBin, workDir, baseEnv, "prepare", "--local", "--apply", "--model", "harbor-mock")
@@ -1818,6 +1826,14 @@ requests = 10
 `, adapterPath, packPath, matrixBuf.String(), extraBench, defaultImg)
 	}
 	writeCLIBenchFile(t, filepath.Join(workDir, "project.toml"), makeProjTOML("adapters/harbor", "packs/upstream", ""), 0o600)
+	// An unavailable daemon must fail all four profiles before any grading or proof.
+	noDocker := t.TempDir()
+	writeCLIBenchFile(t, filepath.Join(noDocker, "docker"), "#!/bin/sh\nexit 1\n", 0700)
+	probeEnv := append([]string{"PATH=" + noDocker + ":" + basePath}, baseEnv[1:]...)
+	code, failedProbe, _, _ := runHBHostJSON(t, hbBin, workDir, probeEnv, "bench", "check", "--project", ".", "--probe-solver", "portable", "--conformance", "all")
+	if code == 0 || !strings.Contains(fmt.Sprint(failedProbe), "SOLVER_PROBE_FAILED") || strings.Count(fmt.Sprint(failedProbe), "environment=") != 4 {
+		t.Fatalf("expected four failed Docker probes: %v", failedProbe)
+	}
 
 	// 2. Before conformance check, source = "adapted" MUST block compare plan with CONFORMANCE_REQUIRED.
 	code, cmpBlocked, _, _ := runHBHostJSON(t, hbBin, workDir, baseEnv, "--state", "states/cmp-pre", "compare", "plan", "--spec", "comparisons.toml")
@@ -2006,12 +2022,26 @@ func verifyHarborDeliberateMismatchesBlockPlan(
 	}
 }
 
+func checkDockerSolverProbe(t *testing.T, bin, dir string, env []string, product string, count int) {
+	t.Helper()
+	code, obj, _, stderr := runHBHostJSON(t, bin, dir, env, "bench", "check", "--project", ".", "--probe-solver", product)
+	probe, _ := obj["solver_probe"].(map[string]any)
+	if code != 0 || obj["ready"] != true || probe["status"] != "passed" || probe["product"] != product || probe["environments"] != json.Number(fmt.Sprint(count)) {
+		t.Fatalf("Docker solver startup probe failed: code=%d obj=%v stderr=%s", code, obj, stderr)
+	}
+	t.Logf("Docker solver startup: %v", probe)
+}
+
+const harborStartupPath = "/usr/local/bin/harbor-env-test-entrypoint"
+const harborStartupSHA = "38296cc29ab4abac6b971ceae3717bb1e9b7b3f644ff1230bfa8b04abdbf4421"
+
 // A named account is part of the task contract. Only its solver image may
 // have an explicitly pinned, host-aligned variant; never replace the grader.
 type harborBindProfile struct {
-	Base   string `json:"base_image"`
-	Solver string `json:"solver_image"`
-	Owner  string `json:"owner"`
+	Base         string `json:"base_image"`
+	Solver       string `json:"solver_image"`
+	Owner        string `json:"owner"`
+	StartupImage string `json:"startup_image"`
 }
 
 func (p harborBindProfile) resolve(image, user, owner string) (string, string, error) {
@@ -2032,14 +2062,14 @@ func (p harborBindProfile) resolve(image, user, owner string) (string, string, e
 
 func TestHarborBindProfile(t *testing.T) {
 	base, variant := "sha256:"+strings.Repeat("a", 64), "sha256:"+strings.Repeat("b", 64)
-	p := harborBindProfile{base, variant, "1005:1006"}
+	p := harborBindProfile{base, variant, "1005:1006", ""}
 	for _, tc := range []struct{ user, wantImage, wantUser string }{{"", base, p.Owner}, {"agent", variant, "agent"}} {
 		image, user, err := p.resolve(base, tc.user, p.Owner)
 		if err != nil || image != tc.wantImage || user != tc.wantUser {
 			t.Fatalf("%+v: got %s %s %v", tc, image, user, err)
 		}
 	}
-	for _, bad := range []harborBindProfile{{variant, variant, p.Owner}, {base, "latest", p.Owner}, {base, variant, "1:2"}} {
+	for _, bad := range []harborBindProfile{{variant, variant, p.Owner, ""}, {base, "latest", p.Owner, ""}, {base, variant, "1:2", ""}} {
 		if _, _, err := bad.resolve(base, "agent", p.Owner); err == nil {
 			t.Fatalf("accepted invalid binding %+v", bad)
 		}
@@ -2133,12 +2163,6 @@ func TestHarborContainer(t *testing.T) {
 	if code != 0 || prepObj["ready"] != true {
 		t.Fatalf("harbor bench prepare failed (code=%d): obj=%v stderr=%s", code, prepObj, stderr)
 	}
-	code, chkObj, _, stderr := runHBHostJSON(t, hbBin, workDir, env,
-		"bench", "check", "--pack", "packs/harbor", "--conformance", "all")
-	if code != 0 || chkObj["ready"] != true || chkObj["conformance"] != "verified" {
-		t.Fatalf("harbor bench check failed (code=%d): obj=%v stderr=%s", code, chkObj, stderr)
-	}
-
 	code, _, _, stderr = runHBHostJSON(t, hbBin, workDir, env, "prepare", "--local", "--apply", "--model", "harbor-mock")
 	if code != 0 {
 		t.Fatalf("harbor site prepare failed: %s", stderr)
@@ -2150,14 +2174,16 @@ func TestHarborContainer(t *testing.T) {
 	}
 	var catDoc struct {
 		Environments map[string]struct {
-			ImageID string `json:"image_id"`
-			User    string `json:"user"`
+			ImageID string   `json:"image_id"`
+			User    string   `json:"user"`
+			Entry   []string `json:"entrypoint"`
 		} `json:"environments"`
 	}
 	if err := json.Unmarshal(catRaw, &catDoc); err != nil {
 		t.Fatal(err)
 	}
 	var matBuf strings.Builder
+	startupMounted := false
 	for eid, ev := range catDoc.Environments {
 		image, user, err := binding.resolve(ev.ImageID, ev.User, owner)
 		if err != nil {
@@ -2165,6 +2191,18 @@ func TestHarborContainer(t *testing.T) {
 		}
 		t.Logf("solver %s: base=%s image=%s user=%s", eid, ev.ImageID, image, user)
 		fmt.Fprintf(&matBuf, "\n[benchmark.matrix.%s.portable.solver]\nimage_id = %q\nuser = %q\n", eid, image, user)
+		if binding.StartupImage != "" && binding.StartupImage == ev.ImageID {
+			path := filepath.Join(filepath.Dir(os.Getenv("HB_TEST_HARBOR_BINDING")), harborStartupSHA)
+			info, err := os.Lstat(path)
+			if startupMounted || len(ev.Entry) != 1 || ev.Entry[0] != harborStartupPath || user != owner || err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0500 || sha256RegularFile(t, path) != harborStartupSHA {
+				t.Fatal("unexpected Harbor solver entrypoint binding")
+			}
+			fmt.Fprintf(&matBuf, "mounts = [{source = %q, target = %q, read_only = true}]\n", path, harborStartupPath)
+			startupMounted = true
+		}
+	}
+	if binding.StartupImage != "" && !startupMounted {
+		t.Fatal("unmatched Harbor startup image")
 	}
 
 	writeCLIBenchFile(t, filepath.Join(workDir, "harness/PROMPT.md"), "STOCK\n", 0o600)
@@ -2210,6 +2248,12 @@ enter_seconds = 60
 requests = 10
 `, matBuf.String(), firstImgID, firstImgID), 0o600)
 
+	checkDockerSolverProbe(t, hbBin, workDir, env, "portable", 4)
+	code, chkObj, _, stderr := runHBHostJSON(t, hbBin, workDir, env,
+		"bench", "check", "--pack", "packs/harbor", "--conformance", "all")
+	if code != 0 || chkObj["ready"] != true || chkObj["conformance"] != "verified" {
+		t.Fatalf("harbor bench check failed (code=%d): obj=%v stderr=%s", code, chkObj, stderr)
+	}
 	// Re-run bench check --project . so ProofKey binds the project's matrix & verifier options.
 	code, chkProj, _, stderr := runHBHostJSON(t, hbBin, workDir, env,
 		"bench", "check", "--project", ".", "--pack", "packs/harbor", "--conformance", "all")
@@ -2300,10 +2344,34 @@ func verifyHarborPairs(t *testing.T, root, lockPath string, binding harborBindPr
 			Started  bool   `json:"agent_started"`
 			ExitCode *int   `json:"exit_code"`
 			User     string `json:"container_user"`
-			Spec     struct{ ImageID, WorkDir string }
+			Spec     struct {
+				ImageID, WorkDir string
+				Argv             []string
+				Mounts           []struct {
+					Source, Target string
+					ReadOnly       bool
+				}
+			}
 		}
 		read(filepath.Join(dir, "execution.json"), &execution)
 		pin := lock.Images[rec.Task]
+		if rec.Task == "environment-env-single" {
+			if len(execution.Spec.Argv) == 0 || execution.Spec.Argv[0] != harborStartupPath {
+				t.Fatal("startup script bypassed")
+			}
+			mounted := false
+			for _, m := range execution.Spec.Mounts {
+				if m.Target == harborStartupPath {
+					if !m.ReadOnly || sha256RegularFile(t, m.Source) != harborStartupSHA {
+						t.Fatal("startup mount drift")
+					}
+					mounted = true
+				}
+			}
+			if mounted != (binding.StartupImage == pin.Solver) {
+				t.Fatal("startup binding not honored")
+			}
+		}
 		if pin.Verifier == "" {
 			pin.Verifier = pin.Solver
 		}

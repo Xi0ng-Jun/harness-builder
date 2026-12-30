@@ -803,6 +803,42 @@ sys.exit(64)
 	return rig
 }
 
+func TestDockerSolverProbe(t *testing.T) {
+	if os.Geteuid() == 0 || os.Getegid() == 0 {
+		t.Skip("simulated container runs as host user")
+	}
+	p := buildBenchTestProject(t, t.TempDir(), "http://127.0.0.1:1", "").Project
+	if _, err := ProbeDockerSolver(context.Background(), p, "portable"); err == nil {
+		t.Fatal("native solver accepted")
+	}
+	img := "sha256:" + strings.Repeat("3", 64)
+	rig := installStatefulExpFakeDocker(t, map[string]fakeExpDockerImage{img: {ID: img}})
+	t.Setenv("PATH", rig.binDir+":"+os.Getenv("PATH"))
+	cfg := p.Runtime.Solver
+	cfg.Backend, cfg.ImageID, cfg.User, cfg.WorkDir = "docker", img, "1005:1006", "/custom"
+	cfg.Env = map[string]string{"STARTUP": "ok"}
+	for _, tc := range []struct{ wrapper, want string }{
+		{`test "$STARTUP" = ok && exec "$@"`, ""},
+		{`echo 'secret-diagnostic: Permission denied' >&2; exit 2`, "permission denied"},
+		{`exit 0`, "no bridge marker"},
+	} {
+		cfg.Entrypoint = []string{"/bin/sh", "-c", tc.wrapper, "probe"}
+		n, err := ProbeDockerSolver(context.Background(), p, "portable")
+		if n != 1 || tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "secret-diagnostic")) {
+			t.Fatalf("%q: count=%d err=%v", tc.wrapper, n, err)
+		}
+	}
+	calls := rig.records(t)
+	if len(calls) != 3 {
+		t.Fatalf("expected one probe per environment per invocation, got %d", len(calls))
+	}
+	for _, call := range calls {
+		if call.User != cfg.User || call.WorkDir != cfg.WorkDir || call.Env["HB_MODEL_KEY"] != "" || call.Env["HB_NO_MODEL"] != "1" {
+			t.Fatalf("unexpected probe: %+v", call)
+		}
+	}
+}
+
 func TestDockerSolverMatrixProfilesAndPostApprovalTagDrift(t *testing.T) {
 	imgShared := "sha256:" + strings.Repeat("1", 64)
 	imgProdB := "sha256:" + strings.Repeat("2", 64)

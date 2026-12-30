@@ -36,7 +36,7 @@ mkdir "$tmp/home"
 # Limit the worker approval to an isolated adapter copy for this run.
 mkdir -p "$out/run/adapters" "$out/run/tools"
 cp -R adapters/harbor "$out/run/adapters/"
-cp tools/diagnose_harbor.py tools/harbor_solver_bind.py "$out/run/tools/"
+cp tools/diagnose_harbor.py tools/harbor_solver_bind.py tools/prepare_harbor_images.py "$out/run/tools/"
 cd "$out/run"
 runner=(env -i PATH="$(dirname -- "$py"):$PATH" HOME="$tmp/home" TMPDIR="$tmp"
         LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 GOMAXPROCS=2 HARBOR_PYTHON="$py" nice -n 15)

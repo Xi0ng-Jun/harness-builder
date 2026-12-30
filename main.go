@@ -300,6 +300,9 @@ func run(args []string) error {
 }
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "_solver-probe" {
+		os.Exit(experiment.SolverProbeChild(os.Args[2]))
+	}
 	if code, handled := bridgeCLI(os.Args[1:]); handled {
 		os.Exit(code)
 	}

@@ -54,6 +54,7 @@ type benchAttemptCtx struct {
 // Concurrent arms in a multi-product comparison each hold their own spec so
 // Plan.Project.Agent is never mutated.
 type benchmarkSolverSpec struct {
+	startupProbe   bool
 	ProductID      string   `json:"product_id"`
 	BaseProduct    string   `json:"base_product"`
 	Model          string   `json:"model"`
@@ -594,7 +595,7 @@ func (r *Runtime) benchmarkRunSolver(ctx context.Context, pack *benchmark.Pack, 
 		return nil, err
 	}
 
-	spec, markerHost, err := r.buildSolverExecSpec(ctx, pack, profile, solverSpec, dir, actx.runUID, vars, lease, leaseDir, workDir, logsDir, publicDir, scratchDir, binDir, instrIn, outFile, errFile, timeout)
+	spec, markerHost, err := r.buildSolverExecSpec(ctx, pack, profile, solverSpec, dir, actx.runUID, vars, lease.Path(), leaseDir, workDir, logsDir, publicDir, scratchDir, binDir, instrIn, outFile, errFile, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -618,7 +619,7 @@ func (r *Runtime) benchmarkRunSolver(ctx context.Context, pack *benchmark.Pack, 
 
 func (r *Runtime) buildSolverExecSpec(
 	ctx context.Context, pack *benchmark.Pack, profile benchmark.ExecutionProfile, solverSpec *benchmarkSolverSpec, dir, runUID string,
-	vars map[string]string, lease *gateway.Lease, leaseDir, workDir, logsDir, publicDir, scratchDir, binDir string,
+	vars map[string]string, socket, leaseDir, workDir, logsDir, publicDir, scratchDir, binDir string,
 	stdin io.Reader, stdout, stderr io.Writer, timeout time.Duration,
 ) (executor.Spec, string, error) {
 	_ = ctx
@@ -634,7 +635,7 @@ func (r *Runtime) buildSolverExecSpec(
 	targetHome := filepath.Join(scratchDir, "home")
 	targetTmp := filepath.Join(scratchDir, "tmp")
 	targetBin := binDir
-	targetSock := lease.Path()
+	targetSock := socket
 	targetMarker := markerHost
 	targetRuntime := solverSpec.RuntimeDir
 	targetConfig := solverSpec.ConfigPath
@@ -756,6 +757,9 @@ func (r *Runtime) buildSolverExecSpec(
 	innerArgv, extraEnv, err := buildSolverInnerArgv(solverSpecForArgv, pack, harnessHost, publicDir, targetHarness, targetPublic, targetRuntime, targetConfig, targetInstr, targetHostExe, vars["HB_MODEL_KEY"])
 	if err != nil {
 		return executor.Spec{}, "", err
+	}
+	if solverSpec.startupProbe {
+		innerArgv = []string{targetHostExe, "_solver-probe", targetWork}
 	}
 	fixedEnv = append(fixedEnv, extraEnv...)
 	env := mergeExecutionEnv(profile, targetBin, hostPath, fixedEnv)
@@ -1959,6 +1963,11 @@ func DispatchBenchmarkHelperCLI(arg0 string, args []string) (int, bool) {
 		return 0, false
 	}
 	switch args[0] {
+	case "_solver-probe":
+		if len(args) != 2 {
+			return 2, true
+		}
+		return SolverProbeChild(args[1]), true
 	case "_bridge":
 		return RunBenchmarkBridge(args[1:], os.Stderr), true
 	case "_benchmark-solver":

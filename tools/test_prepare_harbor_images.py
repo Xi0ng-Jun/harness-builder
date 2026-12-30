@@ -15,6 +15,27 @@ from tools import prepare_harbor_images as images
 class HarborImageInspection(unittest.TestCase):
     image = {"Id": "sha256:" + "a" * 64, "Os": "linux", "Architecture": "amd64"}
 
+    def test_private_extraction_does_not_change_upstream_build_modes(self):
+        src = Path(__file__).resolve().parents[1] / "adapters/harbor/testdata/upstream/environment-env-single/environment"
+        with tempfile.TemporaryDirectory() as tmp:
+            context = shutil.copytree(src, Path(tmp) / "environment")
+            script = context / "entrypoint.sh"
+            script.chmod(0o700)
+
+            def build(cmd, **kwargs):
+                staged = Path(cmd[-1]) / "entrypoint.sh"
+                self.assertEqual(staged.stat().st_mode & 0o777, 0o755)
+                self.assertEqual(staged.read_bytes(), script.read_bytes())
+                self.assertEqual(script.stat().st_mode & 0o777, 0o700)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(subprocess, "run", side_effect=build) as run:
+                images.build_image("docker", "example", context / "Dockerfile", False)
+                script.write_text("changed")
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                    images.build_image("docker", "example", context / "Dockerfile", False)
+                run.assert_called_once()
+
     def test_optional_variant(self):
         for fields, platform in [
             ({}, "linux/amd64"),

@@ -28,6 +28,8 @@ from pathlib import Path
 
 SHA256_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 WORKER_VERIFIER_SHA256 = "ebb0e01607d82b2de1fab059f6603e1b1c09786b2093ae8e7d362681ab9a0413"
+STARTUP_DOCKERFILE_SHA256 = "da848742cf1e9225a223def27d46817135628bd2e81b0a6801d457b846d8d2e1"
+STARTUP_SCRIPT_SHA256 = "38296cc29ab4abac6b971ceae3717bb1e9b7b3f644ff1230bfa8b04abdbf4421"
 
 
 def fail(msg: str) -> "None":
@@ -100,6 +102,22 @@ def load_lock(path: Path) -> dict[str, dict]:
 def build_image(docker: str, tag: str, dockerfile: Path, no_build: bool, *, offline: bool = False) -> None:
     if no_build:
         return
+    # A private tar extraction can turn Git 100755 into 0700. The upstream
+    # chmod +x restores execute, not read access for a non-owner interpreter.
+    if sha256_file(dockerfile) == STARTUP_DOCKERFILE_SHA256:
+        script = dockerfile.parent / "entrypoint.sh"
+        if script.is_symlink() or not script.is_file() or sha256_file(script) != STARTUP_SCRIPT_SHA256:
+            fail("unexpected upstream entrypoint.sh; check the source digest")
+        with tempfile.TemporaryDirectory(prefix="hb-startup-") as tmp:
+            context = Path(tmp)
+            shutil.copyfile(dockerfile, context / "Dockerfile")
+            shutil.copyfile(script, context / script.name)
+            (context / script.name).chmod(0o755)
+            return run_build(docker, tag, context / "Dockerfile", offline)
+    run_build(docker, tag, dockerfile, offline)
+
+
+def run_build(docker: str, tag: str, dockerfile: Path, offline: bool) -> None:
     cmd = [docker, "build"]
     if offline:
         cmd.append("--network=none")

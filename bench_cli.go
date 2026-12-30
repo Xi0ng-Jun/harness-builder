@@ -100,7 +100,7 @@ dispatch:
 	case "prepare":
 		return runBenchPrepare(ctx, sub[1:], jsonMode), true
 	case "check":
-		return runBenchCheck(ctx, sub[1:], jsonMode), true
+		return runBenchCheck(ctx, sub[1:], siteGiven, jsonMode), true
 	case "lock-images":
 		return runBenchLockImages(ctx, sub[1:], jsonMode), true
 	case "rescore":
@@ -235,14 +235,15 @@ func runBenchPrepare(ctx context.Context, args []string, jsonMode bool) int {
 	return benchEmit(jsonMode, data, text, 0)
 }
 
-func runBenchCheck(ctx context.Context, args []string, jsonMode bool) int {
+func runBenchCheck(ctx context.Context, args []string, siteGiven string, jsonMode bool) int {
 	const stage = "bench_check"
-	const usage = "USAGE_ERROR: Use bench check --pack DIR [--project DIR] [--conformance all|none] [--sample FILE] [--allow-dynamic]."
+	const usage = "USAGE_ERROR: Use bench check --pack DIR [--project DIR [--probe-solver PRODUCT]] [--conformance all|none] [--sample FILE] [--allow-dynamic]."
 	fs := flag.NewFlagSet("bench check", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	packArg := fs.String("pack", "", "sealed pack directory")
 	projectArg := fs.String("project", "", "benchmark project directory or project.toml")
 	conformanceMode := fs.String("conformance", "none", "conformance mode: all or none")
+	probe := fs.String("probe-solver", "", "exercise the Docker solver wrapper for this product, without model calls")
 	var sampleFiles multiStringFlag
 	fs.Var(&sampleFiles, "sample", "extra conformance sample JSON file")
 	allowDynamic := fs.Bool("allow-dynamic", false, "allow dynamic conformance scripts")
@@ -264,9 +265,11 @@ func runBenchCheck(ctx context.Context, args []string, jsonMode bool) int {
 	var benchCfg *benchmark.ProjectBenchmarkConfig
 	var rtCfg *benchmark.RuntimeConfig
 	var allSamples []benchmark.Sample
+	var projectRoot string
 
 	if strings.TrimSpace(*projectArg) != "" {
-		_, bCfg, rCfg, projSamples, projPackDir, err := project.LoadBenchmarkConfigOnly(*projectArg)
+		root, bCfg, rCfg, projSamples, projPackDir, err := project.LoadBenchmarkConfigOnly(*projectArg)
+		projectRoot = root
 		if err != nil {
 			return benchFail(jsonMode, stage, benchErrorCode(err, "BENCHMARK_CONFIG"), err.Error(), "resolve_issues", 1)
 		}
@@ -349,6 +352,30 @@ func runBenchCheck(ctx context.Context, args []string, jsonMode bool) int {
 		return benchFail(jsonMode, stage, benchErrorCode(err, "BENCHMARK_CONFIG"), err.Error(), "resolve_issues", 1)
 	}
 
+	var probed int
+	if *probe != "" {
+		if projectRoot == "" {
+			return benchFail(jsonMode, stage, "USAGE_ERROR", "--probe-solver requires --project DIR", "resolve_issues", 2)
+		}
+		p, err := project.Load(projectRoot, siteGiven)
+		if err != nil {
+			return benchFail(jsonMode, stage, "BENCHMARK_CONFIG", err.Error(), "resolve_issues", 1)
+		}
+		if p.Pack == nil || p.Pack.Root != pack.Root {
+			return benchFail(jsonMode, stage, "BENCHMARK_CONFIG", "solver probe requires the project's own pack", "resolve_issues", 1)
+		}
+		probed, err = experiment.ProbeDockerSolver(ctx, p, *probe)
+		if err != nil {
+			return benchFail(jsonMode, stage, "SOLVER_PROBE_FAILED", err.Error(), "resolve_issues", 1)
+		}
+	}
+	emit := func(data plan.Object, text string, code int) int {
+		if probed > 0 {
+			data["solver_probe"] = plan.Object{"product": *probe, "environments": probed, "status": "passed"}
+			text += fmt.Sprintf(" Docker solver %s: %d environments passed startup probe.", *probe, probed)
+		}
+		return benchEmit(jsonMode, data, text, code)
+	}
 	if *conformanceMode == "none" {
 		proofKey, err := benchmark.ProofKey(pack, confOpts)
 		if err != nil {
@@ -376,7 +403,7 @@ func runBenchCheck(ctx context.Context, args []string, jsonMode bool) int {
 			"next_action":    "plan",
 		}
 		text := fmt.Sprintf("Pack %s verified (scope=%s, conformance=%s, proof_key=%s).", pack.Lock.PackID, pack.Lock.Scope, status, proofKey)
-		return benchEmit(jsonMode, data, text, 0)
+		return emit(data, text, 0)
 	}
 
 	if verifierProfile.Backend == benchmark.BackendDocker {
@@ -466,7 +493,7 @@ func runBenchCheck(ctx context.Context, args []string, jsonMode bool) int {
 	}
 	text := fmt.Sprintf("Conformance %s for pack %s (covered %d/%d tasks, proof_key=%s).",
 		report.Status, pack.Lock.PackID, report.Coverage.Covered, report.Coverage.Total, report.ProofKey)
-	return benchEmit(jsonMode, data, text, exitCode)
+	return emit(data, text, exitCode)
 }
 
 func loadBenchSampleFiles(files []string) ([]benchmark.Sample, error) {
