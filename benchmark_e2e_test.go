@@ -35,6 +35,12 @@ func sha256RegularFile(t *testing.T, path string) string {
 
 func compileFixedHBHostBinary(t *testing.T) (string, string) {
 	t.Helper()
+	if fixed := os.Getenv("HB_ACCEPT_FIXED_HOST"); fixed != "" {
+		if !filepath.IsAbs(fixed) {
+			t.Fatal("HB_ACCEPT_FIXED_HOST must be absolute")
+		}
+		return fixed, sha256RegularFile(t, fixed)
+	}
 	repoRoot, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
