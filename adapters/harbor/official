@@ -96,6 +96,7 @@ import tempfile  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from docker_upload import upload_private  # noqa: E402
+from verifier_policy import worker_profile, worker_options, verify_worker_container  # noqa: E402
 
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -201,7 +202,9 @@ class OfflinePrebuiltDockerEnvironment(BaseEnvironment):
         session_id: str,
         trial_paths: TrialPaths,
         task_env_config: EnvironmentConfig,
+        worker: bool = False,
     ) -> None:
+        self._worker = worker
         self._docker_bin = docker_bin
         self._image_id = image_id
         self._platform = platform
@@ -348,6 +351,12 @@ class OfflinePrebuiltDockerEnvironment(BaseEnvironment):
             create_cmd.extend(["--workdir", str(eff_workdir)])
         if eff_user is not None and str(eff_user).strip():
             create_cmd.extend(["--user", str(eff_user).strip()])
+        if self._worker:
+            if merged_env or not self._staged_uploads or self._staged_uploads[-1][1:] != ("/tests", False):
+                raise RuntimeError("HARBOR_WORKER_POLICY: unexpected oracle uploads or environment")
+            tests = self._staged_uploads[-1][0]
+            artifacts = [(src, dst) for src, dst, _ in self._staged_uploads[:-1]]
+            create_cmd.extend(worker_options(tests, artifacts))
         for k, v in sorted(merged_env.items()):
             create_cmd.extend(["-e", f"{k}={v}"])
         create_cmd.extend([self._image_id, "/bin/sh", "-c", full_shell_cmd])
@@ -356,6 +365,8 @@ class OfflinePrebuiltDockerEnvironment(BaseEnvironment):
         if cproc.returncode != 0:
             raise RuntimeError(f"oracle docker create failed: {cproc.stderr.strip()}")
         self._cid = cproc.stdout.strip()
+        if self._worker:
+            verify_worker_container(self._docker_bin, self._cid, self._image_id)
 
         logs_seed = self._run_dir / "logs_seed" / "logs"
         (logs_seed / "verifier").mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -587,6 +598,8 @@ async def _run_oracle(req: dict[str, object]) -> dict[str, object]:
             session_id=f"{task_id}__oracle__verifier",
             trial_paths=trial_paths,
             task_env_config=ver_env_cfg,
+            worker=worker_profile(raw_task_dir / "task.toml", separate=mode == VerifierEnvironmentMode.SEPARATE,
+                                  image=ver_img_id),
         )
         await env.start(force_build=False)
         try:

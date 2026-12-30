@@ -2,15 +2,15 @@
 # Run from a prepared offline acceptance bundle. Never build or relock images.
 set -euo pipefail
 umask 077
-if [[ $# != 1 || $EUID == 0 || -n ${DOCKER_HOST:-}${DOCKER_CONTEXT:-} ]]; then
-    echo 'Usage: bash tools/run_harbor_live.sh APPROVED_RESULT_DIR (non-root, local Docker only)' >&2
+if [[ $# != 2 || ${2:-} != --allow-rewardkit-worker || $EUID == 0 || -n ${DOCKER_HOST:-}${DOCKER_CONTEXT:-} ]]; then
+    echo 'Usage: bash tools/run_harbor_live.sh APPROVED_RESULT_DIR --allow-rewardkit-worker (non-root, local Docker only)' >&2
     exit 2
 fi
 approved=$(realpath -e -- "$1")
 cd "$(dirname -- "$0")/.."
 bin=$PWD/tools/offline-docker
 py=$approved/venv/bin/python
-lock=adapters/harbor/testdata/upstream/images.lock.json
+lock=$PWD/adapters/harbor/testdata/upstream/images.lock.json
 [[ -x $py && -S /var/run/docker.sock && $(docker context show) == default ]]
 check_inputs() {
     sha256sum -c "$approved/lock.sha256" || return 1
@@ -33,10 +33,15 @@ finish() {
 trap finish EXIT
 tmp=$(mktemp -d "$(dirname -- "$PWD")/t-XXXXXX")
 mkdir "$tmp/home"
+# Limit the worker approval to an isolated adapter copy for this run.
+mkdir -p "$out/run/adapters" "$out/run/tools"
+cp -R adapters/harbor "$out/run/adapters/"
+cp tools/diagnose_harbor.py "$out/run/tools/"
+cd "$out/run"
 runner=(env -i PATH="$(dirname -- "$py"):$PATH" HOME="$tmp/home" TMPDIR="$tmp"
         LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 GOMAXPROCS=2 HARBOR_PYTHON="$py" nice -n 15)
 "${runner[@]}" "$py" -B -u tools/diagnose_harbor.py --approved-lock "$approved/images.lock.json" \
-    --out "$out/diag" 2>&1 | tee "$out/diagnostic.log"
+    --out "$out/diag" --allow-rewardkit-worker 2>&1 | tee "$out/diagnostic.log"
 echo '=== Live Harbor conformance and paired comparison ==='
 "${runner[@]}" env HB_ACCEPT_FIXED_HOST="$bin/hb-host" HB_TEST_DOCKER=1 "$bin/benchmark.test" \
     -test.v -test.count=1 -test.parallel=1 -test.timeout=30m -test.run '^TestHarborContainer$' \

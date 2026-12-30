@@ -413,6 +413,8 @@ def _cmd_create(args: list[str]) -> int:
     entrypoint_opt: str | None = None
     env_overrides: list[str] = []
     mounts: list[dict[str, object]] = []
+    cap_add: list[str] = []
+    security_opts: list[str] = []
 
     val_flags = {"--cpus", "--memory", "--pids-limit", "--security-opt", "--cap-drop", "--pull"}
     i = 0
@@ -473,6 +475,9 @@ def _cmd_create(args: list[str]) -> int:
                 "Destination": kv.get("dst", kv.get("target", "")),
                 "RW": "readonly" not in args[i + 1].split(","),
             })
+            i += 2
+        elif tok in ("--cap-add", "--security-opt") and i + 1 < len(args):
+            (cap_add if tok == "--cap-add" else security_opts).append(args[i + 1])
             i += 2
         elif tok in val_flags and i + 1 < len(args):
             i += 2
@@ -552,8 +557,10 @@ def _cmd_create(args: list[str]) -> int:
             "Env": [f"{k}={v}" for k, v in env_map.items()],
             "Image": image_ref,
         },
-        "HostConfig": {"NetworkMode": network, "CapDrop": ["ALL"] if "--cap-drop=ALL" in args[:i] or
-                       ("--cap-drop", "ALL") in zip(args[:i], args[1:i]) else []},
+        "HostConfig": {
+            "NetworkMode": network, "Privileged": False, "SecurityOpt": security_opts, "CapAdd": cap_add,
+            "CapDrop": ["ALL"] if "--cap-drop=ALL" in args[:i] or ("--cap-drop", "ALL") in zip(args[:i], args[1:i]) else [],
+        },
         "Mounts": mounts,
         "_has_rewardkit": bool(img.get("_has_rewardkit")),
     }
@@ -700,6 +707,10 @@ def _cmd_start(args: list[str]) -> int:
         argv = ["/bin/true"]
     workdir = str(cfg.get("WorkingDir") or "/")
     uname = _effective_username(str(cfg.get("User") or ""))
+    expected = {"CHOWN", "SETUID", "SETGID", "DAC_OVERRIDE"} if meta.get("_has_rewardkit") else set()
+    if set(meta["HostConfig"]["CapAdd"]) != expected:
+        sys.stderr.write("unexpected capabilities for this verifier image\n")
+        return 1
     if (cdir / "foreign_upload").exists():
         sys.stderr.write("Permission denied: private upload owned by host uid with all capabilities dropped\n")
         return 1

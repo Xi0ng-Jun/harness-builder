@@ -1704,6 +1704,9 @@ func TestHarbor024ConformanceAndMismatchBlocksPlan(t *testing.T) {
 	t.Cleanup(func() { makeWritableCLITree(workDir) })
 	copyBenchExampleTree(t, filepath.Join(repoRoot, "adapters/harbor"), filepath.Join(workDir, "adapters/harbor"))
 	copyBenchExampleTree(t, filepath.Join(repoRoot, "adapters/harbor/testdata/upstream"), filepath.Join(workDir, "upstream"))
+	// Only the fake daemon uses this fixture digest. Live runs require operator approval.
+	writeCLIBenchFile(t, filepath.Join(workDir, "adapters/harbor/rewardkit-worker.image"),
+		"sha256:a8db7cc47a8cd463533457bd35bf6d9e9e5febc4848c30a936a7a9bd1c4fb876\n", 0o600)
 
 	fakeBin := filepath.Join(t.TempDir(), "fake-bin")
 	fakeState := filepath.Join(t.TempDir(), "fake-docker-state")

@@ -93,6 +93,25 @@ Live acceptance (`TestHarborContainer`, `HB_TEST_DOCKER=1`) strictly compares
 every live Docker image ID against the approved `images.lock.json` and fails on
 any drift; it never modifies the input lock.
 
+### RewardKit worker approval
+
+The reviewed `secure-python-worker` fixture runs submissions under a fresh UID.
+Its **separate verifier only** needs `CHOWN` for staging, `SETUID` and `SETGID`
+for dropping identity, and `DAC_OVERRIDE` for cleaning up worker-owned private
+scratch. The verifier still drops all other capabilities, has no mounts or
+network, and uses `no-new-privileges`. Tasks cannot request these flags.
+
+For an offline acceptance bundle, run `bash tools/run_harbor_live.sh APPROVED_RESULT_DIR --allow-rewardkit-worker`.
+This checks the approved lock, probes the actual RewardKit 0.2.4 worker's UID,
+capabilities and access to private paths, then writes `rewardkit-worker.image`
+only inside the run's private adapter copy. The file contains the single approved
+verifier image ID and is sealed with the adapter when preparing the pack.
+For standalone use or `TestHarborContainer`, provision that file in an isolated
+adapter checkout after reviewing the verifier image. Never trust an approval
+file supplied by a task. Re-prepare and re-check conformance after any change.
+The policy also pins the upstream task and staged test bytes and checks Docker
+configuration before start. Other tasks retain the default drop-all policy.
+
 ## Upstream Acceptance Fixtures vs Synthetic Unit Fixture
 
 - `testdata/upstream/`: **4 real upstream Apache-2.0 Harbor tasks** ingested verbatim from

@@ -70,6 +70,7 @@ if str(ADAPTER_DIR) not in sys.path:
     sys.path.insert(0, str(ADAPTER_DIR))
 
 import harbor_spec  # noqa: E402
+import verifier_policy as policy  # noqa: E402
 from docker_upload import upload_private  # noqa: E402
 from harbor_spec import HarborRefusalError  # noqa: E402
 
@@ -174,6 +175,51 @@ class TestPrivateUpload(unittest.TestCase):
             with self.assertRaises(ValueError):
                 upload_private("docker", "cid", source, "/tests")
             run.assert_not_called()
+
+
+class TestWorkerPolicy(unittest.TestCase):
+    def test_worker_requires_separate_approved_image_and_exact_inputs(self):
+        worker = UPSTREAM_DIR / "secure-python-worker"
+        image = "sha256:" + "1" * 64
+        with tempfile.TemporaryDirectory() as tmp, patch.object(policy, "APPROVAL", Path(tmp) / "approval"):
+            def enabled():
+                return policy.worker_profile(worker / "task.toml", separate=True, image=image)
+
+            with self.assertRaisesRegex(RuntimeError, "APPROVAL_REQUIRED"):
+                enabled()
+            policy.APPROVAL.write_text("sha256:" + "2" * 64)
+            with self.assertRaisesRegex(RuntimeError, "APPROVAL_REQUIRED"):
+                enabled()
+            policy.APPROVAL.write_text(image)
+            self.assertTrue(enabled())
+            with self.assertRaisesRegex(RuntimeError, "APPROVAL_REQUIRED"):
+                policy.worker_profile(worker / "task.toml", separate=False, image=image)
+            other = UPSTREAM_DIR / "hello-user/task.toml"
+            with self.assertRaisesRegex(RuntimeError, "task definition"):
+                policy.worker_profile(other, separate=True, image=image)
+            self.assertFalse(policy.worker_profile(other, separate=False, image="sha256:" + "2" * 64))
+            staged = Path(tmp) / "tests"
+            shutil.copytree(worker / "tests", staged, ignore=shutil.ignore_patterns("Dockerfile"))
+            with self.assertRaisesRegex(RuntimeError, "unexpected artifact"):
+                policy.worker_options(staged, [(worker / "task.toml", "/tests/test.sh")])
+            (staged / "check.py").write_text("changed")
+            with self.assertRaisesRegex(RuntimeError, "unapproved verifier"):
+                policy.worker_options(staged, [])
+
+    def test_inspect_rejects_capability_or_isolation_drift(self):
+        host = dict(NetworkMode="none", Privileged=False, CapDrop=["ALL"], SecurityOpt=["no-new-privileges"],
+                    CapAdd=["CAP_CHOWN", "CAP_SETUID", "CAP_SETGID", "CAP_DAC_OVERRIDE"])
+        doc = dict(Id="cid", Image="img", State=dict(Status="created"), Config=dict(User="", Entrypoint=None), Mounts=[])
+        with patch("verifier_policy.subprocess.run") as run:
+            def verify(**overrides):
+                run.return_value.stdout = json.dumps([dict(doc, HostConfig=dict(host, **overrides))])
+                policy.verify_worker_container("docker", "cid", "img")
+
+            verify()
+            for drift in (dict(CapAdd=[]), dict(CapAdd=host["CapAdd"] + ["SYS_ADMIN"]), dict(Privileged=True),
+                          dict(NetworkMode="bridge"), dict(CapDrop=[]), dict(SecurityOpt=[])):
+                with self.assertRaisesRegex(RuntimeError, "WORKER_POLICY"):
+                    verify(**drift)
 
 
 class TestHarborStaticProvenanceAndPermissions(unittest.TestCase):
@@ -313,6 +359,8 @@ class TestOfficialHarborOracleFailClosed(unittest.TestCase):
 
 
 class TestUpstreamTasksConformanceAnd0700Isolation(unittest.TestCase):
+    adapter = ADAPTER_DIR
+
     def test_prepare_nonroot_creates_private_logs_and_runs_as_agent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -336,7 +384,7 @@ class TestUpstreamTasksConformanceAnd0700Isolation(unittest.TestCase):
         env: dict[str, str],
     ) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
         proc = subprocess.run(
-            [sys.executable, "-B", str(ADAPTER_DIR / prog)],
+            [sys.executable, "-B", str(self.adapter / prog)],
             input=json.dumps(payload),
             env=env,
             capture_output=True,
@@ -385,6 +433,9 @@ class TestUpstreamTasksConformanceAnd0700Isolation(unittest.TestCase):
                 ["environment-env-single", "hello-user", "hello-workdir", "secure-python-worker"],
             )
             upstream_locks = harbor_spec.strict_json_loads((UPSTREAM_DIR / "images.lock.json").read_text(encoding="utf-8"))["images"]  # type: ignore[index]
+            self.adapter = td / "adapter"
+            shutil.copytree(ADAPTER_DIR, self.adapter)
+            (self.adapter / policy.APPROVAL.name).write_text(upstream_locks["secure-python-worker"]["verifier_image_id"])
 
             for tid in task_ids:
                 priv = dest_data / "private" / tid

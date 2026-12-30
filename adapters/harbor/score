@@ -24,6 +24,7 @@ os.umask(0o077)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from docker_upload import upload_private  # noqa: E402
+from verifier_policy import worker_profile, worker_options, verify_worker_container  # noqa: E402
 from harbor_spec import (  # noqa: E402
     HarborRefusalError,
     alloc_grader_run_dir,
@@ -226,6 +227,11 @@ def main() -> int:
             create_cmd.extend(["--entrypoint", entrypoint[0] if entrypoint else ""])
 
         env_map = spec.get("env") if isinstance(spec.get("env"), dict) else {}
+        worker = worker_profile(priv_dir / "task.toml", separate=environment_mode == "separate", image=image_id)
+        if worker:
+            if env_map or entrypoint or verifier_argv != ["/tests/test.sh"] or network_mode != "none":
+                raise RuntimeError("HARBOR_WORKER_POLICY: unexpected execution override")
+            create_cmd.extend(worker_options(tests_stage, art_uploads))
         for k, v in sorted(env_map.items()):
             create_cmd.extend(["-e", f"{k}={v}"])
         create_cmd.extend([image_id, "/bin/sh", "-c", shell_cmd])
@@ -235,6 +241,8 @@ def main() -> int:
             raise RuntimeError(f"docker create failed (rc={cproc.returncode}): {cproc.stderr.strip()}")
         cid = cproc.stdout.strip()
         try:
+            if worker:
+                verify_worker_container(docker_bin, cid, image_id)
             upload_private(docker_bin, cid, logs_in, "/logs")
             if environment_mode == "separate":
                 for host_art, c_dst in art_uploads:

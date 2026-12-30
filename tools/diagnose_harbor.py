@@ -16,6 +16,7 @@ from unittest.mock import patch
 ADAPTER = Path(__file__).resolve().parents[1] / "adapters/harbor"
 sys.path.insert(0, str(ADAPTER))
 from docker_upload import upload_private  # noqa: E402
+import verifier_policy as policy  # noqa: E402
 
 SOURCE = ADAPTER / "testdata/upstream"
 TASKS = ("hello-workdir", "hello-user", "environment-env-single", "secure-python-worker")
@@ -67,6 +68,49 @@ if chmod u+x /tests/test.sh && /tests/test.sh; then echo script_ready=yes; else 
         report = docker("start", "-a", cid)
         print(report)
         return "logs_writable=yes" in report and "script_ready=yes" in report
+    finally:
+        docker("rm", "-f", cid)
+
+
+def probe_worker(entry):
+    image = entry["verifier_image_id"]
+    wheels = entry.get("verifier_offline_build", {}).get("wheels", {})
+    if wheels and wheels.get("harbor_rewardkit-0.2.4-py3-none-any.whl") != "ff715e9f921e448d5b9e607433a87c1ebb7914191c8334330eecfb99f1b15c59":
+        raise RuntimeError("unreviewed RewardKit wheel in approved lock")
+    print("=== RewardKit worker isolation probe ===", image, policy.CAPS)
+    script = '''
+import json
+from importlib.metadata import version
+from pathlib import Path
+from rewardkit import Worker
+if version("harbor-rewardkit") != "0.2.4":
+    raise RuntimeError("unexpected RewardKit version")
+src = Path("/app/probe.py")
+src.write_text("""import os, json
+from pathlib import Path
+status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
+print(json.dumps(dict(nonroot=os.getuid()!=0 and os.getgid()!=0,
+    no_caps=all(int(status[k],16)==0 for k in ('CapEff','CapPrm','CapAmb')),
+    no_new_privs=int(status['NoNewPrivs'])==1, private=not os.access('/tests',os.R_OK)
+    and not os.access('/logs/verifier',os.W_OK))))
+""")
+result = Worker().run("python3 probe.py", files=[src])
+if result.returncode or json.loads(result.stdout) != dict(nonroot=True, no_caps=True, no_new_privs=True, private=True):
+    raise RuntimeError("unexpected worker isolation status")
+print("REWARDKIT_WORKER_ISOLATION_PASS")
+'''
+    caps = [arg for cap in policy.CAPS for arg in ("--cap-add", cap)]
+    cid = docker("create", "--pull=never", "--network", "none", "--cap-drop", "ALL", *caps,
+                 "--security-opt", "no-new-privileges", "--cpus", "1", "--memory", "512m",
+                 "--pids-limit", "256", image, "python", "-I", "-c", script)
+    if not re.fullmatch(r"[0-9a-f]{64}", cid):
+        raise ValueError("invalid worker probe container ID")
+    try:
+        policy.verify_worker_container("docker", cid, image)
+        report = docker("start", "-a", cid)
+        if "REWARDKIT_WORKER_ISOLATION_PASS" not in report.splitlines():
+            raise RuntimeError("worker probe did not complete")
+        print(report)
     finally:
         docker("rm", "-f", cid)
 
@@ -123,6 +167,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--approved-lock", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--allow-rewardkit-worker", action="store_true")
     args = parser.parse_args()
     if os.geteuid() == 0 or os.getenv("DOCKER_HOST") or os.getenv("DOCKER_CONTEXT"):
         parser.error("requires a non-root account and the default local Docker daemon")
@@ -139,6 +184,13 @@ def main():
     if not Path("/var/run/docker.sock").is_socket() or docker("context", "show") != "default":
         parser.error("default local Docker daemon required")
     images = verify_lock(approved)
+    if args.allow_rewardkit_worker:
+        if ADAPTER != out.parent / "run/adapters/harbor":
+            parser.error("approval is only allowed in the isolated run_harbor_live.sh copy")
+        entry = images["secure-python-worker"]
+        probe_worker(entry)
+        with policy.APPROVAL.open("x") as approval:
+            approval.write(entry["verifier_image_id"] + "\n")
     print(f"=== private upload probe (host {os.getuid()}:{os.getgid()}) ===")
     if not probe(out, images["hello-workdir"]["image_id"]):
         print("Private upload probe failed; skipping grading")
