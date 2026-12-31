@@ -32,11 +32,41 @@ func (d *developer) delegate(args Object) (Object, error) {
 	if d.workerKey == "" || d.slots == nil {
 		return nil, errors.New("no active research session")
 	}
+	defaultVersion := d.researcher
+	var defaultTimeout time.Duration
 	values := []any{args}
-	_, batch := args["jobs"]
+	rawJobs, batch := args["jobs"]
 	if batch {
-		values, _ = args["jobs"].([]any)
-		if len(args) != 1 || len(values) == 0 || len(values) > 16 {
+		for key, v := range args {
+			switch key {
+			case "jobs":
+			case "researcher":
+				defaultVersion, _ = v.(string)
+			case "timeout":
+				n := pageNumber(v)
+				if n <= 0 || n > int((1<<63-1)/time.Second) {
+					return nil, errors.New("expected positive worker timeout seconds")
+				}
+				defaultTimeout = time.Duration(n) * time.Second
+			default:
+				return nil, errors.New("unknown worker option")
+			}
+		}
+		var ok bool
+		switch typed := rawJobs.(type) {
+		case []any:
+			values, ok = typed, true
+		case []Object:
+			values = make([]any, len(typed))
+			for i := range typed {
+				values[i] = typed[i]
+			}
+			ok = true
+		}
+		if !ok {
+			return nil, errors.New("expected jobs to be a JSON array of 1..16 worker assignment objects")
+		}
+		if len(values) == 0 || len(values) > 16 {
 			return nil, errors.New("expected 1..16 assignments")
 		}
 	}
@@ -47,8 +77,11 @@ func (d *developer) delegate(args Object) (Object, error) {
 	// Validate the whole request before spending any of the shared budget.
 	jobs := make([]researchJob, len(values))
 	for i, value := range values {
-		row, _ := value.(Object)
-		job := researchJob{version: d.researcher, brief: practiceText(row, "brief")}
+		row, ok := value.(Object)
+		if !ok {
+			return nil, errors.New("expected each worker assignment to be an object with brief")
+		}
+		job := researchJob{version: defaultVersion, timeout: defaultTimeout, brief: practiceText(row, "brief")}
 		if strings.TrimSpace(job.brief) == "" || len(job.brief) > 1<<20 {
 			return nil, errors.New("expected a worker assignment up to 1 MiB")
 		}
@@ -164,6 +197,9 @@ func (d *developer) runResearchJob(job researchJob) (Object, error) {
 		defer opsServer.Stop()
 	}
 	argv := d.baseDeveloperCommand()
+	if d.Plan != nil && d.Plan.Scenario == nil && d.Plan.Project != nil && d.Plan.Project.Developer.Product == "portable" {
+		argv = []string{d.Plan.Executable, "_research-worker"}
+	}
 	if start := d.customStart(job.version); start != "" {
 		argv = []string{start}
 	}

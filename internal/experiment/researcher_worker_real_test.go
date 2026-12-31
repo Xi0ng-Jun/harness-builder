@@ -1,6 +1,8 @@
 package experiment
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -82,6 +84,48 @@ func TestResearchWorkerRunsDeveloperInstance(t *testing.T) {
 	expOK(t, err)
 	if !strings.Contains(string(rawEnv), "HB_RESEARCHER="+draft) {
 		t.Fatalf("draft worker env missing draft researcher:\n%s", rawEnv)
+	}
+
+	batchInfo, err := d.operate("worker", Object{
+		"jobs":       []any{Object{"brief": "batch first"}, Object{"brief": "batch second", "researcher": "draft"}},
+		"researcher": "r1",
+		"timeout":    30,
+	})
+	expOK(t, err)
+	batchJobs, _ := batchInfo["jobs"].([]any)
+	if len(batchJobs) != 2 {
+		t.Fatalf("expected 2 batch job results, got %v", batchInfo)
+	}
+	firstJob, _ := batchJobs[0].(Object)
+	secondJob, _ := batchJobs[1].(Object)
+	if firstJob["ok"] != true || firstJob["researcher"] != "r1" || secondJob["ok"] != true || secondJob["researcher"] != "draft" {
+		t.Fatalf("unexpected batch worker receipts: %v", batchJobs)
+	}
+}
+
+func TestStdioServeReturnsOpErrorWithoutAbortingSessionLoop(t *testing.T) {
+	d := revisionDeveloper(t)
+	d.id = "s0013"
+	d.Plan.Project = &project.Project{}
+	d.Plan.Project.Limits.Parallel = 1
+	d.workerKey = "worker-key"
+	in := strings.NewReader(
+		`{"op":"worker","args":{"jobs":[]}}` + "\n" +
+			`{"op":"researcher","args":{"action":"list"}}` + "\n",
+	)
+	var out bytes.Buffer
+	if err := d.serve(in, &out); err != nil {
+		t.Fatalf("d.serve aborted on recoverable op error: %v", err)
+	}
+	dec := json.NewDecoder(&out)
+	var first, second map[string]any
+	expOK(t, dec.Decode(&first))
+	expOK(t, dec.Decode(&second))
+	if first["ok"] != false || first["op"] != "worker" || first["error"] != "expected 1..16 assignments" {
+		t.Fatalf("unexpected error reply: %v", first)
+	}
+	if second["ok"] != true || second["op"] != "researcher" {
+		t.Fatalf("expected subsequent op to succeed after soft error, got: %v", second)
 	}
 }
 

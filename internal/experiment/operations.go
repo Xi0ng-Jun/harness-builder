@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -420,9 +421,24 @@ func (d *developer) serve(in io.Reader, out io.Writer) (failure error) {
 			return writeErr
 		}
 		if err != nil {
-			return err
+			if errors.Is(err, ErrStopped) || d.stopping.Err() != nil {
+				return ErrStopped
+			}
+			if d.ctx.Err() != nil {
+				return d.ctx.Err()
+			}
+			if encErr := enc.Encode(Object{"id": id, "op": req.Op, "ok": false, "error": err.Error()}); encErr != nil {
+				if errors.Is(encErr, syscall.EPIPE) || errors.Is(encErr, io.ErrClosedPipe) {
+					return nil
+				}
+				return encErr
+			}
+			continue
 		}
 		if err = enc.Encode(Object{"id": id, "op": req.Op, "ok": true, "result": result}); err != nil {
+			if errors.Is(err, syscall.EPIPE) || errors.Is(err, io.ErrClosedPipe) {
+				return nil
+			}
 			return err
 		}
 	}

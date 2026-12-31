@@ -146,3 +146,39 @@ func TestWorkerCannotNominateSwitchShareOrFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestPortableRecoversFromRefusedQueryOperation(t *testing.T) {
+	setup(t)
+	var ops []string
+	call := func(op string, args object) (object, error) {
+		ops = append(ops, op)
+		switch op {
+		case "status":
+			return object{"fallback": object{}, "method": "research-v2"}, nil
+		case "worker":
+			return nil, &opError{op: "worker", detail: "expected 1..16 assignments"}
+		case "deliver":
+			return object{}, nil
+		default:
+			t.Fatalf("unexpected op %s", op)
+			return nil, nil
+		}
+	}
+	turn := 0
+	ask := func(_ string, input string) (string, error) {
+		turn++
+		if turn == 1 {
+			return `{"op":"worker","args":{"jobs":[]}}`, nil
+		}
+		if !strings.Contains(input, `"ok":false`) || !strings.Contains(input, "expected 1..16 assignments") {
+			t.Fatalf("expected error observation in turn 2 input, got: %s", input)
+		}
+		return `{"files":{"prompt.txt":"fixed"},"reason":"recovered"}`, nil
+	}
+	if err := develop(ask, call); err != nil {
+		t.Fatalf("expected recovery after op refusal, got %v", err)
+	}
+	if strings.Join(ops, ",") != "status,worker,deliver" {
+		t.Fatalf("unexpected op sequence: %v", ops)
+	}
+}

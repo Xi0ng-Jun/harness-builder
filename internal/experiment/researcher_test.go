@@ -82,7 +82,10 @@ func TestResearchWorkerValidationPrecedesLaunch(t *testing.T) {
 	d.workerKey = "unused"
 	d.slots = make(chan struct{}, 1)
 	for _, args := range []Object{
-		{"jobs": []any{}}, {"jobs": []any{Object{"brief": "first"}, Object{"brief": "second", "researcher": "r3"}}},
+		{"jobs": []any{}}, {"jobs": "not-an-array"}, {"jobs": []any{"not-an-object"}},
+		{"jobs": []any{Object{"brief": "first"}}, "timeout": 0},
+		{"jobs": []any{Object{"brief": "first"}}, "unknown": true},
+		{"jobs": []any{Object{"brief": "first"}, Object{"brief": "second", "researcher": "r3"}}},
 		{"brief": ""}, {"brief": "test", "timeout": 0}, {"brief": "test", "timeout": true},
 		{"brief": "test", "researcher": "../r0"}, {"brief": "test", "command": "forbidden"},
 	} {
